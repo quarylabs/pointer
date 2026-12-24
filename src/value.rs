@@ -20,6 +20,7 @@ impl Type {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
+    Bool(bool),
     Null,
     Int(i32),
     Real(f64),
@@ -28,6 +29,7 @@ pub enum Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            Self::Bool(b) => write!(f, "{b}"),
             Self::Null => write!(f, "NULL"),
             Self::Int(n) => write!(f, "{n}"),
             Self::Real(n) => write!(f, "{n:?}"),
@@ -95,6 +97,25 @@ impl Value {
         use Token::*;
         if self == Self::Null || r == Self::Null {
             return Ok(Self::Null);
+        }
+        if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
+            let ord = match (&self, &r) {
+                (Self::Text(a), Self::Text(b)) => a.cmp(b),
+                (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+                _ => self
+                    .real()?
+                    .partial_cmp(&r.real()?)
+                    .ok_or("unsupported NaN comparison")?,
+            };
+            return Ok(Self::Bool(match op {
+                Eq => ord.is_eq(),
+                Neq => ord.is_ne(),
+                Gt => ord.is_gt(),
+                Lt => ord.is_lt(),
+                GtEq => ord.is_ge(),
+                LtEq => ord.is_le(),
+                _ => unreachable!(),
+            }));
         }
         if let (Self::Int(a), Self::Int(b)) = (&self, &r)
             && *op != Div

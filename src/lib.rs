@@ -1,22 +1,27 @@
+mod query;
 mod value;
+use query::Table;
 use sqlparser::{
     dialect::DuckDbDialect,
     tokenizer::{Token, Tokenizer},
 };
+use std::collections::HashMap;
 use value::Type;
 pub use value::Value;
 
 type Result<T> = std::result::Result<T, String>;
 pub type Row = Vec<Value>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Default)]
 pub struct Output {
     pub names: Vec<String>,
     pub rows: Vec<Row>,
 }
 
 #[derive(Default)]
-pub struct Session {}
+pub struct Session {
+    tables: HashMap<String, Table>,
+}
 
 struct Parser {
     tokens: std::vec::IntoIter<Token>,
@@ -79,12 +84,24 @@ impl Parser {
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
             Expr::Cast(Box::new(x), ty)
+        } else if self.keyword("true") {
+            Expr::Literal(Value::Bool(true))
+        } else if self.keyword("false") {
+            Expr::Literal(Value::Bool(false))
         } else if self.keyword("null") {
             Expr::Literal(Value::Null)
         } else {
             match self.tokens.next() {
                 Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
+                Some(Token::Word(w)) => {
+                    let mut name = w.value.to_ascii_lowercase();
+                    if self.eat(Token::Period) {
+                        name.push('.');
+                        name.push_str(&self.ident()?);
+                    }
+                    Expr::Column(name)
+                }
                 t => return Err(format!("unsupported expression {t:?}")),
             }
         };
@@ -92,8 +109,13 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if min <= 3 && self.keyword("is") {
+                let negated = self.keyword("not");
+                self.require("null")?;
+                left = Expr::IsNull(Box::new(left), negated);
             } else {
                 let prec = match self.peek() {
+                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
                     Token::Plus | Token::Minus => 5,
                     Token::Mul | Token::Div | Token::DuckIntDiv => 6,
                     _ => break,
@@ -112,25 +134,12 @@ impl Parser {
         }
         Ok(left)
     }
-    fn statement(&mut self) -> Result<Output> {
-        if !self.keyword("select") {
-            return Err("unsupported statement".into());
-        }
-        let mut row = vec![];
-        loop {
-            row.push(self.expr(0, 0)?.eval()?);
-            if !self.eat(Token::Comma) {
-                break;
-            }
-        }
-        Ok(Output {
-            names: vec![String::new(); row.len()],
-            rows: vec![row],
-        })
-    }
 }
-
 enum Expr {
+    Column(String),
+    Slot(usize),
+    IsNull(Box<Expr>, bool),
+
     Literal(Value),
     Neg(Box<Expr>),
     Abs(Box<Expr>),
@@ -138,18 +147,58 @@ enum Expr {
     Binary(Box<Expr>, Token, Box<Expr>),
 }
 impl Expr {
-    fn eval(&self) -> Result<Value> {
+    fn bind(&mut self, names: &[String]) -> Result<()> {
         match self {
+            Self::Column(name) => {
+                let mut slots = names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| *n == name || n.rsplit('.').next() == Some(name.as_str()));
+                let slot = slots
+                    .next()
+                    .ok_or_else(|| format!("unknown column {name}"))?
+                    .0;
+                if slots.next().is_some() {
+                    return Err(format!("ambiguous column {name}"));
+                }
+                *self = Self::Slot(slot);
+            }
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
+            Self::Binary(l, _, r) => {
+                l.bind(names)?;
+                r.bind(names)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn eval(&self, row: &[Value]) -> Result<Value> {
+        match self {
+            Self::Slot(i) => Ok(row[*i].clone()),
+            Self::Column(name) => Err(format!("unbound column {name}")),
+            Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
-            Self::Neg(x) => x.eval()?.unary(false),
-            Self::Abs(x) => x.eval()?.unary(true),
-            Self::Cast(x, t) => x.eval()?.cast(*t),
-            Self::Binary(l, op, r) => l.eval()?.binary(op, r.eval()?),
+            Self::Neg(x) => x.eval(row)?.unary(false),
+            Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
         }
     }
 }
 impl Session {
+    /// Execute a semicolon-separated batch against this in-memory catalog.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
+        Self::parse(sql)?.into_iter().map(|s| self.run(s)).collect()
+    }
+    /// Enforce the one-statement contract before evaluating a test record.
+    pub fn execute_one(&mut self, sql: &str) -> Result<Output> {
+        let mut statements = Self::parse(sql)?;
+        if statements.len() != 1 {
+            return Err("expected exactly one statement".into());
+        }
+        self.run(statements.remove(0))
+    }
+    fn parse(sql: &str) -> Result<Vec<query::Statement>> {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
             .tokenize()
             .map_err(|e| e.to_string())?;
@@ -162,11 +211,11 @@ impl Session {
             if parser.eat(Token::SemiColon) {
                 continue;
             }
-            let result = parser.statement()?;
+            let stmt = parser.statement()?;
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }
-            results.push(result);
+            results.push(stmt);
         }
         Ok(results)
     }

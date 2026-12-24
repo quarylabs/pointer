@@ -45,7 +45,18 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
         }
         for (j, (v, s)) in row.iter().zip(target).enumerate() {
             let equal = match v {
-                Value::Real(n) => s.parse::<f64>().is_ok_and(|x| x == *n),
+                // DuckDB ApproxEqual (src/common/types.cpp; see LICENSE.duckdb).
+                Value::Real(n) => s.parse::<f64>().is_ok_and(|x| {
+                    x == *n
+                        || (n.is_nan() && x.is_nan())
+                        || (x.is_finite()
+                            && n.is_finite()
+                            && (x - n).abs() <= n.abs() * 0.01 + 1e-8)
+                }),
+                Value::Bool(b) => {
+                    s.eq_ignore_ascii_case(if *b { "true" } else { "false" })
+                        || s == if *b { "1" } else { "0" }
+                }
                 Value::Int(n) => s.parse::<i32>() == Ok(*n),
                 Value::Text(t) if t.is_empty() => s == "(empty)",
                 _ => v.to_string() == s,
@@ -70,22 +81,15 @@ fn record(db: &mut Session, lines: &[&str]) -> Result<(), String> {
     };
     let sql = sql.join("\n");
     match header.as_slice() {
-        ["query", ..] => {
-            let mut out = db.execute(&sql)?;
-            if out.len() != 1 {
-                return Err("expected one result".into());
-            }
-            compare(&header, out.remove(0), expected.ok_or("missing ----")?)
-        }
-        ["statement", "ok"] if expected.is_none() => {
-            if db.execute(&sql)?.len() != 1 {
-                return Err("expected one statement".into());
-            }
-            Ok(())
-        }
+        ["query", ..] => compare(
+            &header,
+            db.execute_one(&sql)?,
+            expected.ok_or("missing ----")?,
+        ),
+        ["statement", "ok"] if expected.is_none() => db.execute_one(&sql).map(|_| ()),
         ["statement", "error"] => {
             // Only accept explicitly checked execution errors, never parse/feature failures.
-            let err = db.execute(&sql).err().ok_or("expected error")?;
+            let err = db.execute_one(&sql).err().ok_or("expected error")?;
             if matches!(err.as_str(), "integer overflow" | "invalid numeric cast")
                 && expected == Some(&[err.as_str()][..])
             {
@@ -141,7 +145,13 @@ fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let root = args.next().expect("score PATH_TO_TEST_SQL");
     if root == "--worker" {
-        let input = fs::read_to_string(args.next().unwrap())?;
+        let input = match fs::read_to_string(args.next().unwrap()) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("0\t?\tread failure: {e}");
+                return Ok(());
+            }
+        };
         let (passed, total, status) = run(&input);
         println!(
             "{passed}\t{total}\t{}",
@@ -200,10 +210,28 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn checks_order_and_values() {
+        assert_eq!(run("query I rowsort\nvalues (2),(1)\n----\n1\n2").2, "PASS");
+        assert_eq!(
+            run("query III\nselect 1/2, true, null\n----\n0.50\t1\tNULL").2,
+            "PASS"
+        );
+        assert_eq!(
+            run("statement error\nselect 'bad'::int\n----\ninvalid numeric cast").2,
+            "PASS"
+        );
+    }
+    #[test]
     fn rejects_incomplete_or_incorrect_files() {
         for bad in [
             "",
             "# only",
+            "query I\nvalues (2),(1)\n----\n1\n2",
+            "query I\nselect 1/2\n----\n0.6",
+            "statement error\nselect 'bad'::int; unsupported\n----\ninvalid numeric cast",
+            "statement error\nselect 'bad'::int\n----\ninteger overflow",
+            "query I\nselect 1\n----\n1\n\nskipif duckdb",
+            "query I\nselect 2; select 1\n----\n1",
             "require xyz",
             "query II\nselect 1\n----\n1",
             "query I\nselect 1\n----\n2",

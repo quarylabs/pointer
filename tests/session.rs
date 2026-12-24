@@ -1,0 +1,58 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn changed_inputs_and_nulls() {
+    let mut db = Session::default();
+    db.execute(
+        "create table sales(id int, amount double, label varchar);
+ insert into sales values (3,8.5,'alpha'),(6,NULL,'beta'),(12,-4,'gamma');",
+    )
+    .unwrap();
+    let o = db
+        .execute_one("select label, amount*2 as total from sales where amount < 0")
+        .unwrap();
+    assert_eq!(o.names, ["label", "total"]);
+    assert_eq!(o.rows, [vec![Text("gamma".into()), Real(-8.)]]);
+    assert_eq!(
+        db.execute_one("select id, amount+2 from sales where amount is null")
+            .unwrap()
+            .rows,
+        [vec![Int(6), Null]]
+    );
+    assert!(Session::default().execute("select * from sales").is_err());
+}
+
+#[test]
+fn failed_inserts_are_atomic_and_names_bind_on_empty_tables() {
+    let mut db = Session::default();
+    db.execute("create table t(x integer)").unwrap();
+    for sql in [
+        "insert into t values (2),('oops')",
+        "insert into t values (1,2)",
+        "select missing from t",
+        "select x from t a, t b",
+        "select * from absent",
+        "create table t(y float)",
+        "select * from t order by x",
+        "select 1 union all select 2,3",
+        "select 2147483647+1",
+        "select 'bad'::int",
+        "insert into t values (1) trailing",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+    }
+    assert!(db.execute_one("select x from t").unwrap().rows.is_empty());
+}
+
+#[test]
+fn expressions_and_derived_tables() {
+    let mut db = Session::default();
+    let out=db.execute_one("select a.x*b.y as n from (values (3),(5)) as a(x), values (7) b(y) where a.x >= 5 union all select z from (select -17 // 3 as z) as nested").unwrap();
+    assert_eq!(out.rows, [vec![Int(35)], vec![Int(-5)]]);
+    assert_eq!(
+        db.execute_one("select 9+3/2, (9+3)//2, abs(-8), 5//0")
+            .unwrap()
+            .rows,
+        [vec![Real(10.5), Int(6), Int(8), Null]]
+    );
+}

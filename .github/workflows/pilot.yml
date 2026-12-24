@@ -1,0 +1,41 @@
+name: Pilot
+on: [pull_request, push]
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+      - name: Fetch upstream tests
+        uses: actions/checkout@v4
+        with:
+          repository: duckdb/duckdb
+          ref: 0a7e8df597f639b8e9d582962b9ae329a76e38e9
+          path: upstream
+          sparse-checkout: test/sql
+          persist-credentials: false
+      - name: Score whole files
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          cargo run --locked --bin score -- upstream/test/sql > score.tsv
+          touch previous.tsv
+          if [[ "$BASE" != 0000000000000000000000000000000000000000 ]]; then
+            git worktree add --detach ../baseline "$BASE"
+            if [[ -f ../baseline/Cargo.toml ]]; then
+              cargo run --locked --manifest-path ../baseline/Cargo.toml --bin score -- upstream/test/sql > previous.tsv
+            fi
+          fi
+          bash tests/compare.sh previous.tsv score.tsv | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sql-results
+          path: '*.tsv'
