@@ -23,6 +23,7 @@ pub enum Value {
     Bool(bool),
     Null,
     Int(i32),
+    Float(f32),
     Real(f64),
     Text(String),
 }
@@ -32,6 +33,7 @@ impl fmt::Display for Value {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Null => write!(f, "NULL"),
             Self::Int(n) => write!(f, "{n}"),
+            Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
         }
@@ -50,6 +52,7 @@ impl Value {
     fn real(&self) -> Result<f64> {
         match self {
             Self::Int(n) => Ok((*n).into()),
+            Self::Float(n) => Ok((*n).into()),
             Self::Real(n) => Ok(*n),
             _ => Err("expected number".into()),
         }
@@ -80,7 +83,7 @@ impl Value {
             Type::Float if n.is_finite() && !(n as f32).is_finite() => {
                 Err("float out of range".into())
             }
-            Type::Float => Ok(Self::Real((n as f32).into())),
+            Type::Float => Ok(Self::Float(n as f32)),
             Type::Double => Ok(Self::Real(n)),
             _ => Err("integer out of range".into()),
         }
@@ -88,6 +91,7 @@ impl Value {
     pub(crate) fn unary(self, abs: bool) -> Result<Self> {
         match self {
             Self::Null => Ok(self),
+            Self::Float(n) => Ok(Self::Float(if abs { n.abs() } else { -n })),
             Self::Int(n) => if abs {
                 n.checked_abs()
             } else {
@@ -138,6 +142,16 @@ impl Value {
             }
             .map(Self::Int)
             .ok_or("integer overflow".into());
+        }
+        if let (Self::Float(a), Self::Float(b)) = (&self, &r) {
+            return Ok(Self::Float(match op {
+                Plus => a + b,
+                Minus => a - b,
+                Mul => a * b,
+                DuckIntDiv if *b == 0. => return Err("Division by zero".into()),
+                Div | DuckIntDiv => a / b,
+                _ => unreachable!(),
+            }));
         }
         let (a, b) = (self.real()?, r.real()?);
         Ok(Self::Real(match op {

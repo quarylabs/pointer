@@ -105,3 +105,12 @@ fn quoted_dots_are_not_qualifiers() {
     assert_eq!(result.names, ["a.b", "b", "a.b"]);
     assert_eq!(result.rows, [vec![Int(3), Int(2), Int(3)]]);
 }
+
+#[test]
+fn float_operations_keep_single_precision() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("select abs(-16777216::float)+1::float,1::float/3::float")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Float(16777216.), Float(1. / 3.)]]);
+}

@@ -46,6 +46,13 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
         for (j, (v, s)) in row.iter().zip(target).enumerate() {
             let equal = match v {
                 // DuckDB ApproxEqual (src/common/types.cpp; see LICENSE.duckdb).
+                Value::Float(n) => s.parse::<f32>().is_ok_and(|x| {
+                    x == *n
+                        || (x.is_nan() && n.is_nan())
+                        || (x.is_finite()
+                            && n.is_finite()
+                            && (x - n).abs() <= (f64::from(n.abs()) * 0.01 + 1e-8) as f32)
+                }),
                 Value::Real(n) => s.parse::<f64>().is_ok_and(|x| {
                     x == *n
                         || (n.is_nan() && x.is_nan())
