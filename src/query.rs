@@ -252,7 +252,7 @@ impl Session {
         }
         Ok(result)
     }
-    fn scan(&self, source: Source) -> Result<Output> {
+    fn scan(&self, source: Source) -> Result<(Output, Option<String>)> {
         let (mut data, qualifier) = match source.relation {
             Relation::Table(n) => (
                 self.tables
@@ -271,11 +271,8 @@ impl Session {
             if let Some(alias) = source.columns.get(i) {
                 *name = alias.clone()
             }
-            if let Some(q) = &qualifier {
-                *name = format!("{q}.{name}")
-            }
         }
-        Ok(data)
+        Ok((data, qualifier))
     }
     fn select(
         &self,
@@ -283,18 +280,15 @@ impl Session {
         sources: Vec<Source>,
         mut filter: Option<Expr>,
     ) -> Result<Output> {
-        let mut input = Output {
-            names: vec![],
-            rows: vec![vec![]],
-        };
+        let mut names = vec![];
+        let mut rows: Vec<super::Row> = vec![vec![]];
         for source in sources {
-            let right = self.scan(source)?;
-            if input.rows.len().saturating_mul(right.rows.len()) > 1_000_000 {
+            let (right, q) = self.scan(source)?;
+            if rows.len().saturating_mul(right.rows.len()) > 1_000_000 {
                 return Err("cross product limit".into());
             }
-            input.names.extend(right.names);
-            input.rows = input
-                .rows
+            names.extend(right.names.into_iter().map(|n| (q.clone(), n)));
+            rows = rows
                 .iter()
                 .flat_map(|l| {
                     right
@@ -305,32 +299,32 @@ impl Session {
                 .collect();
         }
         if let Some(x) = &mut filter {
-            x.bind(&input.names)?
+            x.bind(&names)?
         }
         let mut out = Output::default();
         let mut exprs = vec![];
         for item in items {
             match item {
                 Item::Star => {
-                    if input.names.is_empty() {
+                    if names.is_empty() {
                         return Err("star requires a source".into());
                     }
-                    for (i, n) in input.names.iter().enumerate() {
-                        out.names.push(short(n));
+                    for (i, (_, n)) in names.iter().enumerate() {
+                        out.names.push(n.clone());
                         exprs.push(Expr::Slot(i));
                     }
                 }
                 Item::Expression(mut x, alias) => {
                     out.names.push(alias.unwrap_or_else(|| match &x {
-                        Expr::Column(n) => short(n),
+                        Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    x.bind(&input.names)?;
+                    x.bind(&names)?;
                     exprs.push(x);
                 }
             }
         }
-        for row in input.rows {
+        for row in rows {
             if let Some(x) = &filter {
                 match x.eval(&row)? {
                     Value::Bool(true) => {}
@@ -343,7 +337,4 @@ impl Session {
         }
         Ok(out)
     }
-}
-fn short(name: &str) -> String {
-    name.rsplit('.').next().unwrap().to_owned()
 }

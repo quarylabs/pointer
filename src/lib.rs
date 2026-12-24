@@ -95,12 +95,12 @@ impl Parser {
                 Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
-                    let mut name = w.value.to_ascii_lowercase();
+                    let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
-                        name.push('.');
-                        name.push_str(&self.ident()?);
+                        Expr::Column(Some(name), self.ident()?)
+                    } else {
+                        Expr::Column(None, name)
                     }
-                    Expr::Column(name)
                 }
                 t => return Err(format!("unsupported expression {t:?}")),
             }
@@ -136,7 +136,7 @@ impl Parser {
     }
 }
 enum Expr {
-    Column(String),
+    Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
 
@@ -147,13 +147,13 @@ enum Expr {
     Binary(Box<Expr>, Token, Box<Expr>),
 }
 impl Expr {
-    fn bind(&mut self, names: &[String]) -> Result<()> {
+    fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
         match self {
-            Self::Column(name) => {
+            Self::Column(qualifier, name) => {
                 let mut slots = names
                     .iter()
                     .enumerate()
-                    .filter(|(_, n)| *n == name || n.rsplit('.').next() == Some(name.as_str()));
+                    .filter(|(_, (q, n))| n == name && (qualifier.is_none() || q == qualifier));
                 let slot = slots
                     .next()
                     .ok_or_else(|| format!("unknown column {name}"))?
@@ -175,7 +175,7 @@ impl Expr {
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
             Self::Slot(i) => Ok(row[*i].clone()),
-            Self::Column(name) => Err(format!("unbound column {name}")),
+            Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
             Self::Neg(x) => x.eval(row)?.unary(false),

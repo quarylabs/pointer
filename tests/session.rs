@@ -93,3 +93,15 @@ fn integer_division_by_zero_is_an_error() {
         [vec![Null, Real(f64::INFINITY)]]
     );
 }
+
+#[test]
+fn quoted_dots_are_not_qualifiers() {
+    let mut db = Session::default();
+    db.execute(r#"create table a(b int,"a.b" int);insert into a values (2,3)"#)
+        .unwrap();
+    let result = db
+        .execute_one(r#"select "a.b",a.b,a."a.b" from a"#)
+        .unwrap();
+    assert_eq!(result.names, ["a.b", "b", "a.b"]);
+    assert_eq!(result.rows, [vec![Int(3), Int(2), Int(3)]]);
+}
