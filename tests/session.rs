@@ -50,10 +50,10 @@ fn expressions_and_derived_tables() {
     let out=db.execute_one("select a.x*b.y as n from (values (3),(5)) as a(x), values (7) b(y) where a.x >= 5 union all select z from (select -17 // 3 as z) as nested").unwrap();
     assert_eq!(out.rows, [vec![Int(35)], vec![Int(-5)]]);
     assert_eq!(
-        db.execute_one("select 9+3/2, (9+3)//2, abs(-8), 5//0")
+        db.execute_one("select 9+3/2, (9+3)//2, abs(-8)")
             .unwrap()
             .rows,
-        [vec![Real(10.5), Int(6), Int(8), Null]]
+        [vec![Real(10.5), Int(6), Int(8)]]
     );
 }
 
@@ -79,4 +79,17 @@ fn narrowing_overflow_rejects_insert() {
             .is_err()
     );
     assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+}
+
+#[test]
+fn integer_division_by_zero_is_an_error() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select 5//0").unwrap_err(),
+        "Division by zero"
+    );
+    assert_eq!(
+        db.execute_one("select null//0,1/0").unwrap().rows,
+        [vec![Null, Real(f64::INFINITY)]]
+    );
 }

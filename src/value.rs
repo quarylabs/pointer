@@ -132,7 +132,7 @@ impl Value {
                 Plus => a.checked_add(*b),
                 Minus => a.checked_sub(*b),
                 Mul => a.checked_mul(*b),
-                DuckIntDiv if *b == 0 => return Ok(Self::Null),
+                DuckIntDiv if *b == 0 => return Err("Division by zero".into()),
                 DuckIntDiv => a.checked_div(*b),
                 _ => unreachable!(),
             }
@@ -145,7 +145,7 @@ impl Value {
             Minus => a - b,
             Mul => a * b,
             Div => a / b,
-            DuckIntDiv if b == 0. => return Ok(Self::Null),
+            DuckIntDiv if b == 0. => return Err("Division by zero".into()),
             DuckIntDiv => a / b,
             _ => unreachable!(),
         }))
