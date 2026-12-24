@@ -56,3 +56,16 @@ fn expressions_and_derived_tables() {
         [vec![Real(10.5), Int(6), Int(8), Null]]
     );
 }
+
+#[test]
+fn floating_ties_round_even() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); insert into t values (2.5::double),(-2.5::float),(3.5::double)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(2)], vec![Int(-2)], vec![Int(4)]]
+    );
+}

@@ -68,9 +68,14 @@ impl Value {
                 .map_err(|_| "invalid numeric cast")?,
             _ => self.real()?,
         };
+        let rounded = if matches!(self, Self::Text(_)) {
+            n.round()
+        } else {
+            n.round_ties_even()
+        };
         match t {
-            Type::Int if (i32::MIN as f64..=i32::MAX as f64).contains(&n.round()) => {
-                Ok(Self::Int(n.round() as i32))
+            Type::Int if (i32::MIN as f64..=i32::MAX as f64).contains(&rounded) => {
+                Ok(Self::Int(rounded as i32))
             }
             Type::Float => Ok(Self::Real((n as f32).into())),
             Type::Double => Ok(Self::Real(n)),
