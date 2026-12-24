@@ -77,6 +77,9 @@ impl Value {
             Type::Int if (i32::MIN as f64..=i32::MAX as f64).contains(&rounded) => {
                 Ok(Self::Int(rounded as i32))
             }
+            Type::Float if n.is_finite() && !(n as f32).is_finite() => {
+                Err("float out of range".into())
+            }
             Type::Float => Ok(Self::Real((n as f32).into())),
             Type::Double => Ok(Self::Real(n)),
             _ => Err("integer out of range".into()),

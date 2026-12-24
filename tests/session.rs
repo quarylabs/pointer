@@ -69,3 +69,14 @@ fn floating_ties_round_even() {
         [vec![Int(2)], vec![Int(-2)], vec![Int(4)]]
     );
 }
+
+#[test]
+fn narrowing_overflow_rejects_insert() {
+    let mut db = Session::default();
+    db.execute("create table t(f float)").unwrap();
+    assert!(
+        db.execute("insert into t values (1),(1e40::double)")
+            .is_err()
+    );
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+}
