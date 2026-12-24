@@ -1,0 +1,217 @@
+//! Run each file in a fresh, resource-limited copy of this executable.
+use pointer::{Output, Session, Value};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), String> {
+    let ["query", types, order @ ..] = header else {
+        return Err("bad query".into());
+    };
+    if types.is_empty()
+        || !types.chars().all(|c| "IRT".contains(c))
+        || !matches!(order, [] | ["nosort"] | ["rowsort"])
+    {
+        return Err("unsupported query options".into());
+    }
+    let width = types.len();
+    if result.names.len() != width {
+        return Err(format!(
+            "expected {width} columns, got {}",
+            result.names.len()
+        ));
+    }
+    let mut wanted: Vec<Vec<_>> = expected.iter().map(|s| s.split('\t').collect()).collect();
+    if wanted.iter().any(|r| r.len() != width) {
+        return Err("unsupported expected row width".into());
+    }
+    let mut rows = result.rows;
+    if rows.len() != wanted.len() {
+        return Err(format!(
+            "expected {} rows, got {}",
+            wanted.len(),
+            rows.len()
+        ));
+    }
+    if order == ["rowsort"] {
+        wanted.sort();
+        rows.sort_by_cached_key(|r| r.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+    for (i, (row, target)) in rows.iter().zip(wanted).enumerate() {
+        if row.len() != width {
+            return Err("bad output width".into());
+        }
+        for (j, (v, s)) in row.iter().zip(target).enumerate() {
+            let equal = match v {
+                Value::Real(n) => s.parse::<f64>().is_ok_and(|x| x == *n),
+                Value::Int(n) => s.parse::<i32>() == Ok(*n),
+                Value::Text(t) if t.is_empty() => s == "(empty)",
+                _ => v.to_string() == s,
+            };
+            if !equal {
+                return Err(format!(
+                    "row {} column {}: expected {s:?}, got {v}",
+                    i + 1,
+                    j + 1
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record(db: &mut Session, lines: &[&str]) -> Result<(), String> {
+    let header: Vec<_> = lines[0].split_whitespace().collect();
+    let (sql, expected) = match lines.iter().position(|s| *s == "----") {
+        Some(i) => (&lines[1..i], Some(&lines[i + 1..])),
+        None => (&lines[1..], None),
+    };
+    let sql = sql.join("\n");
+    match header.as_slice() {
+        ["query", ..] => {
+            let mut out = db.execute(&sql)?;
+            if out.len() != 1 {
+                return Err("expected one result".into());
+            }
+            compare(&header, out.remove(0), expected.ok_or("missing ----")?)
+        }
+        ["statement", "ok"] if expected.is_none() => {
+            if db.execute(&sql)?.len() != 1 {
+                return Err("expected one statement".into());
+            }
+            Ok(())
+        }
+        ["statement", "error"] => {
+            // Only accept explicitly checked execution errors, never parse/feature failures.
+            let err = db.execute(&sql).err().ok_or("expected error")?;
+            if matches!(err.as_str(), "integer overflow" | "invalid numeric cast")
+                && expected == Some(&[err.as_str()][..])
+            {
+                Ok(())
+            } else {
+                Err(format!("unverified expected error: {err}"))
+            }
+        }
+        _ => Err(format!("unsupported directive: {}", lines[0])),
+    }
+}
+
+fn run(input: &str) -> (usize, usize, String) {
+    let lines: Vec<_> = input.lines().collect();
+    let records: Vec<_> = lines
+        .split(|s| s.trim().is_empty())
+        .filter_map(|block| {
+            let start = block
+                .iter()
+                .position(|s| !s.trim_start().starts_with('#'))?;
+            Some(&block[start..])
+        })
+        .collect();
+    let mut db = Session::default();
+    if records.is_empty() {
+        return (0, 0, "empty".into());
+    }
+    for (i, lines) in records.iter().enumerate() {
+        if let Err(e) = record(&mut db, lines) {
+            return (i, records.len(), format!("record {}: {e}", i + 1));
+        }
+    }
+    (records.len(), records.len(), "PASS".into())
+}
+
+fn inventory(dir: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            inventory(&path, paths)?
+        } else if matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("test" | "test_slow")
+        ) {
+            paths.push(path)
+        }
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    let root = args.next().expect("score PATH_TO_TEST_SQL");
+    if root == "--worker" {
+        let input = fs::read_to_string(args.next().unwrap())?;
+        let (passed, total, status) = run(&input);
+        println!(
+            "{passed}\t{total}\t{}",
+            status
+                .replace(['\t', '\r', '\n'], " ")
+                .chars()
+                .take(240)
+                .collect::<String>()
+        );
+        return Ok(());
+    }
+    let root = Path::new(&root);
+    let mut files = vec![];
+    inventory(root, &mut files)?;
+    files.sort();
+    let mut counts = [(0, 0); 2];
+    let exe = env::current_exe()?;
+    println!("path\tpassed_records\trecord_blocks\tstatus");
+    for path in files {
+        let count = &mut counts[usize::from(path.extension().unwrap() == "test_slow")];
+        count.1 += 1;
+        let out = Command::new("timeout")
+            .args([
+                "-s",
+                "KILL",
+                "3",
+                "prlimit",
+                "--as=268435456",
+                "--cpu=2",
+                "--core=0",
+                "--",
+            ])
+            .arg(&exe)
+            .arg("--worker")
+            .arg(&path)
+            .output()?;
+        let line = if out.status.success() {
+            String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+        } else {
+            format!("0\t?\tworker failed or timed out: {}", out.status)
+        };
+        if line.split('\t').nth(2) == Some("PASS") {
+            count.0 += 1
+        }
+        println!("{}\t{line}", path.strip_prefix(root).unwrap().display());
+    }
+    let [(a, b), (c, d)] = counts;
+    eprintln!("test {a}/{b}; test_slow {c}/{d}; total {}/{}", a + c, b + d);
+    if (b, d) != (6173, 905) {
+        return Err(io::Error::other("wrong inventory"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_incomplete_or_incorrect_files() {
+        for bad in [
+            "",
+            "# only",
+            "require xyz",
+            "query II\nselect 1\n----\n1",
+            "query I\nselect 1\n----\n2",
+            "statement error\nunsupported",
+            "query I\nselect 1\n----\n1\n\nhalt",
+            "query I\nselect 1\n----\n1\n2",
+        ] {
+            assert_ne!(run(bad).2, "PASS", "{bad}")
+        }
+    }
+}
