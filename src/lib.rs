@@ -1,3 +1,5 @@
+mod maps;
+pub use maps::Map;
 mod structs;
 pub use structs::Struct;
 use structs::StructFn;
@@ -86,6 +88,14 @@ impl Parser {
                     || w.value.eq_ignore_ascii_case("row") =>
             {
                 self.struct_type(depth, false)
+            }
+            Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("map") => {
+                self.expect(Token::LParen)?;
+                let key = self.nested_type(depth + 1)?;
+                self.expect(Token::Comma)?;
+                let value = self.nested_type(depth + 1)?;
+                self.expect(Token::RParen)?;
+                Type::map(key, value)
             }
             Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("tuple") => {
                 self.struct_type(depth, true)
@@ -510,8 +520,8 @@ impl Expr {
                 l.bind(names, columns)?;
                 r.bind(names, columns)?;
                 let (a, b) = (l.ty(columns), r.ty(columns));
-                if matches!(a, Type::List(..) | Type::Struct(_))
-                    || matches!(b, Type::List(..) | Type::Struct(_))
+                if matches!(a, Type::List(..) | Type::Struct(_) | Type::Map(_))
+                    || matches!(b, Type::List(..) | Type::Struct(_) | Type::Map(_))
                 {
                     let ty = a.clone().common(b.clone());
                     if *op == Token::Plus && matches!(ty, Type::List(_)) {

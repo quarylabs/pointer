@@ -1,0 +1,158 @@
+use super::{
+    ListFn, Result, Type, Value,
+    list::{compare_children, display_child, elements},
+    query::GroupKey,
+};
+use std::{cmp::Ordering, collections::HashSet, fmt, sync::Arc};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Map {
+    pub(crate) types: Arc<(Type, Type)>,
+    pub(crate) entries: Vec<(Value, Value)>,
+}
+
+impl Type {
+    pub(super) fn map(key: Type, value: Type) -> Result<Self> {
+        if key == Self::Mixed || value == Self::Mixed {
+            return Err("incompatible map types".into());
+        }
+        if key.depth().max(value.depth()) >= 64 {
+            return Err("map depth limit".into());
+        }
+        Ok(Self::Map(Arc::new((key, value))))
+    }
+}
+
+pub(super) fn bind(op: ListFn, types: &[Type]) -> Result<Type> {
+    let child = |ty: &Type| {
+        if *ty == Type::Null {
+            Ok(Type::Null)
+        } else {
+            ty.child()
+        }
+    };
+    match (op, types) {
+        (ListFn::Map, []) => Type::map(Type::Null, Type::Null),
+        (ListFn::Map, [keys, values]) => Type::map(child(keys)?, child(values)?),
+        (ListFn::MapFromEntries, [entries]) => match child(entries)? {
+            Type::Null => Type::map(Type::Null, Type::Null),
+            Type::Struct(schema) => {
+                let (key, value) = schema.pair_types()?;
+                Type::map(key, value)
+            }
+            _ => Err("expected list of two-field structs".into()),
+        },
+        _ => Err("wrong number of arguments to map constructor".into()),
+    }
+}
+
+const NULL_KEY: &str = "Map keys can not be NULL";
+
+pub(super) fn construct(ty: Type, mut args: Vec<Value>) -> Result<Value> {
+    let Type::Map(types) = ty else {
+        return Err("expected map type".into());
+    };
+    if args.contains(&Value::Null) {
+        return Ok(Value::Null);
+    }
+    let entries = match args.len() {
+        0 => vec![],
+        1 => elements(args.pop().unwrap())?
+            .into_iter()
+            .map(|entry| match entry {
+                Value::Null => Err(NULL_KEY.into()),
+                Value::Struct(s) => {
+                    let [key, value] = s.values.as_slice() else {
+                        return Err("expected two fields per map entry".into());
+                    };
+                    Ok((key.clone(), value.clone()))
+                }
+                _ => Err("expected struct entry".into()),
+            })
+            .collect::<Result<_>>()?,
+        2 => {
+            let values = elements(args.pop().unwrap())?;
+            let keys = elements(args.pop().unwrap())?;
+            if keys.len() != values.len() {
+                return Err("The map key list does not align with the map value list".into());
+            }
+            keys.into_iter().zip(values).collect()
+        }
+        _ => unreachable!(),
+    };
+    Map::build(types, entries, false)
+}
+
+impl Map {
+    pub fn entries(&self) -> &[(Value, Value)] {
+        &self.entries
+    }
+
+    pub(crate) fn build(
+        types: Arc<(Type, Type)>,
+        entries: Vec<(Value, Value)>,
+        trying: bool,
+    ) -> Result<Value> {
+        // Cast before checking uniqueness: distinct inputs can become the same stored key.
+        let mut seen = HashSet::new();
+        let cast = |v: Value, ty: &Type| {
+            if trying {
+                v.try_cast(ty.clone())
+            } else {
+                v.cast_to(ty)
+            }
+        };
+        let mut checked = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            let key = cast(key, &types.0)?;
+            let invalid = if key == Value::Null {
+                Some(NULL_KEY)
+            } else if !seen.insert(GroupKey::new(&key, types.0.clone())) {
+                Some("Map keys must be unique")
+            } else {
+                None
+            };
+            if let Some(error) = invalid {
+                return if trying {
+                    Ok(Value::Null)
+                } else {
+                    Err(error.into())
+                };
+            }
+            checked.push((key, cast(value, &types.1)?));
+        }
+        Ok(Value::Map(Arc::new(Self {
+            types,
+            entries: checked,
+        })))
+    }
+
+    pub(crate) fn compare(&self, other: &Self) -> Result<Ordering> {
+        for ((k, v), (x, y)) in self.entries.iter().zip(&other.entries) {
+            let order = k.compare_promoted(x)?;
+            if !order.is_eq() {
+                return Ok(order);
+            }
+            let order = compare_children(std::slice::from_ref(v), std::slice::from_ref(y))?;
+            if !order.is_eq() {
+                return Ok(order);
+            }
+        }
+        Ok(self.entries.len().cmp(&other.entries.len()))
+    }
+}
+
+impl fmt::Display for Map {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("{")?;
+        for (index, (key, value)) in self.entries.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            display_child(f, key)?;
+            f.write_str("=")?;
+            display_child(f, value)?;
+        }
+        f.write_str("}")
+    }
+}

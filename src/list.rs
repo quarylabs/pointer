@@ -60,6 +60,8 @@ impl fmt::Display for List {
 
 #[derive(Clone, Copy)]
 pub(super) enum ListFn {
+    Map,
+    MapFromEntries,
     Pack,
     Extract,
     Slice { open_start: bool, open_end: bool },
@@ -90,6 +92,8 @@ impl Parser {
                 ("array", Token::LBracket) => (ListFn::Pack, Token::RBracket),
                 (_, Token::LParen) => {
                     let op = match name.as_str() {
+                        "map" => ListFn::Map,
+                        "map_from_entries" => ListFn::MapFromEntries,
                         "list_value" | "list_pack" => ListFn::Pack,
                         "list_extract" | "list_element" | "array_extract" | "array_element" => {
                             ListFn::Extract
@@ -195,6 +199,10 @@ impl ListFn {
         use ListFn::*;
         let n = args.len();
         let valid = match self {
+            Map | MapFromEntries => {
+                let types: Vec<_> = args.iter().map(|a| a.ty(columns)).collect();
+                return super::maps::bind(self, &types);
+            }
             Pack => true,
             Concat => n >= 1,
             Length => matches!(n, 1 | 2),
@@ -292,6 +300,7 @@ impl ListFn {
             .collect::<Result<Vec<_>>>()?;
         match self {
             Pack => return List::build(ty, values),
+            Map | MapFromEntries => return super::maps::construct(ty, values),
             Concat | Pipe => {
                 if ty == Type::Null || (matches!(self, Pipe) && values.contains(&Null)) {
                     return Ok(Null);
@@ -414,7 +423,7 @@ fn index(value: &Value, len: i64) -> Result<i64> {
     Ok(if *i < 0 { len + 1 + *i } else { *i })
 }
 
-fn elements(value: Value) -> Result<Vec<Value>> {
+pub(super) fn elements(value: Value) -> Result<Vec<Value>> {
     match value {
         Value::Null => Ok(vec![]),
         Value::List(l) => Ok(Arc::unwrap_or_clone(l).values),
@@ -442,6 +451,12 @@ impl Budget {
     pub(super) fn charge(&mut self, value: &Value) -> Result<()> {
         self.0 += size_of::<Value>();
         match value {
+            Value::Map(m) => {
+                for (key, value) in &m.entries {
+                    self.charge(key)?;
+                    self.charge(value)?;
+                }
+            }
             Value::Struct(s) => {
                 for child in &s.values {
                     self.charge(child)?

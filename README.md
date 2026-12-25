@@ -58,6 +58,12 @@ fields with NULL; tuple casts match by position. LISTs and STRUCTs can nest
 within the same depth and computed payload limits. No dynamic field keys,
 string-to-struct parsing, star expansion of structs or UNNEST.
 
+MAP(key_type, value_type) columns preserve entry order. Use `MAP()`,
+`MAP([2, 1], ['b', 'a'])` or `MAP_FROM_ENTRIES([(2, 'b'), (1, 'a')])`.
+Entry fields are positional. NULL lists yield NULL maps. Keys (including
+LISTs and STRUCTs) must be non-NULL and unique after casting within each
+map; values may be NULL. No brace literals or key lookups yet.
+
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
 `CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are
