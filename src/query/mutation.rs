@@ -13,7 +13,7 @@ pub(crate) struct StoredTable {
 }
 
 pub(crate) enum Mutation {
-    Update(Vec<(String, Expr)>, Option<Expr>),
+    Update(Vec<(String, Option<Expr>)>, Option<Expr>),
     Delete(Option<Expr>),
     DropTable {
         if_exists: bool,
@@ -193,18 +193,25 @@ impl StoredTable {
             .ok_or_else(|| format!("unknown column {column}"))
     }
 
-    pub(super) fn insert(&mut self, columns: Option<Vec<String>>, mut data: Output) -> Result<()> {
-        if let Some(columns) = columns {
-            if columns.len() != data.names.len() {
-                return Err("wrong insert width".into());
+    pub(super) fn insert_slots(&self, columns: Option<Vec<String>>) -> Result<Option<Vec<usize>>> {
+        let Some(columns) = columns else {
+            return Ok(None);
+        };
+        let mut slots = Vec::with_capacity(columns.len());
+        for column in columns {
+            let slot = self.slot(&column)?;
+            if slots.contains(&slot) {
+                return Err(format!("duplicate column {column}"));
             }
-            let mut slots = vec![];
-            for column in columns {
-                let slot = self.slot(&column)?;
-                if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}"));
-                }
-                slots.push(slot);
+            slots.push(slot);
+        }
+        Ok(Some(slots))
+    }
+
+    pub(super) fn insert(&mut self, slots: Option<Vec<usize>>, mut data: Output) -> Result<()> {
+        if let Some(slots) = slots {
+            if slots.len() != data.names.len() {
+                return Err("wrong insert width".into());
             }
             for row in &mut data.rows {
                 let values = std::mem::replace(row, self.defaults.clone());
@@ -271,11 +278,13 @@ impl Catalog {
             Mutation::Update(assignments, filter) => {
                 let bindings = stored.bindings(&name);
                 let mut updates = vec![];
-                for (col, mut expr) in assignments {
+                for (col, expr) in assignments {
                     let slot = stored.slot(&col)?;
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}"));
                     }
+                    let mut expr =
+                        expr.unwrap_or_else(|| Expr::Literal(stored.defaults[slot].clone()));
                     expr.bind(&bindings)?;
                     updates.push((slot, expr));
                 }

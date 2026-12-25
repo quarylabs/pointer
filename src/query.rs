@@ -106,7 +106,7 @@ impl SortKey {
     }
 }
 pub(super) enum Term {
-    Values(Vec<Vec<Expr>>),
+    Values(Vec<Vec<Option<Expr>>>),
     Select {
         items: Vec<Item>,
         sources: Vec<FromItem>,
@@ -405,7 +405,7 @@ impl Parser {
             loop {
                 let column = self.ident()?;
                 self.expect(Token::Eq)?;
-                assignments.push((column, self.expr(0, 0)?));
+                assignments.push((column, self.expr_or_default()?));
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -566,13 +566,22 @@ impl Parser {
         }
         Err("expected nonnegative integer".into())
     }
+    // None is the DEFAULT keyword; explicit NULL is a literal expression.
+    fn expr_or_default(&mut self) -> Result<Option<Expr>> {
+        if self.keyword("default") {
+            Ok(None)
+        } else {
+            self.expr(0, 0).map(Some)
+        }
+    }
+
     fn values(&mut self) -> Result<Term> {
         let mut rows = vec![];
         loop {
             self.expect(Token::LParen)?;
             let mut row = vec![];
             loop {
-                row.push(self.expr(0, 0)?);
+                row.push(self.expr_or_default()?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -697,17 +706,34 @@ impl Catalog {
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
             Statement::Insert(name, columns, q) => {
-                let data = self.query(q)?.data;
+                let target = self
+                    .tables
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                let types = &target.table.types;
+                let targets: Vec<_> = match &slots {
+                    Some(indices) => indices
+                        .iter()
+                        .map(|&i| (&types[i], &target.defaults[i]))
+                        .collect(),
+                    None => types.iter().zip(&target.defaults).collect(),
+                };
+                let data = self.query_with_targets(q, Some(&targets))?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data)?;
+                Arc::make_mut(table).insert(slots, data)?;
             }
         }
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
+        self.query_with_targets(q, None)
+    }
+
+    fn query_with_targets(&self, q: Query, targets: Option<&[(&Type, &Value)]>) -> Result<Table> {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
@@ -728,11 +754,23 @@ impl Catalog {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        data.rows
-                            .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
-                        for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                        let mut values = Vec::with_capacity(width);
+                        for (i, expr) in row.into_iter().enumerate() {
+                            let value = if let Some(expr) = expr {
+                                let value = expr.eval(&[])?;
+                                types[i] = types[i].common(expr.ty(&[]));
+                                value
+                            } else {
+                                let targets = targets
+                                    .filter(|_| !union)
+                                    .ok_or("DEFAULT requires direct INSERT VALUES")?;
+                                let &(ty, value) = targets.get(i).ok_or("wrong insert width")?;
+                                types[i] = types[i].common(*ty);
+                                value.clone().cast(*ty)?
+                            };
+                            values.push(value);
                         }
+                        data.rows.push(values);
                     }
                     Table { types, data }
                 }

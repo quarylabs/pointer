@@ -49,7 +49,9 @@ columns default to INT.
 ALTER TABLE can rename tables or columns, add or drop columns, change a
 column type (optionally USING an expression), and set or drop constant
 defaults. Added columns backfill existing rows. INSERT with a column list
-uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
+uses defaults for omitted columns. A standalone DEFAULT in an INSERT VALUES
+row or UPDATE assignment uses the destination column’s current constant default,
+or NULL if none is set. Explicit NULL stays NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE accepts IF EXISTS.
 
