@@ -166,3 +166,8 @@ fn concat_tuples() {
             .is_err()
     );
 }
+
+#[test]
+fn quoted_keys() {
+    assert_eq!(row("select {'a''b': 1}::varchar"), [r"{'a\'b': 1}"]);
+}

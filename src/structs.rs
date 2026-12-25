@@ -145,7 +145,7 @@ impl fmt::Display for Struct {
                 f.write_str(", ")?
             }
             if let Some(n) = name {
-                write!(f, "'{n}': ")?
+                write!(f, "'{}': ", n.replace('\\', "\\\\").replace('\'', "\\'"))?
             }
             super::list::display_child(f, v)?;
         }
