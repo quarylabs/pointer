@@ -2,6 +2,17 @@ use Value::{Blob, Int, Null, Text};
 use pointer::{Session, Value};
 
 #[test]
+fn mixed_non_binary_concatenation_still_has_a_text_schema() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select b||b as x from (values (1), ('a')) t(b)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t order by x").unwrap().rows,
+        [vec![Text("11".into())], vec![Text("aa".into())]]
+    );
+}
+
+#[test]
 fn mixed_binary_results_are_not_silently_stored_as_text() {
     let mut db = Session::default();
     assert!(

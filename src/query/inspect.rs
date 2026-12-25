@@ -137,7 +137,7 @@ impl Type {
             Self::Text => "VARCHAR",
             Self::TextList => "VARCHAR[]",
             Self::Null => r#""NULL""#,
-            Self::Mixed => return Err("invalid stored type".into()),
+            Self::Mixed | Self::MixedWithBlob => return Err("invalid stored type".into()),
         }
         .into())
     }

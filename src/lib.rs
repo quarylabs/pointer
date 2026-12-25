@@ -349,9 +349,8 @@ impl Expr {
                 Token::StringConcat => match (l.ty(columns), r.ty(columns)) {
                     (Type::Blob, Type::Blob) => Type::Blob,
                     (Type::Null, _) | (_, Type::Null) => Type::Null,
-                    (Type::Mixed, Type::Mixed | Type::Blob) | (Type::Blob, Type::Mixed) => {
-                        Type::Mixed
-                    }
+                    (Type::MixedWithBlob, Type::MixedWithBlob | Type::Blob)
+                    | (Type::Blob, Type::MixedWithBlob) => Type::MixedWithBlob,
                     _ => Type::Text,
                 },
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -362,7 +361,7 @@ impl Expr {
                     _ if *op == Token::Div => Type::Double,
                     (Type::Int, Type::Int) => Type::Int,
                     (Type::Null, t) | (t, Type::Null) => t,
-                    (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
+                    (a, b) if a.is_mixed() || b.is_mixed() => Type::Mixed,
                     _ => Type::Double,
                 },
             },

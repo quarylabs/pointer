@@ -4,6 +4,7 @@ use std::fmt;
 pub(crate) enum Type {
     Null,
     Mixed,
+    MixedWithBlob,
     Bool,
     Int,
     Float,
@@ -13,10 +14,17 @@ pub(crate) enum Type {
     TextList,
 }
 impl Type {
+    pub fn is_mixed(self) -> bool {
+        matches!(self, Self::Mixed | Self::MixedWithBlob)
+    }
+
     pub fn common(self, other: Self) -> Self {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
+            (Self::Blob | Self::MixedWithBlob, _) | (_, Self::Blob | Self::MixedWithBlob) => {
+                Self::MixedWithBlob
+            }
             (Self::Int | Self::Float | Self::Double, Self::Int | Self::Float | Self::Double) => {
                 Self::Double
             }

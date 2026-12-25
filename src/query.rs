@@ -190,7 +190,7 @@ impl Distinct {
 impl Aggregate {
     fn result_type(&self, input: Type) -> Result<Type> {
         use AggregateKind::*;
-        if self.distinct && input == Type::Mixed {
+        if self.distinct && input.is_mixed() {
             return Err("unsupported mixed DISTINCT types".into());
         }
         match self.kind {
@@ -905,7 +905,7 @@ impl Catalog {
                 for ty in &mut table.types {
                     match ty {
                         Type::Null => *ty = Type::Int,
-                        Type::Mixed => return Err("unsupported mixed column types".into()),
+                        t if t.is_mixed() => return Err("unsupported mixed column types".into()),
                         _ => {}
                     }
                 }
@@ -1230,7 +1230,7 @@ impl Catalog {
             return Err("ranking over grouped results requires a derived table".into());
         }
         if let Some(slot) = group {
-            if columns[slot] == Type::Mixed {
+            if columns[slot].is_mixed() {
                 return Err("unsupported mixed GROUP BY types".into());
             }
             if !exprs.iter().all(|x| x.depends_only_on(slot)) {
