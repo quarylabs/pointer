@@ -392,8 +392,21 @@ impl Date {
 
     fn strftime(self, clock: i64, pattern: &str) -> Result<String> {
         use fmt::Write;
+        if pattern.is_empty() {
+            return Err("empty strftime format".into());
+        }
         let (y, m, d) = civil(self.0.into());
         let doy = i64::from(self.0) - days(y, 1, 1);
+        let sunday = self.weekday();
+        let monday = (sunday + 6) % 7;
+        let hour = clock / (3600 * SECOND);
+        let minute = clock / (60 * SECOND) % 60;
+        let second = clock / SECOND % 60;
+        let micros = clock % SECOND;
+        let year = |out: &mut String, n: i64| {
+            let width = if n < 0 { 0 } else { 4 };
+            write!(out, "{n:0width$}").unwrap();
+        };
         let mut out = String::new();
         let mut chars = pattern.chars();
         while let Some(c) = chars.next() {
@@ -401,32 +414,61 @@ impl Date {
                 out.push(c);
                 continue;
             }
-            match chars.next().ok_or("incomplete strftime format")? {
+            let spec = chars.next().ok_or("incomplete strftime format")?;
+            let unpadded = spec == '-';
+            let unit = if unpadded {
+                chars
+                    .next()
+                    .filter(|c| "dmyHIMSj".contains(*c))
+                    .ok_or("invalid unpadded strftime directive")?
+            } else {
+                spec
+            };
+            match unit {
                 '%' => out.push('%'),
-                unit @ ('Y' | 'G') => {
-                    let year = if unit == 'Y' { y } else { self.iso_week().0 };
-                    if year < 0 {
-                        write!(out, "{year}").unwrap()
-                    } else {
-                        write!(out, "{year:04}").unwrap()
+                'Y' => year(&mut out, y),
+                'G' => year(&mut out, self.iso_week().0),
+                'a' => out.push_str(&WEEKDAYS[sunday as usize][..3]),
+                'A' => out.push_str(WEEKDAYS[sunday as usize]),
+                'b' | 'h' => out.push_str(&MONTHS[(m - 1) as usize][..3]),
+                'B' => out.push_str(MONTHS[(m - 1) as usize]),
+                'p' => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+                'z' => out.push_str("+00"),
+                'Z' => {}
+                'x' | 'c' | 'X' | 'T' => {
+                    if matches!(unit, 'x' | 'c') {
+                        year(&mut out, y);
+                        write!(out, "-{m:02}-{d:02}").unwrap();
+                    }
+                    if unit == 'c' {
+                        out.push(' ');
+                    }
+                    if unit != 'x' {
+                        write!(out, "{hour:02}:{minute:02}:{second:02}").unwrap();
                     }
                 }
-                'A' => out.push_str(WEEKDAYS[self.weekday() as usize]),
-                'B' => out.push_str(MONTHS[(m - 1) as usize]),
-                'j' => write!(out, "{:03}", doy + 1).unwrap(),
                 unit => {
-                    let n = match unit {
-                        'm' => m,
-                        'd' => d,
-                        'H' => clock / (3600 * SECOND),
-                        'M' => clock / (60 * SECOND) % 60,
-                        'S' => clock / SECOND % 60,
-                        'V' => self.iso_week().1,
-                        'U' => (doy + 7 - self.weekday()) / 7,
-                        'W' => (doy + 7 - (self.weekday() + 6) % 7) / 7,
+                    let (n, width) = match unit {
+                        'w' => (sunday, 1),
+                        'u' => (monday + 1, 1),
+                        'y' => (y.abs() % 100, 2),
+                        'm' => (m, 2),
+                        'd' => (d, 2),
+                        'j' => (doy + 1, 3),
+                        'H' => (hour, 2),
+                        'I' => ((hour + 11) % 12 + 1, 2),
+                        'M' => (minute, 2),
+                        'S' => (second, 2),
+                        'g' => (micros / 1000, 3),
+                        'f' => (micros, 6),
+                        'n' => (micros * 1000, 9),
+                        'V' => (self.iso_week().1, 2),
+                        'U' => ((doy + 7 - sunday) / 7, 2),
+                        'W' => ((doy + 7 - monday) / 7, 2),
                         _ => return Err("unsupported strftime format".into()),
                     };
-                    write!(out, "{n:02}").unwrap();
+                    let width = if unpadded { 0 } else { width };
+                    write!(out, "{n:0width$}").unwrap();
                 }
             }
         }
