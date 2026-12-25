@@ -151,6 +151,33 @@ fn anonymous_positions_follow_the_highest_explicit_position() {
 }
 
 #[test]
+fn update_from_uses_metadata_source_qualifiers_without_executing_templates() {
+    let mut db = Session::default();
+    db.execute(
+        "create table dst(n varchar); insert into dst values ('initial');
+         prepare p as delete from dst;
+         update dst set n=duckdb_prepared_statements.name from duckdb_prepared_statements()",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select n from dst").unwrap().rows,
+        [vec![Text("p".into())]]
+    );
+    db.execute_one("update dst set n=m.name from pg_catalog.pg_prepared_statements m")
+        .unwrap();
+    assert!(
+        db.execute_one(
+            "update dst set n=pg_prepared_statements.name from pg_prepared_statements m"
+        )
+        .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select n from dst").unwrap().rows,
+        [vec![Text("p".into())]]
+    );
+}
+
+#[test]
 fn metadata_is_live_session_local_and_not_argument_text() {
     let mut db = Session::default();
     let mut other = db.connect();
