@@ -991,8 +991,14 @@ impl Catalog {
             let Item::Expression(Expr::Column(None, column), None) = item else {
                 return None;
             };
-            let slot = table.data.names.iter().position(|n| n == column)?;
-            if table.types[slot] == Type::Mixed {
+            let mut matches = table
+                .data
+                .names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| *n == column);
+            let (slot, _) = matches.next()?;
+            if matches.next().is_some() || table.types[slot] == Type::Mixed {
                 return None;
             }
             names.push(column.clone());

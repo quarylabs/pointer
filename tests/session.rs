@@ -528,6 +528,20 @@ fn projected_page_rejects_list_sort_keys() {
 }
 
 #[test]
+fn projected_page_rejects_ambiguous_columns() {
+    let mut db = Session::default();
+    db.execute_one("create table dup as select row_number() over () as X, 2 as x")
+        .unwrap();
+    let sql = "select x from dup order by x";
+    let error = db.execute_one(sql).unwrap_err();
+    assert_eq!(error, "ambiguous column x");
+    assert_eq!(
+        db.execute_one(&format!("{sql} limit 1")).unwrap_err(),
+        error
+    );
+}
+
+#[test]
 fn ordered_column_pages_match_full_sort_across_ties() {
     let mut db = Session::default();
     db.execute(
