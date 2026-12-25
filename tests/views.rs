@@ -175,3 +175,20 @@ fn nested_views_share_the_query_depth_limit() {
     assert!(db.execute_one("select * from v24").is_ok());
     assert!(db.execute_one("select * from (select * from v24)").is_err());
 }
+
+#[test]
+fn concurrent_replacements_cannot_publish_a_cycle() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("create view x as select 1; create view y as select 2; begin")
+        .unwrap();
+    b.execute("begin; create or replace view y as select * from x")
+        .unwrap();
+    a.execute("create or replace view x as select * from y; commit")
+        .unwrap();
+    assert!(b.execute("commit").is_err());
+    assert_eq!(
+        a.execute_one("select * from x").unwrap().rows,
+        [vec![Int(2)]]
+    );
+}

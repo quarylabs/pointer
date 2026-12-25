@@ -97,7 +97,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub(super) fn expand_view(&self, name: &str, view: &View, depth: u8) -> Result<Table> {
+    pub(crate) fn expand_view(&self, name: &str, view: &View, depth: u8) -> Result<Table> {
         if self.active_views.iter().any(|v| v == name) {
             return Err("recursive view reference".into());
         }
