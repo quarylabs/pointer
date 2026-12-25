@@ -148,3 +148,24 @@ fn returning_respects_constraints_and_restores_keys_on_projection_failure() {
     let out = db.execute_one("update t set id=3-id returning id").unwrap();
     assert_eq!(out.rows, [vec![Int(2)], vec![Int(1)]]);
 }
+
+#[test]
+fn returning_excludes_ignored_inserts_and_projects_only_updated_targets() {
+    let mut db = Session::default();
+    db.execute("create table t(id int primary key, v int); insert into t values (1,10)")
+        .unwrap();
+    let inserted = db
+        .execute_one("insert into t values (1,11),(2,20),(2,21) on conflict do nothing returning *")
+        .unwrap();
+    assert_eq!(inserted.rows, [vec![Int(2), Int(20)]]);
+    let updated = db.execute_one("update t as Dst set v=src.v+1 from t src where dst.id=src.id+1 returning dst.*, dst.v+1").unwrap();
+    assert_eq!(updated.rows, [vec![Int(2), Int(11), Int(12)]]);
+    assert!(
+        db.execute_one("update t as dst set v=src.v from t src returning src.v")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select v from t where id=2").unwrap().rows,
+        [vec![Int(11)]]
+    );
+}
