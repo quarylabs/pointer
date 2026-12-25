@@ -2,6 +2,7 @@ use super::{Catalog, Output, Parser, Result, Session, query::Statement};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    Prepared(super::prepared::Action),
     Begin,
     Commit,
     Rollback,
@@ -10,6 +11,9 @@ pub(super) enum Command {
 
 impl Parser {
     pub(super) fn command(&mut self) -> Result<Command> {
+        if let Some(action) = self.prepared_action()? {
+            return Ok(Command::Prepared(action));
+        }
         let command = if self.keyword("begin") {
             Command::Begin
         } else if self.keyword("commit") {
@@ -17,10 +21,14 @@ impl Parser {
         } else if self.keyword("rollback") {
             Command::Rollback
         } else {
-            return Ok(Command::Sql(self.statement()?, self.current_threads.take()));
+            return self.sql_command();
         };
         self.keyword("transaction");
         Ok(command)
+    }
+
+    pub(super) fn sql_command(&mut self) -> Result<Command> {
+        Ok(Command::Sql(self.statement()?, self.current_threads.take()))
     }
 }
 
@@ -114,6 +122,7 @@ impl Session {
         Self {
             committed: self.committed.clone(),
             transaction: None,
+            prepared: Default::default(),
         }
     }
 
@@ -129,6 +138,12 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::Prepared(action) => {
+                if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
+                    return Err("transaction is aborted".into());
+                }
+                return self.run_prepared(action).inspect_err(|_| self.abort());
+            }
             Command::Begin => {
                 if self.transaction.is_some() {
                     self.abort();

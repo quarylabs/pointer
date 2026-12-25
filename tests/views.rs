@@ -277,3 +277,22 @@ fn direct_sort_respects_view_scope_and_constrained_insert_targets() {
         [vec![Int(2)], vec![Int(4)], vec![Int(6)]]
     );
 }
+
+#[test]
+fn prepared_reads_recompute_view_ranks_without_caller_shadowing() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select 4 as i;
+         create view ranked as select i, rank() over (order by i) as r from t;
+         prepare p as select i from (with t(i) as (values (99)) select * from ranked) s where r = ?",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute p(1)").unwrap().rows, [vec![Int(4)]]);
+    db.execute_one("insert into t values (2)").unwrap();
+    assert_eq!(db.execute_one("execute p(1)").unwrap().rows, [vec![Int(2)]]);
+    assert_eq!(db.execute_one("execute p(2)").unwrap().rows, [vec![Int(4)]]);
+    assert!(
+        db.execute_one("create view bad as select rank() over (order by missing) from t")
+            .is_err()
+    );
+}

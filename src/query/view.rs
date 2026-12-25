@@ -104,7 +104,7 @@ impl Catalog {
         // Reparse the stored tokens so statement-local settings aren't frozen at CREATE.
         let mut parser = Parser {
             tokens: view.tokens.clone().into_iter(),
-            current_threads: None,
+            ..Default::default()
         };
         let query = parser.query(depth)?;
         if let Some(value) = parser.current_threads {
