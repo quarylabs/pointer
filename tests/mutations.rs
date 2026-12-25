@@ -113,6 +113,19 @@ fn writes_read_old_rows_and_keep_column_types() {
 }
 
 #[test]
+fn sum_uses_the_inferred_width_from_the_first_row() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("select sum(v) from (values (2147483647),(1),(0.5)) t(v)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Real(2147483648.5)]]);
+    assert!(
+        db.execute_one("select sum(v) from (values (2147483647),(1)) t(v)")
+            .is_err()
+    );
+}
+
+#[test]
 fn sum_and_remainder_handle_nulls_and_signs() {
     let mut db = Session::default();
     assert_eq!(

@@ -123,7 +123,7 @@ pub(super) enum Aggregate {
     Sum(Expr),
 }
 impl Aggregate {
-    fn update(&self, state: &mut Value, row: &[Value]) -> Result<()> {
+    fn update(&self, state: &mut Value, row: &[Value], result_type: Type) -> Result<()> {
         match self {
             Self::Count(arg) => {
                 if let Some(x) = arg
@@ -136,11 +136,7 @@ impl Aggregate {
             Self::Sum(x) => {
                 let value = x.eval(row)?;
                 if value != Value::Null {
-                    let value = match value {
-                        Value::Int(_) => value,
-                        Value::Float(_) | Value::Real(_) => value.cast(Type::Double)?,
-                        _ => return Err("expected number in SUM".into()),
-                    };
+                    let value = value.cast(result_type)?;
                     *state = if *state == Value::Null {
                         value
                     } else {
@@ -955,7 +951,7 @@ impl Session {
                 0
             };
             for (i, agg) in &aggregates {
-                agg.update(&mut out.rows[index][*i], &row)?;
+                agg.update(&mut out.rows[index][*i], &row, types[*i])?;
             }
         }
         if group.is_some() {
