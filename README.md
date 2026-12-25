@@ -46,13 +46,6 @@ inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
 columns default to INT.
 
-ALTER TABLE can rename tables or columns, add or drop columns, change a
-column type (optionally USING an expression), and set or drop constant
-defaults. Added columns backfill existing rows. INSERT with a column list
-uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
-optional WHERE filters. Assignments read the original row, and failed casts
-do not leave partial changes. DROP TABLE accepts IF EXISTS.
-
 `CREATE INDEX [IF NOT EXISTS] name ON table_name(column_name)` builds a
 nonunique in-memory hash index. Single-table equality filters against literals
 (including casts and negation) can use it in SELECT, UPDATE and DELETE.
@@ -62,6 +55,13 @@ and concurrent write merges rebuild postings from live rows. Index DDL follows
 table snapshots. Use `DROP INDEX [IF EXISTS] name` before dropping an indexed
 column or changing its type. Unique, expression and composite indexes are not
 supported.
+
+ALTER TABLE can rename tables or columns, add or drop columns, change a
+column type (optionally USING an expression), and set or drop constant
+defaults. Added columns backfill existing rows. INSERT with a column list
+uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
+optional WHERE filters. Assignments read the original row, and failed casts
+do not leave partial changes. DROP TABLE accepts IF EXISTS.
 
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted

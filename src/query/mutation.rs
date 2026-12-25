@@ -105,9 +105,9 @@ impl StoredTable {
         Self {
             table,
             defaults,
-            indexes: Default::default(),
             schema: Arc::new(()),
             versions: OnceLock::new(),
+            indexes: Default::default(),
             next_id,
         }
     }
@@ -164,10 +164,10 @@ impl StoredTable {
             }
         }
         self.delete(deleted);
+        self.rebuild_indexes();
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
         self.append(local.table.data.rows[first..].to_vec());
-        self.rebuild_indexes();
         Ok(())
     }
 
@@ -353,14 +353,14 @@ impl Catalog {
                 if stored.table.types.len() == 1 {
                     return Err("cannot drop last column".into());
                 }
+                stored.table.data.names.remove(i);
+                stored.table.types.remove(i);
+                stored.defaults.remove(i);
                 for index in stored.indexes.values_mut() {
                     if index.slot > i {
                         index.slot -= 1;
                     }
                 }
-                stored.table.data.names.remove(i);
-                stored.table.types.remove(i);
-                stored.defaults.remove(i);
                 for row in &mut stored.table.data.rows {
                     row.remove(i);
                 }
@@ -371,10 +371,10 @@ impl Catalog {
             }
             Mutation::ChangeType(column, ty, using) => {
                 let i = stored.slot(&column)?;
+                stored.defaults[i].clone().cast(ty)?;
                 if stored.indexes.values().any(|index| index.slot == i) {
                     return Err("cannot change indexed column type".into());
                 }
-                stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name))?;
                 let rows = &mut stored.table.data.rows;
