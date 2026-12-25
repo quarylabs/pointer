@@ -182,6 +182,7 @@ impl NullOrder {
     }
 }
 enum SortColumn {
+    Hidden(usize),
     All,
     Name(String),
     Position(usize),
@@ -190,6 +191,7 @@ enum SortColumn {
 impl SortKey {
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
+            SortColumn::Hidden(i) => *i,
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
@@ -977,11 +979,12 @@ impl Session {
         }
         Ok(Output::default())
     }
-    fn query(&self, q: Query) -> Result<Table> {
+    fn query(&self, mut q: Query) -> Result<Table> {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
+        let single = q.terms.len() == 1;
         for term in q.terms {
             let Table {
                 types: branch_types,
@@ -1014,7 +1017,13 @@ impl Session {
                     sources,
                     filter,
                     group,
-                } => self.select(items, sources, filter, group)?,
+                } => self.select(
+                    items,
+                    sources,
+                    filter,
+                    group,
+                    if single { &mut q.order } else { &mut [] },
+                )?,
             };
             if branches
                 .first()
@@ -1101,6 +1110,12 @@ impl Session {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        if types.len() > result.names.len() {
+            types.truncate(result.names.len());
+            for row in &mut result.rows {
+                row.truncate(result.names.len());
+            }
+        }
         Ok(Table {
             types,
             data: result,
@@ -1159,6 +1174,7 @@ impl Session {
         sources: Vec<FromItem>,
         mut filter: Option<Expr>,
         group: Option<Expr>,
+        order: &mut [SortKey],
     ) -> Result<Table> {
         let mut types = vec![];
         let mut input: Option<Input> = None;
@@ -1256,6 +1272,20 @@ impl Session {
                     x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
+                }
+            }
+        }
+        // Keep input sort keys out of the visible schema and positional ORDER BY.
+        if group.is_none() && aggregates.is_empty() {
+            for key in order {
+                if let SortColumn::Name(name) = &key.column
+                    && !out.names.contains(name)
+                {
+                    let mut expr = Expr::Column(None, name.clone());
+                    expr.bind(&names, &columns)?;
+                    key.column = SortColumn::Hidden(exprs.len());
+                    types.push(expr.ty(&columns));
+                    exprs.push(expr);
                 }
             }
         }

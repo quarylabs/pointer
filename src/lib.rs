@@ -1,5 +1,7 @@
 mod conditional;
 use conditional::Case;
+mod numeric;
+use numeric::NumericFn;
 mod query;
 mod text;
 use text::TextFn;
@@ -73,16 +75,25 @@ impl Parser {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             x
+        } else if self.eat(Token::Plus) {
+            Expr::Numeric(
+                NumericFn::Positive,
+                vec![self.expr(8, depth + 1)?],
+                Type::Null,
+            )
         } else if self.eat(Token::Minus) {
             // Include the sign when sizing a literal, but postfix casts bind first.
             if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
-                && !matches!(rest.first(), Some(Token::DoubleColon))
+                && !matches!(
+                    rest.first(),
+                    Some(Token::DoubleColon | Token::ExclamationMark)
+                )
             {
                 let value = Value::number(&format!("-{n}"))?;
                 self.tokens.next();
                 Expr::Literal(value)
             } else {
-                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+                Expr::Neg(Box::new(self.expr(8, depth + 1)?))
             }
         } else if self.keyword("case") {
             self.case_expr(depth + 1)?
@@ -95,6 +106,34 @@ impl Parser {
             )
         {
             self.conditional_call(depth + 1)?
+        } else if self.function("typeof") {
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::TypeOf(Box::new(x), Type::Null)
+        } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
+            && w.quote_style.is_none()
+            && let Some(op) = numeric::arithmetic(&w.value)
+        {
+            self.tokens.next();
+            self.tokens.next();
+            let l = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let r = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Binary(Box::new(l), op, Box::new(r))
+        } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
+            && w.quote_style.is_none()
+            && let Some(function) = NumericFn::parse(&w.value)
+        {
+            self.tokens.next();
+            self.tokens.next();
+            let mut args = vec![self.expr(0, depth + 1)?];
+            if function.binary() {
+                self.expect(Token::Comma)?;
+                args.push(self.expr(0, depth + 1)?);
+            }
+            self.expect(Token::RParen)?;
+            Expr::Numeric(function, args, Type::Null)
         } else if self.function("position") {
             let needle = self.expr(0, depth + 1)?;
             self.require("in")?;
@@ -160,6 +199,8 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if self.eat(Token::ExclamationMark) {
+                left = Expr::Numeric(NumericFn::Factorial, vec![left], Type::Null);
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 3 && self.keyword("is") {
@@ -172,6 +213,7 @@ impl Parser {
                     Token::StringConcat | Token::CaretAt => 4,
                     Token::Plus | Token::Minus => 5,
                     Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
+                    Token::Caret => 7,
                     _ => break,
                 };
                 if prec < min {
@@ -180,6 +222,7 @@ impl Parser {
                 let op = self.tokens.next().unwrap();
                 let right = self.expr(prec + 1, depth + 1)?;
                 left = match op {
+                    Token::Caret => Expr::Numeric(NumericFn::Pow, vec![left, right], Type::Null),
                     Token::CaretAt => Expr::TextCall(TextFn::Prefix, vec![left, right]),
                     Token::StringConcat => Expr::TextCall(TextFn::Concat, vec![left, right]),
                     _ => Expr::Binary(Box::new(left), op, Box::new(right)),
@@ -205,6 +248,8 @@ enum Expr {
     Neg(Box<Expr>),
     Abs(Box<Expr>),
     Concat(Vec<Expr>),
+    TypeOf(Box<Expr>, Type),
+    Numeric(NumericFn, Vec<Expr>, Type),
     TextCall(TextFn, Vec<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -214,11 +259,13 @@ impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
-            Self::TextCall(_, args) | Self::Concat(args) | Self::Coalesce(args, _) => {
-                args.iter().all(|x| x.depends_only_on(slot))
-            }
+            Self::Numeric(_, args, _)
+            | Self::TextCall(_, args)
+            | Self::Concat(args)
+            | Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Literal(_) => true,
+            Self::TypeOf(x, _) => x.depends_only_on(slot),
             Self::Column(..) => false,
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -231,6 +278,17 @@ impl Expr {
     fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
         match self {
             Self::Case(case) => case.bind(names, columns)?,
+            Self::TypeOf(x, ty) => {
+                x.bind(names, columns)?;
+                *ty = x.ty(columns);
+                ty.sql_name()?;
+            }
+            Self::Numeric(function, args, ty) => {
+                for arg in args.iter_mut() {
+                    arg.bind(names, columns)?;
+                }
+                *ty = function.bind(args, columns)?;
+            }
             Self::TextCall(function, args) => {
                 for (i, arg) in args.iter_mut().enumerate() {
                     arg.bind(names, columns)?;
@@ -304,6 +362,8 @@ impl Expr {
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::Concat(_) => Type::Text,
+            Self::TypeOf(..) => Type::Text,
+            Self::Numeric(_, _, ty) => *ty,
             Self::TextCall(TextFn::Concat, args)
                 if args.iter().any(|arg| arg.ty(columns) == Type::Null) =>
             {
@@ -347,6 +407,8 @@ impl Expr {
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
             Self::Case(case) => case.eval(row),
+            Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?.into())),
+            Self::Numeric(function, args, ty) => function.eval(args, *ty, row),
             Self::TextCall(function, args) => function.eval(args, row),
             Self::Concat(args) => {
                 use std::fmt::Write;
