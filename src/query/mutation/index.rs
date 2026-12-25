@@ -320,6 +320,29 @@ mod tests {
     }
 
     #[test]
+    fn transaction_edits_match_appended_keys_and_report_counts() {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(k int, v int); insert into t values (1,0); create index a on t(k)",
+        )
+        .unwrap();
+        for (sql, remaining) in [
+            ("update t set k=2 where k=1", 2),
+            ("delete from t where k=1", 0),
+        ] {
+            db.execute("begin; insert into t values (1,1)").unwrap();
+            assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Value::BigInt(2)]]);
+            compare(&mut db, 1, 0);
+            compare(&mut db, 2, remaining);
+            db.execute("rollback").unwrap();
+        }
+        db.execute("begin; insert into t values (1,1)").unwrap();
+        assert!(db.execute("alter table t drop column k").is_err());
+        db.execute("rollback").unwrap();
+        compare(&mut db, 1, 1);
+    }
+
+    #[test]
     fn returning_errors_leave_indexed_keys_unchanged() {
         let mut db = Session::default();
         db.execute("create table t(k int, v varchar); insert into t values (1,'2'),(1,'bad'); create index idx on t(k)").unwrap();
