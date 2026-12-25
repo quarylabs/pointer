@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 enum GroupKey {
     Null,
     Bool(bool),
+    Date(super::Date),
     Text(String),
     // Keep exact keys without imposing i128 alignment on the entire hash table.
     Integer([u8; 16]),
@@ -22,6 +23,7 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
+            Value::Date(d) => return Self::Date(*d),
             Value::Text(s) => return Self::Text(s.clone()),
             Value::Decimal(d) if ty != Type::Double => {
                 return Self::Decimal(Box::new(d.coefficient.clone()), d.scale);

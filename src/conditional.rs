@@ -115,9 +115,12 @@ impl Parser {
 }
 
 pub(super) fn result_type<'a>(
-    args: impl Iterator<Item = &'a Expr>,
+    args: impl Iterator<Item = &'a Expr> + Clone,
     columns: &[Type],
 ) -> Result<Type> {
+    // Only bare strings adopt DATE. Cast the selected arm at evaluation time.
+    let date = args.clone().any(|x| x.ty(columns) == Type::Date);
+    let args = args.filter(|x| !date || !matches!(x, Expr::Literal(Value::Text(_))));
     let ty = args.fold(Type::Null, |ty, x| ty.common(x.ty(columns)));
     if ty == Type::Mixed {
         return Err("incompatible conditional result types".into());
