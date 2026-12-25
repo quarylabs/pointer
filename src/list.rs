@@ -22,6 +22,9 @@ impl List {
     }
 
     fn cast_nested(input: Value, ty: Type, fallible: bool, in_array: bool) -> Result<Value> {
+        if input.ty() == ty {
+            return Ok(input);
+        }
         let in_array = in_array || ty.width().is_some();
         let values = match input {
             Value::Array(v) | Value::List(v) => Arc::unwrap_or_clone(v).values,
@@ -619,4 +622,21 @@ fn parse_child(raw: &str) -> Result<Value> {
         return Err("unfinished quoted element".into());
     }
     Ok(Value::Text(s.into()))
+}
+
+#[test]
+fn array_cast_reuses_matching_list_children() {
+    let child = Arc::new(List {
+        ty: Type::Bool.list(),
+        values: vec![Value::Bool(true)],
+    });
+    for fallible in [false, true] {
+        let input =
+            List::build(Type::Bool.list().list(), vec![Value::List(child.clone())]).unwrap();
+        let Value::Array(array) = List::cast(input, Type::Bool.list().array(1), fallible).unwrap()
+        else {
+            panic!("expected array");
+        };
+        assert!(matches!(&array.values[0], Value::List(v) if Arc::ptr_eq(v, &child)));
+    }
 }
