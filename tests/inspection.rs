@@ -204,3 +204,12 @@ fn defaults_remain_valid_expressions() {
         [vec![Value::Int(1), Value::Bool(true)]]
     );
 }
+
+#[test]
+fn describes_range_defaults_without_folding_them() {
+    let mut db = Session::default();
+    db.execute_one("create table t(a bool default 2 between 1 and 3, b bool default 4 not between 1 and 2 + 1)").unwrap();
+    let rows = db.execute_one("describe t").unwrap().rows;
+    assert_eq!(rows[0][4], text("(2 BETWEEN 1 AND 3)"));
+    assert_eq!(rows[1][4], text("(NOT (4 BETWEEN 1 AND (2 + 1)))"));
+}
