@@ -256,12 +256,28 @@ fn render(tokens: &[Token], occurrences: Vec<String>) -> String {
     for (token, name) in placeholders.zip(occurrences) {
         *token = Token::Placeholder(format!("${name}"));
     }
+    // Tokenizer returns decoded literals. Give both renderers escaped text;
+    // otherwise sqlparser treats adjacent apostrophes as already escaped.
+    let mut fallback = false;
+    for token in &mut tokens {
+        match token {
+            Token::SingleQuotedString(s) => {
+                fallback |= s.contains("\\'");
+                *s = s.replace('\'', "''");
+            }
+            Token::Word(w) if w.quote_style == Some('"') => {
+                fallback |= w.value.contains("\\\"");
+                w.value = w.value.replace('"', "\"\"");
+            }
+            _ => {}
+        }
+    }
     let mut parser = Parser::new(&DuckDbDialect {})
         .with_recursion_limit(16)
         .with_tokens(tokens.clone());
-    let Some(statement) = parser
-        .parse_statements()
-        .ok()
+    let Some(statement) = (!fallback)
+        .then(|| parser.parse_statements().ok())
+        .flatten()
         .and_then(|mut statements| statements.pop())
     else {
         // Keep pilot-only syntax inspectable even when the formatter cannot parse it.

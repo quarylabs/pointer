@@ -294,3 +294,21 @@ fn qualified_view_remains_available_when_shadowed() {
     );
     assert!(db.execute_one("execute p").is_err());
 }
+
+#[test]
+fn rendered_literals_preserve_adjacent_apostrophes_and_fallback_quoting() {
+    let mut db = Session::default();
+    let nested = format!("{}'a''b'{}", "(".repeat(24), ")".repeat(24));
+    for source in ["'a''''b'", "'a\\''b'", &nested] {
+        db.execute_one(&format!("prepare p as select {source}"))
+            .unwrap();
+        let out = db
+            .execute_one("select statement from duckdb_prepared_statements()")
+            .unwrap();
+        let Text(sql) = &out.rows[0][0] else { panic!() };
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            db.execute_one("execute p").unwrap().rows
+        );
+    }
+}
