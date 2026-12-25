@@ -9,6 +9,10 @@ fn row(sql: &str) -> Vec<String> {
 #[test]
 fn calendar_round_trips_and_day_offsets() {
     assert_eq!(
+        row("select nullif(date 'epoch','1970-01-01'),nullif('1970-01-01',date 'epoch')"),
+        ["NULL", "NULL"]
+    );
+    assert_eq!(
         row(
             "select date 'epoch', 1 + date '1999-12-31', date '2000-03-01' - 1,
              date '1900-02-28' + 1, date '0001-01-01' - 1,
