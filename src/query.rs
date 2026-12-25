@@ -69,7 +69,7 @@ pub(super) enum Statement {
         Vec<Option<Expr>>,
         Vec<constraint::Definition>,
     ),
-    CreateAs(String, Query),
+    CreateAs(String, Query, bool),
     Insert(
         String,
         Option<Vec<String>>,
@@ -556,9 +556,18 @@ impl Parser {
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
             self.require("table")?;
+            let if_missing = matches!(self.tokens.as_slice().get(1), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("not"))
+                && self.keyword("if");
+            if if_missing {
+                self.require("not")?;
+                self.require("exists")?;
+            }
             let name = self.declared_name()?;
             if self.keyword("as") {
-                return Ok(Statement::CreateAs(name, self.query(0)?));
+                return Ok(Statement::CreateAs(name, self.query(0)?, if_missing));
+            }
+            if if_missing {
+                return Err("IF NOT EXISTS requires CREATE TABLE AS".into());
             }
             self.expect(Token::LParen)?;
             let mut names = vec![];
@@ -695,9 +704,19 @@ impl Parser {
             if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
-                self.require("select")?;
+                let leading = self.parse_from_clause(depth)?;
+                let implicit_star = if leading.is_empty() {
+                    self.require("select")?;
+                    false
+                } else {
+                    !self.keyword("select")
+                };
                 let mut items = vec![];
                 loop {
+                    if implicit_star {
+                        items.push(Item::Star);
+                        break;
+                    }
                     if self.eat(Token::Mul) {
                         items.push(Item::Star)
                     } else if let Some(agg) = self.aggregate()? {
@@ -713,6 +732,11 @@ impl Parser {
                 }
                 let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
+                let sources = match (leading.is_empty(), sources.is_empty()) {
+                    (true, _) => sources,
+                    (false, true) => leading,
+                    (false, false) => return Err("duplicate FROM clause".into()),
+                };
                 let group = if self.keyword("group") {
                     self.require("by")?;
                     Some(self.expr(0, 0)?)
@@ -1061,7 +1085,7 @@ impl Catalog {
                 .enumerate()
                 .filter(|(_, n)| *n == column);
             let (slot, _) = matches.next()?;
-            if matches.next().is_some() || table.types[slot] == Type::Mixed {
+            if matches.next().is_some() || table.types[slot].is_mixed() {
                 return None;
             }
             names.push(column.clone());
@@ -1116,9 +1140,20 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(display_name, q) => {
+            Statement::CreateAs(display_name, q, if_missing) => {
+                let mut result = Output {
+                    names: vec!["Count".into()],
+                    rows: vec![],
+                };
                 let name = display_name.to_ascii_lowercase();
                 if self.tables.contains_key(&name) {
+                    if if_missing {
+                        // DuckDB binds a skipped CTAS but does not execute its source.
+                        let mut scope = self.clone();
+                        scope.schema_only = true;
+                        scope.query(q)?;
+                        return Ok(result);
+                    }
                     return Err(format!("table {name} already exists"));
                 }
                 let aliases = q.declared_aliases(self);
@@ -1142,11 +1177,15 @@ impl Catalog {
                     }
                 }
                 Table::cast_rows(&table.types, &mut table.data.rows)?;
+                let count = i64::try_from(table.data.rows.len())
+                    .map_err(|_| "created row count out of range")?;
+                result.rows.push(vec![Value::BigInt(count)]);
                 let defaults = vec![(Value::Null, None); table.types.len()];
                 self.tables.insert(
                     name,
                     Arc::new(StoredTable::new(display_name, table, defaults)),
                 );
+                return Ok(result);
             }
             Statement::Create(display_name, names, types, defaults, constraints) => {
                 let name = display_name.to_ascii_lowercase();
@@ -1209,7 +1248,8 @@ impl Catalog {
         Ok(Expr::Cast(Box::new(Expr::Literal(value)), table.types[0]))
     }
     fn query(&self, q: Query) -> Result<Table> {
-        if let Some(n @ 1..=MAX_TOP_N) = q.limit
+        if !self.schema_only
+            && let Some(n @ 1..=MAX_TOP_N) = q.limit
             && !q.order.is_empty()
             && let Some(page) = self.projected_page(&q, q.offset, n)
         {
@@ -1225,7 +1265,8 @@ impl Catalog {
         });
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
-        if let Some(k @ 0..=MAX_TOP_N) = prefix
+        if !self.schema_only
+            && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
             && let Some(name) = q.direct_scan()
             && let Some(stored) = self.tables.get(name)
@@ -1267,14 +1308,16 @@ impl Catalog {
                         rows: vec![],
                     };
                     for mut row in rows {
-                        for expr in &mut row {
-                            expr.bind(&[], &[], None)?;
-                        }
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        data.rows
-                            .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        for expr in &mut row {
+                            expr.bind(&[], &[], None)?;
+                        }
+                        if !self.schema_only {
+                            data.rows
+                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        }
                         for (ty, expr) in types.iter_mut().zip(row) {
                             *ty = ty.common(expr.ty(&[]));
                         }
@@ -1349,12 +1392,18 @@ impl Catalog {
                     .table,
             ),
             Relation::Derived(q) => Cow::Owned(self.query(q)?),
+            Relation::Range(kind, args) if self.schema_only => {
+                for mut arg in args {
+                    arg.bind(&[], &[], None)?;
+                }
+                Cow::Owned(Table::range(kind, vec![]))
+            }
             Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
         };
         if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
         }
-        if table.data.rows.len() > MAX_PRODUCT_ROWS {
+        if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
         let names: Vec<_> = table
@@ -1371,6 +1420,13 @@ impl Catalog {
             .collect();
         if let Some(predicate) = filter {
             predicate.bind(&names, &table.types, Some(self))?;
+        }
+        if self.schema_only {
+            return Ok(Input {
+                names,
+                columns: table.types.clone(),
+                rows: vec![],
+            });
         }
         // Only a single source can apply WHERE before joins. For integer
         // equality the comparison cannot fail, so copy just the matching rows.
@@ -1554,7 +1610,12 @@ impl Catalog {
             if aggregates.len() != exprs.len() {
                 return Err("mixed aggregate and scalar projections not supported".into());
             }
-            out.rows.push(project(&[])?);
+            if !self.schema_only {
+                out.rows.push(project(&[])?);
+            }
+        }
+        if self.schema_only {
+            return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {

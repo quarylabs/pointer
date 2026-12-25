@@ -36,6 +36,9 @@ NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
+Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
+or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
@@ -93,7 +96,10 @@ ORDER BY i;
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
-columns default to INT.
+columns default to INT. Successful creation returns one BIGINT `Count` row
+with the number of rows stored (zero for an empty result). With CREATE TABLE
+IF NOT EXISTS ... AS, an existing table skips execution after binding and
+returns the Count column with no rows. Plain column definitions emit no rows.
 
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,
