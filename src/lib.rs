@@ -85,6 +85,11 @@ impl Parser {
         }
         let mut left = if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
+        } else if self.function("exists") {
+            self.scalar_input(depth, true)?
+        } else if self.peek() == &Token::LParen && self.starts_query(1) {
+            self.tokens.next();
+            self.scalar_input(depth, false)?
         } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -176,6 +181,7 @@ enum Expr {
     Slot(usize),
     IsNull(Box<Expr>, bool),
     In(Box<membership::Predicate>),
+    Scalar(membership::Scalar),
 
     Literal(Value),
     Neg(Box<Expr>),
@@ -189,7 +195,7 @@ impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Slot(i) => *i == slot,
-            Self::Literal(_) | Self::Threads(_) => true,
+            Self::Literal(_) | Self::Threads(_) | Self::Scalar(_) => true,
             Self::Column(..) => false,
             Self::In(p) => p.depends_only_on(slot),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
@@ -216,6 +222,9 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
+            Self::Scalar(cell) if cell.get().is_none() => {
+                return Err("unresolved scalar subquery".into());
+            }
             Self::In(p) => p.bind(names, columns)?,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.bind(names, columns)?
@@ -234,6 +243,7 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
+            Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
             Self::Not(_) | Self::In(_) | Self::IsNull(..) | Self::And(..) => Type::Bool,
             Self::Cast(_, t) => *t,
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
@@ -270,6 +280,7 @@ impl Expr {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
+            Self::Scalar(cell) => Ok(cell.get().ok_or("unresolved scalar subquery")?.1.clone()),
             Self::Not(x) => match x.eval(row)? {
                 Value::Null => Ok(Value::Null),
                 Value::Bool(b) => Ok(Value::Bool(!b)),
@@ -329,7 +340,7 @@ impl Session {
             }
             let stmt = parser.command()?;
             if !parser.inputs.is_empty() {
-                return Err("IN subqueries require a query context".into());
+                return Err("subqueries require a query context".into());
             }
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
