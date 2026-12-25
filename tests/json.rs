@@ -132,3 +132,11 @@ fn mixed_sort_checks_every_string_against_json() {
         assert!(Session::default().execute_one(&sql).is_err());
     }
 }
+
+#[test]
+fn json_fractional_numbers_use_numeric_rounding() {
+    assert_eq!(
+        row("select '2.5'::json::int, '-2.5'::json::int, '3.5'::json::int"),
+        [Int(2), Int(-2), Int(4)]
+    );
+}

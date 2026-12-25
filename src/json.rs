@@ -133,6 +133,9 @@ pub(super) fn cast(input: Value, target: Type) -> Result<Value> {
         Node::Number(s) if target == Type::Bool => Ok(Value::Bool(
             s.parse::<f64>().map_err(|_| "invalid JSON number")? != 0.,
         )),
+        Node::Number(s) if s.contains(['.', 'e', 'E']) => {
+            Value::Real(s.parse().map_err(|_| "invalid JSON number")?).cast(target)
+        }
         Node::Number(s) | Node::String(s) => Value::Text(s).cast(target),
         _ => Err("cannot cast JSON container to scalar".into()),
     }
