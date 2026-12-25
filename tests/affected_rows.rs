@@ -39,6 +39,8 @@ fn skipped_ctas_binds_without_execution_or_count_row() {
         "select cast('bad' as int)",
         "select * from (values (1//0)) v(x)",
         "select * from range(1000001)",
+        "select generate_series from generate_series(1000001)",
+        "select j.i from t j where j.i=7",
     ] {
         let out = db
             .execute_one(&format!("create table if not exists T as {source}"))

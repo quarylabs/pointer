@@ -255,6 +255,25 @@ fn qualify_disjunction_binds_regex_alias_after_hidden_rank() {
 }
 
 #[test]
+fn qualify_like_binds_source_after_hidden_rank() {
+    check(
+        "select cast(s as int) as n from (values ('1'), ('bad'), ('3')) t(s)
+         qualify (row_number() over () = 1 and n > 0) or s like '3'",
+        &["1", "3"],
+    );
+}
+
+#[test]
+fn qualify_ilike_binds_aliases_in_all_operands() {
+    check(
+        "select s as label, 'a!_%' as pat, '!' as esc
+         from (values ('A_b'), ('abc'), (null)) t(s)
+         qualify row_number() over () > 0 and label ilike alias.pat escape esc",
+        &["A_b,a!_%,!"],
+    );
+}
+
+#[test]
 fn qualify_disjunction_skips_alias_behind_false_guard() {
     check(
         "select cast(s as int) as n from (values ('1'), ('bad'), ('3')) t(s)

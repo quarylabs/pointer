@@ -4,7 +4,7 @@ mod mutation;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::StoredTable;
+pub(super) use mutation::{PendingAppend, StoredTable};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 use window::Qualify;
@@ -344,7 +344,7 @@ impl Source {
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
-            Relation::Range(_) => Some("range"),
+            Relation::Range(kind, _) => Some(kind.name()),
             Relation::Derived(_) => None,
         })
     }
@@ -352,10 +352,25 @@ impl Source {
 enum Relation {
     Table(String),
     Derived(Query),
-    Range(Vec<Expr>),
+    Range(RangeKind, Vec<Expr>),
 }
 
-fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+#[derive(Clone, Copy)]
+enum RangeKind {
+    Range,
+    GenerateSeries,
+}
+
+impl RangeKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Range => "range",
+            Self::GenerateSeries => "generate_series",
+        }
+    }
+}
+
+fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
     for arg in args {
@@ -366,7 +381,7 @@ fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
         }
     }
     if empty {
-        return Ok(Table::range(vec![]));
+        return Ok(Table::range(kind, vec![]));
     }
     let (start, end, step) = match *bounds.as_slice() {
         [end] => (0, end, 1),
@@ -377,8 +392,13 @@ fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     if step == 0 {
         return Err("zero range step".into());
     }
-    let distance = ((end - start) * step.signum()).max(0);
-    let len = (distance + step.abs() - 1) / step.abs();
+    // Compute in the widened bound type so even the full signed span fits.
+    let distance = (end - start) * step.signum();
+    let len = match kind {
+        RangeKind::Range => (distance.max(0) + step.abs() - 1) / step.abs(),
+        RangeKind::GenerateSeries if distance < 0 => 0,
+        RangeKind::GenerateSeries => distance / step.abs() + 1,
+    };
     if len > MAX_PRODUCT_ROWS as i64 {
         return Err("range limit".into());
     }
@@ -389,15 +409,15 @@ fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
         }
         Ok(())
     })?;
-    Ok(Table::range(rows))
+    Ok(Table::range(kind, rows))
 }
 
 impl Table {
-    fn range(rows: Vec<super::Row>) -> Self {
+    fn range(kind: RangeKind, rows: Vec<super::Row>) -> Self {
         Self {
             types: vec![Type::Int],
             data: Output {
-                names: vec!["range".into()],
+                names: vec![kind.name().into()],
                 rows,
             },
         }
@@ -467,6 +487,39 @@ impl Parser {
             _ => Err("expected identifier".into()),
         }
     }
+    fn table_alias(&mut self) -> Result<Option<String>> {
+        // DuckDB TableAliasWithoutAs takes Identifier, not the narrower BareColLabel.
+        // Pinned PEG keywords outside the unreserved and column-name categories.
+        #[rustfmt::skip]
+        const RESERVED: &[&str] = &[
+            "all", "analyse", "analyze", "and", "anti", "any", "array", "as", "asc", "asof",
+            "asymmetric", "at", "authorization", "binary", "both", "by", "case", "cast", "check",
+            "collate", "collation", "column", "concurrently", "constraint", "create", "cross",
+            "default", "deferrable", "desc", "describe", "distinct", "do", "else", "end",
+            "except", "false", "fetch", "for", "foreign", "freeze", "from", "full", "glob",
+            "group", "having", "ilike", "in", "initially", "inner", "intersect", "into", "is",
+            "isnull", "join", "lambda", "lateral", "leading", "left", "like", "limit",
+            "match_recognize", "natural", "not", "notnull", "null", "offset", "on", "only", "or",
+            "order", "outer", "overlaps", "pivot", "pivot_longer", "pivot_wider", "placing",
+            "positional", "primary", "qualify", "references", "returning", "right", "select",
+            "semi", "show", "similar", "some", "summarize", "symmetric", "table", "tablesample",
+            "then", "to", "trailing", "true", "union", "unique", "unpack", "unpivot", "using",
+            "variadic", "verbose", "when", "where", "window", "with",
+        ];
+        if self.keyword("as") {
+            return self.ident().map(Some);
+        }
+        let Token::Word(word) = self.peek() else {
+            return Ok(None);
+        };
+        let name = word.value.to_ascii_lowercase();
+        if word.quote_style.is_none() && RESERVED.binary_search(&name.as_str()).is_ok() {
+            return Ok(None);
+        }
+        self.tokens.next();
+        Ok(Some(name))
+    }
+
     fn alias(&mut self) -> Result<Option<String>> {
         if self.keyword("as")
             || matches!(self.peek(),Token::Word(w) if w.quote_style.is_some() || w.keyword==sqlparser::keywords::Keyword::NoKeyword)
@@ -566,7 +619,11 @@ impl Parser {
             ))
         } else if self.keyword("update") {
             let name = self.ident()?;
-            let alias = self.alias()?.map(|a| a.to_ascii_lowercase());
+            let alias = if self.at_keyword(0, "set") {
+                None
+            } else {
+                self.table_alias()?
+            };
             self.require("set")?;
             let mut assignments = vec![];
             loop {
@@ -804,13 +861,16 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
-        } else if self.function("range") {
+        } else if let Some(kind) = [RangeKind::Range, RangeKind::GenerateSeries]
+            .into_iter()
+            .find(|kind| self.function(kind.name()))
+        {
             let mut args = vec![self.expr(0, 0)?];
             while args.len() < 3 && self.eat(Token::Comma) {
                 args.push(self.expr(0, 0)?);
             }
             self.expect(Token::RParen)?;
-            Relation::Range(args)
+            Relation::Range(kind, args)
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -819,7 +879,7 @@ impl Parser {
         } else {
             Relation::Table(self.ident()?)
         };
-        let alias = self.alias()?.map(|a| a.to_ascii_lowercase());
+        let alias = self.table_alias()?;
         let mut columns = vec![];
         if alias.is_some() && self.eat(Token::LParen) {
             loop {
@@ -917,7 +977,23 @@ impl Query {
 }
 
 impl Catalog {
-    pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
+    pub(super) fn run(
+        &mut self,
+        stmt: Statement,
+        mut pending: Option<&mut Option<PendingAppend>>,
+    ) -> Result<Output> {
+        if let Some(slot) = &mut pending
+            && let Some(mut batch) = slot.take()
+        {
+            match stmt {
+                Statement::Mutate(name, change) if batch.accepts(&name, &change) => {
+                    let output = batch.stage(self, change)?;
+                    **slot = Some(batch);
+                    return Ok(output);
+                }
+                _ => batch.flush(self),
+            }
+        }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
@@ -998,13 +1074,20 @@ impl Catalog {
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                return Arc::make_mut(table).insert(
-                    &name,
-                    columns,
-                    data,
-                    skip_conflicts,
-                    returning,
-                );
+                let (rows, output) =
+                    table.prepare_insert(&name, columns, data, skip_conflicts, returning)?;
+                if rows.is_empty() {
+                    return Ok(output);
+                }
+                if let Some(slot) = pending
+                    && table.can_buffer_append()
+                    && Arc::strong_count(table) > 1
+                {
+                    *slot = Some(PendingAppend::new(name, rows));
+                } else {
+                    Arc::make_mut(table).append(rows);
+                }
+                return Ok(output);
             }
         }
         Ok(Output::default())
@@ -1125,64 +1208,89 @@ impl Catalog {
             data: result,
         })
     }
-    fn scan(&self, source: Source) -> Result<Input> {
+    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input> {
+        use std::borrow::Cow;
         let qualifier = source.qualifier().map(str::to_owned);
-        let mut data = match source.relation {
-            Relation::Table(n) => {
-                let table = &self
+        let table = match source.relation {
+            Relation::Table(n) => Cow::Borrowed(
+                &self
                     .tables
                     .get(&n)
                     .ok_or_else(|| format!("unknown table {n}"))?
-                    .table;
-                if self.schema_only {
-                    Table {
-                        types: table.types.clone(),
-                        data: Output {
-                            names: table.data.names.clone(),
-                            rows: vec![],
-                        },
-                    }
-                } else {
-                    table.clone()
-                }
-            }
-            Relation::Derived(q) => self.query(q)?,
-            Relation::Range(args) if self.schema_only => {
+                    .table,
+            ),
+            Relation::Derived(q) => Cow::Owned(self.query(q)?),
+            Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[])?;
                 }
-                Table::range(vec![])
+                Cow::Owned(Table::range(kind, vec![]))
             }
-            Relation::Range(args) => range(args, &self.threads)?,
+            Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
         };
-        if source.columns.len() > data.data.names.len() {
+        if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
         }
-        for (i, name) in data.data.names.iter_mut().enumerate() {
-            if let Some(alias) = source.columns.get(i) {
-                *name = alias.clone()
-            }
-        }
-        if data.data.rows.len() > MAX_PRODUCT_ROWS {
+        if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
+        let names: Vec<_> = table
+            .data
+            .names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    qualifier.clone(),
+                    source.columns.get(i).unwrap_or(name).clone(),
+                )
+            })
+            .collect();
+        if let Some(predicate) = filter {
+            predicate.bind(&names)?;
+        }
+        if self.schema_only {
+            return Ok(Input {
+                names,
+                columns: table.types.clone(),
+                rows: vec![],
+            });
+        }
+        // Only a single source can apply WHERE before joins. For integer
+        // equality the comparison cannot fail, so copy just the matching rows.
+        let (columns, rows) = match table {
+            Cow::Owned(table) => (table.types, table.data.rows),
+            Cow::Borrowed(table) => {
+                let rows = if let Some((slot, key)) =
+                    filter.as_ref().and_then(Expr::integer_equality)
+                    && table.types[slot] == Type::Int
+                {
+                    *filter = None;
+                    table
+                        .data
+                        .rows
+                        .iter()
+                        .filter(|row| row[slot] == Value::Int(key))
+                        .cloned()
+                        .collect()
+                } else {
+                    table.data.rows.clone()
+                };
+                (table.types.clone(), rows)
+            }
+        };
         Ok(Input {
-            names: data
-                .data
-                .names
-                .into_iter()
-                .map(|n| (qualifier.clone(), n))
-                .collect(),
-            columns: data.types,
-            rows: data.data.rows,
+            names,
+            columns,
+            rows,
         })
     }
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input> {
         let mut input: Option<Input> = None;
         for source in sources {
-            let mut chain = self.scan(source.first)?;
+            let mut chain = self.scan(source.first, &mut None)?;
             for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right)?, on)?;
+                chain.join(kind, self.scan(right, &mut None)?, on)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, None)?;
@@ -1199,7 +1307,7 @@ impl Catalog {
     fn select(
         &self,
         items: Vec<Item>,
-        sources: Vec<FromItem>,
+        mut sources: Vec<FromItem>,
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
@@ -1210,10 +1318,15 @@ impl Catalog {
             names,
             columns,
             rows,
-        } = self.scan_sources(sources)?;
-        if let Some(x) = &mut filter {
-            x.bind(&names)?
-        }
+        } = if sources.len() == 1 && sources[0].joins.is_empty() {
+            self.scan(sources.pop().unwrap().first, &mut filter)?
+        } else {
+            let input = self.scan_sources(sources)?;
+            if let Some(x) = &mut filter {
+                x.bind(&input.names)?;
+            }
+            input
+        };
         let group = if let Some(mut key) = group {
             key.bind(&names)?;
             let Expr::Slot(slot) = key else {
