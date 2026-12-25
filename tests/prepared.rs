@@ -368,6 +368,20 @@ fn insert_returning_binds_the_transaction_schema_without_writing_or_evaluating()
 }
 
 #[test]
+fn mixed_source_division_still_binds_after_filtering() {
+    let mut db = Session::default();
+    db.execute_one(
+        "create table quotients as select v / 2::float as q
+         from (values (1, 4), (2, 'bad')) t(k,v) where k=1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select q from quotients").unwrap().rows,
+        [vec![Real(2.)]]
+    );
+}
+
+#[test]
 fn returning_division_depends_on_the_bound_parameter_type() {
     let mut db = Session::default();
     db.execute("create table t(f float); prepare p as insert into t values (4) returning f / ?")

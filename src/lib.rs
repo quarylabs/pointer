@@ -301,10 +301,14 @@ impl Expr {
         Ok(())
     }
     fn ty(&self, columns: &[Type]) -> Type {
-        match self {
+        self.known_type(columns).expect("parameter bound")
+    }
+
+    fn known_type(&self, columns: &[Type]) -> Option<Type> {
+        Some(match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
-            Self::Parameter(slot) => slot.get().map_or(Type::Mixed, |bound| bound.0),
+            Self::Parameter(slot) => slot.get()?.0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Like(..) => Type::Bool,
@@ -313,16 +317,13 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
-            Self::Neg(x) | Self::Abs(x) => x.ty(columns),
+            Self::Neg(x) | Self::Abs(x) => x.known_type(columns)?,
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
                     Type::Bool
                 }
-                _ => match (l.ty(columns), r.ty(columns)) {
+                _ => match (l.known_type(columns)?, r.known_type(columns)?) {
                     (Type::Float, Type::Float) => Type::Float,
-                    (Type::Mixed, Type::Mixed | Type::Float) | (Type::Float, Type::Mixed) => {
-                        Type::Mixed
-                    }
                     _ if *op == Token::Div => Type::Double,
                     (Type::Int, Type::Int) => Type::Int,
                     (Type::Null, t) | (t, Type::Null) => t,
@@ -330,7 +331,7 @@ impl Expr {
                     _ => Type::Double,
                 },
             },
-        }
+        })
     }
     fn matches_filter(&self, row: &[Value]) -> Result<bool> {
         if let Self::Or(l, r) = self {

@@ -60,7 +60,7 @@ impl StoredTable {
             .ok()?
             .exprs
             .iter()
-            .map(|expr| expr.ty(&self.table.types).prepared_name())
+            .map(|expr| expr.known_type(&self.table.types)?.prepared_name())
             .collect()
     }
 }
