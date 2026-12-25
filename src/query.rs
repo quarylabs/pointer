@@ -992,6 +992,9 @@ impl Catalog {
             out.rows = rows;
             if let Some(slot) = group {
                 let mut seen = HashSet::new();
+                // Avoid holding both old and new key tables at peak worker memory.
+                seen.try_reserve(out.rows.len())
+                    .map_err(|_| "GROUP BY allocation failed")?;
                 out.rows
                     .retain(|row| seen.insert(GroupKey::new(&row[slot])));
             }
