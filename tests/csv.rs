@@ -5,6 +5,105 @@ fn csv(text: &'static str) -> Session {
 }
 
 #[test]
+fn custom_quotes_drive_detection_and_null_handling() {
+    let mut db = csv("  'a;''b,\r\nc'  |'NA'\r'd'|NA\r\n");
+    let out = db.execute_one("from read_csv_auto('test', header=false, quote='''', nullstr='NA', allow_quoted_nulls=false)").unwrap();
+    assert_eq!(
+        out.rows,
+        vec![
+            vec![Text("a;'b,\r\nc".into()), Text("NA".into())],
+            vec![Text("d".into()), Null],
+        ]
+    );
+}
+
+#[test]
+fn distinct_escape_only_consumes_inside_quotes() {
+    let out = csv("\"a]\",b]]c]z\";]x\r\n\"]\"bla]\"\";x\"y")
+        .execute_one("from read_csv('test', escape=']', header=false, new_line='\\r\\n')")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![
+            vec![Text("a\",b]cz".into()), Text("]x".into())],
+            vec![Text("\"bla\"".into()), Text("x\"y".into())],
+        ]
+    );
+}
+
+#[test]
+fn disabled_markers_and_reassigned_delimiter() {
+    let out = csv("\"x\",y\n")
+        .execute_one("from read_csv('test', header=false, quote='', escape='')")
+        .unwrap();
+    assert_eq!(out.rows, vec![vec![Text("\"x\"".into()), Text("y".into())]]);
+    let out = csv("'a\"b'\"'c\\d'\r")
+        .execute_one("from read_csv('test', header=false, delim='\"', escape='', quote='''', new_line='\\r')")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![vec![Text("a\"b".into()), Text("c\\d".into())]]
+    );
+}
+
+#[test]
+fn quoted_schema_and_escaped_line_breaks() {
+    let out = csv("1\t~a\\~b\\\\c\\\r\nd~\n2\t~~")
+        .execute_one(r"from read_csv('test', auto_detect=false, columns={'id':'int','s':'varchar'}, sep='\t', quote='~', escape='\', new_line='\n')")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![vec![Int(1), Text("a~b\\c\r\nd".into())], vec![Int(2), Null],]
+    );
+}
+
+#[test]
+fn invalid_dialects_fail_before_reading() {
+    for options in [
+        "quote='xx'",
+        "escape='é'",
+        "quote=1",
+        "escape=true",
+        "quote='\n'",
+        "escape='\r'",
+        "quote='|', sep='|'",
+        "delim=';', escape=';'",
+        "quote='a', quote='b'",
+        "escape='', escape=''",
+        "new_line='x'",
+    ] {
+        let mut db = Session::with_csv_reader(|_| panic!("read before validation"));
+        assert!(
+            db.execute_one(&format!("from read_csv('test', {options})"))
+                .is_err(),
+            "{options}"
+        );
+    }
+}
+
+#[test]
+fn malformed_custom_records_abort_the_whole_scan() {
+    for text in [
+        "ok\n~open",
+        "ok\n~end!",
+        "ok\n~a!~",
+        "ok\n~a~x",
+        "ok\n~a~~b~",
+        "ok\r\n~x~",
+        "ok\n~x~,",
+    ] {
+        let mut db = csv(text);
+        assert!(db.execute_one("create table t as from read_csv('test', header=false, quote='~', escape='!', new_line='\\n')").is_err(), "{text:?}");
+        assert!(db.execute_one("select * from t").is_err());
+    }
+    assert!(
+        csv("\"a\"\"b\"")
+            .execute_one("from read_csv('test', escape='')")
+            .is_err()
+    );
+}
+
+#[test]
 fn matching_varchar_names_override_castability() {
     let sql = "from read_csv('test', columns={'name':'varchar'})";
     for input in ["Name\nAlice", "Alice"] {

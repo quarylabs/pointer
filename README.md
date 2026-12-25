@@ -105,8 +105,12 @@ Inputs must be regular UTF-8 files up to 4 MiB, 200,000 fields and 2,048
 columns. Invalid input and unsupported options are errors, not skipped rows.
 
 `SELECT * FROM read_csv('data/csv/people.csv')`, `read_csv_auto` and their
-`FROM` shorthand use the same native reader. It handles double quotes,
-doubled escapes, embedded newlines, and the options `header`, `delim`
+`FROM` shorthand use the same native reader. Set `quote` and `escape` to
+one byte each or an empty string to disable. Both default to double quotes;
+with detection, an omitted escape follows the quote. Equal markers allow
+doubled quotes; a distinct escape consumes the next character only inside
+quotes. Embedded line breaks are preserved. To require one record ending
+set `new_line` to `\n`, `\r` or `\r\n`. Other options are `header`, `delim`
 (`sep`, `delimiter`), `skip` (physical lines), `nullstr`, `allow_quoted_nulls`,
 `all_varchar`, `columns={'id':'int','name':'varchar'}` and `auto_detect`.
 Detection is approximate: first unquoted comma, semicolon, pipe or tab

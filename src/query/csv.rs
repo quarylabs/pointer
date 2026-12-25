@@ -5,6 +5,9 @@ pub(super) struct Scan {
     path: String,
     header: Option<bool>,
     delimiter: Option<char>,
+    quote: Option<char>,
+    escape: Option<char>,
+    new_line: Option<&'static str>,
     skip: usize,
     all_varchar: bool,
     quoted_nulls: bool,
@@ -27,6 +30,14 @@ impl Parser {
         }
     }
 
+    fn csv_marker(&mut self) -> Result<Option<char>> {
+        match self.csv_string()?.as_bytes() {
+            [] => Ok(None),
+            [byte] if !matches!(byte, b'\r' | b'\n' | 0) => Ok(Some(char::from(*byte))),
+            _ => Err("expected empty or single-byte CSV quote or escape".into()),
+        }
+    }
+
     fn csv_bool(&mut self) -> Result<bool> {
         if self.keyword("true") || self.eat(Token::Number("1".into(), false)) {
             Ok(true)
@@ -40,6 +51,7 @@ impl Parser {
     pub(super) fn csv_scan(&mut self) -> Result<Scan> {
         let mut scan = Scan {
             path: self.csv_string()?,
+            quote: Some('"'),
             quoted_nulls: true,
             ..Scan::default()
         };
@@ -61,11 +73,21 @@ impl Parser {
                 "allow_quoted_nulls" => scan.quoted_nulls = self.csv_bool()?,
                 "nullstr" => scan.null = self.csv_string()?,
                 "skip" => scan.skip = self.nonnegative_integer()?,
+                "quote" => scan.quote = self.csv_marker()?,
+                "escape" => scan.escape = self.csv_marker()?,
+                "new_line" => {
+                    scan.new_line = Some(match self.csv_string()?.as_str() {
+                        "\\n" | "\n" => "\n",
+                        "\\r" | "\r" => "\r",
+                        "\\r\\n" | "\r\n" => "\r\n",
+                        _ => return Err("invalid CSV new_line".into()),
+                    });
+                }
                 "delim" => {
                     let delim = self.csv_string()?;
                     scan.delimiter = Some(match delim.as_str() {
                         "\\t" => '\t',
-                        s if s.chars().count() == 1 && !s.contains(['"', '\r', '\n', '\0']) => {
+                        s if s.chars().count() == 1 && !s.contains(['\r', '\n', '\0']) => {
                             s.chars().next().unwrap()
                         }
                         _ => return Err("expected one CSV delimiter".into()),
@@ -99,6 +121,14 @@ impl Parser {
             scan.header.get_or_insert(false);
             scan.delimiter.get_or_insert(',');
         }
+        if !seen.contains("escape") {
+            scan.escape = if detect { scan.quote } else { Some('"') };
+        }
+        if scan.delimiter.is_some()
+            && (scan.delimiter == scan.quote || scan.delimiter == scan.escape)
+        {
+            return Err("CSV delimiter conflicts with quote or escape".into());
+        }
         if scan.all_varchar && !scan.columns.is_empty() {
             return Err("cannot combine columns and all_varchar".into());
         }
@@ -109,7 +139,8 @@ impl Parser {
 type Record = Vec<Option<String>>;
 
 impl Scan {
-    fn records(&self, input: &str, delim: char) -> Result<(usize, Vec<Record>)> {
+    fn records(&self, input: &str) -> Result<(usize, Vec<Record>)> {
+        let mut delim = self.delimiter;
         let mut leading_blanks = 0;
         let mut chars = input.chars().peekable();
         let mut records: Vec<Record> = Vec::new();
@@ -123,26 +154,35 @@ impl Scan {
                     return Err("CSV field limit".into());
                 }
                 let mut value = String::new();
-                if delim != ' ' {
+                if delim != Some(' ') && self.quote != Some(' ') {
                     while chars.next_if_eq(&' ').is_some() {
                         value.push(' ');
                     }
                 }
-                let quoted = chars.next_if_eq(&'"').is_some();
+                let quoted = chars.next_if(|&c| Some(c) == self.quote).is_some();
                 if quoted {
                     value.clear();
                     loop {
                         match chars.next() {
-                            Some('"') if chars.next_if_eq(&'"').is_none() => break,
+                            Some(c) if Some(c) == self.quote => {
+                                if self.escape != self.quote || chars.next_if_eq(&c).is_none() {
+                                    break;
+                                }
+                                value.push(c);
+                            }
+                            Some(c) if Some(c) == self.escape => {
+                                value.push(chars.next().ok_or("dangling CSV escape")?);
+                            }
                             Some(c) => value.push(c),
                             None => return Err("unterminated CSV quote".into()),
                         }
                     }
-                    if delim != ' ' {
+                    if delim != Some(' ') {
                         while chars.next_if_eq(&' ').is_some() {}
                     }
                 } else {
-                    while let Some(c) = chars.next_if(|&c| c != delim && !matches!(c, '\n' | '\r'))
+                    while let Some(c) =
+                        chars.next_if(|&c| !self.separator(c, delim) && !matches!(c, '\n' | '\r'))
                     {
                         value.push(c);
                     }
@@ -150,14 +190,32 @@ impl Scan {
                 let null = value == self.null && (!quoted || self.quoted_nulls);
                 row.push((!null).then_some(value));
                 match chars.next() {
-                    Some(c) if c == delim => continue,
-                    Some('\r') => {
-                        chars.next_if_eq(&'\n');
+                    Some(c) if self.separator(c, delim) => {
+                        delim = Some(c);
+                        continue;
                     }
-                    Some('\n') | None => {}
+                    Some(c @ ('\r' | '\n')) => {
+                        let ending = if c == '\n' {
+                            "\n"
+                        } else if chars.next_if_eq(&'\n').is_some() {
+                            "\r\n"
+                        } else {
+                            "\r"
+                        };
+                        if self.new_line.is_some_and(|expected| expected != ending) {
+                            return Err("unexpected CSV line ending".into());
+                        }
+                    }
+                    None => {}
                     _ => return Err("invalid character after CSV quote".into()),
                 }
                 break;
+            }
+            if !blank && delim.is_none() {
+                // A single-field first record still fixes the dialect for later rows.
+                delim = [',', ';', '|', '\t']
+                    .into_iter()
+                    .find(|&c| self.separator(c, None));
             }
             if !blank || self.columns.len() == 1 || records.first().is_some_and(|r| r.len() == 1) {
                 if records
@@ -173,6 +231,17 @@ impl Scan {
             }
         }
         Ok((leading_blanks, records))
+    }
+
+    fn separator(&self, c: char, delim: Option<char>) -> bool {
+        match delim {
+            Some(d) => c == d,
+            None => {
+                matches!(c, ',' | ';' | '|' | '\t')
+                    && Some(c) != self.quote
+                    && Some(c) != self.escape
+            }
+        }
     }
 
     pub(super) fn read(&self, catalog: &Catalog) -> Result<Table> {
@@ -191,8 +260,7 @@ impl Scan {
                 rest
             };
         }
-        let delim = self.delimiter.unwrap_or_else(|| detect_delimiter(input));
-        let (leading_blanks, records) = self.records(input, delim)?;
+        let (leading_blanks, records) = self.records(input)?;
         if records.is_empty() && !self.columns.is_empty() && self.header != Some(true) {
             let (names, types) = self.columns.iter().cloned().unzip();
             return Ok(Table {
@@ -309,17 +377,4 @@ fn infer(s: &str) -> Type {
     } else {
         Type::Text
     }
-}
-
-fn detect_delimiter(input: &str) -> char {
-    let mut quoted = false;
-    for c in input.trim_start_matches(['\r', '\n']).chars() {
-        match c {
-            '"' => quoted = !quoted,
-            '\r' | '\n' if !quoted => break,
-            ',' | ';' | '|' | '\t' if !quoted => return c,
-            _ => {}
-        }
-    }
-    ','
 }
