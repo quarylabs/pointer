@@ -186,6 +186,25 @@ impl Function {
 
 pub(super) fn cast(input: Value, target: Type) -> Result<Value> {
     if target == Type::Json {
+        if let Value::List(list) = input {
+            let items = list
+                .as_slice()
+                .iter()
+                .map(|item| {
+                    Ok(match item {
+                        Value::Null => Node::Null,
+                        Value::Text(s) => Node::String(s.clone()),
+                        Value::Json(s) => Node::parse(s)?,
+                        Value::Bool(b) => Node::Bool(*b),
+                        Value::Int(n) => Node::Number(n.to_string()),
+                        _ => return Err("unsupported JSON list element".into()),
+                    })
+                })
+                .collect::<Result<_>>()?;
+            let text = Node::Array(items).to_string();
+            Node::parse(&text)?;
+            return Ok(Value::Json(text));
+        }
         let text = input.to_string();
         Node::parse(&text)?;
         return Ok(Value::Json(text));

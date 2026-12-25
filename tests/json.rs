@@ -209,3 +209,20 @@ fn path_lists_propagate_sql_null_and_validate_all_paths() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn json_cast_uses_typed_list_items_not_sql_display() {
+    assert_eq!(
+        row(r#"select
+        json_extract_string('["true","a,b"]', ['$[0]','$[1]','missing'])::json,
+        json_extract('["true",null]', ['$[0]','$[1]','missing'])::json,
+        json_exists('null',['$','missing'])::json,
+        json_array_length('[]',['$','missing'])::json"#),
+        [
+            Json(r#"["true","a,b",null]"#.into()),
+            Json(r#"["true",null,null]"#.into()),
+            Json("[true,false]".into()),
+            Json("[0,null]".into())
+        ]
+    );
+}
