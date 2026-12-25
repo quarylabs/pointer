@@ -514,6 +514,20 @@ fn float_operations_keep_single_precision() {
 }
 
 #[test]
+fn projected_page_rejects_list_sort_keys() {
+    let mut db = Session::default();
+    db.execute_one("create table lists as select regexp_extract_all('ab','.') as xs from range(2)")
+        .unwrap();
+    let sql = "select xs from lists order by xs";
+    let error = db.execute_one(sql).unwrap_err();
+    assert_eq!(
+        db.execute_one(&format!("{sql} limit 1 offset 1"))
+            .unwrap_err(),
+        error
+    );
+}
+
+#[test]
 fn ordered_column_pages_match_full_sort_across_ties() {
     let mut db = Session::default();
     db.execute(
