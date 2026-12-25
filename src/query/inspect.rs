@@ -131,6 +131,7 @@ impl Type {
         Ok(match self {
             Self::Bool => "BOOLEAN",
             Self::Int => "INTEGER",
+            Self::BigInt => "BIGINT",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Text | Self::Collated(_) => "VARCHAR",
