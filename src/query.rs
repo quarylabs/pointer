@@ -1177,8 +1177,7 @@ impl Session {
                 let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
                     || (ty == Type::Timestamp && (!insert_target || !single))
-                    || (matches!(ty, Type::List(..))
-                        && (!insert_target || !single || !q.order.is_empty()))
+                    || (matches!(ty, Type::List(..)) && (!insert_target || !single))
                     || (!insert_target && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!insert_target
                         && ty == Type::Double
@@ -1198,7 +1197,24 @@ impl Session {
                 let first = key
                     .nulls_first
                     .unwrap_or_else(|| self.default_null_order.first(key.descending));
-                for slot in key.resolve(&branches)? {
+                for mut slot in key.resolve(&branches)? {
+                    // Direct inserts must keep exact elements for the destination cast.
+                    // Sort by a hidden common-typed key when list types differ.
+                    let ty = types[slot];
+                    if insert_target
+                        && single
+                        && matches!(ty, Type::List(..))
+                        && result
+                            .rows
+                            .iter()
+                            .any(|r| r[slot] != Value::Null && r[slot].ty() != ty)
+                    {
+                        for row in &mut result.rows {
+                            row.push(row[slot].clone().cast(ty)?);
+                        }
+                        slot = types.len();
+                        types.push(ty);
+                    }
                     // UNION ALL and VALUES may contain mixed types. Reject incomparable
                     // keys before handing an infallible comparator to sort_by.
                     let mut sample = None;

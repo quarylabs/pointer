@@ -165,3 +165,22 @@ fn casts_preserve_child_boundaries_and_direct_insert_precision() {
         vec![vec![Value::HugeInt(9007199254740993)]]
     );
 }
+
+#[test]
+fn ordering_direct_inserts_does_not_round_list_elements() {
+    for key in ["1", "2"] {
+        let mut s = Session::default();
+        s.execute(&format!(
+            "create table t(id int,a hugeint[]);
+            insert into t values (2,[9007199254740993]),(1,[2::double]) order by {key}"
+        ))
+        .unwrap();
+        assert_eq!(
+            s.execute_one("select a[1] from t").unwrap().rows,
+            vec![
+                vec![Value::HugeInt(2)],
+                vec![Value::HugeInt(9007199254740993)]
+            ]
+        );
+    }
+}
