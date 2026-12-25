@@ -386,3 +386,18 @@ fn describe_view_defaults_untyped_null_to_integer() {
             .contains("unsupported mixed")
     );
 }
+
+#[test]
+fn case_only_view_rename_changes_display_name_not_lookup() {
+    let mut db = Session::default();
+    db.execute("create view v as select 1 as i; begin; alter view v rename to V; commit")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("show tables").unwrap().rows,
+        [vec![pointer::Value::Text("V".into())]]
+    );
+    assert_eq!(
+        db.execute_one("select i from v").unwrap().rows,
+        [vec![Int(1)]]
+    );
+}

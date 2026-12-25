@@ -86,7 +86,7 @@ impl Catalog {
                 "Catalog Error: View with name {name} does not exist"
             ));
         }
-        if self.relation_exists(&new) {
+        if new != name && self.relation_exists(&new) {
             return Err("Catalog Error: Could not rename view: name already exists".into());
         }
         self.check_view_cycle(&new, &self.views[&name])?;
