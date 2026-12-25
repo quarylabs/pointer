@@ -90,6 +90,7 @@ impl NumericFn {
             Self::BitCount | Self::Sign => Type::TinyInt,
             Self::Gcd | Self::Lcm => ty.max(Type::BigInt),
             Self::Binom | Self::Factorial => Type::HugeInt,
+            Self::Floor | Self::Ceil if ty.integer() => Type::Double,
             Self::Floor | Self::Ceil | Self::Trunc | Self::Positive => ty,
             _ => Type::Double,
         })
@@ -155,7 +156,7 @@ impl NumericFn {
                     -1
                 })
             }
-            Self::Floor | Self::Ceil | Self::Trunc if ty.integer() => x.cast(ty)?,
+            Self::Trunc if ty.integer() => x.cast(ty)?,
             Self::Floor => Value::Real(x.real()?.floor()).cast(ty)?,
             Self::Ceil => Value::Real(x.real()?.ceil()).cast(ty)?,
             Self::Trunc => Value::Real(x.real()?.trunc()).cast(ty)?,

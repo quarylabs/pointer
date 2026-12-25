@@ -13,7 +13,7 @@ fn numeric_calls_preserve_integer_width_and_bind_on_empty_inputs() {
             SmallInt(128),
             Text("SMALLINT".into()),
             TinyInt(0),
-            BigInt(9007199254740993),
+            Real(9007199254740992.),
             Float(1.),
             Real(-1.),
             Int(2)
@@ -129,4 +129,16 @@ fn default_ieee_math() {
         .unwrap();
     assert!(matches!(out.rows[0][0],Real(n) if n.is_nan()));
     assert_eq!(out.rows[0][1..], [Real(2.), Real(f64::INFINITY)]);
+}
+
+#[test]
+fn integral_floor_and_ceiling_produce_double_columns() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select floor(1) as f, ceiling(2) as c")
+        .unwrap();
+    db.execute_one("insert into t values (1.5,2.5)").unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows[1],
+        [Real(1.5), Real(2.5)]
+    );
 }
