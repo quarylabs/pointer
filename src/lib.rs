@@ -104,7 +104,7 @@ impl Parser {
             self.expect(Token::RParen)?;
             x
         } else if self.eat(Token::Minus) {
-            Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+            Expr::Neg(Box::new(self.expr(8, depth + 1)?))
         } else if let Some(call) = self.regexp(depth)? {
             call
         } else if self.function("current_setting") {
@@ -203,9 +203,9 @@ impl Parser {
             } else {
                 let prec = match self.peek() {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
-                    Token::StringConcat => 4,
-                    Token::Plus | Token::Minus => 5,
-                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
+                    Token::StringConcat => 5,
+                    Token::Plus | Token::Minus => 6,
+                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 7,
                     _ => break,
                 };
                 if prec < min {

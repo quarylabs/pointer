@@ -14,6 +14,17 @@ fn mixed_binary_results_are_not_silently_stored_as_text() {
 }
 
 #[test]
+fn concatenation_in_both_between_bounds() {
+    let rows = Session::default()
+        .execute_one(
+            r"select blob 'ab' between blob 'a'||blob 'a' and blob 'a'||blob 'c', 'x'||1+2",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0], [Value::Bool(true), Text("x3".into())]);
+}
+
+#[test]
 fn every_byte_round_trips_through_storage_and_text() {
     let mut db = Session::default();
     let bytes: Vec<u8> = (0..=255).collect();
