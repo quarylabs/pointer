@@ -250,10 +250,25 @@ struct Source {
 enum Relation {
     Table(String),
     Derived(Query),
-    Range(Vec<Expr>),
+    Range(RangeKind, Vec<Expr>),
 }
 
-fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+#[derive(Clone, Copy)]
+enum RangeKind {
+    Range,
+    GenerateSeries,
+}
+
+impl RangeKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Range => "range",
+            Self::GenerateSeries => "generate_series",
+        }
+    }
+}
+
+fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
     for arg in args {
@@ -264,7 +279,7 @@ fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
         }
     }
     if empty {
-        return Ok(Table::range(vec![]));
+        return Ok(Table::range(kind, vec![]));
     }
     let (start, end, step) = match *bounds.as_slice() {
         [end] => (0, end, 1),
@@ -275,8 +290,13 @@ fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     if step == 0 {
         return Err("zero range step".into());
     }
-    let distance = ((end - start) * step.signum()).max(0);
-    let len = (distance + step.abs() - 1) / step.abs();
+    // Compute in the widened bound type so even the full signed span fits.
+    let distance = (end - start) * step.signum();
+    let len = match kind {
+        RangeKind::Range => (distance.max(0) + step.abs() - 1) / step.abs(),
+        RangeKind::GenerateSeries if distance < 0 => 0,
+        RangeKind::GenerateSeries => distance / step.abs() + 1,
+    };
     if len > MAX_PRODUCT_ROWS as i64 {
         return Err("range limit".into());
     }
@@ -287,15 +307,15 @@ fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
         }
         Ok(())
     })?;
-    Ok(Table::range(rows))
+    Ok(Table::range(kind, rows))
 }
 
 impl Table {
-    fn range(rows: Vec<super::Row>) -> Self {
+    fn range(kind: RangeKind, rows: Vec<super::Row>) -> Self {
         Self {
             types: vec![Type::Int],
             data: Output {
-                names: vec!["range".into()],
+                names: vec![kind.name().into()],
                 rows,
             },
         }
@@ -614,13 +634,16 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
-        } else if self.function("range") {
+        } else if let Some(kind) = [RangeKind::Range, RangeKind::GenerateSeries]
+            .into_iter()
+            .find(|kind| self.function(kind.name()))
+        {
             let mut args = vec![self.expr(0, 0)?];
             while args.len() < 3 && self.eat(Token::Comma) {
                 args.push(self.expr(0, 0)?);
             }
             self.expect(Token::RParen)?;
-            Relation::Range(args)
+            Relation::Range(kind, args)
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -831,9 +854,9 @@ impl Catalog {
                 source.alias.or(Some(n)),
             ),
             Relation::Derived(q) => (self.query(q)?, source.alias),
-            Relation::Range(args) => (
-                range(args, &self.threads)?,
-                source.alias.or_else(|| Some("range".into())),
+            Relation::Range(kind, args) => (
+                range(kind, args, &self.threads)?,
+                source.alias.or_else(|| Some(kind.name().into())),
             ),
         };
         if source.columns.len() > data.data.names.len() {
