@@ -187,3 +187,18 @@ fn date_part_accepts_plural_interval_units() {
         ["26", "2", "3"]
     );
 }
+
+#[test]
+fn reject_unknown_unit_suffixes() {
+    for part in ["weekofyears", "dayofmonths", "microsecondss", "centurys"] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select date_part('{part}',date 'epoch')"))
+                .is_err()
+        );
+        assert_eq!(
+            row(&format!("select try_cast('1 {part}' as interval)")),
+            ["NULL"]
+        );
+    }
+}

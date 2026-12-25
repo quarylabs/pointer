@@ -46,18 +46,20 @@ impl Interval {
     pub(super) fn unit(name: &str) -> Option<Part> {
         use Part::*;
         Some(match name {
-            "y" | "yr" | "yrs" => Year,
-            "mon" | "mons" => Month,
-            "d" => Day,
-            "w" => Week,
-            "h" | "hr" | "hrs" => Hour,
-            "m" | "min" | "mins" => Minute,
-            "s" | "sec" | "secs" => Second,
+            "y" | "yr" | "yrs" | "years" => Year,
+            "mon" | "mons" | "months" => Month,
+            "quarters" => Quarter,
+            "d" | "days" => Day,
+            "w" | "weeks" => Week,
+            "h" | "hr" | "hrs" | "hours" => Hour,
+            "m" | "min" | "mins" | "minutes" => Minute,
+            "s" | "sec" | "secs" | "seconds" => Second,
             "ms" | "msec" | "msecs" | "msecond" | "mseconds" => Millisecond,
             "us" | "usec" | "usecs" | "usecond" | "useconds" => Microsecond,
-            "centuries" => Century,
-            "millennia" => Millennium,
-            _ => match Part::parse(name.strip_suffix('s').unwrap_or(name))? {
+            "dec" | "decs" | "decades" => Decade,
+            "c" | "cent" | "centuries" => Century,
+            "mil" | "mils" | "millennia" | "millenniums" | "millenium" => Millennium,
+            _ => match Part::parse(name)? {
                 p @ (Millennium | Century | Decade | Year | Quarter | Month | Week | Day | Hour
                 | Minute | Second | Millisecond | Microsecond) => p,
                 _ => return None,
