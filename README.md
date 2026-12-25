@@ -22,7 +22,7 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
 UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), BIGNUM (VARINT), DECIMAL, FLOAT, DOUBLE,
-DATE, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+DATE, TIMESTAMP, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (zero divisor errors for unsigned pairs, DECIMAL and BIGNUM integer arithmetic, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
@@ -35,6 +35,19 @@ or `RESET default_null_order` to change the session default. The alias
 (`sqlite`/`mysql` and `postgres`) are supported. Explicit NULLS clauses
 override the setting per key. A nonnegative
 integer LIMIT applies after sorting the combined result.
+
+Variable-length LISTs use a common child type, e.g. `INTEGER[]` or
+`VARCHAR[][]`. Construct them with `[1, NULL, 3]`, `ARRAY[...]` or LIST_VALUE.
+Indexing starts at one; negative indexes count from the end. Slices include
+both endpoints (`a[2:4]`, `a[:-:-1]`). LENGTH, ARRAY_LENGTH, LIST_EXTRACT,
+LIST_SLICE, LIST_CONTAINS, LIST_POSITION, LIST_APPEND, LIST_PREPEND,
+LIST_REVERSE, FLATTEN and LIST_CONCAT are supported. CONCAT skips NULL
+lists while `||` propagates them. LIST and ARRAY_AGG collect rows in input
+order, including NULLs, and return NULL on empty input. Lists compare
+lexicographically with NULL children last. Nesting is limited to 64 levels;
+computed projections and individual LIST aggregates have a 32 MiB list
+payload budget. No fixed-size arrays, string-to-list parsing, UNNEST,
+lambda expressions or aggregate-local ordering.
 
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
@@ -109,7 +122,12 @@ returns BIGINT days. MAKE_DATE, LAST_DAY, ISFINITE, ISINF, EXTRACT and
 constant-unit DATE_PART support calendar queries, including ISO weeks.
 DATE_DIFF counts year, quarter and month boundaries, whole weeks, or fixed
 units from days through microseconds. A text cast can include a local clock
-(HH:MM[:SS[.fraction]]); TIMESTAMP, time zones and INTERVAL aren't supported.
+(HH:MM[:SS[.fraction]]). TIMESTAMP (alias DATETIME) stores signed microseconds
+from the Unix epoch. Excess fractional digits round to nearest, ties to even.
+The local clock is preserved for accepted zone suffixes such as Z or +05:30.
+DATE converts to midnight; converting back drops the time. Calendar functions
+also accept TIMESTAMP. TIME, TIMESTAMPTZ, other timestamp precisions and
+INTERVAL arithmetic aren't supported.
 
 In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
@@ -163,7 +181,7 @@ fails on regressions and uploads TSVs.
 
 Only nonempty, fully checked files pass. Supported records: statement ok, single
 queries with I/R/T width markers and tab-separated rows or one value per line in row-major order (nosort or rowsort),
-and statement error with a single explicit numeric or DATE diagnostic.
+and statement error with a single explicit numeric or temporal diagnostic.
 `Session::execute_one_detailed` distinguishes checked numeric faults (range,
 overflow, conversion and integer division by zero) from all other errors.
 The runner checks an exact class, detail, full diagnostic or overflow category.
