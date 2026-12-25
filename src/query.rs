@@ -750,43 +750,33 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    let mut default_columns = vec![false; width];
                     for row in rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
                         let mut values = Vec::with_capacity(width);
                         for (i, expr) in row.into_iter().enumerate() {
-                            let value = if let Some(expr) = expr {
-                                let value = expr.eval(&[])?;
-                                types[i] = types[i].common(expr.ty(&[]));
-                                value
+                            let target = targets.filter(|_| !union).and_then(|t| t.get(i));
+                            let (value, ty) = if let Some(expr) = expr {
+                                (expr.eval(&[])?, expr.ty(&[]))
                             } else {
-                                let targets = targets
-                                    .filter(|_| !union)
-                                    .ok_or("DEFAULT requires direct INSERT VALUES")?;
-                                default_columns[i] = true;
-                                let &(ty, value) = targets.get(i).ok_or("wrong insert width")?;
-                                types[i] = types[i].common(*ty);
-                                value.clone().cast(*ty)?
+                                let &(ty, value) =
+                                    target.ok_or("DEFAULT requires a matching INSERT column")?;
+                                (value.clone(), *ty)
                             };
-                            values.push(value);
-                        }
-                        data.rows.push(values);
-                    }
-                    // Compare defaults and explicit values in the same destination type
-                    // before ORDER BY can select a subset of the rows.
-                    if !q.order.is_empty()
-                        && let Some(targets) = targets.filter(|_| !union)
-                    {
-                        for (i, &(ty, _)) in targets.iter().take(width).enumerate() {
-                            if default_columns[i] {
-                                types[i] = *ty;
-                                for row in &mut data.rows {
-                                    row[i] = row[i].clone().cast(*ty)?;
-                                }
+                            // ORDER BY and LIMIT see the destination type for every
+                            // direct VALUES cell, including NULL and DEFAULT.
+                            if !q.order.is_empty()
+                                && let Some(&(target, _)) = target
+                            {
+                                values.push(value.cast(*target)?);
+                                types[i] = *target;
+                            } else {
+                                values.push(value);
+                                types[i] = types[i].common(ty);
                             }
                         }
+                        data.rows.push(values);
                     }
                     Table { types, data }
                 }

@@ -234,3 +234,18 @@ fn default_and_explicit_values_sort_in_the_target_type() {
         ]
     );
 }
+
+#[test]
+fn null_default_and_explicit_null_use_the_same_insert_sort_type() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(v varchar);
+         insert into t values (default),(10),(2) order by 1 limit 1;
+         insert into t values (null),(10),(2) order by 1 limit 1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Text("10".into())], vec![Text("10".into())]]
+    );
+}
