@@ -121,9 +121,8 @@ See LICENSE.duckdb for upstream attribution.
 | Table creation from queries and grouping | 19/6173 | 0/905 | 19/7078 |
 | Explicit joins and ORDER BY ALL | 25/6173 | 0/905 | 25/7078 |
 | Table changes and row mutations | 35/6173 | 0/905 | 35/7078 |
+| Row reuse and bounded top-N sorting | 36/6173 | 0/905 | 36/7078 |
 
-The loop runner brought the baseline to 36 files. With named connections
-and transactions the same inventory passes 50/6173 .test and 2/905 .test_slow
-(52/7078). Whole-file counts are not a percentage of DuckDB functionality.
+Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
 case_insensitive_caps) check only statement success, not query results.
