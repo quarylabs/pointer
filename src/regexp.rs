@@ -122,10 +122,15 @@ fn constant_group(expr: &Expr) -> bool {
 
 impl Call {
     pub(super) fn bind_pattern(&mut self) -> Result<()> {
-        if let Some(Expr::Literal(Value::Text(pattern))) = self.args.get(1) {
-            self.compiled = Some(self.compile(pattern)?);
-        }
+        self.compiled = self.literal_pattern()?;
         Ok(())
+    }
+
+    fn literal_pattern(&self) -> Result<Option<Regex>> {
+        match self.args.get(1) {
+            Some(Expr::Literal(Value::Text(pattern))) => self.compile(pattern).map(Some),
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn ty(&self) -> Type {
@@ -161,6 +166,12 @@ impl Call {
     }
 
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
+        // VALUES and defaults can evaluate expressions without a binding pass.
+        let unbound = if self.compiled.is_none() {
+            self.literal_pattern()?
+        } else {
+            None
+        };
         let input = match self.args[0].eval(row)? {
             Value::Null => return Ok(Value::Null),
             Value::Text(s) => s,
@@ -174,7 +185,7 @@ impl Call {
             return Ok(Value::Null);
         }
         let dynamic;
-        let re = if let Some(re) = &self.compiled {
+        let re = if let Some(re) = self.compiled.as_ref().or(unbound.as_ref()) {
             re
         } else {
             dynamic = match self.args[1].eval(row)? {

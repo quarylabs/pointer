@@ -200,3 +200,14 @@ fn null_argument_skips_dynamic_pattern() {
         [vec![Value::Null, Value::Null]]
     );
 }
+
+#[test]
+fn values_validates_literal_patterns_before_nulls() {
+    let mut db = Session::default();
+    db.execute_one("CREATE TABLE t(b BOOLEAN)").unwrap();
+    assert!(
+        db.execute_one("INSERT INTO t VALUES (regexp_matches(NULL,'('))")
+            .is_err()
+    );
+    assert!(db.execute_one("SELECT * FROM t").unwrap().rows.is_empty());
+}
