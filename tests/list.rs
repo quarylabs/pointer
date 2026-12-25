@@ -221,3 +221,165 @@ fn filtered_columns_share_stored_list_payloads() {
     };
     assert!(std::sync::Arc::ptr_eq(a, b));
 }
+
+#[test]
+fn named_and_short_reductions_preserve_order_and_nulls() {
+    assert_eq!(
+        row("select list_aggregate([null,2,1], 'ArBiTrArY'),
+        array_aggr([null,2,1],'any_value'), array_aggregate([1,null],'last'),
+        list_aggr([null,1],'array_agg'), list_count([null,1,1]),
+        list_sum([]),list_count([]),list_count(NULL),list_avg([NULL]),
+        list_aggr([], 'list'),list_first([[1], [2]]),list_min([[2],[1,null]])"),
+        [
+            "NULL",
+            "2",
+            "NULL",
+            "[NULL, 1]",
+            "2",
+            "NULL",
+            "0",
+            "NULL",
+            "NULL",
+            "NULL",
+            "[1]",
+            "[1, NULL]"
+        ]
+    );
+    assert_eq!(
+        row("select list_max(['a','x']),list_string_agg(['a',null,'b']),
+        list_aggr(['','b',null], 'group_concat','::'),list_aggr([2], 'string_agg',null)"),
+        ["x", "a,b", "::b", "NULL"]
+    );
+}
+
+#[test]
+fn list_number_types_and_precision() {
+    assert_eq!(
+        row("select typeof(list_count([])),typeof(list_sum([1])),
+        list_sum([9223372036854775807::bigint, 1]),list_sum([true,null,true]),
+        list_sum([1.50,2.25]::decimal(6,2)[]),typeof(list_avg([1])),
+        list_aggr([9007199254740992::double,1,1,0],'fsum')::bigint,
+        list_avg([1,2,null]),list_product([2,3,null])::int"),
+        [
+            "BIGINT",
+            "HUGEINT",
+            "9223372036854775808",
+            "2",
+            "3.75",
+            "DOUBLE",
+            "9007199254740994",
+            "1.5",
+            "6"
+        ]
+    );
+    assert!(
+        Session::default()
+            .execute_one("select list_sum([170141183460469231731687303715884105727::hugeint, 1])")
+            .is_err()
+    );
+}
+
+#[test]
+fn list_statistics_and_bit_reductions() {
+    assert_eq!(
+        row("select list_median([4,1,null,3,2]),list_mad([1,2,3,4]),
+        list_median([1,2]::decimal(6,2)[]), list_stddev_samp([2]),
+        list_var_pop([1,3])::int,list_aggr([1,3],'variance')::int,
+        list_stddev_pop([1,3])::int,list_sem([1])::int"),
+        ["2.5", "1.0", "1.50", "NULL", "1", "2", "1", "0"]
+    );
+    assert_eq!(
+        row("select list_bit_and([-1,3]),list_bit_or([4,3]),
+        list_bit_xor([-1,1]::tinyint[]),list_bool_and([true,null]),
+        list_bool_or([false,null]),list_bool_or([])"),
+        ["3", "7", "-2", "true", "false", "NULL"]
+    );
+}
+
+#[test]
+fn list_reductions_bind_before_scanning() {
+    let mut db = Session::default();
+    db.execute_one("create table empty_names(name varchar)")
+        .unwrap();
+    db.execute_one("select list_sum([1]) from empty_names")
+        .unwrap();
+    for expr in [
+        "list_sum(1)",
+        "list_sum(['hello'])",
+        "list_bool_or([1])",
+        "list_bit_xor([1.5])",
+        "list_count()",
+        "list_aggregate([1],null)",
+        "list_string_agg([1],'!')",
+        "list_aggr([1], 'sum', 1)",
+        "list_aggr([1], 'missing')",
+        "list_aggr([1], name)",
+    ] {
+        assert!(
+            db.execute_one(&format!("select {expr} from empty_names"))
+                .is_err(),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn wide_integer_medians_and_row_reductions() {
+    assert_eq!(
+        row(
+            "select list_median([-9223372036854775807,9223372036854775806]),
+        list_mad([9007199254740992,9007199254740993])"
+        ),
+        ["-0.5", "0.5"]
+    );
+    let mut db = Session::default();
+    db.execute(
+        "create table numbers(xs integer[]); insert into numbers values ([1,null,3]),([]),(null)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select list_sum(xs),list_count(xs) from numbers")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![
+            vec![Value::HugeInt(4), Value::BigInt(2)],
+            vec![Value::Null, Value::BigInt(0)],
+            vec![Value::Null, Value::Null]
+        ]
+    );
+}
+
+#[test]
+fn compensated_reductions_keep_cancelled_terms() {
+    assert_eq!(
+        row("select list_aggr([1e16,1.0,-1e16],'fsum'), list_aggr([1e16,1.0,-1e16],'favg')*3"),
+        ["1.0", "1.0"]
+    );
+}
+
+#[test]
+fn bignum_uses_discrete_median() {
+    assert_eq!(
+        row(
+            "select list_avg([1,2]::bignum[]),list_product([2,3]::bignum[]), list_median([4,1,2,3]::bignum[]), typeof(list_median([1]::bignum[]))"
+        ),
+        ["1.5", "6.0", "2", "BIGNUM"]
+    );
+}
+
+#[test]
+fn wide_decimal_interpolation_uses_positive_delta() {
+    assert_eq!(
+        row("select list_median([-2,-1]::decimal(40,0)[]),list_mad([-5,-2,-1,0]::decimal(40,0)[])"),
+        ["-2", "1"]
+    );
+}
+
+#[test]
+fn string_aggregate_uses_sql_cast() {
+    assert_eq!(
+        row("select list_string_agg([0.12,-0.34]::decimal(2,2)[])"),
+        [".12,-.34"]
+    );
+}

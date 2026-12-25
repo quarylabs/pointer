@@ -49,6 +49,15 @@ computed projections and individual LIST aggregates have a 32 MiB list
 payload budget. No fixed-size arrays, string-to-list parsing, UNNEST,
 lambda expressions or aggregate-local ordering.
 
+LIST_AGGREGATE (LIST_AGGR, ARRAY_AGGREGATE, ARRAY_AGGR) applies a literal
+aggregate name to one list per row, e.g. `list_aggr([3, NULL, 2], 'sum')`.
+LIST_ shortcuts cover count, first, last, any_value, min, max, sum, avg,
+product, bool_and/or, bit_and/or/xor, string_agg, numeric median and MAD,
+sample/population variance and standard deviation, and SEM. The named form
+also supports list, array_agg, fsum, favg and a literal string_agg separator.
+NULL lists return NULL. First, last and collection retain NULL elements;
+other reductions ignore them. Empty input returns NULL except count (zero).
+
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
 `CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are
