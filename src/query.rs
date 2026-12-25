@@ -1556,7 +1556,9 @@ impl Session {
                 .map_err(|_| "not enough memory for projection")?;
             for (i, expr) in exprs.iter().enumerate() {
                 let value = expr.eval(if i < input_end { row } else { &values })?;
-                if !matches!(expr, Expr::Slot(_) | Expr::Literal(Value::Struct(_)))
+                if matches!(expr, Expr::Literal(Value::Struct(_))) {
+                    budget.charge_shared_slot()?;
+                } else if !matches!(expr, Expr::Slot(_))
                     && matches!(value, Value::List(_) | Value::Struct(_))
                 {
                     budget.charge(&value)?;
@@ -1612,7 +1614,9 @@ impl Session {
         {
             for row in &mut input {
                 row[0] = exprs[0].eval(row)?;
-                if !matches!(exprs[0], Expr::Slot(_) | Expr::Literal(Value::Struct(_)))
+                if matches!(exprs[0], Expr::Literal(Value::Struct(_))) {
+                    budget.charge_shared_slot()?;
+                } else if !matches!(exprs[0], Expr::Slot(_))
                     && matches!(row[0], Value::List(_) | Value::Struct(_))
                 {
                     budget.charge(&row[0])?;

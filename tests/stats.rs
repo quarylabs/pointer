@@ -1,6 +1,18 @@
 use pointer::Session;
 
 #[test]
+fn wide_projections_still_charge_shared_result_cells() {
+    let mut db = Session::default();
+    let err = db
+        .execute_one(
+            "select stats(1), stats(2), stats(3), stats(4), stats(5)
+        from range(250000) limit 1",
+        )
+        .unwrap_err();
+    assert!(err.contains("materialization limit"));
+}
+
+#[test]
 fn repeated_summary_shares_one_payload() {
     let mut db = Session::default();
     assert_eq!(
