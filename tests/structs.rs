@@ -179,6 +179,7 @@ fn field_order() {
         "struct_extract(s,'x')",
         "struct_extract_at(s,1)",
         "r[1]",
+        "{x:i}['x']",
     ] {
         let result=Session::default().execute_one(&format!("select i from (values (2,{{x:2}},row(2)),(1,{{x:1}},row(1))) t(i,s,r) order by {key}")).unwrap();
         assert_eq!(result.rows[0], [Value::Int(1)]);

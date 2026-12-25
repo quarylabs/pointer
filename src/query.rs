@@ -864,7 +864,7 @@ impl Parser {
                     SortColumn::All
                 } else if matches!(self.peek(), Token::Number(..)) {
                     SortColumn::Position(self.nonnegative_integer()?)
-                } else if self.peek() == &Token::LParen
+                } else if matches!(self.peek(), Token::LParen | Token::LBrace | Token::LBracket)
                     || matches!(
                         self.tokens.as_slice().get(1),
                         Some(Token::Period | Token::LBracket | Token::LParen)
