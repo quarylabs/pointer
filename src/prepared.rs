@@ -1,0 +1,160 @@
+use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
+
+pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
+
+#[derive(Default)]
+pub(super) struct Parameters {
+    named: bool,
+    slots: HashMap<String, Slot>,
+}
+
+pub(super) enum Action {
+    Prepare(String, Template),
+    Execute(
+        String,
+        Vec<(Option<String>, Expr)>,
+        Option<Arc<OnceLock<i32>>>,
+    ),
+    Deallocate(String),
+}
+
+pub(super) struct Template(Vec<Token>);
+
+impl Template {
+    // Binding consumes the AST. Rebuild it from validated tokens, with fresh
+    // parameter slots and statement-local settings, never from argument text.
+    fn instantiate(&self) -> Result<(Command, Parameters)> {
+        let mut parser = Parser {
+            tokens: self.0.clone().into_iter(),
+            parameters: Some(Parameters::default()),
+            ..Default::default()
+        };
+        let command = parser.sql_command()?;
+        parser.expect(Token::EOF)?;
+        Ok((command, parser.parameters.unwrap()))
+    }
+}
+
+impl Parser {
+    pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
+        let params = self
+            .parameters
+            .as_mut()
+            .ok_or("parameter outside PREPARE")?;
+        let suffix = &key[1..];
+        let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
+        if !params.slots.is_empty() && params.named != named {
+            return Err("cannot mix named and positional parameters".into());
+        }
+        params.named = named;
+        let name = if key == "?" {
+            (params.slots.len() + 1).to_string()
+        } else if named {
+            suffix.to_ascii_lowercase()
+        } else {
+            suffix
+                .parse::<std::num::NonZeroUsize>()
+                .map_err(|_| "invalid parameter index")?
+                .to_string()
+        };
+        Ok(Expr::Parameter(
+            params.slots.entry(name).or_default().clone(),
+        ))
+    }
+
+    pub(super) fn prepared_action(&mut self) -> Result<Option<Action>> {
+        if self.keyword("prepare") {
+            let name = self.ident()?;
+            self.require("as")?;
+            if !matches!(self.peek(), Token::Word(w) if w.quote_style.is_none() &&
+                matches!(w.value.to_ascii_lowercase().as_str(), "select" | "values" | "insert" | "update" | "delete"))
+            {
+                return Err("expected query or data modification after AS".into());
+            }
+            let len = self
+                .tokens
+                .as_slice()
+                .iter()
+                .take_while(|t| **t != Token::SemiColon)
+                .count();
+            let template = Template(self.tokens.by_ref().take(len).collect());
+            template.instantiate()?;
+            return Ok(Some(Action::Prepare(name, template)));
+        }
+        if self.keyword("deallocate") {
+            self.keyword("prepare");
+            return Ok(Some(Action::Deallocate(self.ident()?)));
+        }
+        if !self.keyword("execute") {
+            return Ok(None);
+        }
+        let name = self.ident()?;
+        let mut args = vec![];
+        if self.eat(Token::LParen) && !self.eat(Token::RParen) {
+            loop {
+                let key = if self.tokens.as_slice().get(1) == Some(&Token::Assignment) {
+                    let key = self.ident()?;
+                    self.expect(Token::Assignment)?;
+                    Some(key)
+                } else {
+                    None
+                };
+                args.push((key, self.expr(0, 0)?));
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(Token::RParen)?;
+        }
+        Ok(Some(Action::Execute(
+            name,
+            args,
+            self.current_threads.take(),
+        )))
+    }
+}
+
+impl Session {
+    pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
+        match action {
+            Action::Prepare(name, template) => {
+                self.prepared.insert(name, template);
+            }
+            Action::Deallocate(name) => {
+                self.prepared.remove(&name);
+            }
+            Action::Execute(name, args, threads) => {
+                let template = self
+                    .prepared
+                    .get(&name)
+                    .ok_or("unknown prepared statement")?;
+                let (command, mut params) = template.instantiate()?;
+                if args.len() != params.slots.len() {
+                    return Err("parameter count mismatch".into());
+                }
+                if let Some(value) = threads {
+                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                }
+                for (index, (key, mut expr)) in args.into_iter().enumerate() {
+                    if key.is_some() != params.named {
+                        return Err("expected matching parameter style".into());
+                    }
+                    let key = key.unwrap_or_else(|| (index + 1).to_string());
+                    let slot = params
+                        .slots
+                        .remove(&key)
+                        .ok_or("unknown or duplicate parameter")?;
+                    expr.bind(&[])?;
+                    let value = expr.eval(&[])?;
+                    slot.get_or_init(|| (expr.ty(&[]), value));
+                }
+                return self.run(command);
+            }
+        }
+        Ok(Output::default())
+    }
+}
