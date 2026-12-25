@@ -41,6 +41,13 @@ COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
 of the group key or constants when grouped. Range values, counts and integer
 sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
 
+Named `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')` and inline ENUMs
+use case-sensitive string labels. Within one ordered label set, comparisons
+use declaration order; different sets and VARCHAR compare by label. Casts
+to another ENUM look up the label again. TRY_CAST is limited to enum casts.
+DROP TYPE removes the name, not the definitions held by existing columns.
+No query-defined enums, temporary types or schema-qualified names.
+
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
@@ -110,8 +117,8 @@ fails on regressions and uploads TSVs.
 
 Only nonempty, fully checked files pass. Supported records: statement ok, single
 queries with I/R/T width markers and tab-separated rows (nosort/none or rowsort/sort),
-and statement error with an exact supported runtime message (integer overflow
-or invalid numeric cast). Parse errors never satisfy expected errors.
+and statement error with an exact supported runtime message (integer overflow,
+invalid numeric cast or enum-to-enum conversion). Parse errors never satisfy expected errors.
 A third statement token selects a named connection. A third query token
 selects a named connection unless it is a sort style (valuesort remains
 unsupported). Named and default connections share one database per file.

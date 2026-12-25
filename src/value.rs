@@ -1,6 +1,6 @@
 use super::{Result, Token};
 use std::fmt;
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Type {
     Null,
     Mixed,
@@ -8,6 +8,7 @@ pub(crate) enum Type {
     Int,
     Float,
     Double,
+    Enum(super::enums::EnumType),
     Text,
 }
 impl Type {
@@ -15,6 +16,7 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
+            (Self::Enum(_), Self::Text | Self::Enum(_)) | (Self::Text, Self::Enum(_)) => Self::Text,
             (Self::Int | Self::Float | Self::Double, Self::Int | Self::Float | Self::Double) => {
                 Self::Double
             }
@@ -39,6 +41,7 @@ pub enum Value {
     Int(i32),
     Float(f32),
     Real(f64),
+    Enum(super::EnumValue),
     Text(String),
 }
 impl fmt::Display for Value {
@@ -46,6 +49,7 @@ impl fmt::Display for Value {
         match self {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Null => write!(f, "NULL"),
+            Self::Enum(e) => f.write_str(e.label()),
             Self::Int(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
@@ -62,6 +66,7 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
+            Self::Enum(e) => Type::Enum(e.ty.clone()),
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {
@@ -84,6 +89,19 @@ impl Value {
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
+        }
+        if let Type::Enum(ty) = t {
+            return ty.convert(self);
+        }
+        if let Self::Enum(e) = self {
+            if t == Type::Bool {
+                return match e.label().to_ascii_lowercase().as_str() {
+                    "true" | "t" | "yes" | "y" | "1" => Ok(Self::Bool(true)),
+                    "false" | "f" | "no" | "n" | "0" => Ok(Self::Bool(false)),
+                    _ => Err("invalid boolean cast".into()),
+                };
+            }
+            return Self::Text(e.label().to_owned()).cast(t);
         }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
@@ -131,6 +149,9 @@ impl Value {
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
         match (self, other) {
+            (Self::Enum(a), Self::Enum(b)) => Ok(a.compare(b)),
+            (Self::Text(a), Self::Enum(b)) => Ok(a.as_str().cmp(b.label())),
+            (Self::Enum(a), Self::Text(b)) => Ok(a.label().cmp(b.as_str())),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
@@ -147,7 +168,15 @@ impl Value {
             return Ok(Self::Null);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = self.compare(&r)?;
+            let ord = match (&self, &r) {
+                (Self::Enum(_), Self::Int(_) | Self::Float(_) | Self::Real(_)) => {
+                    self.cast(r.ty())?.compare(&r)?
+                }
+                (Self::Int(_) | Self::Float(_) | Self::Real(_), Self::Enum(_)) => {
+                    self.compare(&r.cast(self.ty())?)?
+                }
+                _ => self.compare(&r)?,
+            };
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),

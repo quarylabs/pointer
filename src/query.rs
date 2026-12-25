@@ -18,6 +18,7 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
+            Value::Enum(e) => return Self::Text(e.label().to_owned()),
             Value::Text(s) => return Self::Text(s.clone()),
             Value::Int(n) => f64::from(*n),
             Value::Float(n) => f64::from(*n),
@@ -43,6 +44,8 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
+    CreateEnum(String, Arc<super::enums::Definition>, bool),
+    DropEnum(String, bool),
     Threads(Option<Expr>),
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
@@ -304,7 +307,7 @@ impl Table {
     fn cast_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
-                *v = v.clone().cast(*t)?;
+                *v = v.clone().cast(t.clone())?;
             }
         }
         Ok(())
@@ -361,6 +364,9 @@ impl Parser {
             self.expect(Token::Eq)?;
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
+            if self.keyword("type") {
+                return self.create_enum();
+            }
             self.require("table")?;
             let name = self.ident()?;
             if self.keyword("as") {
@@ -424,6 +430,13 @@ impl Parser {
             self.require("table")?;
             Ok(Statement::Mutate(self.ident()?, self.alter()?))
         } else if self.keyword("drop") {
+            if self.keyword("type") {
+                let optional = self.keyword("if");
+                if optional {
+                    self.require("exists")?;
+                }
+                return Ok(Statement::DropEnum(self.ident()?, optional));
+            }
             self.require("table")?;
             let if_exists = self.keyword("if");
             if if_exists {
@@ -649,8 +662,25 @@ impl Parser {
 }
 
 impl Catalog {
-    pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
+    pub(super) fn run(
+        &mut self,
+        stmt: Statement,
+        refs: super::enums::References,
+    ) -> Result<Output> {
+        self.resolve_enums(refs)?;
         match stmt {
+            Statement::CreateEnum(name, def, if_missing) => match self.enums.entry(name) {
+                Entry::Occupied(_) if !if_missing => return Err("type already exists".into()),
+                Entry::Occupied(_) => {}
+                Entry::Vacant(entry) => {
+                    entry.insert(def);
+                }
+            },
+            Statement::DropEnum(name, optional) => {
+                if self.enums.remove(&name).is_none() && !optional {
+                    return Err("unknown type".into());
+                }
+            }
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(name, q) => {
@@ -683,7 +713,7 @@ impl Catalog {
                 let defaults = defaults
                     .into_iter()
                     .zip(&types)
-                    .map(|(expr, ty)| mutation::default_value(expr, *ty))
+                    .map(|(expr, ty)| mutation::default_value(expr, ty.clone()))
                     .collect::<Result<_>>()?;
                 let table = Table {
                     types,
@@ -731,7 +761,7 @@ impl Catalog {
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                            *ty = ty.clone().common(expr.ty(&[]));
                         }
                     }
                     Table { types, data }
@@ -756,7 +786,7 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
+                    *ty = ty.clone().common(other);
                 }
             }
             branches.push(data.names);
@@ -764,6 +794,16 @@ impl Catalog {
                 result.rows = data.rows;
             } else {
                 result.rows.extend(data.rows);
+            }
+        }
+        // Mixed enum domains must use one lexical order throughout a sort.
+        for (i, ty) in types.iter().enumerate() {
+            if *ty == Type::Text {
+                for row in &mut result.rows {
+                    if let Value::Enum(e) = &row[i] {
+                        row[i] = Value::Text(e.label().to_owned());
+                    }
+                }
             }
         }
         if !q.order.is_empty() {
@@ -940,7 +980,7 @@ impl Catalog {
                     for (i, (_, n)) in names.iter().enumerate() {
                         out.names.push(n.clone());
                         exprs.push(Expr::Slot(i));
-                        types.push(columns[i]);
+                        types.push(columns[i].clone());
                     }
                 }
                 Item::Expression(mut x, alias) => {
@@ -1040,7 +1080,7 @@ impl Catalog {
                 0
             };
             for (i, agg) in &aggregates {
-                agg.update(&mut out.rows[index][*i], &row, types[*i])?;
+                agg.update(&mut out.rows[index][*i], &row, types[*i].clone())?;
             }
         }
         if group.is_some() {
