@@ -1101,7 +1101,8 @@ impl Session {
                 result.rows.extend(data.rows);
             }
         }
-        // Direct inserts cast to their destination without a DOUBLE round trip.
+        // Direct inserts cast to the destination without an intermediate
+        // BIGNUM or DOUBLE cast, which can be lossy or unsupported.
         if branches.len() > 1 || has_values {
             for (i, input) in inputs.iter().enumerate() {
                 // An earlier signed/UHUGEINT pair can select DOUBLE before
@@ -1111,7 +1112,7 @@ impl Session {
                 }
                 let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
-                    || ty == Type::BigNum
+                    || (!insert_target && ty == Type::BigNum)
                     || (!insert_target && ty == Type::Double && (input.unsigned || input.bignum))
                 {
                     for row in &mut result.rows {

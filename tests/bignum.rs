@@ -1,6 +1,18 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn typed_null_does_not_force_integers_through_bignum_on_insert() {
+    let mut db = Session::default();
+    db.execute("create table f(v float); insert into f values (1), (2::uhugeint), (null::bignum)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from f").unwrap().rows,
+        [vec![Float(1.)], vec![Float(2.)], vec![Null]]
+    );
+    assert!(db.execute_one("insert into f values (1::bignum)").is_err());
+}
+
+#[test]
 fn mixed_derived_rows_use_the_bound_float_type() {
     let sql = "select x // 2::bignum, 5::bignum // x from (values (3),(3::double)) t(x)";
     assert_eq!(
