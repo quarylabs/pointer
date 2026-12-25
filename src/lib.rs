@@ -1,3 +1,4 @@
+mod extrema;
 mod prepared;
 mod query;
 mod regexp;
@@ -93,6 +94,16 @@ impl Parser {
             x
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+        } else if let Some(kind) = [extrema::Kind::Least, extrema::Kind::Greatest]
+            .into_iter()
+            .find(|kind| self.function(kind.name()))
+        {
+            let mut args = vec![self.expr(0, depth + 1)?];
+            while self.eat(Token::Comma) {
+                args.push(self.expr(0, depth + 1)?);
+            }
+            self.expect(Token::RParen)?;
+            Expr::Extremum(kind, args)
         } else if let Some(call) = self.regexp(depth)? {
             call
         } else if self.function("current_setting") {
@@ -197,6 +208,7 @@ enum Expr {
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
+    Extremum(extrema::Kind, Vec<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
     Between(Box<[Expr; 3]>),
@@ -214,6 +226,7 @@ impl Expr {
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
+            Self::Extremum(_, args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
@@ -245,6 +258,11 @@ impl Expr {
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.bind(names)?
             }
+            Self::Extremum(_, args) => {
+                for arg in args {
+                    arg.bind(names)?;
+                }
+            }
             Self::Between(args) => {
                 for x in args.iter_mut() {
                     x.bind(names)?;
@@ -270,6 +288,7 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
+            Self::Extremum(..) => Type::Float,
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -309,6 +328,7 @@ impl Expr {
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
+            Self::Extremum(kind, args) => kind.eval(args, row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
