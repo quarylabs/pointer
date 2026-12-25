@@ -739,7 +739,6 @@ impl Catalog {
         let mut branches: Vec<Vec<String>> = vec![];
         let union = q.terms.len() > 1;
         for term in q.terms {
-            let values = matches!(term, Term::Values(_));
             let Table {
                 types: branch_types,
                 data,
@@ -771,13 +770,10 @@ impl Catalog {
                 } => self.select(items, sources, filter, group, result.rows.len())?,
             };
             if let Some(ends) = chunks.as_deref_mut() {
-                // VALUES is one expression chunk. Each UNION ALL arm starts
-                // a new stream; ordered output is rechunked after sorting.
+                // Each UNION ALL arm starts a new stream.
                 let start = result.rows.len();
                 let end = start + data.rows.len();
-                if !values {
-                    ends.extend((start + VECTOR_SIZE..end).step_by(VECTOR_SIZE));
-                }
+                ends.extend((start + VECTOR_SIZE..end).step_by(VECTOR_SIZE));
                 ends.push(end);
             }
             if union {

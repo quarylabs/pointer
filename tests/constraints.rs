@@ -229,3 +229,29 @@ fn local_keys_compete_in_append_order_until_commit() {
         );
     }
 }
+
+#[test]
+fn values_probe_committed_keys_one_vector_at_a_time() {
+    let mut db = Session::default();
+    db.execute("set threads=1; create table t(i int primary key); insert into t values(1)")
+        .unwrap();
+    let mut sql = String::from("insert into t values (null)");
+    for i in 2..2048 {
+        sql.push_str(&format!(",({i})"));
+    }
+    for (tail, expected) in [
+        (
+            ",(1)",
+            r#"Duplicate key "i: 1" violates primary key constraint."#,
+        ),
+        (",(2048),(1)", "NOT NULL constraint failed: t.i"),
+    ] {
+        let err = db
+            .execute_one_detailed(&format!("{sql}{tail}"))
+            .unwrap_err();
+        let pointer::Error::Constraint(v) = err else {
+            panic!("{err}")
+        };
+        assert_eq!(v.diagnostic().1, expected);
+    }
+}
