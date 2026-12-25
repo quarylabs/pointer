@@ -1,0 +1,101 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn aliases_recover_lost_units_before_dividing() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "SELECT FSUM(x), sumKahan(x), kahan_sum(x), favg(x),
+                favg(x) - '2251799813685248.5'::DOUBLE AS delta
+         FROM (VALUES ('9007199254740992'::DOUBLE), (1), (NULL), (1), (0)) t(x)",
+        )
+        .unwrap();
+    let sum = Real(9007199254740994.0);
+    assert_eq!(
+        out.rows,
+        [vec![
+            sum.clone(),
+            sum.clone(),
+            sum,
+            Real(2251799813685248.5),
+            Real(0.0)
+        ]]
+    );
+}
+
+#[test]
+fn cancellation_and_counts_are_independent_per_group_and_projection() {
+    let out = Session::default()
+        .execute_one(
+            "SELECT g, fsum(x), favg(x), fsum(-x)::INT AS neg, count(x)
+         FROM (VALUES (0,NULL), (1,1e16), (2,1.0), (1,1.0), (2,1e100),
+                      (1,NULL), (2,1.0), (1,-1e16), (2,-1e100), (3,NULL)) t(g,x)
+         GROUP BY g ORDER BY g",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(0), Null, Null, Null, Int(0)],
+            vec![Int(1), Real(1.0), Real(1.0 / 3.0), Int(-1), Int(3)],
+            vec![Int(2), Real(2.0), Real(0.5), Int(-2), Int(4)],
+            vec![Int(3), Null, Null, Null, Int(0)],
+        ]
+    );
+}
+
+#[test]
+fn null_empty_and_filtered_inputs() {
+    let mut db = Session::default();
+    for sql in [
+        "SELECT fsum(NULL), favg(NULL)",
+        "SELECT fsum(i), favg(i) FROM range(3) t(i) WHERE false",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Null, Null]]);
+    }
+    assert_eq!(
+        db.execute_one("SELECT fsum(i), favg(i::FLOAT) FROM range(4) t(i) WHERE i < 2")
+            .unwrap()
+            .rows,
+        [vec![Real(1.0), Real(0.5)]]
+    );
+    assert!(
+        db.execute_one("SELECT i, fsum(i) FROM range(0) t(i) GROUP BY i")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn nonfinite_sums_ignore_invalid_corrections() {
+    for (values, expected) in [
+        ("(1e308),(1e308),(-1e308)", f64::INFINITY),
+        ("('-inf'::DOUBLE),(NULL),(-5.0)", f64::NEG_INFINITY),
+        ("('-inf'::DOUBLE),('inf'::DOUBLE)", f64::NAN),
+        ("(1.0),('nan'::DOUBLE)", f64::NAN),
+    ] {
+        let sql = format!("SELECT fsum(x), favg(x) FROM (VALUES {values}) t(x)");
+        let out = Session::default().execute_one(&sql).unwrap();
+        for value in &out.rows[0] {
+            let Real(n) = value else { panic!("{value:?}") };
+            assert!(*n == expected || n.is_nan() && expected.is_nan());
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_arguments_even_without_rows() {
+    for expr in [
+        "fsum()",
+        "favg(*)",
+        "fsum(i,i)",
+        "favg(true)",
+        "fsum(i::VARCHAR)",
+        "fsum(distinct i)",
+        "favg(i) + i",
+    ] {
+        let sql = format!("SELECT {expr} FROM range(0) t(i)");
+        assert!(Session::default().execute_one(&sql).is_err(), "{sql}");
+    }
+}

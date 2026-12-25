@@ -1,3 +1,4 @@
+mod compensated;
 mod mutation;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -123,9 +124,16 @@ pub(super) enum Aggregate {
     Count(Option<Expr>),
     Min(Expr),
     Sum(Expr),
+    Compensated(Box<compensated::Compensated>),
 }
 impl Aggregate {
-    fn update(&self, state: &mut Value, row: &[Value], result_type: Type) -> Result<()> {
+    fn update(
+        &mut self,
+        state: &mut Value,
+        row: &[Value],
+        result_type: Type,
+        group: usize,
+    ) -> Result<()> {
         match self {
             Self::Count(arg) => {
                 if let Some(x) = arg
@@ -135,6 +143,7 @@ impl Aggregate {
                 }
                 *state = state.clone().binary(&Token::Plus, Value::Int(1))?;
             }
+            Self::Compensated(agg) => agg.update(row, group)?,
             Self::Sum(x) => {
                 let value = x.eval(row)?;
                 if value != Value::Null {
@@ -462,6 +471,8 @@ impl Parser {
                         };
                         self.expect(Token::RParen)?;
                         items.push(Item::Aggregate(Aggregate::Count(arg), self.alias()?))
+                    } else if let Some(agg) = self.compensated()? {
+                        items.push(Item::Aggregate(agg, self.alias()?))
                     } else if self.function("sum") {
                         let arg = self.expr(0, 0)?;
                         self.expect(Token::RParen)?;
@@ -916,6 +927,10 @@ impl Catalog {
                             exprs.push(Expr::Literal(Value::Int(0)));
                             types.push(Type::Int);
                         }
+                        Aggregate::Compensated(agg) => {
+                            types.push(agg.bind(&names, &columns)?);
+                            exprs.push(Expr::Literal(Value::Null));
+                        }
                         Aggregate::Sum(x) => {
                             x.bind(&names)?;
                             exprs.push(Expr::Literal(Value::Null));
@@ -1039,16 +1054,18 @@ impl Catalog {
             } else {
                 0
             };
-            for (i, agg) in &aggregates {
-                agg.update(&mut out.rows[index][*i], &row, types[*i])?;
+            for (i, agg) in &mut aggregates {
+                agg.update(&mut out.rows[index][*i], &row, types[*i], index)?;
             }
         }
-        if group.is_some() {
-            for (i, _) in aggregates {
-                if types[i] == Type::Double {
-                    for row in &mut out.rows {
-                        row[i] = row[i].clone().cast(Type::Double)?;
-                    }
+        for (i, agg) in aggregates {
+            if let Aggregate::Compensated(agg) = agg {
+                for (index, row) in out.rows.iter_mut().enumerate() {
+                    row[i] = agg.finish(index)?;
+                }
+            } else if group.is_some() && types[i] == Type::Double {
+                for row in &mut out.rows {
+                    row[i] = row[i].clone().cast(Type::Double)?;
                 }
             }
         }

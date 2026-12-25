@@ -40,6 +40,10 @@ Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
 of the group key or constants when grouped. Range values, counts and integer
 sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
+FSUM (also KAHAN_SUM or SUMKAHAN) and FAVG use compensated DOUBLE summation
+per group, skipping NULLs and returning NULL for no values. These calls can
+start a projection with trailing casts or arithmetic using constants. Nested
+aggregate expressions, DISTINCT arguments and BIGINT casts are not supported.
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
