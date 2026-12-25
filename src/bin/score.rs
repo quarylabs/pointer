@@ -309,7 +309,7 @@ mod tests {
             ),
             (
                 "select sum(170141183460469231731687303715884105727) from range(2)",
-                "Overflow",
+                "Overflow in HUGEINT addition",
             ),
             (
                 "select 127::tinyint + 1",
@@ -351,6 +351,10 @@ mod tests {
             ("select 35!", "<REGEX>:.*Out of Range Error.*[.*"),
             ("select 35!", "Value out of range\nignored"),
             ("select 35!", ""),
+            (
+                "select 170141183460469231731687303715884105727 + 1",
+                "Overflow in HUGEINT addition",
+            ),
             ("select '0xFF'::int", "Conversion Error"),
             ("select '1_000'::int", "Conversion Error"),
             ("select '1e-9999999999'::int", "Conversion Error"),

@@ -359,7 +359,7 @@ impl Aggregate {
                         Value::HugeInt(total) => {
                             let n = value.integer().ok_or("expected integer in SUM")?;
                             *total = total.checked_add(n).ok_or_else(|| {
-                                super::Error::overflow(&Token::Plus, Type::HugeInt, *total, n)
+                                super::Error::Overflow("Overflow in HUGEINT addition".into())
                             })?;
                         }
                         Value::Real(total) => *total += value.real()?,
