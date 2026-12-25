@@ -103,7 +103,7 @@ impl Struct {
     pub(crate) fn convert(mut self, schema: Arc<Schema>, trying: bool) -> Result<Value> {
         let named = self.schema.named && schema.named;
         if named
-            && !schema.fields.is_empty()
+            && (!schema.fields.is_empty() || !self.values.is_empty())
             && !schema
                 .fields
                 .iter()

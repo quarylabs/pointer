@@ -141,3 +141,13 @@ fn modifications_and_nested_order() {
     assert_eq!(out.rows[1][0].to_string(), "{'x': NULL}");
     assert_eq!(out.rows[2][0], Value::Null);
 }
+
+#[test]
+fn empty_destination() {
+    assert!(
+        Session::default()
+            .execute_one("select {a:1}::struct")
+            .is_err()
+    );
+    assert_eq!(row("select {}::struct,row()::struct"), ["{}", "{}"]);
+}
