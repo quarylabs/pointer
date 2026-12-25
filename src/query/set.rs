@@ -38,6 +38,11 @@ pub(super) fn evaluate(
     let mut terms = terms.into_iter();
     let mut next = |prior| -> Result<Table> {
         let mut table = run(terms.next().expect("operand for each operator"), prior)?;
+        // VALUES can carry integers in a DOUBLE column. Stage the operand's
+        // declared type before a wider set cast (e.g. to VARCHAR).
+        if !ops.is_empty() {
+            Table::cast_set(&table.types, &mut table.data.rows)?;
+        }
         names.push(std::mem::take(&mut table.data.names));
         Ok(table)
     };
