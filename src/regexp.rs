@@ -169,6 +169,10 @@ impl Call {
         if self.kind == Kind::Escape {
             return Ok(Value::Text(quote_meta(&input)));
         }
+        let third = self.args.get(2).map(|arg| arg.eval(row)).transpose()?;
+        if matches!(third, Some(Value::Null)) {
+            return Ok(Value::Null);
+        }
         let dynamic;
         let re = if let Some(re) = &self.compiled {
             re
@@ -197,17 +201,15 @@ impl Call {
                 }))
             }
             Kind::All => {
-                let group = match self.args.get(2).map(|g| g.eval(row)).transpose()? {
+                let group = match third {
                     None => 0,
-                    Some(Value::Null) => return Ok(Value::Null),
                     Some(Value::Int(n)) => n,
                     _ => return Err("expected integer group".into()),
                 };
                 extract_all(re, &input, group)
             }
-            Kind::Replace => match self.args[2].eval(row)? {
-                Value::Null => Ok(Value::Null),
-                Value::Text(template) => replace(re, &input, &template, self.options.global),
+            Kind::Replace => match third {
+                Some(Value::Text(template)) => replace(re, &input, &template, self.options.global),
                 _ => Err("expected regex replacement string".into()),
             },
             Kind::Escape => unreachable!(),

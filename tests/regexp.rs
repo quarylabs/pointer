@@ -187,3 +187,16 @@ fn later_pattern_error_does_not_undo_commit() {
         [vec![Value::Int(42)]]
     );
 }
+
+#[test]
+fn null_argument_skips_dynamic_pattern() {
+    let mut db = Session::default();
+    db.execute("CREATE TABLE t(p VARCHAR, r VARCHAR, g INT); INSERT INTO t VALUES ('(',NULL,NULL)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("SELECT regexp_replace('a',p,r),regexp_extract_all('a',p,g) FROM t")
+            .unwrap()
+            .rows,
+        [vec![Value::Null, Value::Null]]
+    );
+}
