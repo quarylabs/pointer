@@ -83,6 +83,24 @@ fn table_sources_expand_independently_and_bind_left_columns() {
 }
 
 #[test]
+fn cross_join_chains_can_reference_earlier_comma_sources() {
+    assert_eq!(
+        rows(
+            "select x, y from (select [1,2] as xs) t,
+              unnest(xs) u(x) cross join unnest([x, x+1]) v(y)"
+        ),
+        ["1|1", "1|2", "2|2", "2|3"]
+    );
+    assert_eq!(
+        rows(
+            "select x from (select 3 as i) t, range(2) r(j)
+              cross join unnest([i+j]) u(x)"
+        ),
+        ["3", "4"]
+    );
+}
+
+#[test]
 fn child_type_survives_empty_materialization() {
     let mut session = Session::default();
     session

@@ -1371,14 +1371,25 @@ impl Session {
         let mut types = vec![];
         let mut input: Option<Input> = None;
         for source in sources {
-            if source.joins.is_empty()
-                && let Some(left) = &mut input
-                && let Relation::Unnest(arg) = source.first.relation
+            // Only products can be reassociated with earlier comma sources.
+            let lateral = matches!(source.first.relation, Relation::Unnest(_))
+                || source
+                    .joins
+                    .iter()
+                    .any(|(_, right, _)| matches!(right.relation, Relation::Unnest(_)));
+            let mut chain = if lateral
+                && source.joins.iter().all(|(kind, _, _)| *kind == Join::Cross)
+                && let Some(mut left) = input.take()
             {
-                left.unnest(*arg, source.first.alias, source.first.columns)?;
-                continue;
-            }
-            let mut chain = self.scan(source.first)?;
+                if let Relation::Unnest(arg) = source.first.relation {
+                    left.unnest(*arg, source.first.alias, source.first.columns)?;
+                } else {
+                    left.join(Join::Cross, self.scan(source.first)?, None)?;
+                }
+                left
+            } else {
+                self.scan(source.first)?
+            };
             for (kind, right, on) in source.joins {
                 if kind == Join::Cross
                     && let Relation::Unnest(arg) = right.relation
