@@ -437,28 +437,6 @@ impl Parser {
             Ok(Statement::Read(self.query(0)?))
         }
     }
-    fn parse_from_list(&mut self, depth: u8) -> Result<Vec<FromItem>> {
-        let mut sources = vec![];
-        loop {
-            let first = self.source(depth)?;
-            let mut joins = vec![];
-            while let Some(kind) = self.join_kind()? {
-                let right = self.source(depth)?;
-                let on = if kind == Join::Cross {
-                    None
-                } else {
-                    self.require("on")?;
-                    Some(self.expr(0, 0)?)
-                };
-                joins.push((kind, right, on));
-            }
-            sources.push(FromItem { first, joins });
-            if !self.eat(Token::Comma) {
-                break;
-            }
-        }
-        Ok(sources)
-    }
     fn filter(&mut self) -> Result<Option<Expr>> {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
@@ -471,14 +449,13 @@ impl Parser {
             if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
-                let from_first = self.keyword("from");
-                let mut sources = if from_first {
-                    self.parse_from_list(depth)?
-                } else {
+                let leading = self.parse_from_clause(depth)?;
+                let implicit_star = if leading.is_empty() {
                     self.require("select")?;
-                    vec![]
+                    false
+                } else {
+                    !self.keyword("select")
                 };
-                let implicit_star = from_first && !self.keyword("select");
                 let mut items = vec![];
                 loop {
                     if implicit_star {
@@ -510,10 +487,13 @@ impl Parser {
                         break;
                     }
                 }
-                if !from_first && self.keyword("from") {
-                    sources = self.parse_from_list(depth)?;
-                }
+                let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
+                let sources = match (leading.is_empty(), sources.is_empty()) {
+                    (true, _) => sources,
+                    (false, true) => leading,
+                    (false, false) => return Err("duplicate FROM clause".into()),
+                };
                 let group = if self.keyword("group") {
                     self.require("by")?;
                     Some(self.expr(0, 0)?)
@@ -623,6 +603,30 @@ impl Parser {
             }
         }
         Ok(None)
+    }
+    fn parse_from_clause(&mut self, depth: u8) -> Result<Vec<FromItem>> {
+        let mut sources = vec![];
+        if self.keyword("from") {
+            loop {
+                let first = self.source(depth)?;
+                let mut joins = vec![];
+                while let Some(kind) = self.join_kind()? {
+                    let right = self.source(depth)?;
+                    let on = if kind == Join::Cross {
+                        None
+                    } else {
+                        self.require("on")?;
+                        Some(self.expr(0, 0)?)
+                    };
+                    joins.push((kind, right, on));
+                }
+                sources.push(FromItem { first, joins });
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        Ok(sources)
     }
     fn source(&mut self, depth: u8) -> Result<Source> {
         let relation = if self.eat(Token::LParen) {
