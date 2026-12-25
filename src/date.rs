@@ -78,7 +78,11 @@ impl Date {
         let suffix = if bc { &suffix[5..] } else { suffix };
         let clock = if !suffix.is_empty() {
             let time = suffix
-                .strip_prefix([' ', 'T'])
+                .strip_prefix(|c: char| {
+                    c == 'T'
+                        || c == ' '
+                        || (mode == ClockMode::Timestamp && c.is_ascii_whitespace())
+                })
                 .ok_or(Format)?
                 .trim_ascii_start();
             parse_time(time, mode)?
@@ -244,7 +248,7 @@ fn parse_time(time: &str, mode: ClockMode) -> std::result::Result<i64, ParseErro
         None => (rest, "00"),
     };
     let (second, fraction) = match second.split_once('.') {
-        Some((s, f)) if (standalone || !f.is_empty()) && f.bytes().all(|b| b.is_ascii_digit()) => {
+        Some((s, f)) if (!strict || !f.is_empty()) && f.bytes().all(|b| b.is_ascii_digit()) => {
             (s, f)
         }
         Some(_) => return Err(Format),

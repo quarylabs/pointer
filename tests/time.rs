@@ -136,3 +136,13 @@ fn ordered_insert_uses_destination_clock_before_limit() {
         "01:00:00"
     );
 }
+
+#[test]
+fn timestamp_text_allows_whitespace_and_empty_fraction() {
+    assert_eq!(
+        row("select try_cast('2000-01-01\t12:34:56' as time),
+                           '2000-01-01 12:34:56.'::time,
+                           try_cast('2000-01-01 12:34:56.x' as time)"),
+        ["12:34:56", "12:34:56", "NULL"]
+    );
+}
