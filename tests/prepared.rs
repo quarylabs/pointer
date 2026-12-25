@@ -368,6 +368,27 @@ fn insert_returning_binds_the_transaction_schema_without_writing_or_evaluating()
 }
 
 #[test]
+fn returning_division_depends_on_the_bound_parameter_type() {
+    let mut db = Session::default();
+    db.execute("create table t(f float); prepare p as insert into t values (4) returning f / ?")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [vec![Null]]
+    );
+    assert_eq!(
+        db.execute_one("execute p(2::float)").unwrap().rows,
+        [vec![Float(2.)]]
+    );
+    assert_eq!(
+        db.execute_one("execute p(2::double)").unwrap().rows,
+        [vec![Real(2.)]]
+    );
+}
+
+#[test]
 fn regex_lists_and_prepared_type_lists_share_a_type() {
     let mut db = Session::default();
     db.execute_one("prepare p as select regexp_extract_all('abc', '.')")
