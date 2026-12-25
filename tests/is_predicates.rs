@@ -1,6 +1,28 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn describe_preserves_truth_and_distinct_defaults() {
+    let mut db = Session::default();
+    db.execute_one(
+        "create table t(a bool default null is not false,
+        b bool default 1 between 1 and 2 is distinct from false,
+        c bool default null is not distinct from null)",
+    )
+    .unwrap();
+    let rows = db.execute_one("describe t").unwrap().rows;
+    assert_eq!(rows[0][4], Text("(NULL IS NOT FALSE)".into()));
+    assert_eq!(
+        rows[1][4],
+        Text("((1 BETWEEN 1 AND 2) IS DISTINCT FROM FALSE)".into())
+    );
+    assert_eq!(rows[2][4], Text("(NULL IS NOT DISTINCT FROM NULL)".into()));
+    let out = db
+        .execute_one("select not null is true, not 1 between 1 and 2 is false")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(true)]]);
+}
+
+#[test]
 fn distinct_is_two_valued_without_changing_equality() {
     let mut db = Session::default();
     let out = db
