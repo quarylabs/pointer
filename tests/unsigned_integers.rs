@@ -132,6 +132,18 @@ fn arithmetic_widens_mixed_types_and_checks_unsigned_results() {
 #[test]
 fn mixed_unsigned_derived_columns_use_double_before_arithmetic() {
     let mut db = Session::default();
+    for sql in [
+        "select x//2 from (values (3::int),(1::uhugeint) limit 1) t(x)",
+        "select x//2 from (values (3::int),(1::uhugeint)) t(x) limit 1",
+        "select x//2 from (select 3::int union all select 1::uhugeint where false) t(x)",
+        "select x//2 from (values (3::int),(null::uhugeint)) t(x) limit 1",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            [vec![Real(1.5)]],
+            "{sql}"
+        );
+    }
     for source in [
         "values (1::uhugeint),(-1)",
         "select 1::uhugeint union all select -1",

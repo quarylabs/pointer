@@ -990,7 +990,7 @@ impl Session {
                     .get(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?
                     .insert_slots(columns)?;
-                let data = self.query(q)?.data;
+                let data = self.query_with_target(q, true)?.data;
                 self.tables
                     .get_mut(&name)
                     .expect("query cannot remove its target")
@@ -999,8 +999,13 @@ impl Session {
         }
         Ok(Output::default())
     }
-    fn query(&self, mut q: Query) -> Result<Table> {
+    fn query(&self, q: Query) -> Result<Table> {
+        self.query_with_target(q, false)
+    }
+    fn query_with_target(&self, mut q: Query, insert_target: bool) -> Result<Table> {
         let mut result = Output::default();
+        // Use declared types, not the rows surviving LIMIT or a filter.
+        let mut unsigned_columns = HashSet::new();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
@@ -1026,7 +1031,10 @@ impl Session {
                         }
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
-                        for (ty, expr) in types.iter_mut().zip(row) {
+                        for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
+                            if expr.ty(&[]).unsigned() {
+                                unsigned_columns.insert(i);
+                            }
                             *ty = ty.common(expr.ty(&[]));
                         }
                     }
@@ -1051,6 +1059,11 @@ impl Session {
             {
                 return Err("UNION width mismatch".into());
             }
+            for (i, ty) in branch_types.iter().enumerate() {
+                if ty.unsigned() {
+                    unsigned_columns.insert(i);
+                }
+            }
             if branches.is_empty() {
                 types = branch_types;
             } else {
@@ -1065,11 +1078,12 @@ impl Session {
                 result.rows.extend(data.rows);
             }
         }
-        // Widen integer inputs before downstream arithmetic. Leave mixed
-        // floating columns intact until a consumer chooses a destination type.
+        // Direct inserts cast to their destination without a DOUBLE round trip.
         if branches.len() > 1 || has_values {
             for (i, &ty) in types.iter().enumerate() {
-                if ty.integer() && ty != Type::TinyInt {
+                if (ty.integer() && ty != Type::TinyInt)
+                    || (!insert_target && ty == Type::Double && unsigned_columns.contains(&i))
+                {
                     for row in &mut result.rows {
                         if row[i].ty() != ty {
                             row[i] = row[i].clone().cast(ty)?;
@@ -1162,21 +1176,7 @@ impl Session {
                 },
                 source.alias.or(Some(n)),
             ),
-            Relation::Derived(q) => {
-                let mut table = self.query(q)?;
-                // Mixed unsigned columns promoted to DOUBLE must not execute
-                // per-row unsigned arithmetic. Direct INSERT keeps its target types.
-                for (i, ty) in table.types.iter().enumerate() {
-                    if *ty == Type::Double
-                        && table.data.rows.iter().any(|row| row[i].ty().unsigned())
-                    {
-                        for row in &mut table.data.rows {
-                            row[i] = row[i].clone().cast(Type::Double)?;
-                        }
-                    }
-                }
-                (table, source.alias)
-            }
+            Relation::Derived(q) => (self.query(q)?, source.alias),
             Relation::Range(args) => (range(args)?, source.alias.or_else(|| Some("range".into()))),
         };
         let mut names = table.data.names;
