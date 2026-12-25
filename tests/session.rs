@@ -467,6 +467,30 @@ fn float_operations_keep_single_precision() {
 }
 
 #[test]
+fn stored_top_n_preserves_ties_and_does_not_change_the_table() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select * from (values (2,'a'),(2,'b'),(null,'c'),(1,'d'),(2,'e')) v(x,y)").unwrap();
+    let original = db.execute_one("select * from t").unwrap();
+    for order in ["x desc nulls first", "1", "all desc", "x, y desc"] {
+        let sql = format!("select * from t order by {order}");
+        let full = db.execute_one(&sql).unwrap();
+        for k in [0, 1, 2, 4, 5, 64, 65] {
+            let result = db.execute_one(&format!("{sql} limit {k}")).unwrap();
+            assert_eq!(result.names, full.names);
+            assert_eq!(result.rows, full.rows[..k.min(full.rows.len())]);
+        }
+    }
+    assert!(
+        db.execute_one("select * from t order by missing limit 0")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        original.rows
+    );
+}
+
+#[test]
 fn limited_sort_matches_stable_full_sort() {
     let mut db = Session::default();
     for order in ["a desc nulls first", "a, b desc", "a desc, b"] {
