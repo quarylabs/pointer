@@ -28,6 +28,9 @@ positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
 A nonnegative integer LIMIT applies after sorting the combined result.
 
+Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
+or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at

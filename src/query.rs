@@ -437,6 +437,58 @@ impl Parser {
             Ok(Statement::Read(self.query(0)?))
         }
     }
+    fn projection(&mut self) -> Result<Vec<Item>> {
+        let mut items = vec![];
+        loop {
+            if self.eat(Token::Mul) {
+                items.push(Item::Star)
+            } else if self.function("count") {
+                let arg = if self.eat(Token::Mul) || self.peek() == &Token::RParen {
+                    None
+                } else {
+                    Some(self.expr(0, 0)?)
+                };
+                self.expect(Token::RParen)?;
+                items.push(Item::Aggregate(Aggregate::Count(arg), self.alias()?))
+            } else if self.function("sum") {
+                let arg = self.expr(0, 0)?;
+                self.expect(Token::RParen)?;
+                items.push(Item::Aggregate(Aggregate::Sum(arg), self.alias()?))
+            } else if self.function("min") {
+                let arg = self.expr(0, 0)?;
+                self.expect(Token::RParen)?;
+                items.push(Item::Aggregate(Aggregate::Min(arg), self.alias()?))
+            } else {
+                items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
+            }
+            if !self.eat(Token::Comma) {
+                break;
+            }
+        }
+        Ok(items)
+    }
+    fn parse_from_list(&mut self, depth: u8) -> Result<Vec<FromItem>> {
+        let mut sources = vec![];
+        loop {
+            let first = self.source(depth)?;
+            let mut joins = vec![];
+            while let Some(kind) = self.join_kind()? {
+                let right = self.source(depth)?;
+                let on = if kind == Join::Cross {
+                    None
+                } else {
+                    self.require("on")?;
+                    Some(self.expr(0, 0)?)
+                };
+                joins.push((kind, right, on));
+            }
+            sources.push(FromItem { first, joins });
+            if !self.eat(Token::Comma) {
+                break;
+            }
+        }
+        Ok(sources)
+    }
     fn filter(&mut self) -> Result<Option<Expr>> {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
@@ -449,55 +501,24 @@ impl Parser {
             if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
-                self.require("select")?;
-                let mut items = vec![];
-                loop {
-                    if self.eat(Token::Mul) {
-                        items.push(Item::Star)
-                    } else if self.function("count") {
-                        let arg = if self.eat(Token::Mul) || self.peek() == &Token::RParen {
-                            None
-                        } else {
-                            Some(self.expr(0, 0)?)
-                        };
-                        self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Count(arg), self.alias()?))
-                    } else if self.function("sum") {
-                        let arg = self.expr(0, 0)?;
-                        self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Sum(arg), self.alias()?))
-                    } else if self.function("min") {
-                        let arg = self.expr(0, 0)?;
-                        self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Min(arg), self.alias()?))
+                let (items, sources) = if self.keyword("from") {
+                    let sources = self.parse_from_list(depth)?;
+                    let items = if self.keyword("select") {
+                        self.projection()?
                     } else {
-                        items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
-                    }
-                    if !self.eat(Token::Comma) {
-                        break;
-                    }
-                }
-                let mut sources = vec![];
-                if self.keyword("from") {
-                    loop {
-                        let first = self.source(depth)?;
-                        let mut joins = vec![];
-                        while let Some(kind) = self.join_kind()? {
-                            let right = self.source(depth)?;
-                            let on = if kind == Join::Cross {
-                                None
-                            } else {
-                                self.require("on")?;
-                                Some(self.expr(0, 0)?)
-                            };
-                            joins.push((kind, right, on));
-                        }
-                        sources.push(FromItem { first, joins });
-                        if !self.eat(Token::Comma) {
-                            break;
-                        }
-                    }
-                }
+                        vec![Item::Star]
+                    };
+                    (items, sources)
+                } else {
+                    self.require("select")?;
+                    let items = self.projection()?;
+                    let sources = if self.keyword("from") {
+                        self.parse_from_list(depth)?
+                    } else {
+                        vec![]
+                    };
+                    (items, sources)
+                };
                 let filter = self.filter()?;
                 let group = if self.keyword("group") {
                     self.require("by")?;
