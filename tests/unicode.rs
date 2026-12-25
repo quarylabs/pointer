@@ -47,6 +47,7 @@ fn windows_clip_after_resolving_both_bounds() {
 
 #[test]
 fn graphemes_differ_from_scalars_and_bytes() {
+    assert_eq!(row("select reverse('नक्ष')"), strings(["क्षन"]));
     assert_eq!(
         row(
             "select left('éx',1), left_grapheme('éx',1), right_grapheme('x🇳🇱',1),

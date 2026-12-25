@@ -280,7 +280,14 @@ impl TextFn {
             (Self::Reverse, [Text(s), ..]) => Text(if s.is_ascii() {
                 s.chars().rev().collect()
             } else {
-                s.graphemes(true).rev().collect()
+                // Segment forward: Indic conjunct boundaries depend on left context.
+                let mut bytes = vec![0; s.len()];
+                let mut end = s.len();
+                for cluster in s.graphemes(true) {
+                    bytes[end - cluster.len()..end].copy_from_slice(cluster.as_bytes());
+                    end -= cluster.len();
+                }
+                String::from_utf8(bytes).expect("copied complete graphemes")
             }),
             (Self::Left(unit) | Self::Right(unit), [Text(s), n, _]) => {
                 let len = unit.count(&s);
