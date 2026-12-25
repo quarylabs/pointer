@@ -349,3 +349,11 @@ fn wide_integer_medians_and_row_reductions() {
         ]
     );
 }
+
+#[test]
+fn compensated_reductions_keep_cancelled_terms() {
+    assert_eq!(
+        row("select list_aggr([1e16,1.0,-1e16],'fsum'), list_aggr([1e16,1.0,-1e16],'favg')*3"),
+        ["1.0", "1.0"]
+    );
+}

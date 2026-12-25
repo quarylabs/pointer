@@ -172,11 +172,15 @@ impl Reduction {
             FSum | FAvg => {
                 let (mut sum, mut correction, mut n) = (0., 0., 0.);
                 for v in all {
-                    let y = v.real()? - correction;
-                    let next = sum + y;
-                    correction = (next - sum) - y;
+                    let input = v.real()?;
+                    let next = sum + input;
+                    let part = next - sum;
+                    correction += (sum - (next - part)) + (input - part);
                     sum = next;
                     n += 1.;
+                }
+                if sum.is_finite() {
+                    sum += correction;
                 }
                 Ok(Real(if self == FAvg { sum / n } else { sum }))
             }
