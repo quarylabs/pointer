@@ -852,9 +852,13 @@ impl Catalog {
         }
         Ok(Output::default())
     }
-    fn query(&self, mut q: Query) -> Result<Table> {
+    fn query(&self, q: Query) -> Result<Table> {
+        self.scoped_query(q, self)
+    }
+    // Scans use the lexical scope; catalog inspection always sees stored tables.
+    fn scoped_query(&self, mut q: Query, catalog: &Catalog) -> Result<Table> {
         if !q.ctes.is_empty() {
-            return self.with_scope(&mut q)?.query(q);
+            return self.with_scope(&mut q, catalog)?.scoped_query(q, catalog);
         }
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
@@ -891,8 +895,8 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
-                Term::ShowTables => self.show_tables(),
-                Term::Describe(name) => self.describe(&name)?,
+                Term::ShowTables => catalog.show_tables(),
+                Term::Describe(name) => catalog.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     let mut types = vec![Type::Null; width];
@@ -917,7 +921,7 @@ impl Catalog {
                     sources,
                     filter,
                     group,
-                } => self.select(items, sources, filter, group, result.rows.len())?,
+                } => self.select(items, sources, filter, group, result.rows.len(), catalog)?,
             };
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
@@ -965,7 +969,7 @@ impl Catalog {
             data: result,
         })
     }
-    fn scan(&self, source: Source) -> Result<Input> {
+    fn scan(&self, source: Source, catalog: &Catalog) -> Result<Input> {
         let (mut data, qualifier) = match source.relation {
             Relation::Table(n) => (
                 self.tables
@@ -975,7 +979,7 @@ impl Catalog {
                     .clone(),
                 source.alias.or(Some(n)),
             ),
-            Relation::Derived(q) => (self.query(q)?, source.alias),
+            Relation::Derived(q) => (self.scoped_query(q, catalog)?, source.alias),
             Relation::Range(args) => (
                 range(args, &self.threads)?,
                 source.alias.or_else(|| Some("range".into())),
@@ -1010,13 +1014,14 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         prior_rows: usize,
+        catalog: &Catalog,
     ) -> Result<Table> {
         let mut types = vec![];
         let mut input: Option<Input> = None;
         for source in sources {
-            let mut chain = self.scan(source.first)?;
+            let mut chain = self.scan(source.first, catalog)?;
             for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right)?, on)?;
+                chain.join(kind, self.scan(right, catalog)?, on)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, None)?;

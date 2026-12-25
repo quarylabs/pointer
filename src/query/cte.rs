@@ -98,7 +98,7 @@ impl Query {
 }
 
 impl Catalog {
-    pub(super) fn with_scope(&self, q: &mut Query) -> Result<Self> {
+    pub(super) fn with_scope(&self, q: &mut Query, catalog: &Catalog) -> Result<Self> {
         // Catalog clones share the original tables. Bindings never enter the
         // transaction or replace the target of an INSERT.
         let mut scope = self.clone();
@@ -107,7 +107,7 @@ impl Catalog {
             if used.last() == Some(&index) {
                 used.pop();
                 let name = cte.name.clone();
-                let table = cte.evaluate(&scope)?;
+                let table = cte.evaluate(&scope, catalog)?;
                 scope.bind_cte(name, table);
             }
         }
@@ -124,7 +124,7 @@ impl Catalog {
 }
 
 impl Cte {
-    fn evaluate(mut self, scope: &Catalog) -> Result<Table> {
+    fn evaluate(mut self, scope: &Catalog, catalog: &Catalog) -> Result<Table> {
         let recursive = self.recursive
             && self.query.terms.len() > 1
             && self
@@ -148,7 +148,7 @@ impl Cte {
         } else {
             None
         };
-        let mut result = scope.query(self.query)?;
+        let mut result = scope.scoped_query(self.query, catalog)?;
         let names = &mut result.data.names;
         if self.columns.len() > names.len() {
             return Err("too many column aliases".into());
@@ -168,7 +168,7 @@ impl Cte {
             // Each reference reads only the preceding iteration, never the
             // accumulated output. An anti join can emit rows even on an empty anchor.
             local.bind_cte(self.name.clone(), frontier);
-            let mut next = local.query(step.clone())?;
+            let mut next = local.scoped_query(step.clone(), catalog)?;
             if next.types.len() != result.types.len() {
                 return Err("UNION width mismatch".into());
             }
