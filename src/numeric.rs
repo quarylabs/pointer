@@ -148,7 +148,7 @@ impl NumericFn {
             }
             Self::Sign => {
                 let n = x.real()?;
-                Value::TinyInt(if n == 0.0 {
+                Value::TinyInt(if n == 0.0 || n.is_nan() {
                     0
                 } else if n > 0.0 {
                     1

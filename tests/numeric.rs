@@ -142,3 +142,11 @@ fn integral_floor_and_ceiling_produce_double_columns() {
         [Real(1.5), Real(2.5)]
     );
 }
+
+#[test]
+fn nan_sign_is_zero() {
+    let out = Session::default()
+        .execute_one("select sign(sqrt(-1)), sign('nan'::float)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![TinyInt(0), TinyInt(0)]]);
+}
