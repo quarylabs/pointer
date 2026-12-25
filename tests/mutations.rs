@@ -1,6 +1,22 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn type_changes_recast_original_defaults_not_backfilled_values() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(k int); insert into t values (1);
+        alter table t add v int default 1.25;
+        alter table t alter v type double;
+        insert into t(k) values (2)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select v from t order by v").unwrap().rows,
+        [vec![Real(1.0)], vec![Real(1.25)]]
+    );
+}
+
+#[test]
 fn defaults_follow_columns_and_only_apply_to_omitted_values() {
     let mut db = Session::default();
     db.execute(

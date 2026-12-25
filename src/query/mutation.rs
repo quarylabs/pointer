@@ -81,7 +81,10 @@ pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<Value> {
     match expr {
         Some(mut x) => {
             x.bind(&[])?;
-            x.eval(&[])?.cast(ty)
+            let value = x.eval(&[])?;
+            // Validate now, but preserve the constant if the column later changes type.
+            value.clone().cast(ty)?;
+            Ok(value)
         }
         None => Ok(Value::Null),
     }
@@ -224,13 +227,14 @@ impl Session {
                     }
                     return Err(format!("duplicate column {column}"));
                 }
-                let value = default_value(default, ty)?;
+                let default = default_value(default, ty)?;
+                let value = default.clone().cast(ty)?;
                 for row in &mut stored.table.data.rows {
                     row.push(value.clone());
                 }
                 stored.table.data.names.push(column);
                 stored.table.types.push(ty);
-                stored.defaults.push(value);
+                stored.defaults.push(default);
             }
             Mutation::DropColumn(column) => {
                 let i = stored.slot(&column)?;
@@ -250,7 +254,7 @@ impl Session {
             }
             Mutation::ChangeType(column, ty, using) => {
                 let i = stored.slot(&column)?;
-                let default = stored.defaults[i].clone().cast(ty)?;
+                stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name))?;
                 let rows = &mut stored.table.data.rows;
@@ -262,7 +266,6 @@ impl Session {
                     row[i] = value;
                 }
                 stored.table.types[i] = ty;
-                stored.defaults[i] = default;
             }
         }
         Ok(())
