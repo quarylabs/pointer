@@ -130,6 +130,26 @@ fn arithmetic_widens_mixed_types_and_checks_unsigned_results() {
 }
 
 #[test]
+fn mixed_unsigned_derived_columns_use_double_before_arithmetic() {
+    let mut db = Session::default();
+    for source in [
+        "values (1::uhugeint),(-1)",
+        "select 1::uhugeint union all select -1",
+    ] {
+        let sql = format!("select x-2::uhugeint, x-2 from ({source}) t(x)");
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [vec![Real(-1.), Real(-1.)], vec![Real(-3.), Real(-3.)]]
+        );
+    }
+    db.execute("create table t(x uhugeint); insert into t values (340282366920938463463374607431768211455),(1)").unwrap();
+    assert_eq!(
+        db.execute_one("select max(x) from t").unwrap().rows,
+        [vec![UHugeInt(u128::MAX)]]
+    );
+}
+
+#[test]
 fn full_width_keys_survive_grouping_sorting_and_atomic_writes() {
     let mut db = Session::default();
     db.execute(

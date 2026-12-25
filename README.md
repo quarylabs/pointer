@@ -23,7 +23,7 @@ casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
 UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
-arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
+arithmetic, / vs //, % (zero divisor errors for unsigned pairs, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order. Single, ungrouped
@@ -83,7 +83,7 @@ literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
 unlike an explicit INT cast. Mixing signed and unsigned integer operands
 widens arithmetic to a signed type covering both ranges, or DOUBLE for
 UHUGEINT with a signed type. Integer arithmetic checks overflow; integer
-comparisons and grouping stay exact. Decimal and exponent text casts use
+comparisons and grouping stay exact unless promoted to DOUBLE. Decimal and exponent text casts use
 integer digits and round halves away from zero. Floating-point casts to
 integers round ties to even. Radix prefixes and separators in numeric
 strings are not supported.

@@ -1162,7 +1162,21 @@ impl Session {
                 },
                 source.alias.or(Some(n)),
             ),
-            Relation::Derived(q) => (self.query(q)?, source.alias),
+            Relation::Derived(q) => {
+                let mut table = self.query(q)?;
+                // Mixed unsigned columns promoted to DOUBLE must not execute
+                // per-row unsigned arithmetic. Direct INSERT keeps its target types.
+                for (i, ty) in table.types.iter().enumerate() {
+                    if *ty == Type::Double
+                        && table.data.rows.iter().any(|row| row[i].ty().unsigned())
+                    {
+                        for row in &mut table.data.rows {
+                            row[i] = row[i].clone().cast(Type::Double)?;
+                        }
+                    }
+                }
+                (table, source.alias)
+            }
             Relation::Range(args) => (range(args)?, source.alias.or_else(|| Some("range".into()))),
         };
         let mut names = table.data.names;
