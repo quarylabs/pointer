@@ -191,9 +191,14 @@ impl Scan {
         let records = self.records(input, delim)?;
         let first = records.first().ok_or("empty CSV fixture")?;
         let width = first.len();
-        let header = self
-            .header
-            .unwrap_or_else(|| first.iter().flatten().all(|s| infer(s) == Type::Text));
+        let header = self.header.unwrap_or_else(|| {
+            first.iter().flatten().all(|s| infer(s) == Type::Text)
+                && (self.columns.is_empty()
+                    || first.iter().zip(&self.columns).any(|(cell, (_, ty))| {
+                        cell.as_ref()
+                            .is_some_and(|s| Value::Text(s.clone()).cast(*ty).is_err())
+                    }))
+        });
         let (names, types): (Vec<_>, Vec<_>) = if !self.columns.is_empty() {
             if width != self.columns.len() {
                 return Err("wrong CSV column count".into());

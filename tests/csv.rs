@@ -5,6 +5,16 @@ fn csv(text: &'static str) -> Session {
 }
 
 #[test]
+fn typed_first_row_is_not_a_header() {
+    for text in ["001\n002", "id\n001\n002"] {
+        let result = csv(text)
+            .execute_one("from read_csv('test', columns={'id':'int'})")
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![Int(1)], vec![Int(2)]]);
+    }
+}
+
+#[test]
 fn handles_quotes_newlines_and_inferred_types() {
     let mut db = csv(
         "\u{feff}ID;Price;ok;Note;Note\r\n2;2.5;true;\"a;\"\"b\"\"\r\nc\";\"\"\r\n1;1;false;;x",
