@@ -11,6 +11,7 @@ enum GroupKey {
     Bool(bool),
     Text(String),
     Number(u64),
+    Wide(i64),
 }
 
 impl GroupKey {
@@ -20,6 +21,8 @@ impl GroupKey {
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
             Value::Int(n) => f64::from(*n),
+            Value::BigInt(n) if (*n as f64) as i128 != i128::from(*n) => return Self::Wide(*n),
+            Value::BigInt(n) => *n as f64,
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
         };
@@ -65,11 +68,15 @@ enum SortColumn {
     All,
     Name(String),
     Position(usize),
+    QualifiedRowId(String),
+    Hidden(usize),
 }
 
 impl SortKey {
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
+            SortColumn::Hidden(slot) => *slot,
+            SortColumn::QualifiedRowId(_) => return Err("expected output ORDER BY column".into()),
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
@@ -173,7 +180,21 @@ enum Join {
     Anti,
 }
 
+impl Item {
+    fn references_rowid(&self) -> bool {
+        match self {
+            Self::Expression(x, _)
+            | Self::Aggregate(
+                Aggregate::Count(Some(x)) | Aggregate::Min(x) | Aggregate::Sum(x),
+                _,
+            ) => x.references_rowid(),
+            Self::Star | Self::Aggregate(Aggregate::Count(None), _) => false,
+        }
+    }
+}
+
 struct Input {
+    hidden: Vec<usize>,
     names: Vec<(Option<String>, String)>,
     columns: Vec<Type>,
     rows: Vec<super::Row>,
@@ -191,6 +212,8 @@ impl Input {
         if existence {
             self.names.truncate(left_width);
         } else {
+            self.hidden
+                .extend(right.hidden.into_iter().map(|i| left_width + i));
             self.columns.extend(right.columns);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
@@ -526,7 +549,14 @@ impl Parser {
                 } else if matches!(self.peek(), Token::Number(..)) {
                     SortColumn::Position(self.nonnegative_integer()?)
                 } else {
-                    SortColumn::Name(self.ident()?)
+                    let name = self.ident()?;
+                    if matches!(self.tokens.as_slice(), [Token::Period, Token::Word(w), ..] if w.value.eq_ignore_ascii_case("rowid"))
+                    {
+                        self.tokens.nth(1);
+                        SortColumn::QualifiedRowId(name)
+                    } else {
+                        SortColumn::Name(name)
+                    }
                 };
                 let descending = !self.keyword("asc") && self.keyword("desc");
                 let nulls_first = self.keyword("nulls")
@@ -707,7 +737,7 @@ impl Catalog {
         }
         Ok(Output::default())
     }
-    fn query(&self, q: Query) -> Result<Table> {
+    fn query(&self, mut q: Query) -> Result<Table> {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
@@ -741,7 +771,14 @@ impl Catalog {
                     sources,
                     filter,
                     group,
-                } => self.select(items, sources, filter, group, result.rows.len())?,
+                } => self.select(
+                    items,
+                    sources,
+                    filter,
+                    group,
+                    result.rows.len(),
+                    if union { &mut [] } else { &mut q.order },
+                )?,
             };
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
@@ -815,21 +852,28 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        if types.len() > result.names.len() {
+            types.truncate(result.names.len());
+            for row in &mut result.rows {
+                row.truncate(result.names.len());
+            }
+        }
         Ok(Table {
             types,
             data: result,
         })
     }
-    fn scan(&self, source: Source) -> Result<Input> {
+    fn scan(&self, source: Source, with_id: bool) -> Result<Input> {
+        let mut base = None;
         let (mut data, qualifier) = match source.relation {
-            Relation::Table(n) => (
-                self.tables
+            Relation::Table(n) => {
+                let stored = self
+                    .tables
                     .get(&n)
-                    .ok_or_else(|| format!("unknown table {n}"))?
-                    .table
-                    .clone(),
-                source.alias.or(Some(n)),
-            ),
+                    .ok_or_else(|| format!("unknown table {n}"))?;
+                base = Some(stored);
+                (stored.table.clone(), source.alias.or(Some(n)))
+            }
             Relation::Derived(q) => (self.query(q)?, source.alias),
             Relation::Range(args) => (
                 range(args, &self.threads)?,
@@ -847,7 +891,20 @@ impl Catalog {
         if data.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
+        let mut hidden = vec![];
+        if with_id
+            && let Some(stored) = base
+            && !data.data.names.iter().any(|n| n == "rowid")
+        {
+            hidden.push(data.types.len());
+            data.types.push(Type::BigInt);
+            data.data.names.push("rowid".into());
+            for (i, row) in data.data.rows.iter_mut().enumerate() {
+                row.push(stored.rowid(i)?);
+            }
+        }
         Ok(Input {
+            hidden,
             names: data
                 .data
                 .names
@@ -865,13 +922,23 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         prior_rows: usize,
+        order: &mut [SortKey],
     ) -> Result<Table> {
         let mut types = vec![];
+        let with_id = order.iter().any(|key| {
+            matches!(&key.column, SortColumn::Name(n) if n == "rowid")
+                || matches!(key.column, SortColumn::QualifiedRowId(_))
+        }) || items.iter().any(Item::references_rowid)
+            || filter.iter().chain(&group).any(Expr::references_rowid)
+            || sources
+                .iter()
+                .flat_map(|s| &s.joins)
+                .any(|(_, _, on)| on.as_ref().is_some_and(Expr::references_rowid));
         let mut input: Option<Input> = None;
         for source in sources {
-            let mut chain = self.scan(source.first)?;
+            let mut chain = self.scan(source.first, with_id)?;
             for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right)?, on)?;
+                chain.join(kind, self.scan(right, with_id)?, on)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, None)?;
@@ -880,10 +947,12 @@ impl Catalog {
             }
         }
         let Input {
+            hidden,
             names,
             columns,
             rows,
         } = input.unwrap_or_else(|| Input {
+            hidden: vec![],
             names: vec![],
             columns: vec![],
             rows: vec![vec![]],
@@ -921,6 +990,7 @@ impl Catalog {
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(match x.ty(&columns) {
                                 Type::Float | Type::Double => Type::Double,
+                                Type::BigInt => Type::BigInt,
                                 Type::Int | Type::Null => Type::Int,
                                 _ => return Err("expected number in SUM".into()),
                             });
@@ -938,6 +1008,9 @@ impl Catalog {
                         return Err("star requires a source".into());
                     }
                     for (i, (_, n)) in names.iter().enumerate() {
+                        if hidden.contains(&i) {
+                            continue;
+                        }
                         out.names.push(n.clone());
                         exprs.push(Expr::Slot(i));
                         types.push(columns[i]);
@@ -953,6 +1026,19 @@ impl Catalog {
                     exprs.push(x);
                 }
             }
+        }
+        // Carry a non-projected sort key only through sorting and LIMIT.
+        for key in order {
+            let qualifier = match &key.column {
+                SortColumn::Name(n) if n == "rowid" && !out.names.contains(n) => None,
+                SortColumn::QualifiedRowId(table) => Some(table.clone()),
+                _ => continue,
+            };
+            let mut expr = Expr::Column(qualifier, "rowid".into());
+            expr.bind(&names)?;
+            key.column = SortColumn::Hidden(exprs.len());
+            types.push(expr.ty(&columns));
+            exprs.push(expr);
         }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::with_capacity(exprs.len());
