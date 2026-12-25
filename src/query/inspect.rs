@@ -1,0 +1,193 @@
+use super::{Catalog, Expr, Item, Output, Parser, Query, Result, Table, Term, Token, Type, Value};
+
+impl Query {
+    // CTAS binds folded aliases but stores their declared spelling.
+    pub(super) fn declared_aliases(
+        &self,
+        catalog: &Catalog,
+    ) -> std::collections::HashMap<String, String> {
+        let mut aliases = std::collections::HashMap::new();
+        if let Some(Term::Select { items, sources, .. }) = self.terms.first() {
+            if let [source] = sources.as_slice()
+                && source.joins.is_empty()
+                && let super::Relation::Table(name, ..) = &source.first.relation
+                && let Some(table) = catalog.tables.get(name)
+            {
+                for item in items {
+                    match item {
+                        Item::Star => {
+                            for column in table.column_names.iter().skip(source.first.columns.len())
+                            {
+                                aliases.insert(column.to_ascii_lowercase(), column.clone());
+                            }
+                        }
+                        Item::Expression(Expr::Column(_, name), None) => {
+                            if let Some(column) = table
+                                .column_names
+                                .iter()
+                                .skip(source.first.columns.len())
+                                .find(|n| n.eq_ignore_ascii_case(name))
+                            {
+                                aliases.insert(name.clone(), column.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for item in items {
+                if let Item::Expression(_, Some(name)) | Item::Aggregate(_, Some(name)) = item {
+                    aliases.insert(name.to_ascii_lowercase(), name.clone());
+                }
+            }
+        }
+        aliases
+    }
+}
+impl Parser {
+    pub(super) fn inspection(&mut self) -> Result<Term> {
+        if self.keyword("tables") {
+            return Ok(Term::ShowTables);
+        }
+        let mut name = self.ident()?;
+        if self.eat(Token::Period) {
+            if name != "main" {
+                return Err(format!("unknown schema {name}"));
+            }
+            name = self.ident()?;
+        }
+        Ok(Term::Describe(name))
+    }
+}
+
+impl Catalog {
+    pub(super) fn show_tables(&self) -> Table {
+        let mut names: Vec<_> = self
+            .tables
+            .values()
+            .map(|t| t.display_name.clone())
+            .collect();
+        names.sort_unstable();
+        Table {
+            types: vec![Type::Text],
+            data: Output {
+                names: vec!["name".into()],
+                rows: names.into_iter().map(|n| vec![Value::Text(n)]).collect(),
+            },
+        }
+    }
+
+    pub(super) fn describe(&self, name: &str) -> Result<Table> {
+        let mut data = Output {
+            names: [
+                "column_name",
+                "column_type",
+                "null",
+                "key",
+                "default",
+                "extra",
+            ]
+            .map(String::from)
+            .into(),
+            rows: vec![],
+        };
+        let stored = self
+            .tables
+            .get(name)
+            .ok_or_else(|| format!("Catalog Error: Table with name {name} does not exist!"))?;
+        for (i, ty) in stored.table.types.iter().enumerate() {
+            let mut nullable = true;
+            let mut key = None;
+            for constraint in &stored.constraints {
+                nullable &= !constraint.requires_value(i);
+                if constraint.indexes(i) {
+                    if constraint.primary() {
+                        key = Some("PRI");
+                        break;
+                    }
+                    key = Some("UNI");
+                }
+            }
+            data.rows.push(vec![
+                Value::Text(stored.column_names[i].clone()),
+                Value::Text(ty.sql_name()?),
+                Value::Text(if nullable { "YES" } else { "NO" }.into()),
+                key.map_or(Value::Null, |k| Value::Text(k.into())),
+                stored.default_sql[i]
+                    .clone()
+                    .map_or(Value::Null, Value::Text),
+                Value::Null,
+            ]);
+        }
+        Ok(Table {
+            types: vec![Type::Text; data.names.len()],
+            data,
+        })
+    }
+}
+
+impl Type {
+    fn sql_name(&self) -> Result<String> {
+        Ok(match self {
+            Self::Bool => "BOOLEAN",
+            Self::Int => "INTEGER",
+            Self::Float => "FLOAT",
+            Self::Double => "DOUBLE",
+            Self::Text => "VARCHAR",
+            Self::Null | Self::Mixed => return Err("invalid stored type".into()),
+        }
+        .into())
+    }
+}
+
+impl Expr {
+    // Store the expression, not its evaluated insert value (including DEFAULT NULL).
+    pub(super) fn default_sql(&self) -> Result<String> {
+        Ok(match self {
+            Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
+            Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            Self::Literal(v) => v.to_string(),
+            Self::Neg(x) => {
+                let operand = x.default_sql()?;
+                if operand.starts_with('-') {
+                    format!("-({operand})")
+                } else {
+                    format!("-{operand}")
+                }
+            }
+            Self::Try(x) => format!("TRY({})", x.default_sql()?),
+            Self::Abs(x) => format!("abs({})", x.default_sql()?),
+            Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
+            Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
+            Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
+            Self::Between(args) => {
+                let [value, lower, upper] = args.as_ref();
+                format!(
+                    "({} BETWEEN {} AND {})",
+                    value.default_sql()?,
+                    lower.default_sql()?,
+                    upper.default_sql()?
+                )
+            }
+            Self::Not(x) => format!("(NOT {})", x.default_sql()?),
+            Self::IsNull(x, not) => format!(
+                "({} IS {}NULL)",
+                x.default_sql()?,
+                if *not { "NOT " } else { "" }
+            ),
+            Self::Threads(_) => "current_setting('threads')".into(),
+            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
+                return Err("invalid column default".into());
+            }
+        })
+    }
+}
+
+#[test]
+fn defaults_reject_parameters() {
+    let parameter = Expr::Parameter(Default::default());
+    assert_eq!(
+        parameter.default_sql().unwrap_err(),
+        "invalid column default"
+    );
+}

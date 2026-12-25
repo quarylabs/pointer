@@ -71,3 +71,29 @@ fn try_does_not_catch_binding_type_syntax_or_limit_errors() {
     let deep = format!("select {}1{}", "try(".repeat(66), ")".repeat(66));
     assert!(db.execute_one(&deep).unwrap_err().contains("depth limit"));
 }
+
+#[test]
+fn try_composes_with_parameters_window_keys_and_between() {
+    let mut db = Session::default();
+    let results = db
+        .execute(
+            "prepare p as select try($1::int between 1 and 3);
+        execute p('bad'); execute p('2')",
+        )
+        .unwrap();
+    assert_eq!(results[1].rows, [vec![Null]]);
+    assert_eq!(results[2].rows, [vec![Bool(true)]]);
+    let ranked = db
+        .execute_one(
+            "select x, rank() over (order by try(x::int))
+        from (values ('2'), ('bad'), ('1')) t(x) order by x",
+        )
+        .unwrap();
+    assert_eq!(ranked.rows[2], [Text("bad".into()), Int(3)]);
+    db.execute_one("create table t(i int default try('bad'::int))")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("describe t").unwrap().rows[0][4],
+        Text("TRY(CAST('bad' AS INTEGER))".into())
+    );
+}
