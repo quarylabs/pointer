@@ -143,3 +143,11 @@ fn explicit_grouping_uses_its_own_key() {
         [["A"], ["a"]]
     );
 }
+
+#[test]
+fn invalid_setting_expression_cannot_mutate_threads() {
+    let mut db = Session::default();
+    db.execute_one("SET threads=1").unwrap();
+    assert!(db.execute_one("SET threads=4 COLLATE nocase").is_err());
+    assert_eq!(rows(&mut db, "SELECT current_setting('threads')"), [["1"]]);
+}
