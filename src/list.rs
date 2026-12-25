@@ -14,7 +14,7 @@ impl List {
 
     pub(crate) fn build(ty: Type, values: Vec<Value>) -> Result<Value> {
         let child = ty.child()?;
-        Self::convert(ty, values, |v| v.cast(child))
+        Self::convert(ty, values, |v| v.cast(child.clone()))
     }
 
     pub(crate) fn convert(
@@ -27,19 +27,22 @@ impl List {
     }
 
     pub(crate) fn compare(&self, other: &Self) -> Result<Ordering> {
-        for (a, b) in self.values.iter().zip(&other.values) {
-            let order = match (a, b) {
-                (Value::Null, Value::Null) => Ordering::Equal,
-                (Value::Null, _) => Ordering::Greater,
-                (_, Value::Null) => Ordering::Less,
-                _ => a.compare_promoted(b)?,
-            };
-            if !order.is_eq() {
-                return Ok(order);
-            }
-        }
-        Ok(self.values.len().cmp(&other.values.len()))
+        compare_children(&self.values, &other.values)
     }
+}
+pub(super) fn compare_children(left: &[Value], right: &[Value]) -> Result<Ordering> {
+    for (a, b) in left.iter().zip(right) {
+        let order = match (a, b) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => Ordering::Greater,
+            (_, Value::Null) => Ordering::Less,
+            _ => a.compare_promoted(b)?,
+        };
+        if !order.is_eq() {
+            return Ok(order);
+        }
+    }
+    Ok(left.len().cmp(&right.len()))
 }
 
 impl fmt::Display for List {
@@ -49,16 +52,7 @@ impl fmt::Display for List {
             if i > 0 {
                 write!(f, ", ")?;
             }
-            if let Value::Text(s) = v
-                && (s.is_empty()
-                    || s.eq_ignore_ascii_case("NULL")
-                    || s.trim() != s
-                    || s.contains([',', '[', ']', '\'', '"', '\\']))
-            {
-                write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?;
-            } else {
-                write!(f, "{v}")?;
-            }
+            display_child(f, v)?;
         }
         write!(f, "]")
     }
@@ -177,7 +171,12 @@ impl Parser {
                 open_end,
             }
         } else {
-            ListFn::Extract
+            self.expect(Token::RBracket)?;
+            return Ok(Expr::StructCall(
+                super::StructFn::Subscript,
+                args,
+                Type::Null,
+            ));
         };
         self.expect(Token::RBracket)?;
         Ok(Expr::ListCall(op, args, Type::Null))
@@ -213,7 +212,7 @@ impl ListFn {
                 .iter()
                 .zip(&types)
                 .filter(|(arg, _)| !matches!(arg, Expr::Literal(Value::Text(_))))
-                .fold(Type::Null, |t, (_, other)| t.common(*other));
+                .fold(Type::Null, |t, (_, other)| t.common(other.clone()));
             let child = if inferred == Type::Null {
                 types.into_iter().fold(Type::Null, Type::common)
             } else {
@@ -236,7 +235,7 @@ impl ListFn {
             return Ok(ty);
         }
         let index = usize::from(matches!(self, Prepend));
-        let list = types[index];
+        let list = types[index].clone();
         let child = if list == Type::Null {
             Type::Null
         } else {
@@ -244,8 +243,8 @@ impl ListFn {
         };
         match self {
             Append | Prepend | Contains | Position => {
-                let common = child.common(types[1 - index]);
-                let result = common.list();
+                let common = child.common(types[1 - index].clone());
+                let result = common.clone().list();
                 if result == Type::Mixed {
                     return Err("incompatible list element".into());
                 }
@@ -443,6 +442,11 @@ impl Budget {
     pub(super) fn charge(&mut self, value: &Value) -> Result<()> {
         self.0 += size_of::<Value>();
         match value {
+            Value::Struct(s) => {
+                for child in &s.values {
+                    self.charge(child)?
+                }
+            }
             Value::List(l) => {
                 for child in &l.values {
                     self.charge(child)?;
@@ -460,6 +464,20 @@ impl Budget {
         }
         Ok(())
     }
+}
+
+pub(super) fn display_child(f: &mut fmt::Formatter, v: &Value) -> fmt::Result {
+    if let Value::Text(s) = v
+        && (s.is_empty()
+            || s.eq_ignore_ascii_case("NULL")
+            || s.trim() != s
+            || s.contains([',', '[', ']', '\'', '"', '\\']))
+    {
+        write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?;
+    } else {
+        write!(f, "{v}")?;
+    }
+    Ok(())
 }
 
 #[test]

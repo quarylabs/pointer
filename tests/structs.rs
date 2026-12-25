@@ -1,0 +1,143 @@
+use pointer::{Session, Value};
+
+fn row(sql: &str) -> Vec<String> {
+    let out = Session::default().execute_one(sql).unwrap();
+    assert_eq!(out.rows.len(), 1);
+    out.rows[0].iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn ordered_fields_and_nested_access() {
+    assert_eq!(
+        row("select struct_pack(X := 1, y := [2,3]), {'':4}[''],
+        ({'Hello':{world:42}}).hello.world, [{x: [10,20]}][1].x[2],
+        struct_extract({Ab:1},'ab'),struct_extract_at({b:2,a:3},2),
+        typeof((null::struct(a int, z varchar[])).z), (null::struct(a int)).a"),
+        [
+            "{'X': 1, 'y': [2, 3]}",
+            "4",
+            "42",
+            "20",
+            "1",
+            "3",
+            "VARCHAR[]",
+            "NULL"
+        ]
+    );
+    let result = Session::default().execute_one("select {MiXeD:1}").unwrap();
+    let Value::Struct(s) = &result.rows[0][0] else {
+        panic!()
+    };
+    assert_eq!(
+        s.fields().collect::<Vec<_>>(),
+        [(Some("MiXeD"), &Value::Int(1))]
+    );
+}
+
+#[test]
+fn positional_and_named_casts() {
+    assert_eq!(
+        row("select typeof({}), typeof(()), row(7,), (1,2)[2],
+        row(1,'22')::struct(a integer,b integer),
+        {a:['1','2'], b:3}::struct(b int,A int[],c boolean),
+        try_cast({x:'bad',y:'4'} as struct(x int,y int)),
+        [row('3'),{k:'4'}]::struct(k int)[]"),
+        [
+            "STRUCT",
+            "TUPLE",
+            "(7,)",
+            "2",
+            "{'a': 1, 'b': 22}",
+            "{'b': 3, 'A': [1, 2], 'c': NULL}",
+            "{'x': NULL, 'y': 4}",
+            "[{'k': 3}, {'k': 4}]"
+        ]
+    );
+}
+
+#[test]
+fn bind_keys_before_execution() {
+    for sql in [
+        "select {a:1,A:2}",
+        "select null::struct(a int,A int)",
+        "select (null::struct(a int)).missing from range(0)",
+        "select {x:1}[1]",
+        "select row(1)[0]",
+        "select (null::tuple(int))[2]",
+        "select struct_extract({x:42},k) from (values ('x')) t(k)",
+        "select struct_concat({a:1},{A:2})",
+        "select struct_insert({a:1}, A:=3)",
+        "select struct_update({x:0},a:=1,A:=2)",
+        "select row(1)::struct(x int,y int)",
+        "select {a:1}::struct(b int)",
+        "select {a:1}+{a:2}",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+    let nested = format!(
+        "select null::{}int{}",
+        "struct(x ".repeat(65),
+        ")".repeat(65)
+    );
+    assert!(Session::default().execute_one(&nested).is_err());
+}
+
+#[test]
+fn nullable_struct_storage_and_atomic_inserts() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int,s struct(x tinyint,z struct(y int)));
+        insert into t values (1,{x:3,z:{y:4}}),(2,null),(3,row(null,null))",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("insert into t values (4,{x:1}),(5,{x:300})")
+            .is_err()
+    );
+    let out = db
+        .execute_one("select t.id,s.x,t.s.z.y,s is null from t order by (s).x,id")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![
+                Value::Int(1),
+                Value::TinyInt(3),
+                Value::Int(4),
+                Value::Bool(false)
+            ],
+            vec![Value::Int(2), Value::Null, Value::Null, Value::Bool(true)],
+            vec![Value::Int(3), Value::Null, Value::Null, Value::Bool(false)]
+        ]
+    );
+}
+
+#[test]
+fn modifications_and_nested_order() {
+    assert_eq!(
+        row(
+            "select struct_update({a:1,b:2}, c:=4,a:='x'), struct_insert({a:1},b:=2),
+        struct_concat(null::struct(a int),{b:42}), {a:null} > {a:1}, {x:null}={x:null},
+        [{a:1},{b:2}], if(true,{i:1},{j:2})"
+        ),
+        [
+            "{'a': x, 'b': 2, 'c': 4}",
+            "{'a': 1, 'b': 2}",
+            "{'a': NULL, 'b': 42}",
+            "true",
+            "true",
+            "[{'a': 1, 'b': NULL}, {'a': NULL, 'b': 2}]",
+            "{'i': 1, 'j': NULL}"
+        ]
+    );
+    let out = Session::default()
+        .execute_one(
+            "select s,count(*) from
+        (values ({x:null}),({x:1}),({x:1}),(null)) t(s) group by s order by s",
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 3);
+    assert_eq!(out.rows[0][1], Value::BigInt(2));
+    assert_eq!(out.rows[1][0].to_string(), "{'x': NULL}");
+    assert_eq!(out.rows[2][0], Value::Null);
+}

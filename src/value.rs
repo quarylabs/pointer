@@ -1,48 +1,72 @@
 use super::decimal::Decimal;
+use super::structs::Schema;
 use super::{Error, Result, Token};
 use num_bigint::BigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
-// Keep bound types Copy: a list is a scalar leaf plus its nesting depth.
-macro_rules! sql_types {
-    ($($name:ident),*) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-        pub(crate) enum Leaf { $($name,)* Decimal(u32, u32) }
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-        pub(crate) enum Type { $($name,)* Decimal(u32, u32), Mixed, List(Leaf, u8) }
 
-        impl Type {
-            pub fn list(self) -> Self {
-                match self {
-                    Self::List(leaf, depth) if depth < 64 => Self::List(leaf, depth + 1),
-                    Self::Mixed | Self::List(..) => Self::Mixed,
-                    Self::Decimal(w,s) => Self::List(Leaf::Decimal(w,s), 1),
-                    $(Self::$name => Self::List(Leaf::$name, 1),)*
-                }
-            }
-            pub fn child(self) -> Result<Self> {
-                Ok(match self {
-                    Self::List(Leaf::Decimal(w,s), 1) => Self::Decimal(w,s),
-                    $(Self::List(Leaf::$name, 1) => Self::$name,)*
-                    Self::List(leaf, n) => Self::List(leaf, n-1),
-                    _ => return Err("expected list".into()),
-                })
-            }
+// Integer families are ordered by width for common type inference.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Type {
+    Null,
+    Bool,
+    Date,
+    Timestamp,
+    TinyInt,
+    SmallInt,
+    Int,
+    BigInt,
+    HugeInt,
+    UTinyInt,
+    USmallInt,
+    UInt,
+    UBigInt,
+    UHugeInt,
+    BigNum,
+    Float,
+    Double,
+    Text,
+    Decimal(u32, u32),
+    Mixed,
+    List(Arc<Type>),
+    Struct(Arc<Schema>),
+}
+impl Type {
+    pub fn list(self) -> Self {
+        if self == Self::Mixed || self.depth() >= 64 {
+            Self::Mixed
+        } else {
+            Self::List(Arc::new(self))
         }
     }
-}
-// Integer families are ordered by width for common type inference.
-sql_types!(
-    Null, Bool, Date, Timestamp, TinyInt, SmallInt, Int, BigInt, HugeInt, UTinyInt, USmallInt,
-    UInt, UBigInt, UHugeInt, BigNum, Float, Double, Text
-);
-impl Type {
-    pub fn temporal(self) -> bool {
+    pub fn child(&self) -> Result<Self> {
+        match self {
+            Self::List(child) => Ok(child.as_ref().clone()),
+            _ => Err("expected list".into()),
+        }
+    }
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::List(t) => 1 + t.depth(),
+            Self::Struct(s) => s.depth,
+            _ => 0,
+        }
+    }
+    pub fn stored(&self) -> Self {
+        match self {
+            Self::Null => Self::Int,
+            Self::List(t) => t.stored().list(),
+            Self::Struct(s) => s.stored(),
+            _ => self.clone(),
+        }
+    }
+
+    pub fn temporal(&self) -> bool {
         matches!(self, Self::Date | Self::Timestamp)
     }
-    pub fn storage_name(self) -> &'static str {
+    pub fn storage_name(&self) -> &'static str {
         match self {
             Self::TinyInt => "INT8",
             Self::SmallInt => "INT16",
@@ -59,10 +83,11 @@ impl Type {
             _ => unreachable!(),
         }
     }
-    pub fn sql_name(self) -> Result<String> {
+    pub fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("no common type".into()),
+            Self::Struct(s) => return s.sql_name(),
             Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
             Self::Bool => "BOOLEAN",
             Self::Date => "DATE",
@@ -85,13 +110,13 @@ impl Type {
         }
         .into())
     }
-    pub fn unsigned(self) -> bool {
+    pub fn unsigned(&self) -> bool {
         matches!(
             self,
             Self::UTinyInt | Self::USmallInt | Self::UInt | Self::UBigInt | Self::UHugeInt
         )
     }
-    pub fn integer(self) -> bool {
+    pub fn integer(&self) -> bool {
         self.unsigned()
             || matches!(
                 self,
@@ -102,12 +127,12 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
-            (Self::List(..), Self::List(..)) => {
-                self.child().unwrap().common(other.child().unwrap()).list()
-            }
+            (Self::Struct(a), Self::Struct(b)) => a.common(&b),
+            (Self::Struct(_), _) | (_, Self::Struct(_)) => Self::Mixed,
+            (Self::List(a), Self::List(b)) => (*a).clone().common((*b).clone()).list(),
             (Self::List(..), _) | (_, Self::List(..)) => Self::Mixed,
             (a, b) if a.temporal() && b.temporal() => Self::Timestamp,
-            (Self::Decimal(..), _) | (_, Self::Decimal(..)) => self.decimal_result(other, None),
+            (a @ Self::Decimal(..), b) | (a, b @ Self::Decimal(..)) => a.decimal_result(b, None),
             (Self::BigNum, t) | (t, Self::BigNum) if t.integer() => Self::BigNum,
             (Self::BigNum, Self::Float | Self::Double)
             | (Self::Float | Self::Double, Self::BigNum) => Self::Double,
@@ -179,6 +204,7 @@ pub enum Value {
     Real(f64),
     Text(String),
     List(Arc<super::List>),
+    Struct(Arc<super::Struct>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -202,6 +228,7 @@ impl fmt::Display for Value {
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
+            Self::Struct(v) => v.fmt(f),
             Self::List(l) => l.fmt(f),
         }
     }
@@ -228,7 +255,8 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
-            Self::List(l) => l.ty,
+            Self::Struct(v) => Type::Struct(v.schema.clone()),
+            Self::List(l) => l.ty.clone(),
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {
@@ -272,7 +300,7 @@ impl Value {
             _ => None,
         }
     }
-    fn from_unsigned(n: u128, t: Type) -> Option<Self> {
+    fn from_unsigned(n: u128, t: &Type) -> Option<Self> {
         match t {
             Type::UTinyInt => u8::try_from(n).ok().map(Self::UTinyInt),
             Type::USmallInt => u16::try_from(n).ok().map(Self::USmallInt),
@@ -282,7 +310,7 @@ impl Value {
             _ => None,
         }
     }
-    fn from_integer(n: i128, t: Type) -> Option<Self> {
+    fn from_integer(n: i128, t: &Type) -> Option<Self> {
         match t {
             Type::TinyInt => i8::try_from(n).ok().map(Self::TinyInt),
             Type::SmallInt => i16::try_from(n).ok().map(Self::SmallInt),
@@ -352,13 +380,18 @@ impl Value {
         }
     }
     pub(crate) fn try_cast(self, t: Type) -> Result<Self> {
+        if let Type::Struct(schema) = &t
+            && let Self::Struct(v) = self
+        {
+            return Arc::unwrap_or_clone(v).convert(schema.clone(), true);
+        }
         // Conversion errors null the affected element, not the containing list.
         if matches!(t, Type::List(..))
             && let Self::List(list) = self
         {
             let child = t.child()?;
             return super::List::convert(t, Arc::unwrap_or_clone(list).values, |v| {
-                v.try_cast(child)
+                v.try_cast(child.clone())
             });
         }
         match self.cast(t) {
@@ -372,9 +405,34 @@ impl Value {
             result => result,
         }
     }
+    // Reuse the bound type for repeated projections, without cloning a schema per row.
+    pub(crate) fn needs_cast(&self, t: &Type) -> bool {
+        match (self, t) {
+            (Self::Null, _)
+            | (Self::Int(_), Type::Int)
+            | (Self::BigInt(_), Type::BigInt)
+            | (Self::Text(_), Type::Text) => false,
+            (Self::Struct(v), Type::Struct(s)) => &v.schema != s,
+            (Self::List(v), Type::List(_)) => &v.ty != t,
+            _ => &self.ty() != t,
+        }
+    }
+    pub(crate) fn cast_to(self, t: &Type) -> Result<Self> {
+        if self.needs_cast(t) {
+            self.cast(t.clone())
+        } else {
+            Ok(self)
+        }
+    }
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
+        }
+        if let Type::Struct(schema) = t {
+            let Self::Struct(v) = self else {
+                return Err("expected struct".into());
+            };
+            return Arc::unwrap_or_clone(v).convert(schema, false);
         }
         if matches!(t, Type::List(..)) {
             let Self::List(l) = self else {
@@ -422,9 +480,9 @@ impl Value {
                 t if t.integer() => {
                     let n = d.rescale(0);
                     let result = if t.unsigned() {
-                        n.to_u128().and_then(|x| Self::from_unsigned(x, t))
+                        n.to_u128().and_then(|x| Self::from_unsigned(x, &t))
                     } else {
-                        n.to_i128().and_then(|x| Self::from_integer(x, t))
+                        n.to_i128().and_then(|x| Self::from_integer(x, &t))
                     };
                     result.ok_or_else(|| {
                         Error::IntegerConversion(format!(
@@ -447,9 +505,9 @@ impl Value {
                 return Err("unsupported BIGNUM cast".into());
             }
             let value = if t.unsigned() {
-                n.to_u128().and_then(|v| Self::from_unsigned(v, t))
+                n.to_u128().and_then(|v| Self::from_unsigned(v, &t))
             } else {
-                n.to_i128().and_then(|v| Self::from_integer(v, t))
+                n.to_i128().and_then(|v| Self::from_integer(v, &t))
             };
             let name = t.sql_name()?;
             return value.ok_or_else(|| {
@@ -486,7 +544,7 @@ impl Value {
                     }
                     let magnitude = parse_magnitude(s)?;
                     if t.unsigned() {
-                        return Self::from_unsigned(magnitude, t).ok_or(Error::InvalidNumericText);
+                        return Self::from_unsigned(magnitude, &t).ok_or(Error::InvalidNumericText);
                     }
                     let n = if s.starts_with('-') && magnitude == i128::MIN.unsigned_abs() {
                         i128::MIN
@@ -495,7 +553,7 @@ impl Value {
                             .map_err(|_| Error::Conversion("integer out of range"))?;
                         if s.starts_with('-') { -n } else { n }
                     };
-                    Self::from_integer(n, t).ok_or(Error::Conversion("integer out of range"))
+                    Self::from_integer(n, &t).ok_or(Error::Conversion("integer out of range"))
                 }
                 _ => Err("expected number".into()),
             };
@@ -506,7 +564,7 @@ impl Value {
                 // Avoid rounding to DOUBLE first, even for values below 2^64.
                 Type::Float => return Ok(Self::Float(n as f32)),
                 _ if t.unsigned() => {
-                    return Self::from_unsigned(n, t)
+                    return Self::from_unsigned(n, &t)
                         .ok_or_else(|| Error::integer_conversion(self.ty(), t, &self));
                 }
                 _ => {}
@@ -515,19 +573,19 @@ impl Value {
         if t.integer() && self.ty().integer() {
             return self
                 .integer()
-                .and_then(|n| Self::from_integer(n, t))
+                .and_then(|n| Self::from_integer(n, &t))
                 .ok_or_else(|| Error::integer_conversion(self.ty(), t, &self));
         }
         if let Self::Bool(b) = self
             && t.unsigned()
         {
-            return Self::from_unsigned(u128::from(b), t).ok_or("invalid boolean cast".into());
+            return Self::from_unsigned(u128::from(b), &t).ok_or("invalid boolean cast".into());
         }
         let n = self.real()?;
         let rounded = n.round_ties_even();
         if t.unsigned() {
             if (0.0..(u128::MAX as f64)).contains(&rounded)
-                && let Some(value) = Self::from_unsigned(rounded as u128, t)
+                && let Some(value) = Self::from_unsigned(rounded as u128, &t)
             {
                 return Ok(value);
             }
@@ -535,7 +593,7 @@ impl Value {
         }
         match t {
             _ if t.integer() && (i128::MIN as f64..-(i128::MIN as f64)).contains(&rounded) => {
-                Self::from_integer(rounded as i128, t)
+                Self::from_integer(rounded as i128, &t)
                     .ok_or(Error::Conversion("integer out of range"))
             }
             Type::Float if n.is_finite() && !(n as f32).is_finite() => {
@@ -572,7 +630,7 @@ impl Value {
             } else {
                 n.checked_neg()
             }
-            .and_then(|n| Self::from_integer(n, self.ty()))
+            .and_then(|n| Self::from_integer(n, &self.ty()))
             .ok_or_else(|| {
                 Error::Overflow(if abs {
                     format!("Overflow on abs({n})")
@@ -591,6 +649,22 @@ impl Value {
         }
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        if let (Some(a), Some(b)) = (self.integer(), other.integer()) {
+            return Ok(a.cmp(&b));
+        }
+        if let (Self::Struct(a), Self::Struct(b)) = (self, other) {
+            if a.schema != b.schema {
+                let ty = self.ty().common(other.ty());
+                if ty == Type::Mixed {
+                    return Err("incompatible structs".into());
+                }
+                return self
+                    .clone()
+                    .cast(ty.clone())?
+                    .compare(&other.clone().cast(ty)?);
+            }
+            return a.compare(b);
+        }
         if matches!(self, Self::Decimal(_)) || matches!(other, Self::Decimal(_)) {
             let scale = |v: &Value| match v {
                 Self::Decimal(d) => Some(d.scale),
@@ -602,15 +676,12 @@ impl Value {
                 return Ok(self.scaled(x.max(y))?.cmp(&other.scaled(x.max(y))?));
             }
         }
-        if self.ty().common(other.ty()) == Type::BigNum
+        if (matches!(self, Self::BigNum(_)) || matches!(other, Self::BigNum(_)))
             && let (Some(a), Some(b)) = (self.exact_integer(), other.exact_integer())
         {
             return Ok(a.cmp(&b));
         }
         if let (Some(a), Some(b)) = (self.unsigned(), other.unsigned()) {
-            return Ok(a.cmp(&b));
-        }
-        if let (Some(a), Some(b)) = (self.integer(), other.integer()) {
             return Ok(a.cmp(&b));
         }
         // Only UHUGEINT values above i128::MAX cannot use the signed comparison.
@@ -638,6 +709,21 @@ impl Value {
             _ => self.compare(other),
         }
     }
+    fn signed_binary(a: i128, b: i128, op: &Token, ty: Type) -> Result<Self> {
+        use Token::*;
+        match op {
+            Plus => a.checked_add(b),
+            Minus => a.checked_sub(b),
+            Mul => a.checked_mul(b),
+            Mod if b == 0 => return Ok(Self::Null),
+            Mod => Some(a.wrapping_rem(b)),
+            DuckIntDiv if b == 0 => return Err(Error::DivisionByZero),
+            DuckIntDiv => a.checked_div(b),
+            _ => unreachable!(),
+        }
+        .and_then(|n| Self::from_integer(n, &ty))
+        .ok_or_else(|| Error::overflow(op, ty, a, b))
+    }
     pub(crate) fn binary(&self, op: &Token, r: &Self) -> Result<Self> {
         use Token::*;
         if matches!(self, Self::Null) || matches!(r, Self::Null) {
@@ -662,6 +748,24 @@ impl Value {
                 LtEq => ord.is_le(),
                 _ => unreachable!(),
             }));
+        }
+        // Avoid constructing recursive types for the common integer widths.
+        if *op != Div {
+            match (self, r) {
+                (Self::BigInt(a), Self::Int(b)) => {
+                    return Self::signed_binary((*a).into(), (*b).into(), op, Type::BigInt);
+                }
+                (Self::Int(a), Self::BigInt(b)) => {
+                    return Self::signed_binary((*a).into(), (*b).into(), op, Type::BigInt);
+                }
+                (Self::BigInt(a), Self::BigInt(b)) => {
+                    return Self::signed_binary((*a).into(), (*b).into(), op, Type::BigInt);
+                }
+                (Self::Int(a), Self::Int(b)) => {
+                    return Self::signed_binary((*a).into(), (*b).into(), op, Type::Int);
+                }
+                _ => {}
+            }
         }
         if matches!(self, Self::Date(_)) || matches!(r, Self::Date(_)) {
             return super::Date::binary(self, op, r);
@@ -700,25 +804,14 @@ impl Value {
                 DuckIntDiv => Some(a / b),
                 _ => unreachable!(),
             }
-            .and_then(|n| Self::from_unsigned(n, ty))
+            .and_then(|n| Self::from_unsigned(n, &ty))
             .ok_or_else(|| Error::overflow(op, ty, a, b));
         }
         if let (Some(a), Some(b)) = (self.integer(), r.integer())
             && *op != Div
             && ty.integer()
         {
-            return match op {
-                Plus => a.checked_add(b),
-                Minus => a.checked_sub(b),
-                Mul => a.checked_mul(b),
-                Mod if b == 0 => return Ok(Self::Null),
-                Mod => Some(a.wrapping_rem(b)),
-                DuckIntDiv if b == 0 => return Err(Error::DivisionByZero),
-                DuckIntDiv => a.checked_div(b),
-                _ => unreachable!(),
-            }
-            .and_then(|n| Self::from_integer(n, ty))
-            .ok_or_else(|| Error::overflow(op, ty, a, b));
+            return Self::signed_binary(a, b, op, ty);
         }
         if let (Self::Float(a), Self::Float(b)) = (self, r) {
             return Ok(Self::Float(match op {

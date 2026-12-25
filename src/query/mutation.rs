@@ -201,7 +201,10 @@ impl Session {
                 let mut values = vec![];
                 for &index in &indices {
                     for (slot, expr) in &updates {
-                        values.push(expr.eval(&rows[index])?.cast(stored.table.types[*slot])?);
+                        values.push(
+                            expr.eval(&rows[index])?
+                                .cast(stored.table.types[*slot].clone())?,
+                        );
                     }
                 }
                 let mut values = values.into_iter();
@@ -231,7 +234,7 @@ impl Session {
                     }
                     return Err(format!("duplicate column {column}").into());
                 }
-                let value = default_value(default, ty)?;
+                let value = default_value(default, ty.clone())?;
                 for row in &mut stored.table.data.rows {
                     row.push(value.clone());
                 }
@@ -253,17 +256,17 @@ impl Session {
             }
             Mutation::Default(column, expr) => {
                 let i = stored.slot(&column)?;
-                stored.defaults[i] = default_value(expr, stored.table.types[i])?;
+                stored.defaults[i] = default_value(expr, stored.table.types[i].clone())?;
             }
             Mutation::ChangeType(column, ty, using) => {
                 let i = stored.slot(&column)?;
-                let default = stored.defaults[i].clone().cast(ty)?;
+                let default = stored.defaults[i].clone().cast(ty.clone())?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;
                 let values = rows
                     .iter()
-                    .map(|row| expr.eval(row)?.cast(ty))
+                    .map(|row| expr.eval(row)?.cast(ty.clone()))
                     .collect::<Result<Vec<_>>>()?;
                 for (row, value) in rows.iter_mut().zip(values) {
                     row[i] = value;

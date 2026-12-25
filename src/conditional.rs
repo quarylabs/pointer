@@ -172,10 +172,10 @@ impl Case {
                     test.matches_filter(row, true)?
                 };
                 if matches {
-                    return arm.result.eval(row)?.cast(self.ty);
+                    return arm.result.eval(row)?.cast_to(&self.ty);
                 }
             }
         }
-        self.fallback.eval(row)?.cast(self.ty)
+        self.fallback.eval(row)?.cast_to(&self.ty)
     }
 }
