@@ -1,3 +1,4 @@
+mod compensated;
 mod constraint;
 mod inspect;
 mod mutation;
@@ -149,13 +150,13 @@ pub(super) enum Item {
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
 }
-#[derive(Clone, Copy, PartialEq)]
 enum AggregateKind {
     Count,
     Min,
     Max,
     Sum,
     Product,
+    Compensated(Box<compensated::Compensated>),
 }
 
 pub(super) struct Aggregate {
@@ -206,26 +207,34 @@ impl Aggregate {
             return Err("unsupported mixed DISTINCT types".into());
         }
         match self.kind {
+            Compensated(ref agg) => agg.result_type(input),
             Count => Ok(Type::Int),
             Min | Max => Ok(input),
             Sum | Product => match input {
-                Type::Int | Type::Null if self.kind == Sum => Ok(Type::Int),
+                Type::Int | Type::Null if matches!(self.kind, Sum) => Ok(Type::Int),
                 Type::Int | Type::Null | Type::Float | Type::Double => Ok(Type::Double),
                 _ => Err("expected number in SUM or PRODUCT".into()),
             },
         }
     }
 
-    fn update(&self, state: &mut Value, value: Value, result_type: Type) -> Result<()> {
+    fn update(
+        &mut self,
+        state: &mut Value,
+        value: Value,
+        result_type: Type,
+        group: usize,
+    ) -> Result<()> {
         use AggregateKind::*;
         match self.kind {
+            Compensated(ref mut agg) => agg.update(value, group)?,
             Count => *state = state.clone().binary(&Token::Plus, Value::Int(1))?,
             Sum | Product => {
                 let value = value.cast(result_type)?;
                 *state = if *state == Value::Null {
                     value
                 } else {
-                    let op = if self.kind == Sum {
+                    let op = if matches!(self.kind, Sum) {
                         Token::Plus
                     } else {
                         Token::Mul
@@ -234,7 +243,7 @@ impl Aggregate {
                 };
             }
             Min | Max => {
-                let better = if self.kind == Min {
+                let better = if matches!(self.kind, Min) {
                     std::cmp::Ordering::Less
                 } else {
                     std::cmp::Ordering::Greater
@@ -425,10 +434,10 @@ impl Parser {
         } else if self.function("product") {
             Product
         } else {
-            return Ok(None);
+            return self.compensated();
         };
         let distinct = self.keyword("distinct");
-        let arg = if kind == Count
+        let arg = if matches!(kind, Count)
             && !distinct
             && (self.eat(Token::Mul) || self.peek() == &Token::RParen)
         {
@@ -1206,7 +1215,7 @@ impl Catalog {
                     );
                     agg.arg.bind(&names)?;
                     types.push(agg.result_type(agg.arg.ty(&columns))?);
-                    exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
+                    exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
                         Value::Int(0)
                     } else {
                         Value::Null
@@ -1384,12 +1393,16 @@ impl Catalog {
                 {
                     continue;
                 }
-                agg.update(&mut out.rows[index][*i], value, types[*i])?;
+                agg.update(&mut out.rows[index][*i], value, types[*i], index)?;
             }
         }
         for (i, agg, _) in aggregates {
-            if types[i] == Type::Double
-                && (group.is_some() || agg.distinct || agg.kind == AggregateKind::Max)
+            if let AggregateKind::Compensated(agg) = agg.kind {
+                for (index, row) in out.rows.iter_mut().enumerate() {
+                    row[i] = agg.finish(index)?;
+                }
+            } else if types[i] == Type::Double
+                && (group.is_some() || agg.distinct || matches!(agg.kind, AggregateKind::Max))
             {
                 for row in &mut out.rows {
                     row[i] = row[i].clone().cast(Type::Double)?;

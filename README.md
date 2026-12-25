@@ -55,11 +55,16 @@ or general list operations.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
 project alongside expressions of the group key or constants when grouped.
-Each single-expression aggregate accepts DISTINCT independently, per group
+Each of these single-expression aggregates accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
 Range values, counts and integer sums use checked INT, not DuckDB's wider
 result types. Floating sums and all products use DOUBLE.
+
+FSUM (also KAHAN_SUM or SUMKAHAN) and FAVG use compensated DOUBLE summation
+per group, skipping NULLs and returning NULL for no values. These calls can
+start a projection with trailing casts or arithmetic using constants. They
+do not support DISTINCT, nested aggregates or BIGINT casts.
 
 Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
