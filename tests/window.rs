@@ -340,3 +340,12 @@ fn window_aliases_bind_case_insensitively_and_keep_catalog_spelling() {
         "RowCount"
     );
 }
+
+#[test]
+fn derived_window_aliases_keep_declared_case_through_ctas() {
+    let mut db = Session::default();
+    db.execute_one("create table w as select * from (select row_number() over () as RowNum, count(*) over () as RowCount) t").unwrap();
+    let columns = db.execute_one("describe w").unwrap().rows;
+    assert_eq!(columns[0][0].to_string(), "RowNum");
+    assert_eq!(columns[1][0].to_string(), "RowCount");
+}

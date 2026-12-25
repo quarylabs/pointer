@@ -10,6 +10,20 @@ impl Query {
         if let Some(Term::Select { items, sources, .. }) = self.terms.first() {
             if let [source] = sources.as_slice()
                 && source.joins.is_empty()
+                && source.first.columns.is_empty()
+                && let super::Relation::Derived(query) = &source.first.relation
+            {
+                aliases = query.declared_aliases(catalog);
+                aliases.retain(|name, _| {
+                    items.iter().any(|item| match item {
+                        Item::Star => true,
+                        Item::Expression(Expr::Column(_, column), None) => column == name,
+                        _ => false,
+                    })
+                });
+            }
+            if let [source] = sources.as_slice()
+                && source.joins.is_empty()
                 && let super::Relation::Table(name, ..) = &source.first.relation
                 && let Some(table) = catalog.tables.get(name)
             {
