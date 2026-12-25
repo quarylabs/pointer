@@ -2,7 +2,7 @@ mod list;
 pub use list::List;
 use list::ListFn;
 mod date;
-pub use date::{Date, Interval, Timestamp};
+pub use date::{Date, Interval, Time, Timestamp};
 mod decimal;
 pub use decimal::Decimal;
 mod conditional;
@@ -222,7 +222,7 @@ impl Parser {
         } else if let [Token::Word(w), Token::SingleQuotedString(_), ..] = self.tokens.as_slice()
             && matches!(
                 w.value.to_ascii_lowercase().as_str(),
-                "decimal" | "numeric" | "dec" | "date" | "timestamp" | "datetime"
+                "decimal" | "numeric" | "dec" | "date" | "time" | "timestamp" | "datetime"
             )
         {
             let ty = self.ty()?;
@@ -467,7 +467,14 @@ impl Expr {
                         op,
                         Token::Eq | Token::Neq | Token::Gt | Token::Lt | Token::GtEq | Token::LtEq
                     ) {
-                        if a == Type::Interval || b == Type::Interval {
+                        if a == Type::Time || b == Type::Time {
+                            if ![a, b]
+                                .iter()
+                                .all(|t| matches!(t, Type::Time | Type::Text | Type::Null))
+                            {
+                                return Err("incompatible TIME comparison".into());
+                            }
+                        } else if a == Type::Interval || b == Type::Interval {
                             if ![a, b]
                                 .iter()
                                 .all(|t| matches!(t, Type::Null | Type::Interval | Type::Text))
