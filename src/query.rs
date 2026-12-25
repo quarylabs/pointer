@@ -1025,14 +1025,16 @@ impl Session {
         struct Inputs {
             unsigned: bool,
             bignum: bool,
-            decimal: bool,
+            decimal: Option<Type>,
             floating: bool,
         }
         impl Inputs {
             fn include(&mut self, ty: Type) {
                 self.unsigned |= ty.unsigned();
                 self.bignum |= ty == Type::BigNum;
-                self.decimal |= matches!(ty, Type::Decimal(..));
+                if matches!(ty, Type::Decimal(..)) {
+                    self.decimal = Some(self.decimal.unwrap_or(Type::Null).common(ty));
+                }
                 self.floating |= matches!(ty, Type::Float | Type::Double);
             }
         }
@@ -1115,16 +1117,20 @@ impl Session {
         if branches.len() > 1 || has_values {
             for (i, input) in inputs.iter().enumerate() {
                 // An earlier signed/UHUGEINT pair can select DOUBLE before
-                // encountering a BIGNUM that covers both ranges exactly.
-                if types[i] == Type::Double && input.bignum && !input.floating && !input.decimal {
-                    types[i] = Type::BigNum;
+                // encountering an exact BIGNUM or DECIMAL type.
+                if types[i] == Type::Double && !input.floating {
+                    match (input.bignum, input.decimal) {
+                        (true, None) => types[i] = Type::BigNum,
+                        (false, Some(decimal)) => types[i] = decimal.common(Type::UHugeInt),
+                        _ => {}
+                    }
                 }
                 let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
                     || (!insert_target && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!insert_target
                         && ty == Type::Double
-                        && (input.unsigned || input.bignum || input.decimal))
+                        && (input.unsigned || input.bignum || input.decimal.is_some()))
                 {
                     for row in &mut result.rows {
                         if row[i].ty() != ty {

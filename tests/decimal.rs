@@ -141,3 +141,15 @@ fn wide_decimal_float_overflow() {
             .is_empty()
     );
 }
+
+#[test]
+fn signed_unsigned_decimal_order() {
+    for sql in [
+        "values (-1),(9007199254740993::uhugeint),(0.1) order by 1",
+        "values (0.1),(-1),(9007199254740993::uhugeint) order by 1",
+        "select -1 union all select 9007199254740993::uhugeint union all select 0.1 order by 1",
+    ] {
+        let result = Session::default().execute_one(sql).unwrap();
+        assert_eq!(result.rows[2][0].to_string(), "9007199254740993.0");
+    }
+}
