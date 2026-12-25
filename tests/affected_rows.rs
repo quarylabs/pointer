@@ -33,6 +33,7 @@ fn skipped_ctas_binds_without_execution_or_count_row() {
     db.execute("create table t as select 7 as i").unwrap();
     for source in [
         "select i from t",
+        "select * from t order by i limit 1",
         "select cast('bad' as int)",
         "select * from (values (1//0)) v(x)",
         "select * from range(1000001)",

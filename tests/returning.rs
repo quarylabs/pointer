@@ -126,3 +126,25 @@ fn update_returns_cast_values_even_for_unchanged_rows() {
     let out = db.execute_one("update t set a='2' returning a").unwrap();
     assert_eq!(out.rows, [vec![Int(2)], vec![Int(2)], vec![Int(2)]]);
 }
+
+#[test]
+fn returning_respects_constraints_and_restores_keys_on_projection_failure() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int primary key, v varchar unique);
+                insert into t values (1,'2'),(2,'bad')",
+    )
+    .unwrap();
+    let before = db.execute_one("select * from t").unwrap().rows;
+    for sql in [
+        "insert into t values (3,'3'),(1,'4') returning *",
+        "update t set id=3 returning *",
+        "update t set id=id+10,v='same' returning id",
+        "update t set id=id+10 returning id,cast(v as int)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+        assert_eq!(db.execute_one("select * from t").unwrap().rows, before);
+    }
+    let out = db.execute_one("update t set id=3-id returning id").unwrap();
+    assert_eq!(out.rows, [vec![Int(2)], vec![Int(1)]]);
+}
