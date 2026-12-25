@@ -583,7 +583,7 @@ impl Parser {
             let part = Part::parse(&name.to_ascii_lowercase()).ok_or("unsupported date part")?;
             fields.push((Some(name), part.ty()));
             parts.push(part);
-            if !self.eat(Token::Comma) {
+            if !self.eat(Token::Comma) || self.peek() == &Token::RBracket {
                 break;
             }
         }

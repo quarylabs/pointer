@@ -2,6 +2,10 @@ use pointer::Session;
 
 #[test]
 fn ordered_calendar_fields() {
+    assert_eq!(
+        row("select date_part(['year',],date 'epoch')"),
+        ["{'year': 1970}"]
+    );
     assert_eq!(row("select datepart(['Day','month','year'],date '2000-02-29'),
         date_part(['year','month','day'],d) <> {'year':year(d),'month':month(d),'day':dayofmonth(d)},
         date_part(['year','epoch'],d).year, typeof(date_part(['epoch','julian'],d)),
