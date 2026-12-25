@@ -68,3 +68,21 @@ fn filters_bind_even_on_empty_input_and_guard_argument_evaluation() {
         [vec![Null]]
     );
 }
+
+#[test]
+fn filtered_ctas_preserves_declared_alias_and_binds_case_insensitively() {
+    let mut db = Session::default();
+    db.execute_one(
+        "CREATE TABLE totals AS SELECT count(*) FILTER (WHERE x BETWEEN 1 AND 2) AS KeptRows
+         FROM (VALUES (1), (2), (3)) t(x)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("DESCRIBE totals").unwrap().rows[0][0],
+        Text("KeptRows".into())
+    );
+    assert_eq!(
+        db.execute_one("SELECT keptrows FROM totals").unwrap().rows,
+        [vec![Int(2)]]
+    );
+}
