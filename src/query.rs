@@ -1,4 +1,7 @@
+mod mutation;
 use super::{Expr, Output, Parser, Result, Session, Token, Type, Value};
+use mutation::Mutation;
+pub(super) use mutation::StoredTable;
 use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Hash, PartialEq, Eq)]
@@ -39,9 +42,10 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
-    Create(String, Vec<String>, Vec<Type>),
+    Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
-    Insert(String, Query),
+    Insert(String, Option<Vec<String>>, Query),
+    Mutate(String, Mutation),
     Read(Query),
 }
 #[derive(Default)]
@@ -116,6 +120,7 @@ pub(super) enum Item {
 pub(super) enum Aggregate {
     Count(Option<Expr>),
     Min(Expr),
+    Sum(Expr),
 }
 impl Aggregate {
     fn update(&self, state: &mut Value, row: &[Value]) -> Result<()> {
@@ -127,6 +132,21 @@ impl Aggregate {
                     return Ok(());
                 }
                 *state = state.clone().binary(&Token::Plus, Value::Int(1))?;
+            }
+            Self::Sum(x) => {
+                let value = x.eval(row)?;
+                if value != Value::Null {
+                    let value = match value {
+                        Value::Int(_) => value,
+                        Value::Float(_) | Value::Real(_) => value.cast(Type::Double)?,
+                        _ => return Err("expected number in SUM".into()),
+                    };
+                    *state = if *state == Value::Null {
+                        value
+                    } else {
+                        state.clone().binary(&Token::Plus, value)?
+                    };
+                }
             }
             Self::Min(x) => {
                 let value = x.eval(row)?;
@@ -328,6 +348,7 @@ impl Parser {
             self.expect(Token::LParen)?;
             let mut names = vec![];
             let mut types = vec![];
+            let mut defaults = vec![];
             loop {
                 let col = self.ident()?;
                 if names.contains(&col) {
@@ -335,18 +356,68 @@ impl Parser {
                 }
                 names.push(col);
                 types.push(self.ty()?);
+                defaults.push(self.column_default()?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
             }
             self.expect(Token::RParen)?;
-            Ok(Statement::Create(name, names, types))
+            Ok(Statement::Create(name, names, types, defaults))
         } else if self.keyword("insert") {
             self.require("into")?;
-            Ok(Statement::Insert(self.ident()?, self.query(0)?))
+            let name = self.ident()?;
+            let columns = if self.eat(Token::LParen) {
+                let mut list = vec![self.ident()?];
+                while self.eat(Token::Comma) {
+                    list.push(self.ident()?);
+                }
+                self.expect(Token::RParen)?;
+                Some(list)
+            } else {
+                None
+            };
+            Ok(Statement::Insert(name, columns, self.query(0)?))
+        } else if self.keyword("update") {
+            let name = self.ident()?;
+            self.require("set")?;
+            let mut assignments = vec![];
+            loop {
+                let column = self.ident()?;
+                self.expect(Token::Eq)?;
+                assignments.push((column, self.expr(0, 0)?));
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+            Ok(Statement::Mutate(
+                name,
+                Mutation::Update(assignments, self.filter()?),
+            ))
+        } else if self.keyword("delete") {
+            self.require("from")?;
+            Ok(Statement::Mutate(
+                self.ident()?,
+                Mutation::Delete(self.filter()?),
+            ))
+        } else if self.keyword("alter") {
+            self.require("table")?;
+            Ok(Statement::Mutate(self.ident()?, self.alter()?))
+        } else if self.keyword("drop") {
+            self.require("table")?;
+            let if_exists = self.keyword("if");
+            if if_exists {
+                self.require("exists")?;
+            }
+            Ok(Statement::Mutate(
+                self.ident()?,
+                Mutation::DropTable { if_exists },
+            ))
         } else {
             Ok(Statement::Read(self.query(0)?))
         }
+    }
+    fn filter(&mut self) -> Result<Option<Expr>> {
+        self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
     fn query(&mut self, depth: u8) -> Result<Query> {
         if depth > 24 {
@@ -370,6 +441,10 @@ impl Parser {
                         };
                         self.expect(Token::RParen)?;
                         items.push(Item::Aggregate(Aggregate::Count(arg), self.alias()?))
+                    } else if self.function("sum") {
+                        let arg = self.expr(0, 0)?;
+                        self.expect(Token::RParen)?;
+                        items.push(Item::Aggregate(Aggregate::Sum(arg), self.alias()?))
                     } else if self.function("min") {
                         let arg = self.expr(0, 0)?;
                         self.expect(Token::RParen)?;
@@ -402,11 +477,7 @@ impl Parser {
                         }
                     }
                 }
-                let filter = if self.keyword("where") {
-                    Some(self.expr(0, 0)?)
-                } else {
-                    None
-                };
+                let filter = self.filter()?;
                 let group = if self.keyword("group") {
                     self.require("by")?;
                     Some(self.expr(0, 0)?)
@@ -579,34 +650,45 @@ impl Session {
                     }
                 }
                 Table::cast_rows(&table.types, &mut table.data.rows)?;
-                self.tables.insert(name, table);
+                self.tables.insert(
+                    name,
+                    StoredTable {
+                        defaults: vec![Value::Null; table.types.len()],
+                        table,
+                    },
+                );
             }
-            Statement::Create(name, names, types) => {
+            Statement::Create(name, names, types, defaults) => {
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
+                let defaults = defaults
+                    .into_iter()
+                    .zip(&types)
+                    .map(|(expr, ty)| mutation::default_value(expr, *ty))
+                    .collect::<Result<_>>()?;
                 self.tables.insert(
                     name,
-                    Table {
-                        types,
-                        data: Output {
-                            names,
-                            rows: vec![],
+                    StoredTable {
+                        defaults,
+                        table: Table {
+                            types,
+                            data: Output {
+                                names,
+                                rows: vec![],
+                            },
                         },
                     },
                 );
             }
-            Statement::Insert(name, q) => {
-                let mut data = self.query(q)?.data;
+            Statement::Mutate(name, change) => self.mutate(name, change)?,
+            Statement::Insert(name, columns, q) => {
+                let data = self.query(q)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                if table.types.len() != data.names.len() {
-                    return Err("wrong insert width".into());
-                }
-                Table::cast_rows(&table.types, &mut data.rows)?;
-                table.data.rows.extend(data.rows);
+                table.insert(columns, data)?;
             }
         }
         Ok(Output::default())
@@ -702,6 +784,7 @@ impl Session {
                 self.tables
                     .get(&n)
                     .ok_or_else(|| format!("unknown table {n}"))?
+                    .table
                     .clone(),
                 source.alias.or(Some(n)),
             ),
@@ -786,6 +869,15 @@ impl Session {
                             }
                             exprs.push(Expr::Literal(Value::Int(0)));
                             types.push(Type::Int);
+                        }
+                        Aggregate::Sum(x) => {
+                            x.bind(&names)?;
+                            exprs.push(Expr::Literal(Value::Null));
+                            types.push(match x.ty(&columns) {
+                                Type::Float | Type::Double => Type::Double,
+                                Type::Int | Type::Null => Type::Int,
+                                _ => return Err("expected number in SUM".into()),
+                            });
                         }
                         Aggregate::Min(x) => {
                             x.bind(&names)?;
