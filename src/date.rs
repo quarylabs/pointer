@@ -214,8 +214,9 @@ fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseErro
         let named = timestamp
             && zone.strip_prefix(' ').is_some_and(|s| {
                 !s.is_empty()
-                    && s.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_'))
+                    && s.bytes().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'+' | b'-' | b':')
+                    })
             });
         if !valid_offset(zone) && !named {
             return Err(Format);

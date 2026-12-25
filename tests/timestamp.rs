@@ -185,3 +185,13 @@ fn values_adopt_timestamp_only_for_bare_strings() {
             .is_err()
     );
 }
+
+#[test]
+fn zone_names_preserve_local_time_and_offsets_require_two_digits() {
+    assert_eq!(
+        row("select timestamp '2001-02-03 04:05:06 Etc/GMT+5',
+        timestamp '2001-02-03 04:05:06 Etc/GMT-3',
+        try_cast('2001-02-03 04:05:06+5:30' as timestamp)"),
+        ["2001-02-03 04:05:06", "2001-02-03 04:05:06", "NULL"]
+    );
+}
