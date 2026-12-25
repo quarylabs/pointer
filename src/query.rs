@@ -1,5 +1,7 @@
 use super::{Expr, Output, Parser, Result, Session, Token, Type, Value};
 
+const MAX_PRODUCT_ROWS: usize = 1_000_000;
+
 pub(super) struct Table {
     types: Vec<Type>,
     data: Output,
@@ -10,7 +12,58 @@ pub(super) enum Statement {
     Insert(String, Query),
     Read(Query),
 }
-pub(super) type Query = Vec<Term>;
+#[derive(Default)]
+pub(super) struct Query {
+    terms: Vec<Term>,
+    order: Vec<SortKey>,
+    limit: Option<usize>,
+}
+struct SortKey {
+    column: SortColumn,
+    descending: bool,
+    nulls_first: bool,
+}
+enum SortColumn {
+    Name(String),
+    Position(usize),
+}
+
+impl SortKey {
+    fn resolve(&self, branches: &[Vec<String>]) -> Result<usize> {
+        match &self.column {
+            SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => Ok(n - 1),
+            SortColumn::Position(_) => Err("ORDER BY position out of range".into()),
+            SortColumn::Name(name) => {
+                let mut slot = None;
+                for names in branches {
+                    for (i, n) in names.iter().enumerate() {
+                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
+                            return Err(format!("ambiguous ORDER BY column {name}"));
+                        }
+                    }
+                }
+                slot.ok_or_else(|| format!("unknown ORDER BY column {name}"))
+            }
+        }
+    }
+
+    fn compare(&self, a: &Value, b: &Value) -> std::cmp::Ordering {
+        let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
+        if a_null || b_null {
+            return if self.nulls_first {
+                b_null.cmp(&a_null)
+            } else {
+                a_null.cmp(&b_null)
+            };
+        }
+        let order = a.compare(b).expect("validated sort column");
+        if self.descending {
+            order.reverse()
+        } else {
+            order
+        }
+    }
+}
 pub(super) enum Term {
     Values(Vec<Vec<Expr>>),
     Select {
@@ -22,6 +75,33 @@ pub(super) enum Term {
 pub(super) enum Item {
     Star,
     Expression(Expr, Option<String>),
+    Aggregate(Aggregate, Option<String>),
+}
+pub(super) enum Aggregate {
+    Count(Option<Expr>),
+    Min(Expr),
+}
+impl Aggregate {
+    fn update(&self, state: &mut Value, row: &[Value]) -> Result<()> {
+        match self {
+            Self::Count(arg) => {
+                if let Some(x) = arg
+                    && x.eval(row)? == Value::Null
+                {
+                    return Ok(());
+                }
+                *state = state.clone().binary(&Token::Plus, Value::Int(1))?;
+            }
+            Self::Min(x) => {
+                let value = x.eval(row)?;
+                if value != Value::Null && (*state == Value::Null || value.compare(state)?.is_lt())
+                {
+                    *state = value;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 pub(super) struct Source {
     relation: Relation,
@@ -31,9 +111,15 @@ pub(super) struct Source {
 enum Relation {
     Table(String),
     Derived(Query),
+    Range(Expr),
 }
 
 impl Parser {
+    fn function(&mut self, name: &str) -> bool {
+        matches!(self.tokens.as_slice().get(1), Some(Token::LParen))
+            && self.keyword(name)
+            && self.eat(Token::LParen)
+    }
     pub(super) fn require(&mut self, k: &str) -> Result<()> {
         if self.keyword(k) {
             Ok(())
@@ -97,6 +183,18 @@ impl Parser {
                 loop {
                     if self.eat(Token::Mul) {
                         items.push(Item::Star)
+                    } else if self.function("count") {
+                        let arg = if self.eat(Token::Mul) || self.peek() == &Token::RParen {
+                            None
+                        } else {
+                            Some(self.expr(0, 0)?)
+                        };
+                        self.expect(Token::RParen)?;
+                        items.push(Item::Aggregate(Aggregate::Count(arg), self.alias()?))
+                    } else if self.function("min") {
+                        let arg = self.expr(0, 0)?;
+                        self.expect(Token::RParen)?;
+                        items.push(Item::Aggregate(Aggregate::Min(arg), self.alias()?))
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
@@ -129,7 +227,51 @@ impl Parser {
             }
             self.require("all")?;
         }
-        Ok(terms)
+        let mut order = vec![];
+        if self.keyword("order") {
+            self.require("by")?;
+            loop {
+                let column = if matches!(self.peek(), Token::Number(..)) {
+                    SortColumn::Position(self.nonnegative_integer()?)
+                } else {
+                    SortColumn::Name(self.ident()?)
+                };
+                let descending = !self.keyword("asc") && self.keyword("desc");
+                let nulls_first = self.keyword("nulls")
+                    && if self.keyword("first") {
+                        true
+                    } else {
+                        self.require("last")?;
+                        false
+                    };
+                order.push(SortKey {
+                    column,
+                    descending,
+                    nulls_first,
+                });
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        let limit = self
+            .keyword("limit")
+            .then(|| self.nonnegative_integer())
+            .transpose()?;
+        Ok(Query {
+            terms,
+            order,
+            limit,
+        })
+    }
+    fn nonnegative_integer(&mut self) -> Result<usize> {
+        if let Some(Token::Number(n, false)) = self.tokens.next()
+            && let Ok(n) = n.parse::<i64>()
+            && let Ok(n) = usize::try_from(n)
+        {
+            return Ok(n);
+        }
+        Err("expected nonnegative integer".into())
     }
     fn values(&mut self) -> Result<Term> {
         let mut rows = vec![];
@@ -156,8 +298,15 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("range") {
+            let end = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            Relation::Range(end)
         } else if self.keyword("values") {
-            Relation::Derived(vec![self.values()?])
+            Relation::Derived(Query {
+                terms: vec![self.values()?],
+                ..Query::default()
+            })
         } else {
             Relation::Table(self.ident()?)
         };
@@ -220,7 +369,8 @@ impl Session {
     }
     fn query(&self, q: Query) -> Result<Output> {
         let mut result = Output::default();
-        for term in q {
+        let mut branches: Vec<Vec<String>> = vec![];
+        for term in q.terms {
             let data = match term {
                 Term::Values(rows) => {
                     let width = rows[0].len();
@@ -243,13 +393,43 @@ impl Session {
                     filter,
                 } => self.select(items, sources, filter)?,
             };
-            if result.names.is_empty() {
-                result.names = data.names
-            } else if result.names.len() != data.names.len() {
+            if branches
+                .first()
+                .is_some_and(|names| names.len() != data.names.len())
+            {
                 return Err("UNION width mismatch".into());
             }
+            branches.push(data.names);
             result.rows.extend(data.rows);
         }
+        if !q.order.is_empty() {
+            let mut keys = vec![];
+            for key in q.order {
+                let slot = key.resolve(&branches)?;
+                // UNION ALL and VALUES may contain mixed types. Reject incomparable
+                // keys before handing an infallible comparator to sort_by.
+                let mut sample = None;
+                for value in result
+                    .rows
+                    .iter()
+                    .map(|row| &row[slot])
+                    .filter(|v| **v != Value::Null)
+                {
+                    value.compare(sample.get_or_insert(value))?;
+                }
+                keys.push((slot, key));
+            }
+            result.rows.sort_by(|a, b| {
+                keys.iter()
+                    .map(|(i, key)| key.compare(&a[*i], &b[*i]))
+                    .find(|ord| !ord.is_eq())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        if let Some(limit) = q.limit {
+            result.rows.truncate(limit);
+        }
+        result.names = branches.remove(0);
         Ok(result)
     }
     fn scan(&self, source: Source) -> Result<(Output, Option<String>)> {
@@ -263,6 +443,23 @@ impl Session {
                 source.alias.or(Some(n)),
             ),
             Relation::Derived(q) => (self.query(q)?, source.alias),
+            Relation::Range(bound) => {
+                let end = match bound.eval(&[])? {
+                    Value::Int(n) => n.max(0),
+                    Value::Null => 0,
+                    _ => return Err("expected integer range bound".into()),
+                };
+                if end as usize > MAX_PRODUCT_ROWS {
+                    return Err("range limit".into());
+                }
+                (
+                    Output {
+                        names: vec!["range".into()],
+                        rows: (0..end).map(|n| vec![Value::Int(n)]).collect(),
+                    },
+                    source.alias.or_else(|| Some("range".into())),
+                )
+            }
         };
         if source.columns.len() > data.names.len() {
             return Err("too many column aliases".into());
@@ -282,12 +479,16 @@ impl Session {
     ) -> Result<Output> {
         let mut names = vec![];
         let mut rows: Vec<super::Row> = vec![vec![]];
-        for source in sources {
+        for (index, source) in sources.into_iter().enumerate() {
             let (right, q) = self.scan(source)?;
-            if rows.len().saturating_mul(right.rows.len()) > 1_000_000 {
+            if rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
                 return Err("cross product limit".into());
             }
             names.extend(right.names.into_iter().map(|n| (q.clone(), n)));
+            if index == 0 {
+                rows = right.rows;
+                continue;
+            }
             rows = rows
                 .iter()
                 .flat_map(|l| {
@@ -303,8 +504,27 @@ impl Session {
         }
         let mut out = Output::default();
         let mut exprs = vec![];
+        let mut aggregates = vec![];
+        let mut states = vec![];
         for item in items {
             match item {
+                Item::Aggregate(mut agg, alias) => {
+                    out.names
+                        .push(alias.unwrap_or_else(|| format!("expr{}", aggregates.len())));
+                    match &mut agg {
+                        Aggregate::Count(arg) => {
+                            if let Some(x) = arg {
+                                x.bind(&names)?;
+                            }
+                            states.push(Value::Int(0));
+                        }
+                        Aggregate::Min(x) => {
+                            x.bind(&names)?;
+                            states.push(Value::Null);
+                        }
+                    }
+                    aggregates.push(agg);
+                }
                 Item::Star => {
                     if names.is_empty() {
                         return Err("star requires a source".into());
@@ -324,6 +544,9 @@ impl Session {
                 }
             }
         }
+        if !aggregates.is_empty() && !exprs.is_empty() {
+            return Err("mixed aggregate and scalar projections not supported".into());
+        }
         for row in rows {
             if let Some(x) = &filter {
                 match x.eval(&row)? {
@@ -332,8 +555,17 @@ impl Session {
                     _ => return Err("expected boolean filter".into()),
                 }
             }
-            out.rows
-                .push(exprs.iter().map(|x| x.eval(&row)).collect::<Result<_>>()?);
+            if aggregates.is_empty() {
+                out.rows
+                    .push(exprs.iter().map(|x| x.eval(&row)).collect::<Result<_>>()?);
+            } else {
+                for (agg, state) in aggregates.iter().zip(&mut states) {
+                    agg.update(state, &row)?;
+                }
+            }
+        }
+        if !aggregates.is_empty() {
+            out.rows.push(states);
         }
         Ok(out)
     }

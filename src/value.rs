@@ -105,20 +105,23 @@ impl Value {
             }
         }
     }
+    pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
+            (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
+            _ => self
+                .real()?
+                .partial_cmp(&other.real()?)
+                .ok_or_else(|| "unsupported NaN comparison".into()),
+        }
+    }
     pub(crate) fn binary(self, op: &Token, r: Self) -> Result<Self> {
         use Token::*;
         if self == Self::Null || r == Self::Null {
             return Ok(Self::Null);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = match (&self, &r) {
-                (Self::Text(a), Self::Text(b)) => a.cmp(b),
-                (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
-                _ => self
-                    .real()?
-                    .partial_cmp(&r.real()?)
-                    .ok_or("unsupported NaN comparison")?,
-            };
+            let ord = self.compare(&r)?;
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),
