@@ -47,6 +47,7 @@ fn negation_aliases_precedence_and_nulls() {
         "'A' !~~* 'b'",
         "'A' NOT LIKE 'a' AND 'A' NOT ILIKE 'b'",
         "NOT 'a' LIKE 'b' AND 'a' ILIKE 'A'",
+        "2 NOT BETWEEN 3 AND 4 AND 'x' NOT LIKE 'y'",
         "true = 'a' LIKE 'a'",
         "NULL NOT ILIKE '%' IS NULL",
     ] {
@@ -126,6 +127,18 @@ fn bind_patterns_and_escapes_per_row() {
         db.execute_one("SELECT s LIKE p ESCAPE missing FROM t")
             .is_err()
     );
+}
+
+#[test]
+fn described_pattern_defaults_round_trip() {
+    let mut db = Session::default();
+    db.execute_one("create table t(b bool default 'a%' not ilike 'A!%' escape '!')")
+        .unwrap();
+    let out = db.execute_one("describe t").unwrap();
+    let Text(sql) = &out.rows[0][4] else {
+        panic!("missing default")
+    };
+    check(sql, Bool(false));
 }
 
 #[test]

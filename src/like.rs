@@ -58,6 +58,15 @@ impl Parser {
 }
 
 impl Like {
+    pub(super) fn sql_operator(self) -> &'static str {
+        match (self.negated, self.insensitive) {
+            (false, false) => "LIKE",
+            (false, true) => "ILIKE",
+            (true, false) => "NOT LIKE",
+            (true, true) => "NOT ILIKE",
+        }
+    }
+
     pub(super) fn eval(self, args: &[Expr], row: &[Value]) -> Result<Value> {
         let input = args[0].eval(row)?;
         let pattern = args[1].eval(row)?;
