@@ -159,6 +159,7 @@ impl Expr {
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
+            Self::Or(l, r) => format!("({} OR {})", l.default_sql()?, r.default_sql()?),
             Self::Between(args) => {
                 let [value, lower, upper] = args.as_ref();
                 format!(
