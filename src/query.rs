@@ -359,7 +359,7 @@ impl Source {
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
-            Relation::Range(_) => Some("range"),
+            Relation::Range(kind, _) => Some(kind.name()),
             Relation::Derived(_) => None,
         })
     }
@@ -367,10 +367,25 @@ impl Source {
 enum Relation {
     Table(String),
     Derived(Query),
-    Range(Vec<Expr>),
+    Range(RangeKind, Vec<Expr>),
 }
 
-fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+#[derive(Clone, Copy)]
+enum RangeKind {
+    Range,
+    GenerateSeries,
+}
+
+impl RangeKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Range => "range",
+            Self::GenerateSeries => "generate_series",
+        }
+    }
+}
+
+fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
     for mut arg in args {
@@ -382,7 +397,7 @@ fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
         }
     }
     if empty {
-        return Ok(Table::range(vec![]));
+        return Ok(Table::range(kind, vec![]));
     }
     let (start, end, step) = match *bounds.as_slice() {
         [end] => (0, end, 1),
@@ -393,8 +408,13 @@ fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     if step == 0 {
         return Err("zero range step".into());
     }
-    let distance = ((end - start) * step.signum()).max(0);
-    let len = (distance + step.abs() - 1) / step.abs();
+    // Compute in the widened bound type so even the full signed span fits.
+    let distance = (end - start) * step.signum();
+    let len = match kind {
+        RangeKind::Range => (distance.max(0) + step.abs() - 1) / step.abs(),
+        RangeKind::GenerateSeries if distance < 0 => 0,
+        RangeKind::GenerateSeries => distance / step.abs() + 1,
+    };
     if len > MAX_PRODUCT_ROWS as i64 {
         return Err("range limit".into());
     }
@@ -405,15 +425,15 @@ fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
         }
         Ok(())
     })?;
-    Ok(Table::range(rows))
+    Ok(Table::range(kind, rows))
 }
 
 impl Table {
-    fn range(rows: Vec<super::Row>) -> Self {
+    fn range(kind: RangeKind, rows: Vec<super::Row>) -> Self {
         Self {
             types: vec![Type::Int],
             data: Output {
-                names: vec!["range".into()],
+                names: vec![kind.name().into()],
                 rows,
             },
         }
@@ -816,13 +836,16 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
-        } else if self.function("range") {
+        } else if let Some(kind) = [RangeKind::Range, RangeKind::GenerateSeries]
+            .into_iter()
+            .find(|kind| self.function(kind.name()))
+        {
             let mut args = vec![self.expr(0, 0)?];
             while args.len() < 3 && self.eat(Token::Comma) {
                 args.push(self.expr(0, 0)?);
             }
             self.expect(Token::RParen)?;
-            Relation::Range(args)
+            Relation::Range(kind, args)
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -1156,46 +1179,76 @@ impl Catalog {
             data: result,
         })
     }
-    fn scan(&self, source: Source) -> Result<Input> {
+    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input> {
+        use std::borrow::Cow;
         let qualifier = source.qualifier().map(str::to_owned);
-        let mut data = match source.relation {
-            Relation::Table(n) => self
-                .tables
-                .get(&n)
-                .ok_or_else(|| format!("unknown table {n}"))?
-                .table
-                .clone(),
-            Relation::Derived(q) => self.query(q)?,
-            Relation::Range(args) => range(args, &self.threads)?,
+        let table = match source.relation {
+            Relation::Table(n) => Cow::Borrowed(
+                &self
+                    .tables
+                    .get(&n)
+                    .ok_or_else(|| format!("unknown table {n}"))?
+                    .table,
+            ),
+            Relation::Derived(q) => Cow::Owned(self.query(q)?),
+            Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
         };
-        if source.columns.len() > data.data.names.len() {
+        if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
         }
-        for (i, name) in data.data.names.iter_mut().enumerate() {
-            if let Some(alias) = source.columns.get(i) {
-                *name = alias.clone()
-            }
-        }
-        if data.data.rows.len() > MAX_PRODUCT_ROWS {
+        if table.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
+        let names: Vec<_> = table
+            .data
+            .names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    qualifier.clone(),
+                    source.columns.get(i).unwrap_or(name).clone(),
+                )
+            })
+            .collect();
+        if let Some(predicate) = filter {
+            predicate.bind(&names, &table.types)?;
+        }
+        // Only a single source can apply WHERE before joins. For integer
+        // equality the comparison cannot fail, so copy just the matching rows.
+        let (columns, rows) = match table {
+            Cow::Owned(table) => (table.types, table.data.rows),
+            Cow::Borrowed(table) => {
+                let rows = if let Some((slot, key)) =
+                    filter.as_ref().and_then(Expr::integer_equality)
+                    && table.types[slot] == Type::Int
+                {
+                    *filter = None;
+                    table
+                        .data
+                        .rows
+                        .iter()
+                        .filter(|row| row[slot] == Value::Int(key))
+                        .cloned()
+                        .collect()
+                } else {
+                    table.data.rows.clone()
+                };
+                (table.types.clone(), rows)
+            }
+        };
         Ok(Input {
-            names: data
-                .data
-                .names
-                .into_iter()
-                .map(|n| (qualifier.clone(), n))
-                .collect(),
-            columns: data.types,
-            rows: data.data.rows,
+            names,
+            columns,
+            rows,
         })
     }
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input> {
         let mut input: Option<Input> = None;
         for source in sources {
-            let mut chain = self.scan(source.first)?;
+            let mut chain = self.scan(source.first, &mut None)?;
             for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right)?, on)?;
+                chain.join(kind, self.scan(right, &mut None)?, on)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, None)?;
@@ -1212,7 +1265,7 @@ impl Catalog {
     fn select(
         &self,
         items: Vec<Item>,
-        sources: Vec<FromItem>,
+        mut sources: Vec<FromItem>,
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
@@ -1223,10 +1276,15 @@ impl Catalog {
             names,
             columns,
             rows,
-        } = self.scan_sources(sources)?;
-        if let Some(x) = &mut filter {
-            x.bind(&names, &columns)?
-        }
+        } = if sources.len() == 1 && sources[0].joins.is_empty() {
+            self.scan(sources.pop().unwrap().first, &mut filter)?
+        } else {
+            let input = self.scan_sources(sources)?;
+            if let Some(x) = &mut filter {
+                x.bind(&input.names, &input.columns)?;
+            }
+            input
+        };
         let (group, group_type) = if let Some(mut key) = group {
             key.bind(&names, &columns)?;
             let ty = key.ty(&columns);

@@ -375,7 +375,7 @@ impl StoredTable {
             )?;
         } else {
             for key in &self.constraints {
-                key.check(self.table.data.rows.iter().chain(&data.rows))?;
+                key.check_insert(&self.table.data.rows, &data.rows)?;
             }
         }
         let mut projection = Projection::bind(self, name, returning)?;

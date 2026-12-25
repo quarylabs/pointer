@@ -36,6 +36,8 @@ keep the original strings. Uncollated text, C, POSIX and BINARY use byte order;
 key constraints remain binary. No locale-specific or session default collations.
 
 range(end), range(start, end) and range(start, end, step) exclude the end.
+The generate_series table function takes the same integer arguments but includes
+the end when reached exactly. NULL bounds or steps produce no rows.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
