@@ -984,6 +984,32 @@ impl Catalog {
         if filter.is_none() && group.is_none() && aggregates.is_empty() {
             check_union_size(prior_rows, rows.len())?;
         }
+        // Identity projections can reuse owned inputs unless grouping must widen the key.
+        if filter.is_none()
+            && exprs.len() == columns.len()
+            && exprs
+                .iter()
+                .enumerate()
+                .all(|(i, expr)| matches!(expr, Expr::Slot(j) if *j == i))
+            && group.is_none_or(|slot| columns[slot] != Type::Double)
+        {
+            out.rows = match rows {
+                Cow::Owned(input) => input,
+                Cow::Borrowed(input) => {
+                    let mut output = Vec::with_capacity(input.len());
+                    for batch in input.chunks(STANDARD_VECTOR_SIZE) {
+                        output.extend_from_slice(batch);
+                    }
+                    output
+                }
+            };
+            if let Some(slot) = group {
+                let mut seen = HashSet::new();
+                out.rows
+                    .retain(|row| seen.insert(GroupKey::new(&row[slot])));
+            }
+            return Ok(Table { types, data: out });
+        }
         if let Cow::Borrowed(input) = &rows
             && group.is_none()
             && aggregates.is_empty()
@@ -1016,24 +1042,6 @@ impl Catalog {
             })?;
             if filter.is_some() {
                 out.rows.retain(|row| !row.is_empty());
-            }
-            return Ok(Table { types, data: out });
-        }
-        // Identity projections can reuse owned inputs unless grouping must widen the key.
-        if matches!(rows, Cow::Owned(_))
-            && filter.is_none()
-            && exprs.len() == columns.len()
-            && exprs
-                .iter()
-                .enumerate()
-                .all(|(i, expr)| matches!(expr, Expr::Slot(j) if *j == i))
-            && group.is_none_or(|slot| columns[slot] != Type::Double)
-        {
-            out.rows = rows.into_owned();
-            if let Some(slot) = group {
-                let mut seen = HashSet::new();
-                out.rows
-                    .retain(|row| seen.insert(GroupKey::new(&row[slot])));
             }
             return Ok(Table { types, data: out });
         }
