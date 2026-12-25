@@ -1,3 +1,4 @@
+pub(super) mod membership;
 mod mutation;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -47,11 +48,12 @@ pub(super) enum Statement {
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
     Insert(String, Option<Vec<String>>, Query),
-    Mutate(String, Mutation),
+    Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
 #[derive(Default)]
 pub(super) struct Query {
+    inputs: Vec<membership::Input>,
     terms: Vec<Term>,
     order: Vec<SortKey>,
     limit: Option<usize>,
@@ -184,14 +186,14 @@ impl Input {
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
+        self.columns.extend(right.columns);
         if let Some(expr) = &mut on {
-            expr.bind(&self.names)?;
+            expr.bind(&self.names, &self.columns)?;
         }
         let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
             self.names.truncate(left_width);
-        } else {
-            self.columns.extend(right.columns);
+            self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
@@ -256,7 +258,8 @@ enum Relation {
 fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
-    for arg in args {
+    for mut arg in args {
+        arg.bind(&[], &[])?;
         match arg.eval(&[])? {
             Value::Int(n) => bounds.push(i64::from(n)),
             Value::Null => empty = true,
@@ -413,16 +416,18 @@ impl Parser {
             Ok(Statement::Mutate(
                 name,
                 Mutation::Update(assignments, self.filter()?),
+                std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
             Ok(Statement::Mutate(
                 self.ident()?,
                 Mutation::Delete(self.filter()?),
+                std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("alter") {
             self.require("table")?;
-            Ok(Statement::Mutate(self.ident()?, self.alter()?))
+            Ok(Statement::Mutate(self.ident()?, self.alter()?, vec![]))
         } else if self.keyword("drop") {
             self.require("table")?;
             let if_exists = self.keyword("if");
@@ -432,6 +437,7 @@ impl Parser {
             Ok(Statement::Mutate(
                 self.ident()?,
                 Mutation::DropTable { if_exists },
+                vec![],
             ))
         } else {
             Ok(Statement::Read(self.query(0)?))
@@ -441,6 +447,8 @@ impl Parser {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
     fn query(&mut self, depth: u8) -> Result<Query> {
+        let parent = std::mem::replace(&mut self.query_depth, depth);
+        let start = self.inputs.len();
         if depth > 24 {
             return Err("query depth limit".into());
         }
@@ -551,7 +559,9 @@ impl Parser {
             .keyword("limit")
             .then(|| self.nonnegative_integer())
             .transpose()?;
+        self.query_depth = parent;
         Ok(Query {
+            inputs: self.inputs.split_off(start),
             terms,
             order,
             limit,
@@ -772,7 +782,12 @@ impl Catalog {
                 self.tables
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
-            Statement::Mutate(name, change) => self.mutate(name, change)?,
+            Statement::Mutate(name, change, inputs) => {
+                for input in inputs {
+                    input.materialize(self)?;
+                }
+                self.mutate(name, change)?;
+            }
             Statement::Insert(name, columns, q) => {
                 let data = self.query(q)?.data;
                 let table = self
@@ -785,6 +800,18 @@ impl Catalog {
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
+        self.query_input(q, false)
+    }
+
+    fn query_input(&self, mut q: Query, membership: bool) -> Result<Table> {
+        let combine = if membership {
+            membership::input_type
+        } else {
+            Type::common
+        };
+        for input in std::mem::take(&mut q.inputs) {
+            input.materialize(self)?;
+        }
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
         if let Some(k @ 0..=MAX_TOP_N) = q.limit
@@ -813,6 +840,7 @@ impl Catalog {
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let union = q.terms.len() > 1;
+        let has_values = matches!(q.terms.first(), Some(Term::Values(_)));
         for term in q.terms {
             let Table {
                 types: branch_types,
@@ -825,14 +853,17 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for row in rows {
+                    for mut row in rows {
+                        for expr in &mut row {
+                            expr.bind(&[], &[])?;
+                        }
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                            *ty = combine(*ty, expr.ty(&[]));
                         }
                     }
                     Table { types, data }
@@ -842,7 +873,7 @@ impl Catalog {
                     sources,
                     filter,
                     group,
-                } => self.select(items, sources, filter, group, result.rows.len())?,
+                } => self.select(items, sources, filter, group, result.rows.len(), membership)?,
             };
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
@@ -857,7 +888,7 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
+                    *ty = combine(*ty, other);
                 }
             }
             branches.push(data.names);
@@ -865,6 +896,18 @@ impl Catalog {
                 result.rows = data.rows;
             } else {
                 result.rows.extend(data.rows);
+            }
+        }
+        // ORDER BY and LIMIT must see the same numeric keys as the IN lookup.
+        if membership && (union || has_values) {
+            for (i, &ty) in types.iter().enumerate() {
+                if matches!(ty, Type::Int | Type::Float | Type::Double) {
+                    for row in &mut result.rows {
+                        if row[i].ty() != ty {
+                            row[i] = membership::coerce(row[i].clone(), ty)?;
+                        }
+                    }
+                }
             }
         }
         if !q.order.is_empty() {
@@ -890,7 +933,7 @@ impl Catalog {
             data: result,
         })
     }
-    fn scan(&self, source: Source) -> Result<Input> {
+    fn scan(&self, source: Source, membership: bool) -> Result<Input> {
         let (mut data, qualifier) = match source.relation {
             Relation::Table(n) => (
                 self.tables
@@ -900,7 +943,7 @@ impl Catalog {
                     .clone(),
                 source.alias.or(Some(n)),
             ),
-            Relation::Derived(q) => (self.query(q)?, source.alias),
+            Relation::Derived(q) => (self.query_input(q, membership)?, source.alias),
             Relation::Range(args) => (
                 range(args, &self.threads)?,
                 source.alias.or_else(|| Some("range".into())),
@@ -935,13 +978,14 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         prior_rows: usize,
+        membership: bool,
     ) -> Result<Table> {
         let mut types = vec![];
         let mut input: Option<Input> = None;
         for source in sources {
-            let mut chain = self.scan(source.first)?;
+            let mut chain = self.scan(source.first, membership)?;
             for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right)?, on)?;
+                chain.join(kind, self.scan(right, membership)?, on)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, None)?;
@@ -959,10 +1003,10 @@ impl Catalog {
             rows: vec![vec![]],
         });
         if let Some(x) = &mut filter {
-            x.bind(&names)?
+            x.bind(&names, &columns)?
         }
         let group = if let Some(mut key) = group {
-            key.bind(&names)?;
+            key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
                 return Err("expected GROUP BY column".into());
             };
@@ -981,13 +1025,13 @@ impl Catalog {
                     match &mut agg {
                         Aggregate::Count(arg) => {
                             if let Some(x) = arg {
-                                x.bind(&names)?;
+                                x.bind(&names, &columns)?;
                             }
                             exprs.push(Expr::Literal(Value::Int(0)));
                             types.push(Type::Int);
                         }
                         Aggregate::Sum(x) => {
-                            x.bind(&names)?;
+                            x.bind(&names, &columns)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(match x.ty(&columns) {
                                 Type::Float | Type::Double => Type::Double,
@@ -996,7 +1040,7 @@ impl Catalog {
                             });
                         }
                         Aggregate::Min(x) => {
-                            x.bind(&names)?;
+                            x.bind(&names, &columns)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(x.ty(&columns));
                         }
@@ -1018,7 +1062,7 @@ impl Catalog {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    x.bind(&names)?;
+                    x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
