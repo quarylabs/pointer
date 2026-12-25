@@ -1,4 +1,5 @@
 mod like;
+mod prepared;
 mod query;
 mod threads;
 mod transaction;
@@ -27,6 +28,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
 }
@@ -37,7 +39,9 @@ struct Catalog {
     tables: HashMap<String, Arc<StoredTable>>,
 }
 
+#[derive(Default)]
 struct Parser {
+    parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
 }
@@ -120,6 +124,7 @@ impl Parser {
             Expr::Literal(Value::Null)
         } else {
             match self.tokens.next() {
+                Some(Token::Placeholder(key)) => self.placeholder(&key)?,
                 Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
@@ -176,6 +181,7 @@ impl Parser {
 enum Expr {
     Like(like::Like, Vec<Expr>),
     Not(Box<Expr>),
+    Parameter(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -194,7 +200,7 @@ impl Expr {
             Self::Like(_, args) => args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Not(x) => x.depends_only_on(slot),
             Self::Slot(i) => *i == slot,
-            Self::Literal(_) | Self::Threads(_) => true,
+            Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -239,6 +245,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
+            Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Like(..) | Self::Not(_) => Type::Bool,
@@ -281,6 +288,7 @@ impl Expr {
                 _ => Err("expected boolean NOT operand".into()),
             },
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
+            Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").1.clone()),
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
@@ -321,8 +329,8 @@ impl Session {
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
-            current_threads: None,
             tokens: tokens.into_iter(),
+            ..Default::default()
         };
         let mut results = vec![];
         while parser.peek() != &Token::EOF {

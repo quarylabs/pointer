@@ -129,6 +129,35 @@ fn bind_patterns_and_escapes_per_row() {
 }
 
 #[test]
+fn prepared_patterns_filter_before_ranking() {
+    let mut db = Session::default();
+    db.execute(
+        "prepare p as select id, rank() over (order by id)
+                from (values (1,'ab'),(2,'A%'),(3,'a%')) t(id,s)
+                where s ilike $1 escape $2 order by id",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p('a!%', '!')").unwrap().rows,
+        [vec![Int(2), Int(1)], vec![Int(3), Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one("execute p('a_', '')").unwrap().rows,
+        [
+            vec![Int(1), Int(1)],
+            vec![Int(2), Int(2)],
+            vec![Int(3), Int(3)]
+        ]
+    );
+    assert!(
+        db.execute_one("execute p(NULL, '!')")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
 fn many_wildcards_do_not_recurse() {
     let input = "a".repeat(30_000);
     let pattern = "%a".repeat(30_000);
