@@ -202,8 +202,9 @@ impl Expr {
                 }
                 _ => match (l.ty(columns), r.ty(columns)) {
                     (Type::Float, Type::Float) => Type::Float,
-                    (Type::Int, Type::Int) if *op != Token::Div => Type::Int,
-                    (Type::Null, t) | (t, Type::Null) if *op != Token::Div => t,
+                    _ if *op == Token::Div => Type::Double,
+                    (Type::Int, Type::Int) => Type::Int,
+                    (Type::Null, t) | (t, Type::Null) => t,
                     (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
                     _ => Type::Double,
                 },

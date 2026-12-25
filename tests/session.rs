@@ -1,6 +1,19 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn division_has_numeric_output_after_filtering() {
+    let mut db = Session::default();
+    db.execute_one(
+        "create table t as select x/2 as y from (values (3,1),('bad',0)) r(x,i) where i=1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select y from t").unwrap().rows,
+        [vec![Real(1.5)]]
+    );
+}
+
+#[test]
 fn filters_guard_casts_on_rejected_rows() {
     let sql = "select x from (values ('bad'),('2')) r(x) where x <> 'bad' and x::int > 1";
     assert_eq!(
