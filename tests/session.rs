@@ -144,6 +144,91 @@ fn grouping_normalizes_numeric_width_before_projection() {
 }
 
 #[test]
+fn inclusive_integer_series() {
+    let mut db = Session::default();
+    for (args, expected) in [
+        ("2", vec![0, 1, 2]),
+        ("4, 19, 5", vec![4, 9, 14, 19]),
+        ("4, 18, 5", vec![4, 9, 14]),
+        ("3, -3, -2", vec![3, 1, -1, -3]),
+        ("3, -2, -2", vec![3, 1, -1]),
+        ("7, 7, -3", vec![7]),
+        ("5, 1", vec![]),
+        ("1, 5, -2", vec![]),
+        ("null", vec![]),
+    ] {
+        let out = db
+            .execute_one(&format!(
+                "select generate_series.generate_series from GENERATE_SERIES({args})"
+            ))
+            .unwrap();
+        assert_eq!(out.names, ["generate_series"]);
+        assert_eq!(
+            out.rows,
+            expected
+                .into_iter()
+                .map(|n| vec![Int(n)])
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        db.execute_one("select t.x from generate_series(1, 2) t(x) where x > 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2)]]
+    );
+    assert!(
+        db.execute_one("select * from range(7, 7, -3)")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn series_bounds_and_materialization_limit() {
+    let mut db = Session::default();
+    for args in [
+        "",
+        "1,2,3,4",
+        "1,1,0",
+        "1.5",
+        "0,1000000",
+        "1000000,0,-1",
+        "-2147483647,2147483647",
+    ] {
+        assert!(
+            db.execute_one(&format!("select * from generate_series({args}) limit 1"))
+                .is_err(),
+            "{args}"
+        );
+    }
+    for (args, expected) in [
+        (
+            "-2147483647,2147483647,2147483647",
+            vec![-2147483647, 0, 2147483647],
+        ),
+        ("0,-2147483647-1,-2147483647-1", vec![0, i32::MIN]),
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("select * from generate_series({args})"))
+                .unwrap()
+                .rows,
+            expected
+                .into_iter()
+                .map(|n| vec![Int(n)])
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        db.execute_one("select count(*) from generate_series(1,1000000)")
+            .unwrap()
+            .rows,
+        [vec![Int(1000000)]]
+    );
+}
+
+#[test]
 fn stepped_ranges_and_conjunctions() {
     let mut db = Session::default();
     assert_eq!(
@@ -682,5 +767,33 @@ fn distinct_keys_span_small_integers_and_other_values() {
         .unwrap()
         .rows,
         [vec![Int(1)]]
+    );
+}
+
+#[test]
+fn integer_scan_filters_keep_aliases_duplicates_nulls_and_join_scope() {
+    let mut db = Session::default();
+    db.execute(
+        "create table items(k int, v int);
+        insert into items values (null,1),(2,2),(3,0),(2,4)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select 8 // y from items t(x,y) where 2=t.x")
+            .unwrap()
+            .rows,
+        [vec![Int(4)], vec![Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one("select count(*) from items where k=9")
+            .unwrap()
+            .rows,
+        [vec![Int(0)]]
+    );
+    assert_eq!(
+        db.execute_one("select a.v from items a join items b on a.v=b.v where b.k=2 order by 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2)], vec![Int(4)]]
     );
 }
