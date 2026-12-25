@@ -68,6 +68,8 @@ impl Threads {
             let mut workers = Vec::new();
             for (index, chunk) in rest.chunks_mut(size).enumerate() {
                 let worker = thread::Builder::new()
+                    // Keep large reservations within the materializing executor's address budget.
+                    .stack_size(1024 * 1024)
                     .spawn_scoped(scope, move || work((index + 1) * size, chunk))
                     .map_err(|e| format!("query worker spawn failed: {e}"))?;
                 workers.push(worker);
