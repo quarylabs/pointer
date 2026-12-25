@@ -359,16 +359,22 @@ impl Prepared {
             }
         }
         let width = columns.len();
+        let probe = Probe {
+            rows: Arc::new(rows),
+            width,
+            filter,
+            projection,
+            limit_zero: query.limit == Some(0),
+        };
+        // Release a self-contained scan before materializing sibling inputs.
+        // A failed local bind is retried with the enclosing scope at bind time.
+        if let Ok(local) = probe.bound(&names, &columns) {
+            return Ok(Self::Constant(local.materialize()?));
+        }
         Ok(Self::Select {
             names,
             columns,
-            probe: Probe {
-                rows: Arc::new(rows),
-                width,
-                filter,
-                projection,
-                limit_zero: query.limit == Some(0),
-            },
+            probe,
         })
     }
 
@@ -395,18 +401,19 @@ impl Prepared {
         }
         let mut columns = columns.clone();
         columns.extend_from_slice(types);
-        let mut probe = probe.clone();
-        for expr in probe.filter.iter_mut().chain(&mut probe.projection) {
-            expr.bind(&scope, &columns)?;
-        }
-        if probe.slots_match(&|_| false) {
-            return Ok(Expr::Literal(probe.materialize()?));
-        }
-        Ok(Expr::Probe(Box::new(probe)))
+        Ok(Expr::Probe(Box::new(probe.bound(&scope, &columns)?)))
     }
 }
 
 impl Probe {
+    fn bound(&self, names: &[crate::Binding], columns: &[Type]) -> Result<Self> {
+        let mut probe = self.clone();
+        for expr in probe.filter.iter_mut().chain(&mut probe.projection) {
+            expr.bind(names, columns)?;
+        }
+        Ok(probe)
+    }
+
     pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
         self.filter
             .iter()
@@ -422,7 +429,7 @@ impl Probe {
     }
 
     // Preserve eager projection errors for uncorrelated inputs.
-    fn materialize(&self) -> Result<Value> {
+    fn materialize(&self) -> Result<bool> {
         let mut found = false;
         for row in self.rows.iter() {
             if self.matches(row)? {
@@ -432,7 +439,7 @@ impl Probe {
                 found = true;
             }
         }
-        Ok(Value::Bool(found && !self.limit_zero))
+        Ok(found && !self.limit_zero)
     }
 
     pub(crate) fn eval(&self, outer: &[Value]) -> Result<Value> {
@@ -450,4 +457,29 @@ impl Probe {
         }
         Ok(Value::Bool(false))
     }
+}
+
+#[test]
+fn uncorrelated_exists_releases_scan_before_outer_binding() {
+    use super::{FromItem, Item, Relation, Source, Term};
+    let query = Query {
+        terms: vec![Term::Select {
+            items: vec![Item::Expression(Expr::Column(None, "i".into()), None)],
+            sources: vec![FromItem {
+                first: Source {
+                    relation: Relation::Range(vec![Expr::Literal(Value::Int(2))]),
+                    alias: Some("t".into()),
+                    columns: vec!["i".into()],
+                },
+                joins: vec![],
+            }],
+            filter: None,
+            group: None,
+        }],
+        ..Query::default()
+    };
+    assert!(matches!(
+        Prepared::new(&Catalog::default(), query),
+        Ok(Prepared::Constant(true))
+    ));
 }
