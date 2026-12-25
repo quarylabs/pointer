@@ -44,8 +44,8 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
-    CreateEnum(String, Arc<super::enums::Definition>, bool),
-    DropEnum(String, bool),
+    CreateType(String, Type, bool),
+    DropType(String, bool),
     Threads(Option<Expr>),
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
@@ -366,7 +366,7 @@ impl Parser {
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
             if self.keyword("type") {
-                return self.create_enum();
+                return self.create_type();
             }
             self.require("table")?;
             let name = self.ident()?;
@@ -436,7 +436,7 @@ impl Parser {
                 if optional {
                     self.require("exists")?;
                 }
-                return Ok(Statement::DropEnum(self.ident()?, optional));
+                return Ok(Statement::DropType(self.ident()?, optional));
             }
             self.require("table")?;
             let if_exists = self.keyword("if");
@@ -668,17 +668,17 @@ impl Catalog {
         stmt: Statement,
         refs: super::enums::References,
     ) -> Result<Output> {
-        self.resolve_enums(refs)?;
+        self.resolve_types(refs)?;
         match stmt {
-            Statement::CreateEnum(name, def, if_missing) => match self.enums.entry(name) {
+            Statement::CreateType(name, def, if_missing) => match self.types.entry(name) {
                 Entry::Occupied(_) if !if_missing => return Err("type already exists".into()),
                 Entry::Occupied(_) => {}
                 Entry::Vacant(entry) => {
-                    entry.insert(def);
+                    entry.insert(Arc::new(def.resolved()?));
                 }
             },
-            Statement::DropEnum(name, optional) => {
-                if self.enums.remove(&name).is_none() && !optional {
+            Statement::DropType(name, optional) => {
+                if self.types.remove(&name).is_none() && !optional {
                     return Err("unknown type".into());
                 }
             }
@@ -708,6 +708,10 @@ impl Catalog {
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
             Statement::Create(name, names, types, defaults) => {
+                let types = types
+                    .iter()
+                    .map(Type::resolved)
+                    .collect::<Result<Vec<_>>>()?;
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }

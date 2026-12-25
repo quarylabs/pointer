@@ -24,7 +24,7 @@ impl Parser {
             return Ok(Command::Sql(
                 self.statement()?,
                 self.current_threads.take(),
-                std::mem::take(&mut self.enum_refs),
+                std::mem::take(&mut self.type_refs),
             ));
         };
         self.keyword("transaction");
@@ -42,7 +42,7 @@ impl Transaction {
     fn publish(self, committed: &mut Catalog) -> Result<()> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
-        super::enums::publish(&self.base.enums, self.working.enums, &mut next.enums)?;
+        super::enums::publish(&self.base.types, self.working.types, &mut next.types)?;
         for (name, base) in &self.base.tables {
             let local = self.working.tables.get(name);
             if local.is_some_and(|t| t.unchanged_from(base)) {

@@ -9,6 +9,7 @@ pub(crate) enum Type {
     Float,
     Double,
     Enum(super::enums::EnumType),
+    Named(super::enums::NamedType),
     Text,
 }
 impl Type {

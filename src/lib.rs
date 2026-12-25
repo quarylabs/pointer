@@ -34,13 +34,13 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
-    enums: enums::Registry,
+    types: enums::Registry,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }
 
 struct Parser {
-    enum_refs: enums::References,
+    type_refs: enums::References,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
 }
@@ -208,6 +208,7 @@ impl Expr {
                 *self = Self::Slot(slot);
             }
             Self::Cast(x, target, optional) => {
+                *target = target.resolved()?;
                 x.bind(names, columns)?;
                 if *optional
                     && !matches!(target, Type::Enum(_))
@@ -312,7 +313,7 @@ impl Session {
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
             current_threads: None,
-            enum_refs: Default::default(),
+            type_refs: Default::default(),
             tokens: tokens.into_iter(),
         };
         let mut results = vec![];

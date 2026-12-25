@@ -316,6 +316,7 @@ impl Catalog {
                 default,
                 if_missing,
             } => {
+                let ty = ty.resolved()?;
                 if stored.table.data.names.contains(&column) {
                     if if_missing {
                         return Ok(());
@@ -348,6 +349,7 @@ impl Catalog {
                 stored.defaults[i] = default_value(expr, stored.table.types[i].clone())?;
             }
             Mutation::ChangeType(column, ty, using) => {
+                let ty = ty.resolved()?;
                 let target = ty.clone();
                 let i = stored.slot(&column)?;
                 stored.defaults[i].clone().cast(ty)?;
