@@ -58,8 +58,8 @@ pub(super) struct Query {
     order: Vec<SortKey>,
     limit: Option<usize>,
 }
-struct SortKey {
-    column: SortColumn,
+struct SortKey<C = SortColumn> {
+    column: C,
     descending: bool,
     nulls_first: bool,
 }
@@ -89,7 +89,8 @@ impl SortKey {
         };
         Ok(index..index + 1)
     }
-
+}
+impl<C> SortKey<C> {
     fn compare(&self, a: &Value, b: &Value) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
@@ -137,7 +138,15 @@ impl Aggregate {
         result_type: Type,
     ) -> Result<()> {
         match self {
-            Self::Reduction(x, kind) => kind.update(state, x.eval(row)?, row, group)?,
+            Self::Reduction(x, kind) => {
+                if let Reduction::Positional(position) = kind
+                    && let Some(filter) = &position.filter
+                    && !filter.matches_filter(row)?
+                {
+                    return Ok(());
+                }
+                kind.update(state, x.eval(row)?, row, group)?;
+            }
             Self::Count(arg) => {
                 if let Some(x) = arg
                     && x.eval(row)? == Value::Null
@@ -552,20 +561,8 @@ impl Parser {
                 } else {
                     SortColumn::Name(self.ident()?)
                 };
-                let descending = !self.keyword("asc") && self.keyword("desc");
-                let nulls_first = self.keyword("nulls")
-                    && if self.keyword("first") {
-                        true
-                    } else {
-                        self.require("last")?;
-                        false
-                    };
                 let all = matches!(column, SortColumn::All);
-                order.push(SortKey {
-                    column,
-                    descending,
-                    nulls_first,
-                });
+                order.push(self.sort_key(column)?);
                 if all || !self.eat(Token::Comma) {
                     break;
                 }
@@ -579,6 +576,21 @@ impl Parser {
             terms,
             order,
             limit,
+        })
+    }
+    fn sort_key<C>(&mut self, column: C) -> Result<SortKey<C>> {
+        let descending = !self.keyword("asc") && self.keyword("desc");
+        let nulls_first = self.keyword("nulls")
+            && if self.keyword("first") {
+                true
+            } else {
+                self.require("last")?;
+                false
+            };
+        Ok(SortKey {
+            column,
+            descending,
+            nulls_first,
         })
     }
     fn nonnegative_integer(&mut self) -> Result<usize> {
@@ -942,6 +954,19 @@ impl Catalog {
                         }
                         Aggregate::Reduction(x, kind) => {
                             x.bind(&names)?;
+                            if let Reduction::Positional(position) = kind {
+                                if let Some(predicate) = &mut position.filter {
+                                    predicate.bind(&names)?;
+                                }
+                                for key in &mut position.keys {
+                                    let (expr, ty) = &mut key.column;
+                                    expr.bind(&names)?;
+                                    *ty = expr.ty(&columns);
+                                    if *ty == Type::Mixed {
+                                        return Err("invalid aggregate order key type".into());
+                                    }
+                                }
+                            }
                             if let Reduction::ArgExtreme { key, .. } = kind {
                                 key.bind(&names)?;
                             }

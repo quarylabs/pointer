@@ -114,7 +114,10 @@ fn validates_before_scanning_and_rejects_unsupported_modifiers() {
         "avg('x')",
         "bool_or(1)",
         "arg_max(i,missing)",
-        "first(i order by i)",
+        "first(i order by missing)",
+        "last(i order by i nulls)",
+        "any_value(i order by i) filter (where missing)",
+        "avg(i order by i)",
         "avg(distinct i)",
         "product()",
         "string_agg(i,i)",
@@ -140,4 +143,66 @@ fn numeric_winners_use_the_declared_double_type() {
         result.rows,
         [vec![Real(1.), Real(3.), Real(1.), Real(1.), Real(3.)]]
     );
+}
+
+#[test]
+fn positional_keys_are_independent_with_nulls_and_ties() {
+    let result = Session::default()
+        .execute_one(
+            "select g, first(v order by k), last(v order by k),
+         any_value(v order by k), first(v order by k desc nulls first),
+         arbitrary(v order by k asc nulls last, n+1 desc), last(v)
+         from (values (1,NULL,1,1),(2,8,NULL,1),(1,2,1,2),(2,9,NULL,2),
+                      (1,3,NULL,3),(3,NULL,1,1),(1,4,NULL,4)) t(g,v,k,n)
+         group by g order by g desc",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Int(3), Null, Null, Null, Null, Null, Null],
+            vec![Int(2), Int(8), Int(8), Int(8), Int(8), Int(9), Int(9)],
+            vec![Int(1), Null, Int(3), Int(2), Int(3), Int(2), Int(4)],
+        ]
+    );
+}
+
+#[test]
+fn filters_precede_values_and_keys_even_when_groups_have_gaps() {
+    let result = Session::default()
+        .execute_one(
+            "select g, first(cast(s as int) order by k desc) filter (where keep) as a,
+         last(k order by cast(s as int)) filter (keep),
+         any_value(k order by s) filter (where keep), first(k) filter (where keep)
+         from (values (1,'bad',7,false),(2,'2',1,true),(3,'bad',4,NULL),
+                      (1,'5',3,true),(2,'1',2,true)) t(g,s,k,keep)
+         group by g order by g",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Int(1), Int(5), Int(3), Int(3), Int(3)],
+            vec![Int(2), Int(1), Int(1), Int(2), Int(1)],
+            vec![Int(3), Null, Null, Null, Null],
+        ]
+    );
+}
+
+#[test]
+fn ordered_scalar_endpoints() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select first(v order by k desc), last(v order by k desc nulls first),
+         any_value(v order by k desc nulls first)
+         from (values (NULL,1),(3,2),(4,NULL),(5,2)) t(v,k)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(3), Null, Int(4)]]
+    );
+    assert_eq!(db.execute_one(
+        "select first(i order by i), last(i order by i), any_value(i order by i) from range(0) t(i)"
+    ).unwrap().rows, [vec![Null,Null,Null]]);
 }

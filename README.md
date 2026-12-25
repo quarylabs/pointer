@@ -42,12 +42,15 @@ of the group key or constants when grouped. Range values, counts and integer
 sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
 Grouped and ungrouped queries also support numeric AVG and PRODUCT (DOUBLE),
 BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
-These return NULL on empty input. FIRST and LAST include NULLs in encounter
-order; ANY_VALUE takes the first non-NULL value. ARG_MIN and ARG_MAX ignore
+These return NULL on empty input. FIRST and LAST include NULLs; ANY_VALUE
+takes the first non-NULL value. These three accept independent input orderings
+and filters, e.g. `first(v ORDER BY k DESC NULLS LAST, id) FILTER (WHERE active)`.
+Filters run before evaluating values and keys. Without ORDER BY they use
+encounter order. With ORDER BY all three keep the first row on equal keys;
+add a unique final key to break ties. ARG_MIN and ARG_MAX ignore
 rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
 values and accepts a literal separator (default comma, NULL yields NULL);
-output is limited to 64 MiB per aggregate across groups. No aggregate-local
-ORDER BY or FILTER.
+output is limited to 64 MiB per aggregate across groups.
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
