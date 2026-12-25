@@ -10,6 +10,27 @@ fn rows(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn returning_and_qualify_use_collated_slots() {
+    let mut db = Session::default();
+    db.execute_one("CREATE TABLE t(s VARCHAR COLLATE nocase)")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut db,
+            "INSERT INTO t VALUES ('A'), ('a') RETURNING s, s='a'"
+        ),
+        [["A", "true"], ["a", "true"]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s AS x FROM t QUALIFY rank() OVER (ORDER BY s)=1 AND x='A' ORDER BY x COLLATE C"
+        ),
+        [["A"], ["a"]]
+    );
+}
+
+#[test]
 fn comparison_keys_do_not_replace_results() {
     let mut db = Session::default();
     assert_eq!(

@@ -1,6 +1,148 @@
 use super::{Expr, Parser, Result, SortKey, Token, Value};
-use crate::Row;
+use crate::{Row, Type};
 use std::cmp::Ordering;
+
+pub(crate) struct Qualify {
+    predicate: Predicate,
+    pub(super) windows: Vec<Window>,
+}
+
+// Keep alias evaluation behind the same short-circuit as matches_filter.
+enum Predicate {
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Leaf(Expr, Vec<usize>),
+}
+
+impl Predicate {
+    fn new(expr: Expr) -> Self {
+        match expr {
+            Expr::And(l, r) => Self::And(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
+            Expr::Or(l, r) => Self::Or(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
+            expr => Self::Leaf(expr, vec![]),
+        }
+    }
+
+    fn bind(
+        &mut self,
+        names: &[(Option<String>, String)],
+        columns: &[Type],
+        aliases: &mut [super::SelectAlias],
+        offset: usize,
+    ) -> Result<()> {
+        match self {
+            Self::And(l, r) | Self::Or(l, r) => {
+                l.bind(names, columns, aliases, offset)?;
+                r.bind(names, columns, aliases, offset)
+            }
+            Self::Leaf(expr, slots) => {
+                expr.bind_scope(names, columns, aliases, offset)?;
+                for alias in aliases {
+                    if std::mem::take(&mut alias.used) {
+                        slots.push(alias.slot);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn matches(&self, eval: &mut impl FnMut(&Expr, &[usize]) -> Result<bool>) -> Result<bool> {
+        match self {
+            Self::And(l, r) => Ok(l.matches(eval)? && r.matches(eval)?),
+            Self::Or(l, r) => Ok(l.matches(eval)? || r.matches(eval)?),
+            Self::Leaf(expr, slots) => eval(expr, slots),
+        }
+    }
+}
+
+impl Parser {
+    pub(super) fn qualify(&mut self) -> Result<Option<Box<Qualify>>> {
+        if !self.keyword("qualify") {
+            return Ok(None);
+        }
+        self.qualify_windows = Some(Vec::new());
+        let predicate = self.expr(0, 0)?;
+        let windows = self.qualify_windows.take().unwrap();
+        Ok(Some(Box::new(Qualify {
+            predicate: Predicate::new(predicate),
+            windows,
+        })))
+    }
+
+    pub(crate) fn qualify_window(&mut self) -> Result<Option<usize>> {
+        // Disable capture inside OVER: ranking functions cannot be nested.
+        let Some(mut windows) = self.qualify_windows.take() else {
+            return Ok(None);
+        };
+        let slot = self.ranking_window()?.map(|window| {
+            windows.push(window);
+            windows.len() - 1
+        });
+        self.qualify_windows = Some(windows);
+        Ok(slot)
+    }
+}
+
+impl Qualify {
+    pub(super) fn bind(
+        &mut self,
+        types: &[Type],
+        names: &[(Option<String>, String)],
+        columns: &[Type],
+        aliases: &mut [super::SelectAlias],
+    ) -> Result<()> {
+        for window in &mut self.windows {
+            for key in &mut window.keys {
+                key.column.bind(names, columns)?;
+                key.collation = key.column.ty(columns).collation();
+            }
+        }
+        let mut scope = vec![Type::Int; self.windows.len()];
+        scope.extend_from_slice(columns);
+        scope.extend_from_slice(types);
+        self.predicate
+            .bind(names, &scope, aliases, self.windows.len())
+    }
+
+    pub(super) fn filter(
+        self,
+        input: &[&Row],
+        output: &mut Vec<Row>,
+        exprs: &[Expr],
+        ranks: &[usize],
+        project: impl Fn(&[Value]) -> Result<Row>,
+    ) -> Result<()> {
+        // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
+        let mut scope = Vec::new();
+        let mut kept = 0;
+        for (i, row) in input.iter().enumerate() {
+            scope.clear();
+            scope.extend(output[i].drain(exprs.len()..));
+            scope.extend_from_slice(row);
+            let offset = scope.len();
+            scope.extend_from_slice(&output[i]);
+            if !self.predicate.matches(&mut |predicate, slots| {
+                for &slot in slots {
+                    if !ranks.contains(&slot) {
+                        scope[offset + slot] = exprs[slot].eval(row)?;
+                    }
+                }
+                predicate.matches_filter(&scope)
+            })? {
+                continue;
+            }
+            let mut values = project(row)?;
+            for &slot in ranks {
+                values[slot] = output[i][slot].clone();
+            }
+            output[kept] = values;
+            kept += 1;
+        }
+        output.truncate(kept);
+        Ok(())
+    }
+}
 
 enum Function {
     RowNumber,
