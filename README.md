@@ -55,9 +55,19 @@ or general list operations.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
 project alongside expressions of the group key or constants when grouped.
-Each single-expression aggregate accepts DISTINCT independently, per group
+Each of these single-expression aggregates accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
+
+Grouped and ungrouped queries also support numeric AVG (DOUBLE),
+BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
+These return NULL on empty input. FIRST and LAST include NULLs in encounter
+order; ANY_VALUE takes the first non-NULL value. ARG_MIN and ARG_MAX ignore
+rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
+values and accepts a literal separator (default comma, NULL yields NULL);
+output is limited to 64 MiB per aggregate across groups. No aggregate-local
+ORDER BY, FILTER or DISTINCT for these additional functions.
+
 Range values, counts and integer sums use checked INT, not DuckDB's wider
 result types. Floating sums and all products use DOUBLE.
 

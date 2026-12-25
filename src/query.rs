@@ -1,10 +1,12 @@
 mod constraint;
 mod inspect;
 mod mutation;
+mod reduction;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
+use reduction::Reduction;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 use window::Qualify;
@@ -151,8 +153,8 @@ pub(super) enum Item {
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
 }
-#[derive(Clone, Copy, PartialEq)]
 enum AggregateKind {
+    Reduce(Reduction),
     Count,
     Min,
     Max,
@@ -207,27 +209,36 @@ impl Aggregate {
         if self.distinct && input == Type::Mixed {
             return Err("unsupported mixed DISTINCT types".into());
         }
-        match self.kind {
+        match &self.kind {
+            Reduce(kind) => kind.result_type(input),
             Count => Ok(Type::Int),
             Min | Max => Ok(input),
             Sum | Product => match input {
-                Type::Int | Type::Null if self.kind == Sum => Ok(Type::Int),
+                Type::Int | Type::Null if matches!(self.kind, Sum) => Ok(Type::Int),
                 Type::Int | Type::Null | Type::Float | Type::Double => Ok(Type::Double),
                 _ => Err("expected number in SUM or PRODUCT".into()),
             },
         }
     }
 
-    fn update(&self, state: &mut Value, value: Value, result_type: Type) -> Result<()> {
+    fn update(
+        &mut self,
+        state: &mut Value,
+        value: Value,
+        result_type: Type,
+        row: &[Value],
+        group: usize,
+    ) -> Result<()> {
         use AggregateKind::*;
-        match self.kind {
+        match &mut self.kind {
+            Reduce(kind) => kind.update(state, value, row, group)?,
             Count => *state = state.clone().binary(&Token::Plus, Value::Int(1))?,
             Sum | Product => {
                 let value = value.cast(result_type)?;
                 *state = if *state == Value::Null {
                     value
                 } else {
-                    let op = if self.kind == Sum {
+                    let op = if matches!(self.kind, Sum) {
                         Token::Plus
                     } else {
                         Token::Mul
@@ -236,7 +247,7 @@ impl Aggregate {
                 };
             }
             Min | Max => {
-                let better = if self.kind == Min {
+                let better = if matches!(self.kind, Min) {
                     std::cmp::Ordering::Less
                 } else {
                     std::cmp::Ordering::Greater
@@ -427,10 +438,10 @@ impl Parser {
         } else if self.function("product") {
             Product
         } else {
-            return Ok(None);
+            return self.reduction();
         };
         let distinct = self.keyword("distinct");
-        let arg = if kind == Count
+        let arg = if matches!(kind, Count)
             && !distinct
             && (self.eat(Token::Mul) || self.peek() == &Token::RParen)
         {
@@ -1230,8 +1241,12 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names)?;
+                    if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
+                    {
+                        key.bind(&names)?;
+                    }
                     types.push(agg.result_type(agg.arg.ty(&columns))?);
-                    exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
+                    exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
                         Value::Int(0)
                     } else {
                         Value::Null
@@ -1401,7 +1416,7 @@ impl Catalog {
             };
             for (i, agg, seen) in &mut aggregates {
                 let value = agg.arg.eval(&row)?;
-                if value == Value::Null {
+                if value == Value::Null && !matches!(agg.kind, AggregateKind::Reduce(_)) {
                     continue;
                 }
                 if let Some(seen) = seen
@@ -1409,12 +1424,21 @@ impl Catalog {
                 {
                     continue;
                 }
-                agg.update(&mut out.rows[index][*i], value, types[*i])?;
+                agg.update(&mut out.rows[index][*i], value, types[*i], &row, index)?;
             }
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::Avg(counts)) = &agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    if let Value::Real(sum) = &mut row[i] {
+                        *sum /= counts[group] as f64;
+                    }
+                }
+            }
             if types[i] == Type::Double
-                && (group.is_some() || agg.distinct || agg.kind == AggregateKind::Max)
+                && (group.is_some()
+                    || agg.distinct
+                    || matches!(agg.kind, AggregateKind::Max | AggregateKind::Reduce(_)))
             {
                 for row in &mut out.rows {
                     row[i] = row[i].clone().cast(Type::Double)?;
