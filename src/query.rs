@@ -1,4 +1,5 @@
 mod mutation;
+mod set;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
@@ -53,6 +54,7 @@ pub(super) enum Statement {
 #[derive(Default)]
 pub(super) struct Query {
     terms: Vec<Term>,
+    ops: Vec<set::SetOp>,
     order: Vec<SortKey>,
     limit: Option<usize>,
 }
@@ -106,6 +108,7 @@ impl SortKey {
     }
 }
 pub(super) enum Term {
+    Nested(Box<Query>),
     Values(Vec<Vec<Expr>>),
     Select {
         items: Vec<Item>,
@@ -445,8 +448,12 @@ impl Parser {
             return Err("query depth limit".into());
         }
         let mut terms = vec![];
+        let mut ops = vec![];
         loop {
-            if self.keyword("values") {
+            if self.eat(Token::LParen) {
+                terms.push(Term::Nested(Box::new(self.query(depth + 1)?)));
+                self.expect(Token::RParen)?;
+            } else if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
                 self.require("select")?;
@@ -512,10 +519,10 @@ impl Parser {
                     group,
                 });
             }
-            if !self.keyword("union") {
+            let Some(op) = self.set_op() else {
                 break;
-            }
-            self.require("all")?;
+            };
+            ops.push(op);
         }
         let mut order = vec![];
         if self.keyword("order") {
@@ -553,6 +560,7 @@ impl Parser {
             .transpose()?;
         Ok(Query {
             terms,
+            ops,
             order,
             limit,
         })
@@ -708,15 +716,15 @@ impl Catalog {
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
-        let mut result = Output::default();
-        let mut types: Vec<Type> = vec![];
-        let mut branches: Vec<Vec<String>> = vec![];
-        let union = q.terms.len() > 1;
-        for term in q.terms {
-            let Table {
-                types: branch_types,
-                data,
-            } = match term {
+        let (
+            Table {
+                types,
+                data: mut result,
+            },
+            branches,
+        ) = set::evaluate(q.terms, q.ops, |term, prior| {
+            Ok(match term {
+                Term::Nested(query) => self.query(*query)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     let mut types = vec![Type::Null; width];
@@ -741,36 +749,14 @@ impl Catalog {
                     sources,
                     filter,
                     group,
-                } => self.select(items, sources, filter, group, result.rows.len())?,
-            };
-            if union {
-                check_union_size(result.rows.len(), data.rows.len())?;
-            }
-            if branches
-                .first()
-                .is_some_and(|names| names.len() != data.names.len())
-            {
-                return Err("UNION width mismatch".into());
-            }
-            if branches.is_empty() {
-                types = branch_types;
-            } else {
-                for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
-                }
-            }
-            branches.push(data.names);
-            if result.rows.is_empty() {
-                result.rows = data.rows;
-            } else {
-                result.rows.extend(data.rows);
-            }
-        }
+                } => self.select(items, sources, filter, group, prior)?,
+            })
+        })?;
         if !q.order.is_empty() {
             let mut keys = vec![];
             for key in &q.order {
                 for slot in key.resolve(&branches)? {
-                    // UNION ALL and VALUES may contain mixed types. Reject incomparable
+                    // VALUES may contain mixed types. Reject incomparable
                     // keys before handing an infallible comparator to sort_by.
                     let mut sample = None;
                     for value in result
@@ -814,7 +800,7 @@ impl Catalog {
         if result.rows.len() < result.rows.capacity() / 2 {
             result.rows.shrink_to_fit();
         }
-        result.names = branches.remove(0);
+        result.names = branches.into_iter().next().unwrap();
         Ok(Table {
             types,
             data: result,

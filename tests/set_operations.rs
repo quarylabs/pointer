@@ -1,0 +1,99 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn whole_row_equality_and_multiplicity() {
+    let mut db = Session::default();
+    let left = "values (1,null),(1,null),(1,null),(2,null),(1,3),(1,3)";
+    let right = "values (1,null),(1,null),(1,3),(1,3),(1,3)";
+    let a = vec![Int(1), Null];
+    let b = vec![Int(2), Null];
+    let c = vec![Int(1), Int(3)];
+    for (op, expected) in [
+        ("union distinct", vec![c.clone(), a.clone(), b.clone()]),
+        ("except", vec![b.clone()]),
+        ("except all", vec![a.clone(), b]),
+        ("intersect distinct", vec![c.clone(), a.clone()]),
+        ("intersect all", vec![c.clone(), c, a.clone(), a]),
+    ] {
+        let sql = format!("{left} {op} {right} order by all");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, expected, "{op}");
+    }
+}
+
+#[test]
+fn precedence_parentheses_and_branch_ordering() {
+    let mut db = Session::default();
+    for (sql, expected) in [
+        (
+            "select 1 union select 2 intersect select 3",
+            vec![vec![Int(1)]],
+        ),
+        ("(select 1 union select 2) intersect select 3", vec![]),
+        (
+            "select 1 except select 1 union select 1",
+            vec![vec![Int(1)]],
+        ),
+        (
+            "select 1 union select 1 union all select 1",
+            vec![vec![Int(1)]; 2],
+        ),
+        (
+            "select 1 union all select 1 union select 1",
+            vec![vec![Int(1)]],
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, expected, "{sql}");
+    }
+    let out = db
+        .execute_one(
+            "select 1 as x union (values (3),(2) order by 1 limit 1)
+        intersect select 2 as y order by y desc limit 1",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["x"]);
+    assert_eq!(out.rows, [vec![Int(2)]]);
+}
+
+#[test]
+fn common_types_before_comparison() {
+    let mut db = Session::default();
+    for (sql, expected) in [
+        ("select 1 union select 1.0::double", Real(1.0)),
+        ("select true intersect select 1", Int(1)),
+        ("select 1 intersect select '1'", Text("1".into())),
+        ("select 1 except select 2.0::double where false", Real(1.0)),
+        ("select -0.0::double union select 0.0::double", Real(0.0)),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![expected]], "{sql}");
+    }
+    let out = db
+        .execute_one("select 'NaN'::double intersect select 'NaN'::double")
+        .unwrap();
+    assert!(matches!(out.rows[0][0], Real(n) if n.is_nan()));
+    for (inner, integer) in [
+        ("select 1.5::double union select 87", "87"),
+        ("(select 1.5::double union select 87)", "87.0"),
+    ] {
+        let sql = format!("{inner} union select 'text' order by 1");
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows[1],
+            [Text(integer.into())]
+        );
+    }
+}
+
+#[test]
+fn invalid_set_inputs_fail_before_limit_or_write() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    for sql in [
+        "insert into t select 1 except select 1,2 where false",
+        "select 1 intersect select 2,3 limit 0",
+        "select 1 union distinct all select 2",
+        "select 1 as a, 2 except select 2, 1 as a order by a",
+        "select 1 union (select 2",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+}

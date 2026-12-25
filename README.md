@@ -22,15 +22,20 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support INT (i32), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
-comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
-output names (including names from other UNION ALL branches) and one-based
+comma products, VALUES and derived queries. UNION, EXCEPT and INTERSECT
+default to DISTINCT and accept explicit DISTINCT or ALL. INTERSECT binds
+more tightly; parentheses can override precedence or scope ORDER BY and LIMIT.
+Set operators match columns by position and cast to common types before
+comparing whole rows, treating NULLs as equal. EXCEPT ALL subtracts matching
+copies and INTERSECT ALL keeps the smaller count. No BY NAME or collations.
+ORDER BY accepts output names (including names from other branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
 A nonnegative integer LIMIT applies after sorting the combined result.
 
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
-join products, and materialized UNION ALL results before LIMIT, are capped at
+join products, and materialized UNION inputs combined before DISTINCT or LIMIT, are capped at
 one million rows. WHERE supports three-valued AND.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
@@ -80,8 +85,8 @@ from the test runner's concurrent connections.
 This is a materializing prototype for small trusted inputs. No persistence,
 optimizer, multi-key grouping or extensions.
 Types are checked mostly at evaluation, not planned statically. Decimal literals
-use f64, FLOAT casts round through f32, UNION ALL checks width but does not
-infer a common type, and identifier, cast and error behavior are incomplete.
+use f64, FLOAT casts round through f32, and identifier, cast and error
+behavior are incomplete. Set operations reject unresolved mixed-type columns.
 Prefer AS for aliases. No performance or general SQL compatibility claim.
 
 ## Reproduce the pilot
