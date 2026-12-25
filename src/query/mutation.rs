@@ -1,12 +1,12 @@
 use super::{Catalog, Expr, Output, Parser, Result, Table, Type, Value};
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
 pub(crate) struct StoredTable {
     schema: Arc<()>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
-    versions: Vec<(u64, u64)>,
+    versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
     pub(super) table: Table,
     pub(super) defaults: Vec<Value>,
@@ -104,14 +104,22 @@ impl StoredTable {
             table,
             defaults,
             schema: Arc::new(()),
-            versions: (0..next_id).map(|id| (id, 0)).collect(),
+            versions: OnceLock::new(),
             next_id,
         }
     }
 
+    // Until the first edit, row IDs are dense and all revisions are zero.
+    fn versions(&self) -> &[(u64, u64)] {
+        self.versions
+            .get_or_init(|| (0..self.next_id).map(|id| (id, 0)).collect())
+    }
+
     fn append(&mut self, rows: Vec<crate::Row>) {
         let end = self.next_id + rows.len() as u64;
-        self.versions.extend((self.next_id..end).map(|id| (id, 0)));
+        if let Some(versions) = self.versions.get_mut() {
+            versions.extend((self.next_id..end).map(|id| (id, 0)));
+        }
         self.next_id = end;
         self.table.data.rows.extend(rows);
     }
@@ -121,7 +129,8 @@ impl StoredTable {
         std::ptr::eq(self, base)
             || (Arc::ptr_eq(&self.schema, &base.schema)
                 && self.next_id == base.next_id
-                && self.versions == base.versions)
+                && (self.versions.get().is_none() && base.versions.get().is_none()
+                    || self.versions() == base.versions()))
     }
 
     // Rebase local edits onto the latest committed rows, never rerunning predicates.
@@ -130,27 +139,27 @@ impl StoredTable {
             return Err("transaction conflict: schema changed".into());
         }
         let mut deleted = vec![];
-        for &(id, revision) in &base.versions {
-            let edit = local.versions.binary_search_by_key(&id, |v| v.0).ok();
-            if edit.is_some_and(|i| local.versions[i].1 == revision) {
+        for &(id, revision) in base.versions() {
+            let edit = local.versions().binary_search_by_key(&id, |v| v.0).ok();
+            if edit.is_some_and(|i| local.versions()[i].1 == revision) {
                 continue;
             }
             let index = self
-                .versions
+                .versions()
                 .binary_search_by_key(&id, |v| v.0)
                 .ok()
-                .filter(|&i| self.versions[i].1 == revision)
+                .filter(|&i| self.versions()[i].1 == revision)
                 .ok_or("transaction conflict: row changed")?;
             if let Some(i) = edit {
                 self.table.data.rows[index] = local.table.data.rows[i].clone();
-                self.versions[index] = local.versions[i];
+                self.versions.get_mut().unwrap()[index] = local.versions()[i];
             } else {
                 deleted.push(index);
             }
         }
         self.delete(deleted);
         // Both writers may have allocated the same private IDs.
-        let first = local.versions.partition_point(|v| v.0 < base.next_id);
+        let first = local.versions().partition_point(|v| v.0 < base.next_id);
         self.append(local.table.data.rows[first..].to_vec());
         Ok(())
     }
@@ -159,6 +168,7 @@ impl StoredTable {
         if indices.is_empty() {
             return;
         }
+        self.versions();
         let retain = || {
             let mut deleted = indices.iter().copied().peekable();
             let mut index = 0;
@@ -171,7 +181,7 @@ impl StoredTable {
         let mut keep = retain();
         self.table.data.rows.retain(|_| keep());
         let mut keep = retain();
-        self.versions.retain(|_| keep());
+        self.versions.get_mut().unwrap().retain(|_| keep());
     }
 
     fn slot(&self, column: &str) -> Result<usize> {
@@ -270,6 +280,9 @@ impl Catalog {
                     updates.push((slot, expr));
                 }
                 let indices = stored.matching_rows(&name, filter)?;
+                if !indices.is_empty() {
+                    stored.versions();
+                }
                 let rows = &mut stored.table.data.rows;
                 // All expressions see the original row, even when swapping columns.
                 let mut values = vec![];
@@ -280,7 +293,7 @@ impl Catalog {
                 }
                 let mut values = values.into_iter();
                 for index in indices {
-                    stored.versions[index].1 += 1;
+                    stored.versions.get_mut().unwrap()[index].1 += 1;
                     for (slot, _) in &updates {
                         rows[index][*slot] = values.next().unwrap();
                     }
