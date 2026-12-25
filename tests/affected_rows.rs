@@ -142,3 +142,21 @@ fn errors_do_not_publish_partial_changes_or_counts() {
         assert_eq!(db.execute_one("select * from t").unwrap().rows, before.rows);
     }
 }
+
+#[test]
+fn update_from_counts_matches_before_collapsing_duplicate_targets() {
+    let mut db = Session::default();
+    db.execute("create table t(i int primary key, v int); insert into t values (1,0),(2,0)")
+        .unwrap();
+    let sql = "update t set v=s.n from (values (1,3),(1,4),(2,5)) s(k,n) where t.i=s.k";
+    assert_count(&db.execute_one(sql).unwrap(), 3);
+    assert_count(
+        &db.execute_one("update t set v=1 from (values (9)) s(k) where t.i=s.k")
+            .unwrap(),
+        0,
+    );
+    assert_eq!(
+        db.execute_one("select v from t order by v").unwrap().rows,
+        [vec![Int(4)], vec![Int(5)]]
+    );
+}
