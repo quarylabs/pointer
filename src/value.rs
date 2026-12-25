@@ -9,6 +9,7 @@ pub(crate) enum Type {
     Float,
     Double,
     Text,
+    Blob,
 }
 impl Type {
     pub fn common(self, other: Self) -> Self {
@@ -40,6 +41,7 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
+    Blob(Box<[u8]>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -49,6 +51,16 @@ impl fmt::Display for Value {
             Self::Int(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
+            Self::Blob(bytes) => {
+                for &b in bytes {
+                    if (32..127).contains(&b) && !matches!(b, b'\\' | b'\'' | b'"') {
+                        write!(f, "{}", char::from(b))?;
+                    } else {
+                        write!(f, "\\x{b:02X}")?;
+                    }
+                }
+                Ok(())
+            }
             Self::Text(s) => write!(f, "{s}"),
         }
     }
@@ -61,6 +73,7 @@ impl Value {
             Self::Int(_) => Type::Int,
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
+            Self::Blob(_) => Type::Blob,
             Self::Text(_) => Type::Text,
         }
     }
@@ -131,6 +144,7 @@ impl Value {
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
         match (self, other) {
+            (Self::Blob(a), Self::Blob(b)) => Ok(a.cmp(b)),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {

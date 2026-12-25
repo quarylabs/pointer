@@ -1,6 +1,7 @@
 mod constraint;
 mod inspect;
 mod mutation;
+mod parquet;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -14,6 +15,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Text(String),
+    Blob(Box<[u8]>),
     Number(u64),
 }
 
@@ -22,6 +24,7 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
+            Value::Blob(b) => return Self::Blob(b.clone()),
             Value::Text(s) => return Self::Text(s.clone()),
             Value::Int(n) => f64::from(*n),
             Value::Float(n) => f64::from(*n),
@@ -268,7 +271,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(_) => Some("range"),
-            Relation::Derived(_) | Relation::Csv(_) => None,
+            Relation::Derived(_) | Relation::Csv(_) | Relation::Parquet(_) => None,
         })
     }
 }
@@ -277,6 +280,7 @@ enum Relation {
     Derived(Query),
     Range(Vec<Expr>),
     Csv(Box<csv::Scan>),
+    Parquet(String),
 }
 
 fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
@@ -519,13 +523,13 @@ impl Parser {
             if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
-                let from_csv = self.csv_shorthand();
+                let shorthand = self.fixture_shorthand();
                 let mut items = vec![];
-                if !from_csv {
+                if !shorthand {
                     self.require("select")?;
                 }
                 loop {
-                    if from_csv {
+                    if shorthand {
                         items.push(Item::Star);
                         break;
                     }
@@ -671,6 +675,23 @@ impl Parser {
         }
         Ok(None)
     }
+    fn fixture_shorthand(&self) -> bool {
+        let [Token::Word(from), rest @ ..] = self.tokens.as_slice() else {
+            return false;
+        };
+        from.quote_style.is_none()
+            && from.value.eq_ignore_ascii_case("from")
+            && match rest {
+                [Token::SingleQuotedString(path), ..] => {
+                    path.to_ascii_lowercase().ends_with(".parquet")
+                }
+                [Token::Word(name), Token::LParen, ..] if name.quote_style.is_none() => matches!(
+                    name.value.to_ascii_lowercase().as_str(),
+                    "read_csv" | "read_csv_auto" | "parquet_scan" | "read_parquet"
+                ),
+                _ => false,
+            }
+    }
     fn parse_from_clause(&mut self, depth: u8) -> Result<Vec<FromItem>> {
         let mut sources = vec![];
         if self.keyword("from") {
@@ -709,6 +730,18 @@ impl Parser {
             Relation::Range(args)
         } else if self.function("read_csv") || self.function("read_csv_auto") {
             Relation::Csv(Box::new(self.csv_scan()?))
+        } else if self.function("read_parquet") || self.function("parquet_scan") {
+            let Some(Token::SingleQuotedString(path)) = self.tokens.next() else {
+                return Err("expected Parquet fixture literal".into());
+            };
+            self.expect(Token::RParen)?;
+            Relation::Parquet(path)
+        } else if let Token::SingleQuotedString(path) = self.peek()
+            && path.to_ascii_lowercase().ends_with(".parquet")
+        {
+            let path = path.clone();
+            self.tokens.next();
+            Relation::Parquet(path)
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -1005,6 +1038,7 @@ impl Catalog {
             Relation::Derived(q) => self.query(q)?,
             Relation::Range(args) => range(args, &self.threads)?,
             Relation::Csv(scan) => scan.read(self)?,
+            Relation::Parquet(path) => parquet::read(self, &path)?,
         };
         if source.columns.len() > data.data.names.len() {
             return Err("too many column aliases".into());

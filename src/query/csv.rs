@@ -13,13 +13,6 @@ pub(super) struct Scan {
 }
 
 impl Parser {
-    pub(super) fn csv_shorthand(&self) -> bool {
-        matches!(self.tokens.as_slice(), [Token::Word(from), Token::Word(name), Token::LParen, ..]
-            if from.quote_style.is_none() && from.value.eq_ignore_ascii_case("from")
-            && name.quote_style.is_none() && (name.value.eq_ignore_ascii_case("read_csv")
-                || name.value.eq_ignore_ascii_case("read_csv_auto")))
-    }
-
     fn csv_string(&mut self) -> Result<String> {
         match self.tokens.next() {
             Some(Token::SingleQuotedString(s)) => Ok(s),

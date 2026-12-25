@@ -32,15 +32,32 @@ pub struct Session {
     transaction: Option<Transaction>,
 }
 
-type CsvReader = dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync;
+pub type ParquetReader = dyn Fn(&str) -> std::result::Result<Vec<u8>, String> + Send + Sync;
+pub type CsvReader = dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync;
 
 impl Session {
     /// Install a host-supplied data source. SQL itself has no filesystem access.
     pub fn with_csv_reader(
         reader: impl Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
     ) -> Self {
+        Self::with_fixture_readers(Some(Arc::new(reader)), None)
+    }
+
+    /// Completed scans across connections, or None when no reader was installed.
+    pub fn parquet_scans(&self) -> Option<usize> {
+        let db = self.committed.lock().unwrap();
+        db.parquet
+            .as_ref()
+            .map(|_| db.parquet_scans.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn with_fixture_readers(
+        csv: Option<Arc<CsvReader>>,
+        parquet: Option<Arc<ParquetReader>>,
+    ) -> Self {
         let catalog = Catalog {
-            csv: Some(Arc::new(reader)),
+            csv,
+            parquet,
             ..Catalog::default()
         };
         Self {
@@ -53,6 +70,8 @@ impl Session {
 #[derive(Clone, Default)]
 struct Catalog {
     csv: Option<Arc<CsvReader>>,
+    parquet: Option<Arc<ParquetReader>>,
+    parquet_scans: Arc<std::sync::atomic::AtomicUsize>,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }

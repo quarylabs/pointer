@@ -22,9 +22,10 @@ jobs:
           sparse-checkout: |
             test/sql
             data/csv
+            data/parquet-testing
           persist-credentials: false
       - name: Score whole files
-        run: cargo run --locked --bin score -- upstream/test/sql --fixture-root upstream/data/csv > score.tsv
+        run: cargo run --locked --bin score -- upstream/test/sql --fixture-root upstream/data/csv --parquet-root upstream/data/parquet-testing > score.tsv
       # A force-push can leave the previous tip outside all branches and tags.
       - name: Check out comparison revision
         if: env.BASE != '0000000000000000000000000000000000000000'
@@ -39,7 +40,11 @@ jobs:
           if [[ "$BASE" != 0000000000000000000000000000000000000000 ]]; then
             test "$(git -C baseline rev-parse HEAD)" = "$BASE"
             if [[ -f baseline/Cargo.toml ]]; then
-              cargo run --locked --manifest-path baseline/Cargo.toml --bin score -- upstream/test/sql --fixture-root upstream/data/csv > previous.tsv
+              flags=(--fixture-root upstream/data/csv)
+              if grep -q -- '--parquet-root' baseline/src/bin/score/fixtures.rs; then
+                flags+=(--parquet-root upstream/data/parquet-testing)
+              fi
+              cargo run --locked --manifest-path baseline/Cargo.toml --bin score -- upstream/test/sql "${flags[@]}" > previous.tsv
             fi
           fi
           bash tests/compare.sh previous.tsv score.tsv | tee -a "$GITHUB_STEP_SUMMARY"

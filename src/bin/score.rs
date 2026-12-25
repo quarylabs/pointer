@@ -69,6 +69,7 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
                 }
                 Value::Int(n) => s.parse::<i32>() == Ok(*n),
                 Value::Text(t) if t.is_empty() => s == "(empty)",
+                Value::Text(t) if t.contains('\0') => t.replace('\0', "\\0") == s,
                 _ => v.to_string() == s,
             };
             if !equal {
@@ -343,12 +344,26 @@ fn execute<'a>(
 ) -> Execution {
     let mut loops = vec![];
     let mut last_sql = None;
+    let mut parquet_start = None;
     let mut i = range.start;
     while i < range.end {
         let lines = records[i];
         let header: Vec<_> = lines[0].split_ascii_whitespace().collect();
         let single_line = lines.len() == 1;
         let result = match header.as_slice() {
+            ["require", name] if single_line && name.eq_ignore_ascii_case("parquet") => {
+                let count = db
+                    .default
+                    .parquet_scans()
+                    .filter(|_| {
+                        records[i + 1..range.end]
+                            .iter()
+                            .any(|lines| fixtures::has_parquet_literal(lines))
+                    })
+                    .ok_or_else(|| failure(i, &bindings, "unsupported requirement: parquet"))?;
+                parquet_start.get_or_insert(count);
+                Ok(())
+            }
             ["require", name] if single_line => require(name),
             ["concurrentloop", ..] if db.parallel => Err("nested concurrentloop".into()),
             ["concurrentloop", ..] if single_line => {
@@ -391,6 +406,9 @@ fn execute<'a>(
     }
     if let Some((start, _)) = loops.first() {
         return Err((*start, "missing endloop".into()));
+    }
+    if parquet_start.is_some() && parquet_start == db.default.parquet_scans() {
+        return Err((range.end, "no completed Parquet scan".into()));
     }
     if last_sql.is_none() {
         if db.parallel {
@@ -504,15 +522,12 @@ fn main() -> io::Result<()> {
                 return Ok(());
             }
         };
-        let session = match args.next() {
-            Some(dir) => fixtures::session(Path::new(&dir))?,
-            None => Session::default(),
-        };
+        let session = fixtures::session(&args.collect::<Vec<_>>())?;
         let (passed, total, status) = run_with(&input, session);
         println!(
             "{passed}\t{total}\t{}",
             status
-                .replace(['\t', '\r', '\n'], " ")
+                .replace(['\t', '\r', '\n', '\0'], " ")
                 .chars()
                 .take(240)
                 .collect::<String>()
@@ -520,14 +535,8 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     let root = Path::new(&root);
-    let fixtures = match (args.next(), args.next(), args.next()) {
-        (None, None, None) => None,
-        (Some(flag), Some(dir), None) if flag == "--fixture-root" => {
-            fixtures::session(Path::new(&dir))?;
-            Some(dir)
-        }
-        _ => return Err(io::Error::other("score TEST_SQL [--fixture-root DATA_CSV]")),
-    };
+    let fixtures: Vec<_> = args.collect();
+    fixtures::session(&fixtures)?;
     let mut files = vec![];
     inventory(root, &mut files)?;
     files.sort();
