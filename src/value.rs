@@ -615,6 +615,8 @@ impl Value {
             return Ok(self.integer().is_none().cmp(&other.integer().is_none()));
         }
         match (self, other) {
+            (Self::Timestamp(a), Self::Date(b)) => Ok(a.cmp(&super::Timestamp::new(*b, 0)?)),
+            (Self::Date(a), Self::Timestamp(b)) => Ok(super::Timestamp::new(*a, 0)?.cmp(b)),
             (Self::List(a), Self::List(b)) => a.compare(b),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
@@ -637,8 +639,6 @@ impl Value {
             // Coerce strings for predicates only: mixed sort keys must have
             // a single total order, not alternate lexical and calendar order.
             let ord = match (self, r) {
-                (Self::Timestamp(a), Self::Date(b)) => a.cmp(&super::Timestamp::new(*b, 0)?),
-                (Self::Date(a), Self::Timestamp(b)) => super::Timestamp::new(*a, 0)?.cmp(b),
                 (Self::Timestamp(a), Self::Text(s)) => a.cmp(&super::Timestamp::parse(s)?),
                 (Self::Text(s), Self::Timestamp(b)) => super::Timestamp::parse(s)?.cmp(b),
                 (Self::Date(a), Self::Text(s)) => a.cmp(&super::Date::parse(s)?),

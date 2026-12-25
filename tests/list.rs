@@ -184,3 +184,14 @@ fn ordering_direct_inserts_does_not_round_list_elements() {
         );
     }
 }
+
+#[test]
+fn conditional_list_comparison_promotes_dates_to_midnight() {
+    assert_eq!(
+        row(
+            "select nullif([date '2001-01-01'],[timestamp '2001-01-01']),
+    case [[timestamp '2001-01-01']] when [[date '2001-01-01']] then 1 end"
+        ),
+        ["NULL", "1"]
+    );
+}
