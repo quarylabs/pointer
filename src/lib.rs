@@ -1,3 +1,5 @@
+mod enums;
+pub use enums::EnumValue;
 mod query;
 mod threads;
 mod transaction;
@@ -32,11 +34,13 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    enums: enums::Registry,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }
 
 struct Parser {
+    enum_refs: enums::References,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
 }
@@ -70,9 +74,16 @@ impl Parser {
     }
     fn ty(&mut self) -> Result<Type> {
         match self.tokens.next() {
-            Some(Token::Word(w)) => Type::parse(&w.value),
+            Some(Token::Word(w)) => self.scalar_type(&w.value),
             _ => Err("expected type".into()),
         }
+    }
+    fn cast_expr(&mut self, depth: u8, optional: bool) -> Result<Expr> {
+        let x = self.expr(0, depth + 1)?;
+        self.require("as")?;
+        let ty = self.ty()?;
+        self.expect(Token::RParen)?;
+        Ok(Expr::Cast(Box::new(x), ty, optional))
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
         if depth > 64 {
@@ -96,15 +107,10 @@ impl Parser {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))
-        } else if self.keyword("cast") {
-            self.expect(Token::LParen)?;
-            let x = self.expr(0, depth + 1)?;
-            if !self.keyword("as") {
-                return Err("expected AS".into());
-            }
-            let ty = self.ty()?;
-            self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+        } else if self.function("cast") {
+            self.cast_expr(depth, false)?
+        } else if self.function("try_cast") {
+            self.cast_expr(depth, true)?
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -129,7 +135,7 @@ impl Parser {
         let mut chain = 0;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                left = Expr::Cast(Box::new(left), self.ty()?, false);
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 3 && self.keyword("is") {
@@ -167,7 +173,7 @@ enum Expr {
     Literal(Value),
     Neg(Box<Expr>),
     Abs(Box<Expr>),
-    Cast(Box<Expr>, Type),
+    Cast(Box<Expr>, Type, bool),
     Binary(Box<Expr>, Token, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
 }
@@ -177,7 +183,7 @@ impl Expr {
             Self::Slot(i) => *i == slot,
             Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
                 x.depends_only_on(slot)
             }
             Self::Binary(l, _, r) | Self::And(l, r) => {
@@ -185,7 +191,7 @@ impl Expr {
             }
         }
     }
-    fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
+    fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
         match self {
             Self::Column(qualifier, name) => {
                 let mut slots = names
@@ -201,10 +207,19 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
+            Self::Cast(x, target, optional) => {
+                x.bind(names, columns)?;
+                if *optional
+                    && !matches!(target, Type::Enum(_))
+                    && !matches!(x.ty(columns), Type::Enum(_))
+                {
+                    return Err("TRY_CAST requires an enum source or target".into());
+                }
+            }
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) => x.bind(names, columns)?,
             Self::Binary(l, _, r) | Self::And(l, r) => {
-                l.bind(names)?;
-                r.bind(names)?;
+                l.bind(names, columns)?;
+                r.bind(names, columns)?;
             }
             _ => {}
         }
@@ -213,11 +228,11 @@ impl Expr {
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
-            Self::Slot(i) => columns[*i],
+            Self::Slot(i) => columns[*i].clone(),
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::IsNull(..) | Self::And(..) => Type::Bool,
-            Self::Cast(_, t) => *t,
+            Self::Cast(_, t, _) => t.clone(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -253,7 +268,14 @@ impl Expr {
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Abs(x) => x.eval(row)?.unary(true),
-            Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Cast(x, t, optional) => {
+                let result = x.eval(row)?.cast(t.clone());
+                if *optional {
+                    Ok(result.unwrap_or(Value::Null))
+                } else {
+                    result
+                }
+            }
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
             Self::And(l, r) => match (l.eval(row)?, r.eval(row)?) {
                 (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
@@ -290,6 +312,7 @@ impl Session {
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
             current_threads: None,
+            enum_refs: Default::default(),
             tokens: tokens.into_iter(),
         };
         let mut results = vec![];

@@ -5,7 +5,11 @@ pub(super) enum Command {
     Begin,
     Commit,
     Rollback,
-    Sql(Statement, Option<Arc<std::sync::OnceLock<i32>>>),
+    Sql(
+        Statement,
+        Option<Arc<std::sync::OnceLock<i32>>>,
+        super::enums::References,
+    ),
 }
 
 impl Parser {
@@ -17,7 +21,11 @@ impl Parser {
         } else if self.keyword("rollback") {
             Command::Rollback
         } else {
-            return Ok(Command::Sql(self.statement()?, self.current_threads.take()));
+            return Ok(Command::Sql(
+                self.statement()?,
+                self.current_threads.take(),
+                std::mem::take(&mut self.enum_refs),
+            ));
         };
         self.keyword("transaction");
         Ok(command)
@@ -34,6 +42,7 @@ impl Transaction {
     fn publish(self, committed: &mut Catalog) -> Result<()> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
+        super::enums::publish(&self.base.enums, self.working.enums, &mut next.enums)?;
         for (name, base) in &self.base.tables {
             let local = self.working.tables.get(name);
             if local.is_some_and(|t| t.unchanged_from(base)) {
@@ -104,7 +113,7 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(stmt, current_threads) => {
+            Command::Sql(stmt, current_threads, refs) => {
                 // Batches parse up front, but settings are stable only within a statement.
                 if let Some(value) = current_threads {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());
@@ -114,14 +123,14 @@ impl Session {
                     {
                         // Keep a consistent view without locking out other connections during evaluation.
                         let mut snapshot = self.committed.lock().unwrap().clone();
-                        return snapshot.run(stmt);
+                        return snapshot.run(stmt, refs);
                     }
-                    return self.committed.lock().unwrap().run(stmt);
+                    return self.committed.lock().unwrap().run(stmt, refs);
                 };
                 if tx.aborted {
                     return Err("transaction is aborted".into());
                 }
-                return tx.working.run(stmt).inspect_err(|_| self.abort());
+                return tx.working.run(stmt, refs).inspect_err(|_| self.abort());
             }
         }
         Ok(Output::default())

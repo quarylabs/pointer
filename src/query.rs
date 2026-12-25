@@ -19,6 +19,7 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
+            Value::Enum(e) => return Self::Text(e.label().to_owned()),
             Value::Text(s) => return Self::Text(s.clone()),
             Value::Int(n) => f64::from(*n),
             Value::Float(n) => f64::from(*n),
@@ -44,6 +45,8 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
+    CreateEnum(String, Arc<super::enums::Definition>, bool),
+    DropEnum(String, bool),
     Threads(Option<Expr>),
     Create(
         String,
@@ -191,14 +194,14 @@ impl Input {
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
+        self.columns.extend(right.columns);
         if let Some(expr) = &mut on {
-            expr.bind(&self.names)?;
+            expr.bind(&self.names, &self.columns)?;
         }
         let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
             self.names.truncate(left_width);
-        } else {
-            self.columns.extend(right.columns);
+            self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
@@ -263,7 +266,8 @@ enum Relation {
 fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
-    for arg in args {
+    for mut arg in args {
+        arg.bind(&[], &[])?;
         match arg.eval(&[])? {
             Value::Int(n) => bounds.push(i64::from(n)),
             Value::Null => empty = true,
@@ -311,7 +315,7 @@ impl Table {
     fn cast_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
-                *v = v.clone().cast(*t)?;
+                *v = v.clone().cast(t.clone())?;
             }
         }
         Ok(())
@@ -368,6 +372,9 @@ impl Parser {
             self.expect(Token::Eq)?;
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
+            if self.keyword("type") {
+                return self.create_enum();
+            }
             self.require("table")?;
             let name = self.ident()?;
             if self.keyword("as") {
@@ -436,6 +443,13 @@ impl Parser {
             self.require("table")?;
             Ok(Statement::Mutate(self.ident()?, self.alter()?))
         } else if self.keyword("drop") {
+            if self.keyword("type") {
+                let optional = self.keyword("if");
+                if optional {
+                    self.require("exists")?;
+                }
+                return Ok(Statement::DropEnum(self.ident()?, optional));
+            }
             self.require("table")?;
             let if_exists = self.keyword("if");
             if if_exists {
@@ -738,8 +752,25 @@ impl Query {
 }
 
 impl Catalog {
-    pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
+    pub(super) fn run(
+        &mut self,
+        stmt: Statement,
+        refs: super::enums::References,
+    ) -> Result<Output> {
+        self.resolve_enums(refs)?;
         match stmt {
+            Statement::CreateEnum(name, def, if_missing) => match self.enums.entry(name) {
+                Entry::Occupied(_) if !if_missing => return Err("type already exists".into()),
+                Entry::Occupied(_) => {}
+                Entry::Vacant(entry) => {
+                    entry.insert(def);
+                }
+            },
+            Statement::DropEnum(name, optional) => {
+                if self.enums.remove(&name).is_none() && !optional {
+                    return Err("unknown type".into());
+                }
+            }
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(name, q) => {
@@ -772,7 +803,7 @@ impl Catalog {
                 let defaults = defaults
                     .into_iter()
                     .zip(&types)
-                    .map(|(expr, ty)| mutation::default_value(expr, *ty))
+                    .map(|(expr, ty)| mutation::default_value(expr, ty.clone()))
                     .collect::<Result<_>>()?;
                 let table = Table {
                     types,
@@ -840,14 +871,17 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for row in rows {
+                    for mut row in rows {
+                        for expr in &mut row {
+                            expr.bind(&[], &[])?;
+                        }
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                            *ty = ty.clone().common(expr.ty(&[]));
                         }
                     }
                     Table { types, data }
@@ -872,7 +906,7 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
+                    *ty = ty.clone().common(other);
                 }
             }
             branches.push(data.names);
@@ -880,6 +914,23 @@ impl Catalog {
                 result.rows = data.rows;
             } else {
                 result.rows.extend(data.rows);
+            }
+        }
+        // Mixed enum domains must use one lexical order throughout a sort.
+        for (i, ty) in types.iter().enumerate() {
+            let mixed_labels = *ty == Type::Mixed
+                && result
+                    .rows
+                    .iter()
+                    .map(|row| row[i].ty())
+                    .fold(Type::Null, Type::common)
+                    == Type::Text;
+            if *ty == Type::Text || mixed_labels {
+                for row in &mut result.rows {
+                    if let Value::Enum(e) = &row[i] {
+                        row[i] = Value::Text(e.label().to_owned());
+                    }
+                }
             }
         }
         if !q.order.is_empty() {
@@ -974,10 +1025,10 @@ impl Catalog {
             rows: vec![vec![]],
         });
         if let Some(x) = &mut filter {
-            x.bind(&names)?
+            x.bind(&names, &columns)?
         }
         let group = if let Some(mut key) = group {
-            key.bind(&names)?;
+            key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
                 return Err("expected GROUP BY column".into());
             };
@@ -996,13 +1047,13 @@ impl Catalog {
                     match &mut agg {
                         Aggregate::Count(arg) => {
                             if let Some(x) = arg {
-                                x.bind(&names)?;
+                                x.bind(&names, &columns)?;
                             }
                             exprs.push(Expr::Literal(Value::Int(0)));
                             types.push(Type::Int);
                         }
                         Aggregate::Sum(x) => {
-                            x.bind(&names)?;
+                            x.bind(&names, &columns)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(match x.ty(&columns) {
                                 Type::Float | Type::Double => Type::Double,
@@ -1011,7 +1062,7 @@ impl Catalog {
                             });
                         }
                         Aggregate::Min(x) => {
-                            x.bind(&names)?;
+                            x.bind(&names, &columns)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(x.ty(&columns));
                         }
@@ -1025,7 +1076,7 @@ impl Catalog {
                     for (i, (_, n)) in names.iter().enumerate() {
                         out.names.push(n.clone());
                         exprs.push(Expr::Slot(i));
-                        types.push(columns[i]);
+                        types.push(columns[i].clone());
                     }
                 }
                 Item::Expression(mut x, alias) => {
@@ -1033,7 +1084,7 @@ impl Catalog {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    x.bind(&names)?;
+                    x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -1125,7 +1176,7 @@ impl Catalog {
                 0
             };
             for (i, agg) in &aggregates {
-                agg.update(&mut out.rows[index][*i], &row, types[*i])?;
+                agg.update(&mut out.rows[index][*i], &row, types[*i].clone())?;
             }
         }
         if group.is_some() {

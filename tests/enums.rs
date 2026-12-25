@@ -1,0 +1,180 @@
+use pointer::{Session, Value};
+
+fn cells(db: &mut Session, sql: &str) -> Vec<String> {
+    db.execute_one(sql)
+        .unwrap()
+        .rows
+        .into_iter()
+        .flatten()
+        .map(|v| v.to_string())
+        .collect()
+}
+
+#[test]
+fn definitions_validate_labels_and_keep_case() {
+    let mut db = Session::default();
+    for labels in ["'a','a'", "1", "'a', NULL", "'x',"] {
+        assert!(
+            db.execute_one(&format!("create type e as enum({labels})"))
+                .is_err()
+        );
+    }
+    db.execute("create type E as enum ('x','X','','isn''t'); create type if not exists e as enum ('other')").unwrap();
+    assert!(db.execute_one("create type e as enum('x')").is_err());
+    assert_eq!(
+        cells(&mut db, "select 'X'::e, ''::e, 'isn''t'::e"),
+        ["X", "", "isn't"]
+    );
+    for sql in [
+        "select 'other'::e",
+        "select ' x'::e",
+        "select 0::e",
+        "select 'a'::enum()",
+        "select 'a'::enum('a','a')",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    db.execute("create type empty_type as enum(); select null::empty_type")
+        .unwrap();
+    assert!(db.execute_one("select ''::empty_type").is_err());
+}
+
+#[test]
+fn ordinal_comparison_and_label_coercion_are_distinct() {
+    let mut db = Session::default();
+    db.execute(
+        "create type e as enum ('z','a'); create table t (v e);
+        insert into t values ('a'),(null),('z'),('a')",
+    )
+    .unwrap();
+    assert_eq!(
+        cells(&mut db, "select v, count(*) from t group by v order by v"),
+        ["z", "1", "a", "2", "NULL", "1"]
+    );
+    assert_eq!(cells(&mut db, "select min(v) from t"), ["z"]);
+    assert_eq!(
+        cells(
+            &mut db,
+            "select 'z'::e < 'a'::e, 'z'::e < 'a', 'z'::e < 'a'::enum('a','z'), 'z'::e = 'z'::enum('a','z'), 'a'::e = 'missing'"
+        ),
+        ["true", "false", "false", "true", "false"]
+    );
+    assert_eq!(
+        cells(
+            &mut db,
+            "select v from t union all select 'b'::enum('b') order by 1"
+        ),
+        ["a", "a", "b", "z", "NULL"]
+    );
+}
+
+#[test]
+fn casts_remap_labels_not_indices_and_preserve_nulls() {
+    let mut db = Session::default();
+    db.execute(
+        "create type e as enum ('42','bad'); create table t as select '42'::e as v;
+        insert into t values ('bad'),(null)",
+    )
+    .unwrap();
+    let rows = db.execute_one("select v from t order by v").unwrap().rows;
+    assert!(matches!(&rows[0][0],Value::Enum(e) if e.label()=="42"));
+    assert_eq!(
+        cells(
+            &mut db,
+            "select v, try_cast(v as int), try_cast(v as enum('bad')) from t order by v"
+        ),
+        [
+            "42", "42", "NULL", "bad", "NULL", "bad", "NULL", "NULL", "NULL"
+        ]
+    );
+    assert_eq!(
+        cells(
+            &mut db,
+            "select '42'::e::int, '42'::e = 42, '42'::e::enum('bad','42')::varchar, try_cast('no' as e)"
+        ),
+        ["42", "true", "42", "NULL"]
+    );
+    assert!(
+        db.execute_one("select try_cast('bad'::e::int as e)")
+            .is_err()
+    );
+    assert!(
+        db.execute_one("select '42'::e::enum('bad')")
+            .unwrap_err()
+            .contains("with value 42 can't be cast")
+    );
+}
+
+#[test]
+fn bad_writes_are_atomic_and_columns_keep_their_dictionary() {
+    let mut db = Session::default();
+    db.execute("create type e as enum ('x','y'); create table t(v e); insert into t values ('x')")
+        .unwrap();
+    for sql in [
+        "insert into t values ('y'),('wrong')",
+        "update t set v='wrong'",
+        "alter table t alter v type enum('y')",
+    ] {
+        assert!(db.execute_one(sql).is_err());
+    }
+    db.execute("drop type e; drop type if exists e; create type e as enum ('new'); insert into t values ('y')").unwrap();
+    assert!(db.execute_one("insert into t values ('new')").is_err());
+    assert_eq!(cells(&mut db, "select v from t order by v"), ["x", "y"]);
+}
+
+#[test]
+fn catalog_is_transactional_and_shared_between_connections() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("begin; create type e as enum ('x'); select 'x'::e")
+        .unwrap();
+    assert!(b.execute_one("select 'x'::e").is_err());
+    a.execute("rollback").unwrap();
+    assert!(a.execute_one("select null::e").is_err());
+    a.execute("begin; create type e as enum ('x'); create table t(v e)")
+        .unwrap();
+    b.execute("create type e as enum ('y')").unwrap();
+    assert!(a.execute_one("commit").is_err());
+    assert!(a.execute_one("select * from t").is_err());
+    assert_eq!(cells(&mut a, "select 'y'::e"), ["y"]);
+}
+
+#[test]
+fn typed_null_does_not_mix_ordinal_and_lexical_sorting() {
+    let mut db = Session::default();
+    db.execute("create type e as enum('z','a')").unwrap();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select 'z'::e as v union all select 'a'::e
+        union all select 'b' union all select null::int order by v limit 1"
+        ),
+        ["a"]
+    );
+}
+
+#[test]
+fn try_cast_checks_declared_types_before_evaluating_nulls() {
+    let mut db = Session::default();
+    db.execute("create type e as enum ('1'); create table t (v e, s varchar)")
+        .unwrap();
+    for sql in [
+        "select try_cast(null::varchar as int)",
+        "values(try_cast(null::varchar as int))",
+        "select try_cast(s as int) from t",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .contains("requires an enum")
+        );
+    }
+    db.execute_one("insert into t values(null, null)").unwrap();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select try_cast(v as int), try_cast(s as e) from t"
+        ),
+        ["NULL", "NULL"]
+    );
+}

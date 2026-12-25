@@ -250,7 +250,10 @@ fn record(
         ["statement", "error"] => {
             // Only accept explicitly checked execution errors, never parse/feature failures.
             let err = db.execute_one(&sql).err().ok_or("expected error")?;
-            if matches!(err.as_str(), "integer overflow" | "invalid numeric cast")
+            let enum_conversion = err.starts_with("Type ENUM(")
+                && err.contains(" can't be cast to the destination type ENUM(");
+            if (enum_conversion
+                || matches!(err.as_str(), "integer overflow" | "invalid numeric cast"))
                 && expected == Some(&[err.as_str()][..])
             {
                 Ok(())
@@ -858,6 +861,17 @@ invalid numeric cast";
             run(&input.replace("query I writer", "query I reader")).2,
             "PASS"
         );
+    }
+
+    #[test]
+    fn checks_enum_conversion_diagnostics() {
+        let input = "statement error
+select 'x'::enum('x')::enum('y')
+----
+Type ENUM('x') with value x can't be cast to the destination type ENUM('y')";
+        assert_eq!(run(input).2, "PASS");
+        assert_ne!(run(&input.replace("value x", "value z")).2, "PASS");
+        assert_ne!(run(&input.replace("select ", "select missing, ")).2, "PASS");
     }
 
     #[test]
