@@ -10,6 +10,7 @@ pub enum Error {
     Overflow(String),
     Conversion(&'static str),
     IntegerConversion(String),
+    BigNumConversion(String),
     InvalidNumericText,
     DivisionByZero,
 }
@@ -63,7 +64,7 @@ impl Error {
             Self::Range(s) => ("Out of Range Error", s),
             Self::Overflow(s) => ("Out of Range Error", s),
             Self::Conversion(s) => ("Conversion Error", s),
-            Self::IntegerConversion(s) => ("Conversion Error", s),
+            Self::IntegerConversion(s) | Self::BigNumConversion(s) => ("Conversion Error", s),
             Self::InvalidNumericText => ("Conversion Error", "Could not convert string"),
             Self::DivisionByZero => ("Invalid Input Error", "Division by zero"),
         })
@@ -71,7 +72,7 @@ impl Error {
 
     pub(crate) fn message(self) -> String {
         match self {
-            Self::Other(s) => s,
+            Self::Other(s) | Self::BigNumConversion(s) => s,
             Self::Range(s) | Self::Conversion(s) => s.into(),
             Self::Overflow(_) => "integer overflow".into(),
             Self::IntegerConversion(_) => "integer out of range".into(),

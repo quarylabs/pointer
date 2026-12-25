@@ -12,6 +12,7 @@ enum GroupKey {
     Text(String),
     // Keep exact keys without imposing i128 alignment on the entire hash table.
     Integer([u8; 16]),
+    BigNum(Box<num_bigint::BigInt>),
     Number(u64),
 }
 
@@ -21,6 +22,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
+            Value::BigNum(n) => return Self::BigNum(n.clone()),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
             _ if ty == Type::Double => value.real().unwrap(),
@@ -220,7 +222,8 @@ impl SortKey {
             };
         }
         // Compare mixed numeric keys at a single width without rounding stored values.
-        let order = if ty == Type::Double && a.ty().integer() && b.ty().integer() {
+        let integral = |v: &Value| v.ty().integer() || matches!(v, Value::BigNum(_));
+        let order = if ty == Type::Double && integral(a) && integral(b) {
             a.real().unwrap().partial_cmp(&b.real().unwrap()).unwrap()
         } else {
             a.compare(b).expect("validated sort column")
@@ -374,6 +377,12 @@ impl Aggregate {
                             *total = total.checked_add(n).ok_or_else(|| {
                                 super::Error::Overflow("Overflow in UHUGEINT addition".into())
                             })?;
+                        }
+                        Value::BigNum(total) => {
+                            let Value::BigNum(n) = value.cast(ty)? else {
+                                unreachable!()
+                            };
+                            **total += *n;
                         }
                         Value::Real(total) => *total += value.real()?,
                         _ => unreachable!(),
@@ -1005,18 +1014,33 @@ impl Session {
     fn query_with_target(&self, mut q: Query, insert_target: bool) -> Result<Table> {
         let mut result = Output::default();
         // Use declared types, not the rows surviving LIMIT or a filter.
-        let mut unsigned_columns = HashSet::new();
+        #[derive(Default)]
+        struct Inputs {
+            unsigned: bool,
+            bignum: bool,
+            floating: bool,
+        }
+        impl Inputs {
+            fn include(&mut self, ty: Type) {
+                self.unsigned |= ty.unsigned();
+                self.bignum |= ty == Type::BigNum;
+                self.floating |= matches!(ty, Type::Float | Type::Double);
+            }
+        }
+        let mut inputs = Vec::<Inputs>::new();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         let single = q.terms.len() == 1;
         for term in q.terms {
+            let values = matches!(term, Term::Values(_));
             let Table {
                 types: branch_types,
                 data,
             } = match term {
                 Term::Values(rows) => {
                     let width = rows[0].len();
+                    inputs.resize_with(width, Inputs::default);
                     let mut types = vec![Type::Null; width];
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
@@ -1032,9 +1056,7 @@ impl Session {
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
-                            if expr.ty(&[]).unsigned() {
-                                unsigned_columns.insert(i);
-                            }
+                            inputs[i].include(expr.ty(&[]));
                             *ty = ty.common(expr.ty(&[]));
                         }
                     }
@@ -1059,9 +1081,10 @@ impl Session {
             {
                 return Err("UNION width mismatch".into());
             }
-            for (i, ty) in branch_types.iter().enumerate() {
-                if ty.unsigned() {
-                    unsigned_columns.insert(i);
+            if !values {
+                inputs.resize_with(branch_types.len(), Inputs::default);
+                for (input, &ty) in inputs.iter_mut().zip(&branch_types) {
+                    input.include(ty);
                 }
             }
             if branches.is_empty() {
@@ -1078,11 +1101,19 @@ impl Session {
                 result.rows.extend(data.rows);
             }
         }
-        // Direct inserts cast to their destination without a DOUBLE round trip.
+        // Direct inserts cast to the destination without an intermediate
+        // BIGNUM or DOUBLE cast, which can be lossy or unsupported.
         if branches.len() > 1 || has_values {
-            for (i, &ty) in types.iter().enumerate() {
+            for (i, input) in inputs.iter().enumerate() {
+                // An earlier signed/UHUGEINT pair can select DOUBLE before
+                // encountering a BIGNUM that covers both ranges exactly.
+                if types[i] == Type::Double && input.bignum && !input.floating {
+                    types[i] = Type::BigNum;
+                }
+                let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
-                    || (!insert_target && ty == Type::Double && unsigned_columns.contains(&i))
+                    || (!insert_target && ty == Type::BigNum)
+                    || (!insert_target && ty == Type::Double && (input.unsigned || input.bignum))
                 {
                     for row in &mut result.rows {
                         if row[i].ty() != ty {
@@ -1108,6 +1139,15 @@ impl Session {
                         .map(|row| &row[slot])
                         .filter(|v| **v != Value::Null)
                     {
+                        if matches!(value, Value::BigNum(_)) {
+                            match types[slot] {
+                                Type::Mixed => return Err("incompatible BIGNUM sort types".into()),
+                                Type::Double => {
+                                    value.real()?;
+                                }
+                                _ => {}
+                            }
+                        }
                         value.compare(sample.get_or_insert(value))?;
                     }
                     keys.push((slot, key, first));
@@ -1277,6 +1317,7 @@ impl Session {
                                 Type::Float | Type::Double => Type::Double,
                                 Type::Bool | Type::Null => Type::HugeInt,
                                 Type::UHugeInt => Type::UHugeInt,
+                                Type::BigNum => Type::BigNum,
                                 ty if ty.integer() => Type::HugeInt,
                                 _ => return Err("expected number in SUM".into()),
                             });

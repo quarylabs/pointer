@@ -21,9 +21,9 @@ The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
-UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), FLOAT, DOUBLE,
+UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), BIGNUM (VARINT), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
-arithmetic, / vs //, % (zero divisor errors for unsigned pairs, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
+arithmetic, / vs //, % (zero divisor errors for unsigned pairs and BIGNUM integer arithmetic, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order. Single, ungrouped
@@ -54,7 +54,7 @@ Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), COUNT(DISTINCT expr), MIN(expr), MAX(expr) and numeric SUM(expr)
 can project alongside expressions of the group key or constants when grouped.
 Range values and counts use BIGINT.
-UHUGEINT sums accumulate in checked UHUGEINT, other integer and boolean
+BIGNUM sums retain arbitrary precision. UHUGEINT sums accumulate in checked UHUGEINT, other integer and boolean
 sums in checked HUGEINT, floating sums in DOUBLE.
 SUM, MIN and MAX return NULL for empty or all-NULL inputs. COUNT(DISTINCT expr)
 counts unique non-NULL keys separately in each group. CONCAT accepts one or
@@ -78,7 +78,16 @@ ADD, SUBTRACT, MULTIPLY, DIVIDE and MOD use the existing operators
 (+, -, *, // and % respectively). TYPEOF reports the inferred SQL type
 without evaluating its argument. No DECIMAL or configurable IEEE mode.
 
-Integer literals start at INT and widen as needed. In integer arithmetic a
+Integer literals start at INT and widen as needed, reaching BIGNUM beyond
+128 bits. BIGNUM uses Rust's num-bigint for exact integer comparisons and
+arithmetic (+, -, *, //, %). Mixed floating operations use DOUBLE.
+BIGNUM text accepts a sign and decimal point but no whitespace or exponent;
+halfway values round away from zero, while FLOAT and DOUBLE round ties to even.
+Conversions back to fixed integers and DOUBLE check range. TRY_CAST returns
+NULL for recognized conversion failures, not errors evaluating the input or
+unsupported casts. This does not implement TRY(expr) or DECIMAL.
+
+In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
 unlike an explicit INT cast. Mixing signed and unsigned integer operands
 widens arithmetic to a signed type covering both ranges, or DOUBLE for
