@@ -217,7 +217,12 @@ impl StoredTable {
             .ok_or_else(|| format!("unknown column {column}"))
     }
 
-    pub(super) fn insert(&mut self, columns: Option<Vec<String>>, mut data: Output) -> Result<()> {
+    pub(super) fn insert(
+        &mut self,
+        columns: Option<Vec<String>>,
+        mut data: Output,
+        skip_conflicts: bool,
+    ) -> Result<()> {
         if let Some(columns) = columns {
             if columns.len() != data.names.len() {
                 return Err("wrong insert width".into());
@@ -240,8 +245,16 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
-        for key in &self.constraints {
-            key.check(self.table.data.rows.iter().chain(&data.rows))?;
+        if skip_conflicts {
+            super::constraint::skip_conflicts(
+                &self.constraints,
+                &self.table.data.rows,
+                &mut data.rows,
+            )?;
+        } else {
+            for key in &self.constraints {
+                key.check(self.table.data.rows.iter().chain(&data.rows))?;
+            }
         }
         self.append(data.rows);
         Ok(())
