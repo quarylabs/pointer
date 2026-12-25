@@ -144,11 +144,11 @@ impl Constraint {
         true
     }
 
-    fn has_null(&self, row: &Row) -> bool {
+    pub(super) fn has_null(&self, row: &Row) -> bool {
         self.columns.iter().any(|&i| matches!(row[i], Value::Null))
     }
 
-    fn key(&self, row: &Row) -> Vec<GroupKey> {
+    pub(super) fn key(&self, row: &Row) -> Vec<GroupKey> {
         self.columns
             .iter()
             .map(|&i| GroupKey::new(&row[i]))
@@ -203,16 +203,41 @@ impl Constraint {
     }
 }
 
+pub(super) fn conflict_target<'a>(
+    constraints: &'a [Constraint],
+    slots: &[usize],
+) -> Result<&'a Constraint> {
+    let mut keys = constraints.iter().filter(|key| key.kind != Kind::NotNull);
+    if slots.is_empty() {
+        let key = keys
+            .next()
+            .ok_or("ON CONFLICT requires a PRIMARY KEY or UNIQUE constraint")?;
+        if keys.next().is_some() {
+            return Err("Binder Error: Conflict target has to be provided for a DO UPDATE operation when the table has multiple UNIQUE/PRIMARY KEY constraints".into());
+        }
+        return Ok(key);
+    }
+    keys.find(|key| key.columns.len() == slots.len() && slots.iter().all(|&i| key.includes(i)))
+        .ok_or_else(|| "Binder Error: The specified columns as conflict target are not referenced by a UNIQUE/PRIMARY KEY CONSTRAINT".into())
+}
+
+pub(super) fn check_required(constraints: &[Constraint], rows: &[Row]) -> Result<()> {
+    for constraint in constraints {
+        if constraint.kind != Kind::Unique && rows.iter().any(|row| constraint.has_null(row)) {
+            return Err("Constraint Error: NOT NULL constraint failed".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn skip_conflicts(
     constraints: &[Constraint],
     stored: &[Row],
     rows: &mut Vec<Row>,
 ) -> Result<()> {
+    check_required(constraints, rows)?;
     let mut indexes = vec![];
     for constraint in constraints {
-        if constraint.kind != Kind::Unique && rows.iter().any(|row| constraint.has_null(row)) {
-            return Err("Constraint Error: NOT NULL constraint failed".into());
-        }
         if constraint.kind != Kind::NotNull {
             let seen: HashSet<_> = stored
                 .iter()

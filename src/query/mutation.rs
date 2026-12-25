@@ -1,5 +1,7 @@
+mod conflict;
 use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
+pub(crate) use conflict::ConflictClause;
 
 use std::sync::{Arc, OnceLock};
 
@@ -47,6 +49,12 @@ impl Parser {
         }
         Ok(items)
     }
+}
+
+pub(super) struct PreparedInsert {
+    pub rows: Vec<crate::Row>,
+    pub updates: std::collections::BTreeMap<usize, crate::Row>,
+    pub output: Output,
 }
 
 struct Projection {
@@ -339,9 +347,9 @@ impl StoredTable {
         name: &str,
         columns: Option<Vec<String>>,
         mut data: Output,
-        skip_conflicts: bool,
+        conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
-    ) -> Result<(Vec<crate::Row>, Output)> {
+    ) -> Result<PreparedInsert> {
         if let Some(columns) = columns {
             if columns.len() != data.names.len() {
                 return Err("wrong insert width".into());
@@ -364,7 +372,11 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
-        if skip_conflicts {
+        if let Some(clause) = conflict {
+            if !clause.ignore_all_keys() {
+                let projection = Projection::bind(self, name, returning)?;
+                return self.upsert(name, *clause, data.rows, projection);
+            }
             super::constraint::skip_conflicts(
                 &self.constraints,
                 &self.table.data.rows,
@@ -382,7 +394,11 @@ impl StoredTable {
             }
         }
         projection.set_count(data.rows.len())?;
-        Ok((data.rows, projection.result))
+        Ok(PreparedInsert {
+            rows: data.rows,
+            updates: Default::default(),
+            output: projection.result,
+        })
     }
 
     fn bindings(&self, name: &str) -> Vec<(Option<String>, String)> {

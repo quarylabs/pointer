@@ -258,18 +258,33 @@ impl Expr {
         aliases: &mut [query::SelectAlias],
         offset: usize,
     ) -> Result<()> {
+        self.bind_visible(names, aliases, offset, names.len())
+    }
+
+    // Qualified references can also access slots hidden from bare names.
+    fn bind_visible(
+        &mut self,
+        names: &[(Option<String>, String)],
+        aliases: &mut [query::SelectAlias],
+        offset: usize,
+        visible: usize,
+    ) -> Result<()> {
         match self {
             Self::Regex(call) => {
                 call.bind_pattern()?;
                 for arg in &mut call.args {
-                    arg.bind_scope(names, aliases, offset)?;
+                    arg.bind_visible(names, aliases, offset, visible)?;
                 }
             }
             Self::Column(qualifier, name) => {
-                let mut slots = names
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (q, n))| n == name && (qualifier.is_none() || q == qualifier));
+                let mut slots = names.iter().enumerate().filter(|(i, (q, n))| {
+                    n == name
+                        && if qualifier.is_none() {
+                            *i < visible
+                        } else {
+                            q == qualifier
+                        }
+                });
                 let slot = if let Some((i, _)) = slots.next() {
                     i
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
@@ -292,20 +307,20 @@ impl Expr {
             }
             Self::Like(_, args) => {
                 for arg in args {
-                    arg.bind_scope(names, aliases, offset)?;
+                    arg.bind_visible(names, aliases, offset, visible)?;
                 }
             }
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.bind_scope(names, aliases, offset)?
+                x.bind_visible(names, aliases, offset, visible)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_scope(names, aliases, offset)?;
+                    x.bind_visible(names, aliases, offset, visible)?;
                 }
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
-                l.bind_scope(names, aliases, offset)?;
-                r.bind_scope(names, aliases, offset)?;
+                l.bind_visible(names, aliases, offset, visible)?;
+                r.bind_visible(names, aliases, offset, visible)?;
             }
             _ => {}
         }

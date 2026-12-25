@@ -72,7 +72,8 @@ pub(super) enum Statement {
         String,
         Option<Vec<String>>,
         Query,
-        bool,
+        Option<String>,
+        Option<Box<mutation::ConflictClause>>,
         Vec<mutation::Returning>,
     ),
     Mutate(String, Mutation),
@@ -621,6 +622,7 @@ impl Parser {
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
+            let alias = self.keyword("as").then(|| self.ident()).transpose()?;
             let columns = if self.eat(Token::LParen) {
                 let mut list = vec![self.ident()?];
                 while self.eat(Token::Comma) {
@@ -632,17 +634,13 @@ impl Parser {
                 None
             };
             let query = self.query(0)?;
-            let skip_conflicts = self.keyword("on");
-            if skip_conflicts {
-                self.require("conflict")?;
-                self.require("do")?;
-                self.require("nothing")?;
-            }
+            let conflict = self.conflict_clause()?;
             Ok(Statement::Insert(
                 name,
                 columns,
                 query,
-                skip_conflicts,
+                alias,
+                conflict,
                 self.returning()?,
             ))
         } else if self.keyword("update") {
@@ -1254,14 +1252,26 @@ impl Catalog {
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => return self.mutate(name, change),
-            Statement::Insert(name, columns, q, skip_conflicts, returning) => {
+            Statement::Insert(name, columns, q, alias, conflict, returning) => {
                 let data = self.query(q)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                let (rows, output) =
-                    table.prepare_insert(&name, columns, data, skip_conflicts, returning)?;
+                let mutation::PreparedInsert {
+                    rows,
+                    updates,
+                    output,
+                } = table.prepare_insert(
+                    alias.as_deref().unwrap_or(&name),
+                    columns,
+                    data,
+                    conflict,
+                    returning,
+                )?;
+                if !updates.is_empty() {
+                    Arc::make_mut(table).apply_upsert_updates(updates);
+                }
                 if rows.is_empty() {
                     return Ok(output);
                 }
