@@ -161,14 +161,20 @@ fn conversion_and_arithmetic_are_checked() {
 }
 
 #[test]
-fn ordered_insert_uses_duration_but_preserves_text() {
-    for typed in ["null::interval", "interval '1 year'"] {
+fn ordered_insert_uses_destination_type() {
+    for typed in ["null::interval", "interval '3 years'"] {
         let mut db = Session::default();
-        db.execute(&format!("create table t(s varchar); insert into t values ('10 days'),('2d'),({typed}) order by 1 limit 1")).unwrap();
-        assert_eq!(
-            db.execute_one("select * from t").unwrap().rows[0][0].to_string(),
-            "2d"
-        );
+        db.execute(&format!(
+            "create table t(i interval, s varchar);
+            insert into t(s) values ('10 days'),('2d'),({typed}) order by 1 limit 1;
+            insert into t(i) values ('10 days'),('2d'),({typed}) order by 1 limit 1;
+            insert into t(s) values ('label'),({typed}) order by 1 desc limit 1"
+        ))
+        .unwrap();
+        let rows = db.execute_one("select * from t").unwrap().rows;
+        assert_eq!(rows[0][1].to_string(), "10 days");
+        assert_eq!(rows[1][0].to_string(), "2 days");
+        assert_eq!(rows[2][1].to_string(), "label");
     }
 }
 
