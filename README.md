@@ -41,6 +41,14 @@ COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
 of the group key or constants when grouped. Range values, counts and integer
 sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
 
+Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
+inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
+runs after WHERE and before outer ordering and LIMIT. NULL keys group together
+and sort last by default in either direction. ROW_NUMBER breaks ties in input
+order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
+in this pilot. Use a derived table to rank grouped results or filter ranks.
+Named windows, frames and QUALIFY are not supported.
+
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
