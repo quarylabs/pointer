@@ -390,7 +390,16 @@ impl Parser {
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
-            let columns = if self.eat(Token::LParen) {
+            let columns = if matches!(
+                self.tokens.as_slice(),
+                [
+                    Token::LParen,
+                    Token::Word(_),
+                    Token::Comma | Token::RParen,
+                    ..
+                ]
+            ) {
+                self.tokens.next();
                 let mut list = vec![self.ident()?];
                 while self.eat(Token::Comma) {
                     list.push(self.ident()?);

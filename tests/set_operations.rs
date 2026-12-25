@@ -96,6 +96,21 @@ fn common_types_before_comparison() {
 }
 
 #[test]
+fn insert_distinguishes_columns_from_set_operands() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int);
+        insert into t (select 2) union select 3;
+        insert into t(i) ((values (1)) except select 4)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by 1").unwrap().rows,
+        [vec![Int(1)], vec![Int(2)], vec![Int(3)]]
+    );
+}
+
+#[test]
 fn invalid_set_inputs_fail_before_limit_or_write() {
     let mut db = Session::default();
     db.execute_one("create table t(i int)").unwrap();
