@@ -50,7 +50,7 @@ impl Transaction {
                     next.tables.remove(name);
                 }
             } else if let Some(table) = local {
-                Arc::make_mut(current).merge(base, table)?;
+                Arc::make_mut(current).merge(name, base, table)?;
             } else {
                 return Err("transaction conflict: table changed".into());
             }
@@ -93,7 +93,10 @@ impl Session {
                 }
                 let base = self.committed.lock().unwrap().clone();
                 self.transaction = Some(Transaction {
-                    working: base.clone(),
+                    working: Catalog {
+                        local_keys: Some(Default::default()),
+                        ..base.clone()
+                    },
                     base,
                     aborted: false,
                 });

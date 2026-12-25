@@ -28,7 +28,7 @@ impl Type {
             "real" | "float" => Ok(Self::Float),
             "double" => Ok(Self::Double),
             "varchar" | "text" => Ok(Self::Text),
-            _ => Err(format!("unsupported type {s}")),
+            _ => Err(format!("unsupported type {s}").into()),
         }
     }
 }
@@ -92,7 +92,7 @@ impl Value {
             Self::Text(s) => s
                 .trim()
                 .parse::<f64>()
-                .map_err(|_| "invalid numeric cast")?,
+                .map_err(|_| crate::Error::InvalidNumericText)?,
             _ => self.real()?,
         };
         let rounded = if matches!(self, Self::Text(_)) {
@@ -122,7 +122,7 @@ impl Value {
                 n.checked_neg()
             }
             .map(Self::Int)
-            .ok_or("integer overflow".into()),
+            .ok_or(crate::Error::Overflow),
             _ => {
                 let n = self.real()?;
                 Ok(Self::Real(if abs { n.abs() } else { -n }))
@@ -172,7 +172,7 @@ impl Value {
                 _ => unreachable!(),
             }
             .map(Self::Int)
-            .ok_or("integer overflow".into());
+            .ok_or(crate::Error::Overflow);
         }
         if let (Self::Float(a), Self::Float(b)) = (&self, &r) {
             return Ok(Self::Float(match op {

@@ -2,7 +2,7 @@ mod constraint;
 mod mutation;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::StoredTable;
+pub(super) use mutation::{LocalKeys, StoredTable};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
@@ -33,6 +33,13 @@ impl GroupKey {
             n.to_bits()
         })
     }
+}
+
+const VECTOR_SIZE: usize = 2048;
+
+struct Branch<'a> {
+    prior_rows: usize,
+    chunks: Option<&'a mut Vec<usize>>,
 }
 
 const MAX_PRODUCT_ROWS: usize = 1_000_000;
@@ -85,7 +92,7 @@ impl SortKey {
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
                         if n == name && slot.replace(i).is_some_and(|old| old != i) {
-                            return Err(format!("ambiguous ORDER BY column {name}"));
+                            return Err(format!("ambiguous ORDER BY column {name}").into());
                         }
                     }
                 }
@@ -328,7 +335,7 @@ impl Parser {
         if self.keyword(k) {
             Ok(())
         } else {
-            Err(format!("expected {k}"))
+            Err(format!("expected {k}").into())
         }
     }
     pub(super) fn ident(&mut self) -> Result<String> {
@@ -384,7 +391,7 @@ impl Parser {
                 } else {
                     let col = self.ident()?;
                     if names.contains(&col) {
-                        return Err(format!("duplicate column {col}"));
+                        return Err(format!("duplicate column {col}").into());
                     }
                     types.push(self.ty()?);
                     defaults.push(self.column_constraints(&col, &mut constraints)?);
@@ -744,13 +751,13 @@ impl Catalog {
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(name, q) => {
                 if self.tables.contains_key(&name) {
-                    return Err(format!("table {name} already exists"));
+                    return Err(format!("table {name} already exists").into());
                 }
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
                     if !seen.insert(col) {
-                        return Err(format!("duplicate column {col}"));
+                        return Err(format!("duplicate column {col}").into());
                     }
                 }
                 for ty in &mut table.types {
@@ -767,7 +774,7 @@ impl Catalog {
             }
             Statement::Create(name, names, types, defaults, constraints) => {
                 if self.tables.contains_key(&name) {
-                    return Err(format!("table {name} already exists"));
+                    return Err(format!("table {name} already exists").into());
                 }
                 let defaults = defaults
                     .into_iter()
@@ -783,18 +790,24 @@ impl Catalog {
                 };
                 let mut stored = StoredTable::new(table, defaults);
                 for def in constraints {
-                    stored.add_constraint(def)?;
+                    stored.add_constraint(&name, def)?;
                 }
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
             Statement::Insert(name, columns, q) => {
-                let data = self.query(q)?.data;
+                let mut ends = vec![];
+                let data = self.query_stream(q, Some(&mut ends))?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data)?;
+                let local = self.local_keys.as_mut().map(|tables| {
+                    tables
+                        .entry(name.clone())
+                        .or_insert_with(|| LocalKeys::new(table))
+                });
+                Arc::make_mut(table).insert(&name, &ends, local.as_deref(), columns, data)?;
             }
         }
         Ok(Output::default())
@@ -825,10 +838,69 @@ impl Catalog {
             });
         }
         let mut result = Output::default();
+        let (types, branches) = self.query_terms(q.terms, &mut result, None)?;
+        if !q.order.is_empty() {
+            let compare = order_by(&q.order, &branches, &result.rows)?;
+            match q.limit {
+                Some(0) => {}
+                Some(k) if k <= MAX_TOP_N && k < result.rows.len() => {
+                    result.rows = top_n(result.rows.into_iter(), k, compare);
+                }
+                _ => result.rows.sort_by(compare),
+            }
+        }
+        Ok(Self::finish_query(result, types, branches, q.limit))
+    }
+    fn finish_query(
+        mut result: Output,
+        types: Vec<Type>,
+        mut branches: Vec<Vec<String>>,
+        limit: Option<usize>,
+    ) -> Table {
+        result.names = branches.remove(0);
+        if let Some(limit) = limit {
+            result.rows.truncate(limit);
+        }
+        // A batch keeps each result alive, even after grouping or LIMIT drops most rows.
+        if result.rows.len() < result.rows.capacity() / 2 {
+            result.rows.shrink_to_fit();
+        }
+        Table {
+            types,
+            data: result,
+        }
+    }
+    fn query_stream(&self, q: Query, chunks: Option<&mut Vec<usize>>) -> Result<Table> {
+        let Some(ends) = chunks else {
+            return self.query(q);
+        };
+        // Sorting produces a new stream, independent of the input boundaries.
+        if !q.order.is_empty() {
+            let table = self.query(q)?;
+            let len = table.data.rows.len();
+            ends.extend((VECTOR_SIZE..len).step_by(VECTOR_SIZE));
+            ends.push(len);
+            return Ok(table);
+        }
+        let mut data = Output::default();
+        let (types, branches) = self.query_terms(q.terms, &mut data, Some(ends))?;
+        Ok(Self::finish_query(data, types, branches, q.limit))
+    }
+    fn query_terms(
+        &self,
+        terms: Vec<Term>,
+        result: &mut Output,
+        mut chunks: Option<&mut Vec<usize>>,
+    ) -> Result<(Vec<Type>, Vec<Vec<String>>)> {
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
-        let union = q.terms.len() > 1;
-        for term in q.terms {
+        let union = terms.len() > 1;
+        for term in terms {
+            let mut source_ends = vec![];
+            let branch = Branch {
+                prior_rows: result.rows.len(),
+                chunks: chunks.as_ref().map(|_| &mut source_ends),
+            };
             let Table {
                 types: branch_types,
                 data,
@@ -857,8 +929,24 @@ impl Catalog {
                     sources,
                     filter,
                     group,
-                } => self.select(items, sources, filter, group, result.rows.len())?,
+                } => self.select(items, sources, filter, group, branch)?,
             };
+            if let Some(ends) = chunks.as_deref_mut() {
+                // Each UNION ALL arm starts a new stream.
+                let start = result.rows.len();
+                let end = start + data.rows.len();
+                if source_ends.is_empty() {
+                    ends.extend((start + VECTOR_SIZE..end).step_by(VECTOR_SIZE));
+                } else {
+                    ends.extend(
+                        source_ends
+                            .into_iter()
+                            .filter(|&n| n < data.rows.len())
+                            .map(|n| start + n),
+                    );
+                }
+                ends.push(end);
+            }
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
             }
@@ -882,30 +970,9 @@ impl Catalog {
                 result.rows.extend(data.rows);
             }
         }
-        if !q.order.is_empty() {
-            let compare = order_by(&q.order, &branches, &result.rows)?;
-            match q.limit {
-                Some(0) => {}
-                Some(k) if k <= MAX_TOP_N && k < result.rows.len() => {
-                    result.rows = top_n(result.rows.into_iter(), k, compare);
-                }
-                _ => result.rows.sort_by(compare),
-            }
-        }
-        if let Some(limit) = q.limit {
-            result.rows.truncate(limit);
-        }
-        // A batch keeps each result alive, even after grouping or LIMIT drops most rows.
-        if result.rows.len() < result.rows.capacity() / 2 {
-            result.rows.shrink_to_fit();
-        }
-        result.names = branches.remove(0);
-        Ok(Table {
-            types,
-            data: result,
-        })
+        Ok((types, branches))
     }
-    fn scan(&self, source: Source) -> Result<Input> {
+    fn scan(&self, source: Source, chunks: Option<&mut Vec<usize>>) -> Result<Input> {
         let (mut data, qualifier) = match source.relation {
             Relation::Table(n) => (
                 self.tables
@@ -915,7 +982,7 @@ impl Catalog {
                     .clone(),
                 source.alias.or(Some(n)),
             ),
-            Relation::Derived(q) => (self.query(q)?, source.alias),
+            Relation::Derived(q) => (self.query_stream(q, chunks)?, source.alias),
             Relation::Range(args) => (
                 range(args, &self.threads)?,
                 source.alias.or_else(|| Some("range".into())),
@@ -949,14 +1016,21 @@ impl Catalog {
         sources: Vec<FromItem>,
         mut filter: Option<Expr>,
         group: Option<Expr>,
-        prior_rows: usize,
+        mut branch: Branch<'_>,
     ) -> Result<Table> {
         let mut types = vec![];
         let mut input: Option<Input> = None;
+        // Only a projection of one stream preserves its input boundaries.
+        let projection = sources.len() == 1 && sources[0].joins.is_empty() && group.is_none();
         for source in sources {
-            let mut chain = self.scan(source.first)?;
+            let chunks = if projection {
+                branch.chunks.as_deref_mut()
+            } else {
+                None
+            };
+            let mut chain = self.scan(source.first, chunks)?;
             for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right)?, on)?;
+                chain.join(kind, self.scan(right, None)?, on)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, None)?;
@@ -1059,9 +1133,14 @@ impl Catalog {
             }
             out.rows.push(project(&[])?);
         }
+        if !aggregates.is_empty()
+            && let Some(ends) = branch.chunks.as_deref_mut()
+        {
+            ends.clear();
+        }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() {
-            check_union_size(prior_rows, rows.len())?;
+            check_union_size(branch.prior_rows, rows.len())?;
         }
         // Identity projections can reuse the scan, unless grouping must widen the key.
         if filter.is_none()
@@ -1096,6 +1175,19 @@ impl Catalog {
                 Ok(())
             })?;
             if filter.is_some() {
+                if let Some(ends) = branch.chunks {
+                    let mut start = 0;
+                    let mut kept = 0;
+                    for end in ends {
+                        let stop = (*end).min(out.rows.len());
+                        kept += out.rows[start..stop]
+                            .iter()
+                            .filter(|row| !row.is_empty())
+                            .count();
+                        start = stop;
+                        *end = kept;
+                    }
+                }
                 out.rows.retain(|row| !row.is_empty());
             }
             return Ok(Table { types, data: out });

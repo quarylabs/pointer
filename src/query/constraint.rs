@@ -1,5 +1,6 @@
-use super::{Expr, GroupKey, HashSet, Parser, Result, Token, Value};
-use crate::Row;
+use super::{Expr, GroupKey, Parser, Result, Token, Value};
+use crate::{Conflict, Error, KeyKind, Row, Violation};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -99,7 +100,7 @@ impl Definition {
                 .position(|n| n == &name)
                 .ok_or_else(|| format!("unknown column {name}"))?;
             if columns.contains(&slot) {
-                return Err(format!("duplicate key column {name}"));
+                return Err(format!("duplicate key column {name}").into());
             }
             columns.push(slot);
         }
@@ -108,6 +109,47 @@ impl Definition {
             columns,
         })
     }
+}
+
+// Each chunk probes committed indexes, checks NULLs, then appends to
+// local indexes. Preserve this order while scanning one constraint at a time.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Committed,
+    NotNull,
+    Local,
+}
+
+#[derive(Default)]
+pub(super) struct InsertFailure(Option<(usize, Phase, Error)>);
+
+impl InsertFailure {
+    fn record(&mut self, ends: &[usize], row: usize, phase: Phase, error: impl FnOnce() -> Error) {
+        let chunk = ends.partition_point(|&end| end <= row);
+        if self
+            .0
+            .as_ref()
+            .is_none_or(|(first, step, _)| (chunk, &phase) < (*first, step))
+        {
+            self.0 = Some((chunk, phase, error()));
+        }
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        self.0.map_or(Ok(()), |(_, _, error)| Err(error))
+    }
+}
+
+pub(super) enum Check<'a> {
+    Insert {
+        start: usize,
+        ends: &'a [usize],
+        is_local: &'a dyn Fn(usize) -> bool,
+        failure: &'a mut InsertFailure,
+    },
+    Update(&'a [usize]),
+    Build,
+    Commit,
 }
 
 impl Constraint {
@@ -135,14 +177,46 @@ impl Constraint {
         true
     }
 
-    pub(super) fn check<'a>(&self, rows: impl Iterator<Item = &'a Row>) -> Result<()> {
-        let mut seen = HashSet::new();
-        for row in rows {
-            if self.columns.iter().any(|&i| matches!(row[i], Value::Null)) {
+    pub(super) fn check<'a>(
+        &self,
+        table: &str,
+        names: &[String],
+        rows: impl Iterator<Item = &'a Row>,
+        mut check: Check<'_>,
+    ) -> Result<()> {
+        // Every primary key needs an entry; avoid rehashing large appends.
+        let mut seen = HashMap::with_capacity(if self.primary() {
+            rows.size_hint().0
+        } else {
+            0
+        });
+        let mut batch_duplicate = None;
+        for (index, row) in rows.enumerate() {
+            if let Some(&slot) = self
+                .columns
+                .iter()
+                .find(|&&i| matches!(row[i], Value::Null))
+            {
                 if self.kind == Kind::Unique {
                     continue;
                 }
-                return Err("Constraint Error: NOT NULL constraint failed".into());
+                let error = || {
+                    Error::Constraint(Violation::NotNull {
+                        table: table.to_owned(),
+                        column: names[slot].clone(),
+                    })
+                };
+                if let Check::Insert {
+                    start,
+                    ends,
+                    failure,
+                    ..
+                } = &mut check
+                {
+                    failure.record(ends, index - *start, Phase::NotNull, error);
+                    continue;
+                }
+                return Err(error());
             }
             if self.kind == Kind::NotNull {
                 continue;
@@ -152,15 +226,67 @@ impl Constraint {
                 .iter()
                 .map(|&i| GroupKey::new(&row[i]))
                 .collect();
-            if !seen.insert(key) {
-                return Err(if self.primary() {
-                    "Constraint Error: Duplicate key violates primary key constraint"
-                } else {
-                    "Constraint Error: Duplicate key violates unique constraint"
+            if let Some(previous) = seen.insert(key, index) {
+                // Duplicates within a single write fail while building the new keys,
+                // unlike a lookup that collides with an existing row.
+                let conflict = match &mut check {
+                    Check::Insert {
+                        start,
+                        ends,
+                        is_local,
+                        failure,
+                    } => {
+                        let (phase, conflict) = if is_local(previous) {
+                            (Phase::Local, Conflict::Batch)
+                        } else {
+                            (Phase::Committed, Conflict::Existing)
+                        };
+                        failure.record(ends, index - *start, phase, || {
+                            self.duplicate(names, row, conflict)
+                        });
+                        if conflict == Conflict::Existing {
+                            break;
+                        }
+                        continue;
+                    }
+                    Check::Update(indices)
+                        if indices.binary_search(&previous).is_ok()
+                            && indices.binary_search(&index).is_ok() =>
+                    {
+                        Conflict::Batch
+                    }
+                    Check::Update(_) => Conflict::Existing,
+                    Check::Commit => Conflict::Commit,
+                    Check::Build => Conflict::Build,
+                };
+                // Stored keys are verified before the incoming keys are appended.
+                if conflict == Conflict::Batch {
+                    batch_duplicate.get_or_insert(row);
+                    continue;
                 }
-                .into());
+                return Err(self.duplicate(names, row, conflict));
             }
         }
+        if let Some(row) = batch_duplicate {
+            return Err(self.duplicate(names, row, Conflict::Batch));
+        }
         Ok(())
+    }
+
+    fn duplicate(&self, names: &[String], row: &Row, conflict: Conflict) -> Error {
+        let key = self
+            .columns
+            .iter()
+            .map(|&i| (names[i].clone(), row[i].to_string()))
+            .collect();
+        Error::Constraint(Violation::Duplicate {
+            kind: if self.primary() {
+                KeyKind::Primary
+            } else {
+                KeyKind::Unique
+            },
+            key,
+            conflict,
+        })
     }
 }
