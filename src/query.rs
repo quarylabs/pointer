@@ -630,20 +630,6 @@ impl Parser {
                 self.prepared_snapshot.get_or_insert_default().clone(),
                 MetadataSource::Function,
             )
-        } else if self.keyword("pg_prepared_statements") {
-            Relation::Prepared(
-                self.prepared_snapshot.get_or_insert_default().clone(),
-                MetadataSource::PgView,
-            )
-        } else if matches!(self.tokens.as_slice().get(1), Some(Token::Period))
-            && self.keyword("pg_catalog")
-        {
-            self.expect(Token::Period)?;
-            self.require("pg_prepared_statements")?;
-            Relation::Prepared(
-                self.prepared_snapshot.get_or_insert_default().clone(),
-                MetadataSource::QualifiedPgView,
-            )
         } else if self.function("range") {
             let mut args = vec![self.expr(0, 0)?];
             while args.len() < 3 && self.eat(Token::Comma) {
@@ -657,7 +643,23 @@ impl Parser {
                 ..Query::default()
             })
         } else {
-            Relation::Table(self.ident()?)
+            let name = self.ident()?;
+            if name == "pg_prepared_statements" {
+                Relation::Prepared(
+                    self.prepared_snapshot.get_or_insert_default().clone(),
+                    MetadataSource::PgView,
+                )
+            } else if name == "pg_catalog" && self.eat(Token::Period) {
+                if self.ident()? != "pg_prepared_statements" {
+                    return Err("unknown pg_catalog view".into());
+                }
+                Relation::Prepared(
+                    self.prepared_snapshot.get_or_insert_default().clone(),
+                    MetadataSource::QualifiedPgView,
+                )
+            } else {
+                Relation::Table(name)
+            }
         };
         let alias = self.alias()?;
         let mut columns = vec![];

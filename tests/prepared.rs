@@ -312,3 +312,21 @@ fn rendered_literals_preserve_adjacent_apostrophes_and_fallback_quoting() {
         );
     }
 }
+
+#[test]
+fn quoted_metadata_view_identifiers() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 1").unwrap();
+    for name in [
+        r#""pg_prepared_statements""#,
+        r#""PG_CATALOG"."pg_prepared_statements""#,
+        r#"pg_catalog."pg_prepared_statements""#,
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("select name from {name}"))
+                .unwrap()
+                .rows,
+            [vec![Text("p".into())]]
+        );
+    }
+}
