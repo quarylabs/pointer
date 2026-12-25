@@ -200,6 +200,39 @@ struct Connections {
 }
 
 impl Connections {
+    fn load(&mut self, path: &str, bindings: &[Binding<'_>]) -> Result<(), String> {
+        // Validate a logical label only. Never construct a filesystem path.
+        let mut name = path
+            .strip_prefix("{TEST_DIR}/")
+            .ok_or("unsupported temporary database name")?
+            .to_owned();
+        for binding in bindings {
+            binding.substitute(&mut name)?;
+        }
+        let valid = name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            matches!(ext, "db" | "duckdb")
+                && stem.split('.').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+                })
+        });
+        if !valid {
+            return Err("unsupported temporary database name".into());
+        }
+        self.replace(Session::load_temporary)
+    }
+
+    fn replace(&mut self, reopen: fn(Session) -> Result<Session, String>) -> Result<(), String> {
+        if self.parallel {
+            return Err("database lifecycle in concurrentloop".into());
+        }
+        self.named.clear();
+        self.default = reopen(std::mem::take(&mut self.default))?;
+        Ok(())
+    }
+
     fn select<'a>(
         &mut self,
         header: &'a [&'a str],
@@ -270,8 +303,7 @@ fn require(name: &str) -> Result<(), String> {
         "notwindows" => !cfg!(windows),
         "notmingw" => !cfg!(all(windows, target_env = "gnu")),
         "notmusl" => !cfg!(target_env = "musl"),
-        // run owns one shared in-memory database for the entire file. There is
-        // neither forced disk storage nor a between-query reload to disable.
+        // Storage and restarts are explicit, never forced between queries.
         "skip_reload" | "noforcestorage" | "no_force_storage" => return Ok(()),
         _ => return Err(format!("unsupported requirement: {name}")),
     };
@@ -291,7 +323,15 @@ fn run(input: &str) -> (usize, usize, String) {
             // A comment can terminate a single-line directive without a blank line.
             if matches!(
                 block[0].split_ascii_whitespace().next(),
-                Some("loop" | "concurrentloop" | "foreach" | "endloop" | "require")
+                Some(
+                    "loop"
+                        | "concurrentloop"
+                        | "foreach"
+                        | "endloop"
+                        | "require"
+                        | "load"
+                        | "restart"
+                )
             ) && block.get(1).is_some_and(|s| s.starts_with('#'))
             {
                 records.push(&block[..1]);
@@ -338,6 +378,8 @@ fn execute<'a>(
         let header: Vec<_> = lines[0].split_ascii_whitespace().collect();
         let single_line = lines.len() == 1;
         let result = match header.as_slice() {
+            ["load", path] if single_line => db.load(path, &bindings),
+            ["restart"] if single_line => db.replace(Session::restart),
             ["require", name] if single_line => require(name),
             ["concurrentloop", ..] if db.parallel => Err("nested concurrentloop".into()),
             ["concurrentloop", ..] if single_line => {
@@ -387,7 +429,8 @@ fn execute<'a>(
         }
         return Err((range.end, "no SQL records".into()));
     }
-    Ok(())
+    db.named.clear();
+    db.default.close().map_err(|e| (range.end, e))
 }
 
 fn loop_end(records: &[&[&str]], start: usize) -> Result<usize, &'static str> {
@@ -552,6 +595,112 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_replaces_every_connection_and_only_restores_commits() {
+        let input = "load {TEST_DIR}/one-2.db
+# start fresh
+statement ok
+create table t(i int, s varchar default 'old')
+
+statement ok writer
+begin
+
+statement ok writer
+insert into t(i) values (1), (2)
+
+statement ok writer
+commit
+
+statement ok
+delete from t where i=1
+
+statement ok writer
+begin
+
+statement ok writer
+delete from t
+
+statement ok
+begin
+
+statement ok
+drop table t
+
+restart
+
+query IT writer
+select * from t
+----
+2\told
+
+statement ok writer
+insert into t(i) values (3)
+
+statement ok
+alter table t rename to u
+
+restart
+
+query IT
+select * from u order by i
+----
+2\told
+3\told
+
+load {TEST_DIR}/one-2.db
+
+statement ok writer
+create table u(k int)";
+        assert_eq!(run(input).2, "PASS");
+    }
+
+    #[test]
+    fn load_validates_the_expanded_label() {
+        let run_loop = |name: &str| {
+            run(&format!(
+            "foreach x {name}\n\nload {{TEST_DIR}}/{{x}}.test.duckdb\n\nstatement ok\ncreate table t(i int)\n\nendloop"
+        )).2
+        };
+        assert_eq!(run_loop("中文 another"), "PASS");
+        assert_ne!(run_loop("../escape"), "PASS");
+    }
+
+    #[test]
+    fn lifecycle_is_strict_and_does_not_count_as_sql() {
+        let query = "query I\nselect 1\n----\n1";
+        let load = "load {TEST_DIR}/x.db";
+        for bad in [
+            "load /tmp/x.db",
+            "load x.db",
+            "load :memory:",
+            "load {TEST_DIR}/.db",
+            "load {TEST_DIR}/../x.db",
+            "load {TEST_DIR}/a/b.db",
+            r"load {TEST_DIR}/a\b.db",
+            "load {TEST_DIR}/x.db readonly",
+            "load {TEST_DIR}/x.db readwrite v1.5.0",
+            "load {TEST_DIR}/x.db\nextra",
+            "restart extra",
+            "restart\nextra",
+        ] {
+            assert_ne!(
+                run(&format!("{load}\n\n{bad}\n\n{query}")).2,
+                "PASS",
+                "{bad}"
+            );
+        }
+        assert_ne!(run(&format!("restart\n\n{query}")).2, "PASS");
+        assert_ne!(run(&format!("{load}\n\nrestart")).2, "PASS");
+        for directive in [load, "restart"] {
+            for body in [
+                format!("loop i 0 1\n\n{directive}\n\nendloop"),
+                format!("concurrentloop i 0 1\n\n{directive}\n\n{query}\n\nendloop"),
+            ] {
+                assert_ne!(run(&format!("{load}\n\n{body}\n\n{query}")).2, "PASS");
+            }
+        }
+    }
     #[test]
     fn transactions_overlap_on_separate_connections() {
         use std::{

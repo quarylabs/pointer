@@ -77,7 +77,7 @@ Changes apply to new reservations, not in-flight work. At 1, no helpers run
 for new queries. Joins, aggregation and sorting remain serial. This is separate
 from the test runner's concurrent connections.
 
-This is a materializing prototype for small trusted inputs. No persistence,
+This is a materializing prototype for small trusted inputs. No durable storage,
 optimizer, multi-key grouping or extensions.
 Types are checked mostly at evaluation, not planned statically. Decimal literals
 use f64, FLOAT casts round through f32, UNION ALL checks width but does not
@@ -114,10 +114,24 @@ and statement error with an exact supported runtime message (integer overflow
 or invalid numeric cast). Parse errors never satisfy expected errors.
 A third statement token selects a named connection. A third query token
 selects a named connection unless it is a sort style (valuesort remains
-unsupported). Named and default connections share one database per file.
+unsupported). Named and default connections share the current database.
+
+The scorer starts in memory. A single-line `load {TEST_DIR}/name.db` replaces
+all connections with a fresh database, even for a repeated name. The label
+is never a host path: after loop expansion, only dot-separated nonempty
+alphanumeric, underscore or hyphen components ending in `.db` or `.duckdb`
+are accepted. Storage is a private anonymous temporary file.
+`restart` requires such a load. It disconnects named sessions, discards open
+transactions, writes committed tables (names, types, defaults and rows), then
+rebuilds a new catalog from the file and restores the thread limit. Clean
+completion also flushes before disposal. This is a private MessagePack snapshot,
+not a DuckDB file, WAL or crash recovery. No existing files, modes, storage
+versions or lifecycle operations inside parallel workers are supported.
+Neither directive counts as a SQL check.
+
 Sequential `loop i start end` (nonnegative i32 bounds, exclusive end) and
 `foreach name value ...` can nest and run in the same session until `endloop`.
-Bindings replace `{name}` or `${name}` in SQL only. Foreach supports literal
+Bindings replace `{name}` or `${name}` in SQL and load labels. Foreach supports literal
 tokens, comma-separated tuples and the pinned signed, unsigned, integral,
 numeric and alltypes collections.
 
@@ -131,8 +145,8 @@ Nested parallel loops, named connections inside workers, more than 64 workers,
 `concurrentforeach`, empty loops, exclusions, dynamic collections and control
 flow like `continue` are nonpasses.
 Single-line `require` checks use the worker target for `64bit`, `linux`,
-`windows`, `notwindows`, `notmingw` and `notmusl`. One in-memory database per
-file satisfies `skip_reload`, `noforcestorage` and `no_force_storage`.
+`windows`, `notwindows`, `notmingw` and `notmusl`. No automatic reload or forced
+storage satisfies `skip_reload`, `noforcestorage` and `no_force_storage`.
 Unmet or unknown requirements fail rather than skip. A file or loop body
 with only requirements cannot pass.
 Other directives including skips, labels, hashes and unsupported
@@ -154,6 +168,7 @@ See LICENSE.duckdb for upstream attribution.
 | Named connections and transactions | 51/6173 | 2/905 | 53/7078 |
 | Concurrent loops | 52/6173 | 2/905 | 54/7078 |
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
+| Private temporary loads and restarts | 65/6173 | 3/905 | 68/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and

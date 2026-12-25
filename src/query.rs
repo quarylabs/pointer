@@ -1,4 +1,5 @@
 mod mutation;
+mod storage;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
@@ -36,7 +37,7 @@ impl GroupKey {
 
 const MAX_PRODUCT_ROWS: usize = 1_000_000;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Table {
     types: Vec<Type>,
     data: Output,

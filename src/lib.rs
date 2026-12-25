@@ -18,7 +18,7 @@ pub use value::Value;
 type Result<T> = std::result::Result<T, String>;
 pub type Row = Vec<Value>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Output {
     pub names: Vec<String>,
     pub rows: Vec<Row>,
@@ -26,6 +26,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    temporary: Option<std::fs::File>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
 }
