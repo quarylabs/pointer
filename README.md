@@ -22,10 +22,18 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support INT (i32), FLOAT, DOUBLE,
 VARCHAR and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
-comma products, VALUES, derived queries and UNION ALL.
+comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
+output names (including names from other UNION ALL branches) and one-based
+positions, with ASC/DESC and NULLS FIRST/LAST (default last). A nonnegative
+integer LIMIT applies after sorting the combined result.
+
+One-argument range(n) produces 0 through n-1. Ranges and intermediate comma
+products are capped at one million rows. Ungrouped aggregate projections
+support COUNT(*), COUNT(), COUNT(expr) and MIN(expr), but cannot mix with
+scalar projections. Range values and counts use the pilot's INT, not BIGINT.
 
 This is a materializing prototype for small trusted inputs. No persistence,
-transactions, optimizer, grouping, explicit JOIN, ordering or extensions.
+transactions, optimizer, grouping, explicit JOIN or extensions.
 Types are checked mostly at evaluation, not planned statically. Decimal literals
 use f64, FLOAT casts round through f32, UNION ALL checks width but does not
 infer a common type, and identifier, cast and error behavior are incomplete.
@@ -67,6 +75,7 @@ See LICENSE.duckdb for upstream attribution.
 |---|---:|---:|---:|
 | Arithmetic | 2/6173 | 0/905 | 2/7078 |
 | In-memory pilot | 7/6173 | 0/905 | 7/7078 |
+| Ordering, limits, range and aggregates | 12/6173 | 0/905 | 12/7078 |
 
-The empty repository had no measured baseline. These seven small files cover
-21 records, not a representative percentage of DuckDB functionality.
+The empty repository had no measured baseline. These twelve small files cover
+38 records, not a representative percentage of DuckDB functionality.

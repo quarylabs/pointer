@@ -1,6 +1,111 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn nan_sorts_above_infinity_and_compares_equal() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("values (0/0), (null), (1/0), (2) order by 1")
+        .unwrap();
+    assert_eq!(out.rows[0], [Int(2)]);
+    assert_eq!(out.rows[1], [Real(f64::INFINITY)]);
+    assert!(matches!(out.rows[2][0], Real(v) if v.is_nan()));
+    assert_eq!(out.rows[3], [Null]);
+    assert_eq!(
+        db.execute_one("select min(x), min(x = x) from (values (0/0), (2)) t(x)")
+            .unwrap()
+            .rows,
+        [vec![Int(2), Bool(true)]]
+    );
+}
+
+#[test]
+fn range_and_filtered_aggregates() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select count(*) as n, count(x), min(x), min(-i)
+        from range(4) as r(i), (values (null), (7), (3)) as t(x) where i > 1",
+        )
+        .unwrap();
+    assert_eq!(out.names[0], "n");
+    assert_eq!(out.rows, [vec![Int(6), Int(4), Int(3), Int(-3)]]);
+    for source in [
+        "range(0)",
+        "range(-3)",
+        "range(null)",
+        "range(5) where range < 0",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("select count(), min(1) from {source}"))
+                .unwrap()
+                .rows,
+            [vec![Int(0), Null]]
+        );
+    }
+    assert_eq!(
+        db.execute_one(
+            "select count(*), min(range) from
+        (select * from range(5) union all select * from range(3) order by 1 desc limit 3) t"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(3), Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one("select count(null), min(null), min('b') from range(2)")
+            .unwrap()
+            .rows,
+        [vec![Int(0), Null, Text("b".into())]]
+    );
+    for sql in [
+        "select min(missing) from range(0)",
+        "select count(*), range from range(2)",
+        "select min(*) from range(1)",
+        "select * from range(1000001)",
+        "select count(*) from range(1001), range(1000)",
+        "select * from range(1.5)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn sort_union_then_limit() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select 2 as a, 4 as b union all select null, 5 union all
+        select 2 as x, 3 as y union all select 1, 6 order by x desc, 2 asc limit 3",
+        )
+        .unwrap();
+    assert_eq!(result.names, ["a", "b"]);
+    assert_eq!(
+        result.rows,
+        [
+            vec![Int(2), Int(3)],
+            vec![Int(2), Int(4)],
+            vec![Int(1), Int(6)]
+        ]
+    );
+    assert_eq!(
+        db.execute_one("values (2),(null),(4) order by 1 desc nulls first limit 2")
+            .unwrap()
+            .rows,
+        [vec![Null], vec![Int(4)]]
+    );
+    for sql in [
+        "select 1 as x, 2 union all select 3, 4 as x order by x",
+        "select 1 order by 0",
+        "select 1 order by 2",
+        "select 1 limit -1",
+        "values (1), ('a') order by 1",
+        "select 1 order by 1 nulls",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn changed_inputs_and_nulls() {
     let mut db = Session::default();
     db.execute(
@@ -33,7 +138,7 @@ fn failed_inserts_are_atomic_and_names_bind_on_empty_tables() {
         "select x from t a, t b",
         "select * from absent",
         "create table t(y float)",
-        "select * from t order by x",
+        "select * from t order by missing",
         "select 1 union all select 2,3",
         "select 2147483647+1",
         "select 'bad'::int",
