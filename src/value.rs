@@ -6,9 +6,11 @@ pub(crate) enum Type {
     Mixed,
     Bool,
     Int,
+    BigInt,
     Float,
     Double,
     Text,
+    TextList,
 }
 impl Type {
     pub fn common(self, other: Self) -> Self {
@@ -27,7 +29,7 @@ impl Type {
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
             "double" => Ok(Self::Double),
-            "varchar" | "text" => Ok(Self::Text),
+            "varchar" | "text" | "string" => Ok(Self::Text),
             _ => Err(format!("unsupported type {s}")),
         }
     }
@@ -37,9 +39,12 @@ pub enum Value {
     Bool(bool),
     Null,
     Int(i32),
+    /// BIGINT output for affected-row counts.
+    BigInt(i64),
     Float(f32),
     Real(f64),
     Text(String),
+    TextList(Vec<Option<String>>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -47,9 +52,31 @@ impl fmt::Display for Value {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Null => write!(f, "NULL"),
             Self::Int(n) => write!(f, "{n}"),
+            Self::BigInt(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
+            Self::TextList(items) => {
+                write!(f, "[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    match item {
+                        None => write!(f, "NULL")?,
+                        Some(s)
+                            if s.is_empty()
+                                || s.eq_ignore_ascii_case("NULL")
+                                || s.trim() != s
+                                || s.contains([',', '[', ']', '\'', '"', '\\']) =>
+                        {
+                            write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?
+                        }
+                        Some(s) => write!(f, "{s}")?,
+                    }
+                }
+                write!(f, "]")
+            }
         }
     }
 }
@@ -59,9 +86,11 @@ impl Value {
             Self::Null => Type::Null,
             Self::Bool(_) => Type::Bool,
             Self::Int(_) => Type::Int,
+            Self::BigInt(_) => Type::BigInt,
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
+            Self::TextList(_) => Type::TextList,
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {

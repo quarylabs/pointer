@@ -12,7 +12,7 @@ SELECT label, price * 2 AS total FROM items WHERE price > 1;
 SQL
 ```
 
-Expected rows: tea with 3.0 and cake with 9.0. The library exposes
+Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The library exposes
 `Session::execute` (batch) and `Session::execute_one` (one statement).
 
 ## Scope
@@ -32,20 +32,65 @@ remaining rows. Both accept nonnegative integers, alone or in either order.
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
-one million rows. WHERE supports three-valued AND.
+one million rows. Expressions support three-valued AND and OR, with AND
+binding more tightly than OR.
+Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
+and optional ESCAPE. Patterns match the entire value: `_` consumes one
+Unicode scalar, `%` any sequence. ESCAPE takes one byte or an empty string
+to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
+String filters support NOT, regexp_matches (search) and regexp_full_match.
+regexp_extract returns one capture (default 0, constant index 0–9);
+regexp_extract_all returns a VARCHAR list, with NULL for unmatched groups.
+regexp_replace supports backslash-number captures and replaces the first
+match by default. regexp_escape quotes literal text. Patterns may be columns.
+Literal flags: i/c (case), l (literal), s or m/n/p (dot matches or excludes
+newlines), g (global replacement), k (keep input on failed single extraction).
+The Rust regex crate implements a subset of DuckDB's RE2 behavior; syntax,
+limits and diagnostics can differ. No byte-mode \C, named struct extraction,
+or general list operations.
+
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
-COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
-of the group key or constants when grouped. Range values, counts and integer
-sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
+COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
+project alongside expressions of the group key or constants when grouped.
+Each single-expression aggregate accepts DISTINCT independently, per group
+or across the filtered input without GROUP BY. NULL inputs are ignored;
+with no non-NULL inputs COUNT returns zero and the others return NULL.
+Range values, counts and integer sums use checked INT, not DuckDB's wider
+result types. Floating sums and all products use DOUBLE.
+
+Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
+inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
+runs after WHERE and before outer ordering and LIMIT. NULL keys group together
+and sort last by default in either direction. ROW_NUMBER breaks ties in input
+order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
+in this pilot. Use a derived table to rank grouped results. Named windows
+and frames are not supported.
+
+QUALIFY filters ranked rows before outer ordering and LIMIT. It can reference
+input columns, explicit SELECT aliases and inline rankings not in the output.
+Input names take precedence over bare aliases; use alias.name to disambiguate.
+At least one ranking function must appear in this SELECT or its QUALIFY.
+
+```sql
+SELECT i FROM range(10) t(i)
+QUALIFY row_number() OVER (PARTITION BY i % 2 ORDER BY i DESC) = 1
+ORDER BY i;
+```
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
 columns default to INT.
+
+SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
+table_name (also DESC or SHOW) returns column_name, column_type, null, key,
+default and extra in declaration order. Use a parenthesized inspection as a
+source, e.g. SELECT column_name FROM (DESCRIBE items). Only named tables in
+the default schema are supported, not DESCRIBE SELECT or file paths.
 
 ALTER TABLE can rename tables or columns, add or drop columns, change a
 column type (optionally USING an expression), and set or drop constant
@@ -53,6 +98,32 @@ defaults. Added columns backfill existing rows. INSERT with a column list
 uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE accepts IF EXISTS.
+UPDATE ... FROM uses the same sources and joins as SELECT. Alias the source
+for a self join. SET and WHERE see the original target and source rows.
+The target/source product is limited to one million pairs. For duplicate
+matches, all assignments are evaluated but only the last matching source
+row supplies values. Do not rely on a particular order in DuckDB.
+
+INSERT, UPDATE and DELETE accept RETURNING with
+scalar expressions, aliases and wildcards. Results use cast, default-filled
+inserted rows, final updated rows or the original deleted rows. A failed
+projection leaves the whole statement unapplied. Without RETURNING, each
+mutation returns one BIGINT named `Count`, including zero for no matches.
+UPDATE counts matches even when values do not change. UPDATE FROM counts
+every matching pair, including repeated matches for one target. BIGINT is an
+output value here, not a new SQL column type.
+
+CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
+and column NOT NULL. Any NULL component is invalid for primary keys and
+exempts a row from a UNIQUE check. ALTER TABLE ADD PRIMARY KEY checks existing
+data. Key columns can be renamed but not dropped or retyped. Constraint names
+are accepted but not stored. Writes check the final rows using temporary hash
+sets, not persistent indexes; repeated single-row inserts can be quadratic.
+Concurrent writes that would create duplicate keys fail at commit.
+INSERT ... ON CONFLICT DO NOTHING skips rows conflicting with stored keys or
+earlier accepted rows in input order. It requires a PRIMARY KEY or UNIQUE
+constraint. Cast and NOT NULL failures still reject the whole statement.
+Explicit conflict targets and DO UPDATE are not supported.
 
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
@@ -60,6 +131,15 @@ state. Statements autocommit individually unless enclosed in BEGIN and COMMIT
 or ROLLBACK (each optionally followed by TRANSACTION). BEGIN snapshots the
 catalog and rows. Writes copy affected tables on demand. Parse and execution
 errors abort the transaction; COMMIT then rolls back, as does disconnecting.
+
+Prepared statements are private to each connection. For example:
+`PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.
+SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:
+`?` in occurrence order, one-based `$1` or `?1`, or named `$x` with
+`EXECUTE p(x := 42)`. Do not mix named and positional parameters.
+PREPARE validates syntax and stores tokens, not a cached query plan.
+EXECUTE binds scalar arguments as typed values and resolves tables and
+columns against the current transaction. Preparing the same name replaces it.
 
 Commits merge concurrent appends and changes to disjoint rows. Conflicting
 row or schema writes are checked optimistically at commit, not necessarily at
@@ -157,6 +237,7 @@ See LICENSE.duckdb for upstream attribution.
 | Named connections and transactions | 51/6173 | 2/905 | 53/7078 |
 | Concurrent loops | 52/6173 | 2/905 | 54/7078 |
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
+| Primary keys and uniqueness | 59/6173 | 2/905 | 61/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
