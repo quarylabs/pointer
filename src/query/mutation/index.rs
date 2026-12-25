@@ -3,11 +3,25 @@ use crate::query::{GroupKey, Statement};
 use crate::{Token, Type};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+// Object identities survive snapshot copies, not DROP and re-creation.
+pub(super) fn next_oid() -> i32 {
+    static NEXT: AtomicI32 = AtomicI32::new(3);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+pub(super) struct Entry {
+    name: String,
+    column: String,
+    oid: i32,
+}
 
 #[derive(Clone)]
 pub(super) struct Index {
     pub(super) slot: usize,
-    names: HashSet<String>,
+    names: HashMap<String, Entry>,
     // Stable IDs in scan order, not offsets into the compacted row buffer.
     postings: Arc<HashMap<GroupKey, Vec<u64>>>,
 }
@@ -38,17 +52,97 @@ impl Parser {
             self.require("not")?;
             self.require("exists")?;
         }
-        let name = self.ident()?;
+        let name = self.declared_name()?;
         self.require("on")?;
         let table = self.ident()?;
         self.expect(Token::LParen)?;
-        let column = self.ident()?;
+        let column = self.declared_name()?;
         self.expect(Token::RParen)?;
         Ok(Statement::CreateIndex(name, table, column, optional))
     }
 }
 
+fn identifier(name: &str) -> String {
+    // DuckDB's reserved keywords; quoted identifiers may contain arbitrary text.
+    const RESERVED: &str = "ALL ANALYSE ANALYZE AND ANY ARRAY AS ASC ASYMMETRIC BOTH CASE CAST CHECK COLLATE
+        COLUMN CONSTRAINT CREATE DEFAULT DEFERRABLE DESC DESCRIBE DISTINCT DO ELSE END EXCEPT FALSE FETCH FOR
+        FOREIGN FROM GROUP HAVING IN INITIALLY INTERSECT INTO LAMBDA LATERAL LEADING LIMIT MATCH_RECOGNIZE
+        NOT NULL OFFSET ON ONLY OR ORDER PIVOT PIVOT_LONGER PIVOT_WIDER PLACING PRIMARY QUALIFY REFERENCES
+        RETURNING SELECT SHOW SOME SUMMARIZE SYMMETRIC TABLE THEN TO TRAILING TRUE UNION UNIQUE UNPIVOT USING
+        VARIADIC WHEN WHERE WINDOW WITH";
+    if name.is_empty()
+        || name.starts_with(|c: char| c.is_ascii_digit())
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || RESERVED
+            .split_whitespace()
+            .any(|w| name.eq_ignore_ascii_case(w))
+    {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    } else {
+        name.to_owned()
+    }
+}
+
 impl Catalog {
+    pub(in crate::query) fn index_catalog(&self) -> super::Table {
+        use Type::{Bool, Int as Id, Text};
+        let columns = [
+            ("database_name", Text),
+            ("database_oid", Id),
+            ("schema_name", Text),
+            ("schema_oid", Id),
+            ("index_name", Text),
+            ("index_oid", Id),
+            ("table_name", Text),
+            ("table_oid", Id),
+            ("comment", Text),
+            ("tags", Text),
+            ("is_unique", Bool),
+            ("is_primary", Bool),
+            ("expressions", Text),
+            ("sql", Text),
+        ];
+        let (names, types) = columns.into_iter().map(|(n, t)| (n.to_owned(), t)).unzip();
+        let mut rows = Vec::new();
+        for table in self.tables.values() {
+            for index in &table.indexes {
+                let current = &table.column_names[index.slot];
+                for entry in index.names.values() {
+                    let column = identifier(if current.eq_ignore_ascii_case(&entry.column) {
+                        &entry.column
+                    } else {
+                        current
+                    });
+                    let sql = format!(
+                        "CREATE INDEX {} ON {}({column});",
+                        identifier(&entry.name),
+                        identifier(&table.display_name)
+                    );
+                    rows.push(vec![
+                        Value::Text("memory".into()),
+                        Value::Int(1),
+                        Value::Text("main".into()),
+                        Value::Int(2),
+                        Value::Text(entry.name.clone()),
+                        Value::Int(entry.oid),
+                        Value::Text(table.display_name.clone()),
+                        Value::Int(table.oid),
+                        Value::Null,
+                        Value::Text("{}".into()),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Text(format!("[{column}]")),
+                        Value::Text(sql),
+                    ]);
+                }
+            }
+        }
+        super::Table {
+            types,
+            data: super::Output { names, rows },
+        }
+    }
+
     pub(in crate::query) fn add_index(
         &mut self,
         name: String,
@@ -60,12 +154,13 @@ impl Catalog {
             .tables
             .get(&table)
             .ok_or_else(|| format!("unknown table {table}"))?;
-        let slot = stored.slot(&column)?;
+        let slot = stored.slot(&column.to_ascii_lowercase())?;
+        let key = name.to_ascii_lowercase();
 
         if self
             .tables
             .values()
-            .any(|t| t.indexes.iter().any(|i| i.names.contains(&name)))
+            .any(|t| t.indexes.iter().any(|i| i.names.contains_key(&key)))
         {
             return if optional {
                 Ok(())
@@ -74,12 +169,17 @@ impl Catalog {
             };
         }
         let stored = Arc::make_mut(self.tables.get_mut(&table).unwrap());
+        let entry = Entry {
+            name,
+            column,
+            oid: next_oid(),
+        };
         if let Some(index) = stored.indexes.iter_mut().find(|i| i.slot == slot) {
-            index.names.insert(name);
+            index.names.insert(key, entry);
         } else {
             let mut index = Index {
                 slot,
-                names: HashSet::from([name]),
+                names: HashMap::from([(key, entry)]),
                 postings: Default::default(),
             };
             index.extend(
@@ -96,7 +196,7 @@ impl Catalog {
         if let Some(table) = self
             .tables
             .values_mut()
-            .find(|t| t.indexes.iter().any(|i| i.names.contains(&name)))
+            .find(|t| t.indexes.iter().any(|i| i.names.contains_key(&name)))
         {
             let stored = Arc::make_mut(table);
             stored.indexes.retain_mut(|i| {
@@ -117,7 +217,7 @@ impl Catalog {
             .tables
             .values()
             .flat_map(|t| &t.indexes)
-            .flat_map(|i| &i.names)
+            .flat_map(|i| i.names.keys())
         {
             if !seen.insert(name) {
                 return Err("transaction conflict: duplicate index name".into());

@@ -39,6 +39,11 @@ table snapshots. Use `DROP INDEX [IF EXISTS] name` before dropping an indexed
 column or changing its type. Unique, expression and composite indexes are not
 supported.
 
+`SELECT * FROM duckdb_indexes()` lists one row per explicit index in the
+current snapshot, even when names share postings. Constraint keys are not
+listed. This pilot uses local INT object IDs and renders empty tags as
+the text `{}` rather than a MAP.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at

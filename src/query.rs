@@ -267,6 +267,7 @@ impl Source {
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
+            Relation::Indexes => Some("duckdb_indexes"),
             Relation::Range(_) => Some("range"),
             Relation::Derived(_) => None,
         })
@@ -275,6 +276,7 @@ impl Source {
 enum Relation {
     Table(String),
     Derived(Query),
+    Indexes,
     Range(Vec<Expr>),
 }
 
@@ -702,6 +704,9 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("duckdb_indexes") {
+            self.expect(Token::RParen)?;
+            Relation::Indexes
         } else if self.function("range") {
             let mut args = vec![self.expr(0, 0)?];
             while args.len() < 3 && self.eat(Token::Comma) {
@@ -1016,6 +1021,7 @@ impl Catalog {
                 }
             }
             Relation::Derived(q) => self.query(q)?,
+            Relation::Indexes => self.index_catalog(),
             Relation::Range(args) => range(args, &self.threads)?,
         };
         if source.columns.len() > data.data.names.len() {
