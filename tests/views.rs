@@ -208,3 +208,30 @@ fn renaming_a_dangling_view_does_not_require_its_source_at_commit() {
         [vec![Int(3)]]
     );
 }
+
+#[test]
+fn view_expansion_limit_is_shared_by_siblings_and_resets_per_statement() {
+    let mut db = Session::default();
+    db.execute("create view v1 as select 1 as i").unwrap();
+    for i in 2..=10 {
+        let prev = i - 1;
+        db.execute_one(&format!(
+            "create view v{i} as select a.i from v{prev} a, v{prev} b"
+        ))
+        .unwrap();
+    }
+    // v10 requires 1023 expansions. A single extra leaf fits, but a second does not.
+    let fits = "select a.i from v10 a, v1 b";
+    assert_eq!(db.execute_one(fits).unwrap().rows, [vec![Int(1)]]);
+    for sql in [
+        "with a as (select * from v10) select * from a, v1 b, v1 c",
+        "create view v11 as select a.i from v10 a, v10 b",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap_err().to_string(),
+            "view expansion limit exceeded"
+        );
+    }
+    assert!(db.execute_one("select * from v11").is_err());
+    assert_eq!(db.execute_one(fits).unwrap().rows, [vec![Int(1)]]);
+}

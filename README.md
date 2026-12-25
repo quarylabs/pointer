@@ -38,7 +38,9 @@ and column aliases without running projections. Each read binds against the
 current catalog snapshot, including changes to underlying tables. A WITH
 binding can shadow a view, but cannot change the sources inside that view.
 View definitions can have their own WITH clauses. Nested views and derived
-queries share the 24-level query depth limit. CREATE OR REPLACE VIEW,
+queries share the 24-level query depth limit. Each statement can expand up
+to 1,024 view references, including those inside other views or WITH clauses.
+Exceeding this budget fails the statement. CREATE OR REPLACE VIEW,
 CREATE VIEW IF NOT EXISTS, ALTER VIEW ... RENAME TO and DROP VIEW [IF EXISTS]
 participate in transactions. No temporary views, schemas or dependency tracking.
 

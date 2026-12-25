@@ -35,6 +35,7 @@ struct Catalog {
     views: HashMap<String, Arc<query::View>>,
     ctes: HashMap<String, Arc<query::Table>>,
     active_views: Vec<String>,
+    view_expansions: Arc<std::sync::atomic::AtomicUsize>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,

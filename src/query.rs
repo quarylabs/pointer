@@ -695,6 +695,8 @@ impl Parser {
 
 impl Catalog {
     pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
+        // Every nested scope shares this statement's counter, never a previous snapshot's.
+        self.view_expansions = Arc::default();
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::CreateView(name, view, replace, if_missing) => {

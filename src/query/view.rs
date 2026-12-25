@@ -1,5 +1,7 @@
 use super::{Catalog, HashSet, Parser, Result, Statement, Table, Token};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
+
+const MAX_VIEW_EXPANSIONS: usize = 1024;
 
 pub(crate) struct View {
     tokens: Vec<Token>,
@@ -131,6 +133,9 @@ impl Catalog {
     }
 
     pub(super) fn expand_view(&self, name: &str, view: &View, depth: u8) -> Result<Table> {
+        if self.view_expansions.fetch_add(1, Ordering::Relaxed) >= MAX_VIEW_EXPANSIONS {
+            return Err("view expansion limit exceeded".into());
+        }
         if self.active_views.iter().any(|v| v == name) {
             return Err("recursive view reference".into());
         }
