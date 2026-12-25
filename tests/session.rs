@@ -1,6 +1,15 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn filters_guard_casts_on_rejected_rows() {
+    let sql = "select x from (values ('bad'),('2')) r(x) where x <> 'bad' and x::int > 1";
+    assert_eq!(
+        Session::default().execute_one(sql).unwrap().rows,
+        [vec![Text("2".into())]]
+    );
+}
+
+#[test]
 fn grouping_normalizes_numeric_width_before_projection() {
     for rows in ["(3),(3e0)", "(3e0),(3)"] {
         let sql = format!("select x//2,count(*) from (values {rows}) r(x) group by x");

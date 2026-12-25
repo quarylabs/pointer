@@ -711,12 +711,10 @@ impl Session {
                     _ => {}
                 }
             }
-            if let Some(x) = &filter {
-                match x.eval(&row)? {
-                    Value::Bool(true) => {}
-                    Value::Bool(false) | Value::Null => continue,
-                    _ => return Err("expected boolean filter".into()),
-                }
+            if let Some(x) = &filter
+                && !x.matches_filter(&row)?
+            {
+                continue;
             }
             let index = if let Some(slot) = group {
                 match groups.entry(GroupKey::new(&row[slot])?) {

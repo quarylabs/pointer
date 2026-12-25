@@ -210,6 +210,16 @@ impl Expr {
             },
         }
     }
+    fn matches_filter(&self, row: &[Value]) -> Result<bool> {
+        if let Self::And(l, r) = self {
+            return Ok(l.matches_filter(row)? && r.matches_filter(row)?);
+        }
+        match self.eval(row)? {
+            Value::Bool(b) => Ok(b),
+            Value::Null => Ok(false),
+            _ => Err("expected boolean filter".into()),
+        }
+    }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
             Self::Slot(i) => Ok(row[*i].clone()),
