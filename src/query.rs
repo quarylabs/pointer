@@ -4,7 +4,7 @@ mod mutation;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::StoredTable;
+pub(super) use mutation::{PendingAppend, StoredTable};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 use window::Qualify;
@@ -25,6 +25,7 @@ enum GroupKey {
     Blob(Box<[u8]>),
     TextList(Box<[Option<String>]>),
     Number(u64),
+    BigInt(i64),
 }
 
 impl GroupKey {
@@ -36,6 +37,7 @@ impl GroupKey {
             Value::Blob(b) => return Self::Blob(b.clone()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::Int(n) => f64::from(*n),
+            Value::BigInt(n) => return Self::BigInt(*n),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
         };
@@ -909,7 +911,23 @@ impl Query {
 }
 
 impl Catalog {
-    pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
+    pub(super) fn run(
+        &mut self,
+        stmt: Statement,
+        mut pending: Option<&mut Option<PendingAppend>>,
+    ) -> Result<Output> {
+        if let Some(slot) = &mut pending
+            && let Some(mut batch) = slot.take()
+        {
+            match stmt {
+                Statement::Mutate(name, change) if batch.accepts(&name, &change) => {
+                    let output = batch.stage(self, change)?;
+                    **slot = Some(batch);
+                    return Ok(output);
+                }
+                _ => batch.flush(self),
+            }
+        }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
@@ -975,13 +993,20 @@ impl Catalog {
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                return Arc::make_mut(table).insert(
-                    &name,
-                    columns,
-                    data,
-                    skip_conflicts,
-                    returning,
-                );
+                let (rows, output) =
+                    table.prepare_insert(&name, columns, data, skip_conflicts, returning)?;
+                if rows.is_empty() {
+                    return Ok(output);
+                }
+                if let Some(slot) = pending
+                    && table.can_buffer_append()
+                    && Arc::strong_count(table) > 1
+                {
+                    *slot = Some(PendingAppend::new(name, rows));
+                } else {
+                    Arc::make_mut(table).append(rows);
+                }
+                return Ok(output);
             }
         }
         Ok(Output::default())
