@@ -707,7 +707,7 @@ impl Catalog {
             }
             Statement::Mutate(name, change, inputs) => {
                 for input in inputs {
-                    input.materialize(self)?;
+                    input.prepare(self, matches!(change, Mutation::Update(..)))?;
                 }
                 self.mutate(name, change)?;
             }

@@ -3,12 +3,17 @@ use std::sync::{Arc, OnceLock};
 
 type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
 
-pub(crate) type Scalar = Arc<OnceLock<(Type, Value)>>;
+pub(crate) type Subquery = Arc<OnceLock<Prepared>>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Exists,
+    Scalar,
+}
 
 enum Target {
     Membership(Column),
-    Scalar(Scalar),
-    Exists(Exists),
+    Subquery(Subquery, Kind),
 }
 
 // Materialize sources once against the enclosing statement snapshot.
@@ -19,40 +24,19 @@ pub(crate) struct Input {
 
 impl Input {
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
-        if let Target::Exists(cell) = self.target {
-            return cell
-                .set(Prepared::new(catalog, self.query)?)
-                .map_err(|_| "repeated EXISTS input".into());
-        }
-        let table = catalog.query_input(self.query, true)?;
+        self.prepare(catalog, false)
+    }
+
+    pub(super) fn prepare(self, catalog: &Catalog, update: bool) -> Result<()> {
         let column = match self.target {
-            Target::Exists(_) => unreachable!(),
-            Target::Scalar(cell) => {
-                let [ty] = table.types.as_slice() else {
-                    return Err("scalar subquery must return one column".into());
-                };
-                if table.data.rows.len() > 1 {
-                    return Err(
-                        "More than one row returned by a subquery used as an expression".into(),
-                    );
-                }
-                if *ty == Type::Mixed {
-                    return Err("scalar subquery requires a common type".into());
-                }
-                let value = table
-                    .data
-                    .rows
-                    .into_iter()
-                    .flatten()
-                    .next()
-                    .unwrap_or(Value::Null);
-                let ty = *ty;
+            Target::Subquery(cell, kind) => {
                 return cell
-                    .set((ty, coerce(value, ty)?))
-                    .map_err(|_| "repeated scalar input".into());
+                    .set(Prepared::new(catalog, self.query, kind, update)?)
+                    .map_err(|_| "repeated subquery input".into());
             }
             Target::Membership(column) => column,
         };
+        let table = catalog.query_input(self.query, true)?;
         let [ty] = table.types.as_slice() else {
             return Err("IN query must return one column".into());
         };
@@ -94,18 +78,13 @@ impl Parser {
 
     pub(crate) fn scalar_input(&mut self, depth: u8, exists: bool) -> Result<Expr> {
         let query = self.nested_input(depth)?;
-        if exists {
-            let cell = Exists::default();
-            self.inputs.push(Input {
-                query,
-                target: Target::Exists(cell.clone()),
-            });
-            return Ok(Expr::Exists(cell));
-        }
-        let cell = Scalar::default();
-        let target = Target::Scalar(cell.clone());
-        self.inputs.push(Input { query, target });
-        Ok(Expr::Scalar(cell))
+        let cell = Subquery::default();
+        let kind = if exists { Kind::Exists } else { Kind::Scalar };
+        self.inputs.push(Input {
+            query,
+            target: Target::Subquery(cell.clone(), kind),
+        });
+        Ok(Expr::Subquery(cell))
     }
 
     pub(crate) fn membership(&mut self, probe: Expr, depth: u8) -> Result<Expr> {
@@ -294,10 +273,10 @@ impl Predicate {
     }
 }
 
-pub(crate) type Exists = Arc<OnceLock<Prepared>>;
+const TOO_MANY: &str = "More than one row returned by a subquery used as an expression";
 
 pub(crate) enum Prepared {
-    Constant(bool),
+    Constant(Expr),
     Select {
         names: Vec<crate::Binding>,
         columns: Vec<Type>,
@@ -311,11 +290,12 @@ pub(crate) struct Probe {
     width: usize,
     filter: Option<Expr>,
     projection: Vec<Expr>,
-    limit_zero: bool,
+    limit: usize,
+    scalar_type: Option<Type>,
 }
 
 impl Prepared {
-    fn new(catalog: &Catalog, mut query: Query) -> Result<Self> {
+    fn new(catalog: &Catalog, mut query: Query, kind: Kind, update: bool) -> Result<Self> {
         use super::{Item, Term};
         // Keep the full executor for shapes where grouping or set operations
         // can change cardinality, or ORDER BY needs output-name resolution.
@@ -324,17 +304,38 @@ impl Prepared {
                 Term::Select {
                     items, group: None, ..
                 },
-            ] => items
-                .iter()
-                .all(|item| matches!(item, Item::Expression(..) | Item::Star)),
+            ] => match kind {
+                Kind::Scalar => update && matches!(items.as_slice(), [Item::Expression(..)]),
+                Kind::Exists => items
+                    .iter()
+                    .all(|item| matches!(item, Item::Expression(..) | Item::Star)),
+            },
             _ => false,
         };
         if !plain_select || !query.order.is_empty() {
             let table = catalog.query_input(query, true)?;
-            return Ok(Self::Constant(!table.data.rows.is_empty()));
+            if kind == Kind::Exists {
+                return Ok(Self::Constant(Expr::Literal(Value::Bool(
+                    !table.data.rows.is_empty(),
+                ))));
+            }
+            let [ty] = table.types.as_slice() else {
+                return Err("scalar subquery must return one column".into());
+            };
+            if table.data.rows.len() > 1 {
+                return Err(TOO_MANY.into());
+            }
+            let value = table
+                .data
+                .rows
+                .into_iter()
+                .flatten()
+                .next()
+                .unwrap_or(Value::Null);
+            return Self::scalar(*ty, value);
         }
         for input in query.inputs {
-            input.materialize(catalog)?;
+            input.prepare(catalog, update)?;
         }
         let Some(Term::Select {
             items,
@@ -364,12 +365,13 @@ impl Prepared {
             width,
             filter,
             projection,
-            limit_zero: query.limit == Some(0),
+            scalar_type: (kind == Kind::Scalar).then_some(Type::Null),
+            limit: query.limit.unwrap_or(usize::MAX),
         };
         // Release a self-contained scan before materializing sibling inputs.
         // A failed local bind is retried with the enclosing scope at bind time.
         if let Ok(local) = probe.bound(&names, &columns) {
-            return Ok(Self::Constant(local.materialize()?));
+            return local.materialize();
         }
         Ok(Self::Select {
             names,
@@ -378,9 +380,19 @@ impl Prepared {
         })
     }
 
+    fn scalar(ty: Type, value: Value) -> Result<Self> {
+        if ty == Type::Mixed {
+            return Err("scalar subquery requires a common type".into());
+        }
+        Ok(Self::Constant(Expr::Scalar(Arc::new((
+            ty,
+            coerce(value, ty)?,
+        )))))
+    }
+
     pub(crate) fn bind(&self, outer: &[crate::Binding], types: &[Type]) -> Result<Expr> {
         let (names, columns, probe) = match self {
-            Self::Constant(found) => return Ok(Expr::Literal(Value::Bool(*found))),
+            Self::Constant(expr) => return Ok(expr.clone()),
             Self::Select {
                 names,
                 columns,
@@ -411,7 +423,18 @@ impl Probe {
         for expr in probe.filter.iter_mut().chain(&mut probe.projection) {
             expr.bind(names, columns)?;
         }
+        if probe.scalar_type.is_some() {
+            let ty = probe.projection[0].ty(columns);
+            if ty == Type::Mixed {
+                return Err("scalar subquery requires a common type".into());
+            }
+            probe.scalar_type = Some(ty);
+        }
         Ok(probe)
+    }
+
+    pub(crate) fn ty(&self) -> Type {
+        self.scalar_type.unwrap_or(Type::Bool)
     }
 
     pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
@@ -429,33 +452,66 @@ impl Probe {
     }
 
     // Preserve eager projection errors for uncorrelated inputs.
-    fn materialize(&self) -> Result<bool> {
-        let mut found = false;
+    fn materialize(&self) -> Result<Prepared> {
+        let mut count: usize = 0;
+        let mut value = Value::Null;
         for row in self.rows.iter() {
             if self.matches(row)? {
                 for expr in &self.projection {
-                    expr.eval(row)?;
+                    let projected = expr.eval(row)?;
+                    if count == 0 {
+                        value = projected;
+                    }
                 }
-                found = true;
+                count += 1;
             }
         }
-        Ok(found && !self.limit_zero)
+        let count = count.min(self.limit);
+        if let Some(ty) = self.scalar_type {
+            if count > 1 {
+                return Err(TOO_MANY.into());
+            }
+            Prepared::scalar(ty, if count == 0 { Value::Null } else { value })
+        } else {
+            Ok(Prepared::Constant(Expr::Literal(Value::Bool(count != 0))))
+        }
     }
 
     pub(crate) fn eval(&self, outer: &[Value]) -> Result<Value> {
-        if self.limit_zero {
-            return Ok(Value::Bool(false));
+        let empty = if self.scalar_type.is_some() {
+            Value::Null
+        } else {
+            Value::Bool(false)
+        };
+        if self.limit == 0 {
+            return Ok(empty);
         }
-        let mut row = Vec::with_capacity(self.width + outer.len());
+        let mut result = None;
+        let mut joined = Vec::new();
         for inner in self.rows.iter() {
-            row.clear();
-            row.extend_from_slice(inner);
-            row.extend_from_slice(outer);
-            if self.matches(&row)? {
+            let row = if self.width == 0 {
+                outer
+            } else {
+                joined.clear();
+                joined.extend_from_slice(inner);
+                joined.extend_from_slice(outer);
+                &joined
+            };
+            if !self.matches(row)? {
+                continue;
+            }
+            let Some(ty) = self.scalar_type else {
                 return Ok(Value::Bool(true));
+            };
+            if result.is_some() {
+                return Err(TOO_MANY.into());
+            }
+            result = Some(coerce(self.projection[0].eval(row)?, ty)?);
+            if self.limit == 1 {
+                break;
             }
         }
-        Ok(Value::Bool(false))
+        Ok(result.unwrap_or(empty))
     }
 }
 
@@ -479,7 +535,7 @@ fn uncorrelated_exists_releases_scan_before_outer_binding() {
         ..Query::default()
     };
     assert!(matches!(
-        Prepared::new(&Catalog::default(), query),
-        Ok(Prepared::Constant(true))
+        Prepared::new(&Catalog::default(), query, Kind::Exists, false),
+        Ok(Prepared::Constant(Expr::Literal(Value::Bool(true))))
     ));
 }

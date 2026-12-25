@@ -262,3 +262,93 @@ fn exists_preserves_outer_duplicates_but_not_inner_multiplicity() {
         .rows;
     assert_eq!(rows, [vec![Int(1), Int(2)]]);
 }
+
+#[test]
+fn update_scalars_see_the_original_target_in_set_and_where() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int, y int);
+         insert into t values (1,10),(2,20),(3,30);
+         update t set x=(select x);
+         update t set x=(select y), y=(select (select t.x + 1))
+         where (select x < 3);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by x").unwrap().rows,
+        [
+            vec![Int(3), Int(30)],
+            vec![Int(10), Int(2)],
+            vec![Int(20), Int(3)]
+        ]
+    );
+}
+
+#[test]
+fn update_scalar_lookup_shadows_bare_names_and_reads_a_snapshot() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(k int, x int);
+         insert into t values (1,10),(2,20),(3,30);
+         update t set x=(select x from t prev where k=t.k-1);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select k, x from t order by k")
+            .unwrap()
+            .rows,
+        [
+            vec![Int(1), Null],
+            vec![Int(2), Int(10)],
+            vec![Int(3), Int(20)]
+        ]
+    );
+    for sql in [
+        "update t set x=(select t.x from (values (1)) t(y))",
+        "update t set x=(select missing) where false",
+        "update t set x=(select x, k)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn update_scalar_checks_cardinality_per_row_before_publishing() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); insert into t values (1),(2)")
+        .unwrap();
+    let error = db
+        .execute_one("update t set x=(select null from (values (1),(2)) s(k) where k<=x)")
+        .unwrap_err();
+    assert!(error.to_string().contains("More than one row returned"));
+    assert_eq!(
+        db.execute_one("select x from t order by x").unwrap().rows,
+        [vec![Int(1)], vec![Int(2)]]
+    );
+    db.execute_one(
+        "update t set x=(select k+x from (values (4),(5)) s(k) limit 1)
+         where (select x limit 0) is null",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t order by x").unwrap().rows,
+        [vec![Int(5)], vec![Int(6)]]
+    );
+}
+
+#[test]
+fn nested_scalar_and_exists_share_update_scopes() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int); insert into t values (1),(2);
+         update t set x=(select (select k+t.x) from (values (10)) s(k)
+                         where exists(select 1 where k=10 and x=2));",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t order by x nulls first")
+            .unwrap()
+            .rows,
+        [vec![Null], vec![Int(12)]]
+    );
+}
