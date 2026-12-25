@@ -1,14 +1,15 @@
 use super::{Catalog, HashSet, Output, Result, Table, Type, Value};
 use bytes::Bytes;
 use parquet::{
-    basic::{ConvertedType as C, LogicalType, Type as P},
+    basic::{Compression, ConvertedType as C, LogicalType, Type as P},
     column::reader::{ColumnReader::*, ColumnReaderImpl},
     data_type::DataType,
     file::reader::{FileReader, SerializedFileReader},
     schema::types::ColumnDescriptor,
 };
 
-const INVALID: &str = "invalid or unsupported Parquet fixture";
+const INVALID: &str = "invalid Parquet fixture";
+const SCHEMA: &str = "unsupported Parquet schema";
 const LIMIT: &str = "Parquet fixture limit";
 
 pub(super) fn read(catalog: &Catalog, path: &str) -> Result<Table> {
@@ -20,7 +21,8 @@ pub(super) fn read(catalog: &Catalog, path: &str) -> Result<Table> {
     if !input.starts_with(b"PAR1") || !input.ends_with(b"PAR1") {
         return Err(INVALID.into());
     }
-    let file = SerializedFileReader::new(Bytes::from(input)).map_err(|_| INVALID)?;
+    let file = SerializedFileReader::new(Bytes::from(input))
+        .map_err(|_| "Parquet metadata read failed")?;
     let meta = file.metadata().file_metadata();
     let count = usize::try_from(meta.num_rows()).map_err(|_| INVALID)?;
     let columns = meta.schema_descr().columns();
@@ -32,7 +34,7 @@ pub(super) fn read(catalog: &Catalog, path: &str) -> Result<Table> {
     for col in columns {
         let name = col.name().to_ascii_lowercase();
         if col.path().parts().len() != 1 || col.max_rep_level() != 0 || !seen.insert(name.clone()) {
-            return Err(INVALID.into());
+            return Err(SCHEMA.into());
         }
         names.push(name);
     }
@@ -52,11 +54,23 @@ pub(super) fn read(catalog: &Catalog, path: &str) -> Result<Table> {
         rows.resize_with(start + n, || Vec::with_capacity(columns.len()));
         for (j, col) in columns.iter().enumerate() {
             let chunk = group.metadata().column(j);
-            if chunk.file_path().is_some()
-                || chunk.num_values() != n as i64
-                || !(0..=16 * 1024 * 1024).contains(&chunk.uncompressed_size())
-            {
+            if chunk.file_path().is_some() {
+                return Err("external Parquet chunk disallowed".into());
+            }
+            if chunk.num_values() != n as i64 || chunk.uncompressed_size() < 0 {
                 return Err(INVALID.into());
+            }
+            if chunk.uncompressed_size() > 16 * 1024 * 1024 {
+                return Err(LIMIT.into());
+            }
+            if !matches!(
+                chunk.compression(),
+                Compression::UNCOMPRESSED
+                    | Compression::SNAPPY
+                    | Compression::GZIP(_)
+                    | Compression::ZSTD(_)
+            ) {
+                return Err("unsupported Parquet compression".into());
             }
             let out = &mut rows[start..];
             let optional = col.max_def_level() == 1;
@@ -65,6 +79,9 @@ pub(super) fn read(catalog: &Catalog, path: &str) -> Result<Table> {
                 FloatColumnReader(r) => decode(r, optional, out, |v| Ok(Value::Float(v)))?,
                 DoubleColumnReader(r) => decode(r, optional, out, |v| Ok(Value::Real(v)))?,
                 Int32ColumnReader(r) => decode(r, optional, out, |v| {
+                    if types[j] == Type::Null {
+                        return Err("non-null value in Parquet UNKNOWN column".into());
+                    }
                     match col.converted_type() {
                         C::UINT_8 if u8::try_from(v).is_err() => return Err(INVALID.into()),
                         C::UINT_16 if u16::try_from(v).is_err() => return Err(INVALID.into()),
@@ -85,7 +102,7 @@ pub(super) fn read(catalog: &Catalog, path: &str) -> Result<Table> {
                 FixedLenByteArrayColumnReader(r) => decode(r, optional, out, |v| {
                     binary(v.data(), &types[j], &mut budget)
                 })?,
-                _ => return Err(INVALID.into()),
+                _ => return Err(SCHEMA.into()),
             }
         }
     }
@@ -105,7 +122,9 @@ fn binary(bytes: &[u8], ty: &Type, budget: &mut usize) -> Result<Value> {
     *budget = budget.checked_sub(bytes.len()).ok_or(LIMIT)?;
     if *ty == Type::Text {
         Ok(Value::Text(
-            std::str::from_utf8(bytes).map_err(|_| INVALID)?.to_owned(),
+            std::str::from_utf8(bytes)
+                .map_err(|_| "invalid Parquet UTF-8")?
+                .to_owned(),
         ))
     } else {
         Ok(Value::Blob(bytes.into()))
@@ -113,11 +132,18 @@ fn binary(bytes: &[u8], ty: &Type, budget: &mut usize) -> Result<Value> {
 }
 
 fn column_type(col: &ColumnDescriptor) -> Result<Type> {
+    if matches!(col.logical_type_ref(), Some(LogicalType::Unknown))
+        && col.physical_type() == P::INT32
+        && col.converted_type() == C::NONE
+        && col.max_def_level() == 1
+    {
+        return Ok(Type::Null);
+    }
     if !matches!(
         col.logical_type_ref(),
         None | Some(LogicalType::Integer(_) | LogicalType::String | LogicalType::Enum)
     ) {
-        return Err(INVALID.into());
+        return Err(SCHEMA.into());
     }
     Ok(match (col.physical_type(), col.converted_type()) {
         (P::BOOLEAN, C::NONE) => Type::Bool,
@@ -127,7 +153,7 @@ fn column_type(col: &ColumnDescriptor) -> Result<Type> {
         (P::DOUBLE, C::NONE) => Type::Double,
         (P::BYTE_ARRAY, C::UTF8 | C::ENUM) => Type::Text,
         (P::BYTE_ARRAY | P::FIXED_LEN_BYTE_ARRAY, C::NONE) => Type::Blob,
-        _ => return Err(INVALID.into()),
+        _ => return Err(SCHEMA.into()),
     })
 }
 

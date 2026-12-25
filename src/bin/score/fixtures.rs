@@ -305,6 +305,100 @@ select count(label) from parquet_scan('data/parquet-testing/x.parquet') where id
     }
 
     #[test]
+    fn parquet_zstd_strings_and_null_columns() {
+        use parquet::{
+            basic::{Compression, Encoding, LogicalType, Repetition},
+            data_type::{ByteArray, ByteArrayType, DataType, Int32Type},
+            file::{properties::WriterProperties, writer::SerializedFileWriter},
+            schema::types::Type as Schema,
+        };
+
+        fn fixture<T: DataType>(
+            logical: LogicalType,
+            encoding: Encoding,
+            values: &[T::T],
+            levels: &[i16],
+        ) -> Session {
+            let field = Schema::primitive_type_builder("v", T::get_physical_type())
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(Some(logical))
+                .build()
+                .unwrap();
+            let schema = Schema::group_type_builder("sample")
+                .with_fields(vec![Arc::new(field)])
+                .build()
+                .unwrap();
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_encoding(encoding)
+                .set_compression(Compression::ZSTD(Default::default()))
+                .build();
+            let mut file =
+                SerializedFileWriter::new(Vec::new(), Arc::new(schema), Arc::new(props)).unwrap();
+            let mut group = file.next_row_group().unwrap();
+            let mut col = group.next_column().unwrap().unwrap();
+            col.typed::<T>()
+                .write_batch(values, Some(levels), None)
+                .unwrap();
+            col.close().unwrap();
+            group.close().unwrap();
+            let data = file.into_inner().unwrap();
+            Session::with_fixture_readers(None, Some(Arc::new(move |_| Ok(data.clone()))))
+        }
+
+        let sql = "from 'data/parquet-testing/x.parquet'";
+        for encoding in [
+            Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            Encoding::DELTA_BYTE_ARRAY,
+        ] {
+            let db = fixture::<ByteArrayType>(
+                LogicalType::String,
+                encoding,
+                &[
+                    ByteArray::from("北京"),
+                    ByteArray::from("北京😀"),
+                    ByteArray::from(""),
+                ],
+                &[1, 0, 1, 1],
+            );
+            let query = format!("query T\n{sql}\n----\n北京\nNULL\n北京😀\n(empty)");
+            assert_eq!(run_with(&query, db).2, "PASS");
+        }
+        let db = fixture::<Int32Type>(LogicalType::Unknown, Encoding::PLAIN, &[], &[0, 0]);
+        assert_eq!(
+            run_with(&format!("query I\n{sql}\n----\nNULL\nNULL"), db).2,
+            "PASS"
+        );
+
+        for (db, reason) in [
+            (
+                fixture::<Int32Type>(LogicalType::Date, Encoding::PLAIN, &[1], &[1]),
+                "unsupported Parquet schema",
+            ),
+            (
+                fixture::<Int32Type>(LogicalType::Unknown, Encoding::PLAIN, &[1], &[0, 1]),
+                "non-null value in Parquet UNKNOWN column",
+            ),
+            (
+                fixture::<ByteArrayType>(
+                    LogicalType::String,
+                    Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                    &[ByteArray::from("ok"), ByteArray::from(vec![255])],
+                    &[1, 1],
+                ),
+                "invalid Parquet UTF-8",
+            ),
+        ] {
+            let input = format!("statement error\n{sql} limit 1\n----\n{reason}");
+            assert_eq!(
+                run_with(&input, db.connect()).2,
+                format!("record 1: unverified expected error: {reason}")
+            );
+            assert_eq!(db.parquet_scans(), Some(0));
+        }
+    }
+
+    #[test]
     fn parquet_setup_never_verifies_an_execution_error() {
         for data in [
             Err("integer overflow".to_string()),
