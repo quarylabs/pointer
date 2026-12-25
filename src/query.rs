@@ -788,6 +788,10 @@ impl Session {
         if let Some(limit) = q.limit {
             result.rows.truncate(limit);
         }
+        // A batch keeps each result alive, even after grouping or LIMIT drops most rows.
+        if result.rows.len() < result.rows.capacity() / 2 {
+            result.rows.shrink_to_fit();
+        }
         result.names = branches.remove(0);
         Ok(Table {
             types,

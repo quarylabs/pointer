@@ -499,3 +499,17 @@ fn identity_grouping_keeps_first_occurrence_without_mutating_source() {
         .unwrap();
     assert_eq!(widened.rows, [vec![Real(1.0)], vec![Real(2.0)]]);
 }
+
+#[test]
+fn small_results_release_scan_capacity() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select i % 2 as x from range(4096) r(i)")
+        .unwrap();
+    for output in db
+        .execute("select * from t group by x; select * from t order by x limit 2")
+        .unwrap()
+    {
+        assert_eq!(output.rows.len(), 2);
+        assert!(output.rows.capacity() < 4096);
+    }
+}
