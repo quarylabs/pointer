@@ -723,10 +723,15 @@ impl Catalog {
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
-        self.query_with_types(q, Type::common)
+        self.query_input(q, false)
     }
 
-    fn query_with_types(&self, q: Query, combine: fn(Type, Type) -> Type) -> Result<Table> {
+    fn query_input(&self, q: Query, membership: bool) -> Result<Table> {
+        let combine = if membership {
+            membership::input_type
+        } else {
+            Type::common
+        };
         for input in q.inputs {
             input.materialize(self)?;
         }
@@ -734,6 +739,7 @@ impl Catalog {
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let union = q.terms.len() > 1;
+        let has_values = matches!(q.terms.first(), Some(Term::Values(_)));
         for term in q.terms {
             let Table {
                 types: branch_types,
@@ -766,7 +772,7 @@ impl Catalog {
                     sources,
                     filter,
                     group,
-                } => self.select(items, sources, filter, group, result.rows.len())?,
+                } => self.select(items, sources, filter, group, result.rows.len(), membership)?,
             };
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
@@ -789,6 +795,18 @@ impl Catalog {
                 result.rows = data.rows;
             } else {
                 result.rows.extend(data.rows);
+            }
+        }
+        // ORDER BY and LIMIT must see the same numeric keys as the IN lookup.
+        if membership && (union || has_values) {
+            for (i, &ty) in types.iter().enumerate() {
+                if matches!(ty, Type::Int | Type::Float | Type::Double) {
+                    for row in &mut result.rows {
+                        if row[i].ty() != ty {
+                            row[i] = membership::coerce(row[i].clone(), ty)?;
+                        }
+                    }
+                }
             }
         }
         if !q.order.is_empty() {
@@ -845,7 +863,7 @@ impl Catalog {
             data: result,
         })
     }
-    fn scan(&self, source: Source) -> Result<Input> {
+    fn scan(&self, source: Source, membership: bool) -> Result<Input> {
         let (mut data, qualifier) = match source.relation {
             Relation::Table(n) => (
                 self.tables
@@ -855,7 +873,7 @@ impl Catalog {
                     .clone(),
                 source.alias.or(Some(n)),
             ),
-            Relation::Derived(q) => (self.query(q)?, source.alias),
+            Relation::Derived(q) => (self.query_input(q, membership)?, source.alias),
             Relation::Range(args) => (
                 range(args, &self.threads)?,
                 source.alias.or_else(|| Some("range".into())),
@@ -890,13 +908,14 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         prior_rows: usize,
+        membership: bool,
     ) -> Result<Table> {
         let mut types = vec![];
         let mut input: Option<Input> = None;
         for source in sources {
-            let mut chain = self.scan(source.first)?;
+            let mut chain = self.scan(source.first, membership)?;
             for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right)?, on)?;
+                chain.join(kind, self.scan(right, membership)?, on)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, None)?;

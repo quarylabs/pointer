@@ -211,3 +211,15 @@ fn mixed_membership_keeps_float_precision() {
     let out = Session::default().execute_one("select '0.1' in (values (true), (2), (0.1::float)), '0.1' not in (values (0.1::float), (2), (false))").unwrap();
     assert_eq!(out.rows, [vec![Bool(true), Bool(false)]]);
 }
+
+#[test]
+fn mixed_inputs_are_coerced_before_sorting_and_projection() {
+    let out = Session::default()
+        .execute_one(
+            "select 1 in (select i from (values (true), (2)) t(i)),
+                2 not in (values (2), (true) order by 1 limit 1),
+                1 in (select true union all select 2 order by 1 desc limit 1)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(true), Bool(false)]]);
+}

@@ -121,3 +121,14 @@ fn scalar_inputs_reuse_membership_coercions() {
         [vec![Bool(false), Bool(false), Int(1), Bool(true)]]
     );
 }
+
+#[test]
+fn mixed_scalar_and_exists_inputs_are_coerced_before_sorting() {
+    let result = Session::default()
+        .execute_one(
+            "select (values (2), (true) order by 1 limit 1),
+                exists(select true union all select 2 order by 1 desc limit 1)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(1), Bool(true)]]);
+}
