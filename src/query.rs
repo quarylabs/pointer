@@ -1,3 +1,4 @@
+mod cte;
 mod mutation;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -50,17 +51,20 @@ pub(super) enum Statement {
     Mutate(String, Mutation),
     Read(Query),
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Query {
+    ctes: Vec<cte::Cte>,
     terms: Vec<Term>,
     order: Vec<SortKey>,
     limit: Option<usize>,
 }
+#[derive(Clone)]
 struct SortKey {
     column: SortColumn,
     descending: bool,
     nulls_first: bool,
 }
+#[derive(Clone)]
 enum SortColumn {
     All,
     Name(String),
@@ -105,6 +109,7 @@ impl SortKey {
         }
     }
 }
+#[derive(Clone)]
 pub(super) enum Term {
     Values(Vec<Vec<Expr>>),
     Select {
@@ -114,11 +119,13 @@ pub(super) enum Term {
         group: Option<Expr>,
     },
 }
+#[derive(Clone)]
 pub(super) enum Item {
     Star,
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
 }
+#[derive(Clone)]
 pub(super) enum Aggregate {
     Count(Option<Expr>),
     Min(Expr),
@@ -157,6 +164,7 @@ impl Aggregate {
         Ok(())
     }
 }
+#[derive(Clone)]
 pub(super) struct FromItem {
     first: Source,
     joins: Vec<(Join, Source, Option<Expr>)>,
@@ -242,11 +250,13 @@ impl Input {
     }
 }
 
+#[derive(Clone)]
 struct Source {
     relation: Relation,
     alias: Option<String>,
     columns: Vec<String>,
 }
+#[derive(Clone)]
 enum Relation {
     Table(String),
     Derived(Query),
@@ -444,6 +454,7 @@ impl Parser {
         if depth > 24 {
             return Err("query depth limit".into());
         }
+        let ctes = self.with_clause(depth)?;
         let mut terms = vec![];
         loop {
             if self.keyword("values") {
@@ -552,6 +563,7 @@ impl Parser {
             .then(|| self.nonnegative_integer())
             .transpose()?;
         Ok(Query {
+            ctes,
             terms,
             order,
             limit,
@@ -630,8 +642,20 @@ impl Parser {
             Relation::Table(self.ident()?)
         };
         let alias = self.alias()?;
+        let columns = if alias.is_some() {
+            self.column_aliases()?
+        } else {
+            vec![]
+        };
+        Ok(Source {
+            relation,
+            alias,
+            columns,
+        })
+    }
+    fn column_aliases(&mut self) -> Result<Vec<String>> {
         let mut columns = vec![];
-        if alias.is_some() && self.eat(Token::LParen) {
+        if self.eat(Token::LParen) {
             loop {
                 columns.push(self.ident()?);
                 if !self.eat(Token::Comma) {
@@ -640,11 +664,7 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
-        Ok(Source {
-            relation,
-            alias,
-            columns,
-        })
+        Ok(columns)
     }
 }
 
@@ -707,7 +727,10 @@ impl Catalog {
         }
         Ok(Output::default())
     }
-    fn query(&self, q: Query) -> Result<Table> {
+    fn query(&self, mut q: Query) -> Result<Table> {
+        if !q.ctes.is_empty() {
+            return self.with_scope(&mut q)?.query(q);
+        }
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];

@@ -158,6 +158,7 @@ impl Parser {
         Ok(left)
     }
 }
+#[derive(Clone)]
 enum Expr {
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
