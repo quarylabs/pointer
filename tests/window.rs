@@ -96,6 +96,108 @@ fn check(sql: &str, expected: &[&str]) {
 }
 
 #[test]
+fn aggregates_repeat_on_original_rows_and_ignore_null_arguments() {
+    check(
+        "select id, count(*) over (partition by k), count(v) over (partition by k),
+           sum(v) over (partition by k), min(v) over (partition by k),
+           max(v) over (partition by k), avg(v) over (partition by k), count() over ()
+           from (values (1,null,3),(2,1,null),(3,null,null),(4,1,null),(5,null,6)) t(id,k,v)",
+        &[
+            "1,3,2,9,3,6,4.5,5",
+            "2,2,0,NULL,NULL,NULL,NULL,5",
+            "3,3,2,9,3,6,4.5,5",
+            "4,2,0,NULL,NULL,NULL,NULL,5",
+            "5,3,2,9,3,6,4.5,5",
+        ],
+    );
+    check(
+        "select min(s) over (), max(s) over () from (values ('z'),('a')) t(s)",
+        &["a,z", "a,z"],
+    );
+}
+
+#[test]
+fn aggregates_see_filtered_rows_before_qualify_and_limit() {
+    check(
+        "select i, sum(i+1) over (partition by i%2, 1) as total,
+           row_number() over (partition by i%2 order by i desc) as rn
+           from range(8) t(i) where i < 5
+           qualify total > 5 and rn = 1 and count(*) over () = 5 order by i limit 1",
+        &["3,6,1"],
+    );
+    check(
+        "select i from range(5) t(i) qualify i > avg(i) over ()",
+        &["3", "4"],
+    );
+}
+
+#[test]
+fn empty_windows_do_not_create_an_aggregate_row() {
+    check(
+        "select count(*) over (), sum(i) over (), avg(i) over () from range(0) t(i)",
+        &[],
+    );
+    check("select count(*) over () from range(2) where false", &[]);
+    check(
+        "select count(*), sum(i), min(i) from range(0) t(i)",
+        &["0,NULL,NULL"],
+    );
+    check(
+        "select count(null) over (), sum(null) over (), avg(null) over ()",
+        &["0,NULL,NULL"],
+    );
+}
+
+#[test]
+fn reject_invalid_aggregate_windows_before_execution() {
+    for sql in [
+        "select sum(missing) over () from range(0)",
+        "select avg('bad') over () from range(0)",
+        "select 1 from range(0) qualify min(missing) over () = 1",
+        "select count(*) over (), sum(1)",
+        "select count(*) over (order by 1)",
+        "select sum(1) over (partition by 1 rows 1 preceding)",
+        "select min(1) over (range between unbounded preceding and current row)",
+        "select count(*) over (groups current row)",
+        "select sum(rank() over ()) over ()",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn window_extrema_widen_before_outer_arithmetic() {
+    check(
+        "select m + 1 from (select min(v) over () as m
+           from (values (2147483647),(2147483648.0)) t(v)) s",
+        &["2147483648.0", "2147483648.0"],
+    );
+}
+
+#[test]
+fn qualify_shares_large_text_extrema_until_filtering() {
+    let mut db = Session::default();
+    db.execute_one("create table docs as select i as id, 'a' as body from range(50000) t(i)")
+        .unwrap();
+    db.execute_one(&format!(
+        "insert into docs values (50000,'{}')",
+        "z".repeat(16384)
+    ))
+    .unwrap();
+    let result = db
+        .execute_one("select id from docs qualify max(body) over () = body")
+        .unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0][0].to_string(), "50000");
+    check(
+        "select id, min(s) over (partition by k) as lo
+         from (values (1,1,'b'),(2,2,null),(3,1,'a'),(4,2,'c')) t(id,k,s)
+         qualify lo = s and max(s) over (partition by k) >= lo",
+        &["3,a", "4,c"],
+    );
+}
+
+#[test]
 fn partitions_reset_and_null_peers_leave_rank_gaps() {
     check(
         "select id,
@@ -220,5 +322,21 @@ fn qualify_not_between_binds_alias_and_source_after_hidden_rank() {
          qualify not (r between i and 3) and row_number() over (order by i desc) <= 3
          order by i",
         &["3,4", "4,5"],
+    );
+}
+
+#[test]
+fn window_aliases_bind_case_insensitively_and_keep_catalog_spelling() {
+    check(
+        "select total from (select sum(i) over () as Total from range(3) t(i)
+           qualify Total between 2 and 4) s limit 1",
+        &["3"],
+    );
+    let mut db = Session::default();
+    db.execute_one("create table w as select count(*) over () as RowCount")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("describe w").unwrap().rows[0][0].to_string(),
+        "RowCount"
     );
 }
