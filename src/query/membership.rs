@@ -19,7 +19,7 @@ pub(crate) struct Input {
 
 impl Input {
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
-        let table = catalog.query(self.query)?;
+        let table = catalog.query_with_types(self.query, input_type)?;
         let column = match self.target {
             Target::Exists(cell) => {
                 return cell
@@ -47,7 +47,7 @@ impl Input {
                     .unwrap_or(Value::Null);
                 let ty = *ty;
                 return cell
-                    .set((ty, value.cast(ty)?))
+                    .set((ty, coerce(value, ty)?))
                     .map_err(|_| "repeated scalar input".into());
             }
             Target::Membership(column) => column,
@@ -143,14 +143,21 @@ impl Parser {
     }
 }
 
+fn input_type(left: Type, right: Type) -> Type {
+    use Type::*;
+    match (left, right) {
+        (Bool, t) | (t, Bool) if matches!(t, Int | Float | Double) => t,
+        (Float, Int) | (Int, Float) => Float,
+        (a, b) => a.common(b),
+    }
+}
+
 fn comparison_type(left: Type, right: Type) -> Result<Type> {
     use Type::*;
     let ty = match (left, right) {
         (Null, t) | (t, Null) => t,
         (Text, t) | (t, Text) => t,
-        (Bool, t) | (t, Bool) => t,
-        (Float, Int) | (Int, Float) => Float,
-        (a, b) => a.common(b),
+        (a, b) => input_type(a, b),
     };
     if ty == Mixed {
         return Err("incompatible IN types".into());

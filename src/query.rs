@@ -723,6 +723,10 @@ impl Catalog {
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
+        self.query_with_types(q, Type::common)
+    }
+
+    fn query_with_types(&self, q: Query, combine: fn(Type, Type) -> Type) -> Result<Table> {
         for input in q.inputs {
             input.materialize(self)?;
         }
@@ -742,7 +746,6 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    let mut promote_bools = false;
                     for mut row in rows {
                         for expr in &mut row {
                             expr.bind(&[], &[])?;
@@ -753,26 +756,7 @@ impl Catalog {
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = match (*ty, expr.ty(&[])) {
-                                (Type::Bool, t) | (t, Type::Bool)
-                                    if matches!(t, Type::Int | Type::Float | Type::Double) =>
-                                {
-                                    promote_bools = true;
-                                    t
-                                }
-                                (a, b) => a.common(b),
-                            };
-                        }
-                    }
-                    if promote_bools {
-                        for row in &mut data.rows {
-                            for (value, ty) in row.iter_mut().zip(&types) {
-                                if let Value::Bool(b) = value
-                                    && !matches!(ty, Type::Bool | Type::Mixed)
-                                {
-                                    *value = Value::Int(i32::from(*b)).cast(*ty)?;
-                                }
-                            }
+                            *ty = combine(*ty, expr.ty(&[]));
                         }
                     }
                     Table { types, data }
@@ -797,7 +781,7 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
+                    *ty = combine(*ty, other);
                 }
             }
             branches.push(data.names);
