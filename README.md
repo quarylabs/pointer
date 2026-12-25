@@ -53,6 +53,14 @@ uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE accepts IF EXISTS.
 
+CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
+and column NOT NULL. Any NULL component is invalid for primary keys and
+exempts a row from a UNIQUE check. ALTER TABLE ADD PRIMARY KEY checks existing
+data. Key columns can be renamed but not dropped or retyped. Constraint names
+are accepted but not stored. Writes check the final rows using temporary hash
+sets, not persistent indexes; repeated single-row inserts can be quadratic.
+Concurrent writes that would create duplicate keys fail at commit.
+
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
 state. Statements autocommit individually unless enclosed in BEGIN and COMMIT
@@ -156,6 +164,7 @@ See LICENSE.duckdb for upstream attribution.
 | Named connections and transactions | 51/6173 | 2/905 | 53/7078 |
 | Concurrent loops | 52/6173 | 2/905 | 54/7078 |
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
+| Primary keys and uniqueness | 59/6173 | 2/905 | 61/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
