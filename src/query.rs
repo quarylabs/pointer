@@ -1057,7 +1057,7 @@ impl Catalog {
                 window.apply(&selected, &mut out.rows, slot)?;
             }
             if let Some(q) = qualify {
-                q.filter(&selected, &mut out.rows, &exprs, &aliases, &ranks, project)?;
+                q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
                 check_union_size(prior_rows, out.rows.len())?;
             }
             return Ok(Table { types, data: out });

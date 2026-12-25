@@ -54,6 +54,11 @@ fn qualify_aliases_source_columns_and_null_predicates() {
 fn qualify_does_not_evaluate_unneeded_projections_on_rejected_rows() {
     check(
         "select cast(s as int) as n from (values ('1'), ('bad')) t(s)
+           qualify row_number() over () = 1 and (n > 0 and n < 2)",
+        &["1"],
+    );
+    check(
+        "select cast(s as int) as n from (values ('1'), ('bad')) t(s)
            qualify row_number() over () = 1",
         &["1"],
     );
