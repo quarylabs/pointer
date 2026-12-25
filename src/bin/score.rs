@@ -224,15 +224,24 @@ fn record(
 
 fn run(input: &str) -> (usize, usize, String) {
     let lines: Vec<_> = input.lines().collect();
-    let records: Vec<_> = lines
-        .split(|s| s.trim().is_empty())
-        .filter_map(|block| {
-            let start = block
-                .iter()
-                .position(|s| !s.trim_start().starts_with('#'))?;
-            Some(&block[start..])
-        })
-        .collect();
+    let mut records = vec![];
+    for mut block in lines.split(|s| s.trim().is_empty()) {
+        while let Some(start) = block.iter().position(|s| !s.trim_start().starts_with('#')) {
+            block = &block[start..];
+            // A comment can terminate a single-line directive without a blank line.
+            if matches!(
+                block[0].split_ascii_whitespace().next(),
+                Some("loop" | "foreach" | "endloop")
+            ) && block.get(1).is_some_and(|s| s.starts_with('#'))
+            {
+                records.push(&block[..1]);
+                block = &block[1..];
+            } else {
+                records.push(block);
+                break;
+            }
+        }
+    }
     let mut db = Session::default();
     if records.is_empty() {
         return (0, 0, "empty".into());
@@ -242,7 +251,7 @@ fn run(input: &str) -> (usize, usize, String) {
     while i < records.len() {
         let lines = records[i];
         let header: Vec<_> = lines[0].split_ascii_whitespace().collect();
-        let single_line = lines[1..].iter().all(|s| s.starts_with('#'));
+        let single_line = lines.len() == 1;
         let result = match header.as_slice() {
             ["loop" | "foreach", ..] if single_line => {
                 Loop::new(i, &header).map(|frame| loops.push(frame))
@@ -372,6 +381,13 @@ mod tests {
         let input = "foreach v '{abc}'\n\nquery T\nselect {v}\n----\n{abc}\n\nendloop";
         assert_eq!(run(input).2, "PASS");
         assert!(tokens(&["'{DATA_DIR}'"]).is_err());
+    }
+
+    #[test]
+    fn comments_can_separate_loop_directives_from_records() {
+        let input = "loop i 0 1\n# nested\nforeach n 2\n# check\nquery I\nselect {i}+{n}\n----\n2\n\nendloop\n# outer\nendloop\n# after\nquery I\nselect 3\n----\n3";
+        assert_eq!(run(input), (6, 6, "PASS".into()));
+        assert_ne!(run(&input.replace("select 3", "select 4")).2, "PASS");
     }
 
     #[test]

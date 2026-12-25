@@ -48,7 +48,8 @@ two totals. Use the pinned tree, not just any directory with matching counts.
 Each file runs in a separate Rust worker (256 MiB address space, 2 CPU seconds,
 3 wall seconds). Only the harness uses process isolation. TSV reports the path,
 passed record prefix, blank-line-delimited block count excluding comment-only
-blocks, and PASS or the first failure. Counts are physical blocks, not expanded
+blocks, and PASS or the first failure. A comment can also delimit a single-line
+loop directive. Counts are physical blocks, not expanded
 iterations: a failure inside a loop reports the failing block and current
 bindings, not the number of SQL commands executed. Read/worker errors are nonpasses
 with unknown totals. CI compares whole-file passes against a fresh base run,
