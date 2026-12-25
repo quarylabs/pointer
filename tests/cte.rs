@@ -1,6 +1,15 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn limited_sort_validates_mixed_cte_rows() {
+    assert!(
+        Session::default()
+            .execute_one("with t(x) as (values (1), ('text')) select * from t order by x limit 1")
+            .is_err()
+    );
+}
+
+#[test]
 fn recursive_member_resolves_local_definitions_first() {
     let mut db = Session::default();
     let out = db

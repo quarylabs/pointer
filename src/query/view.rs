@@ -162,3 +162,18 @@ impl Catalog {
         Ok(table)
     }
 }
+
+#[test]
+fn binding_a_sorted_view_returns_only_schema() {
+    let mut db = crate::Session::default();
+    db.execute(
+        "create table t as select 3 as i;
+        create view v as select * from t order by i limit 1",
+    )
+    .unwrap();
+    let mut scope = db.committed.lock().unwrap().clone();
+    scope.schema_only = true;
+    let bound = scope.expand_view("v", &scope.views["v"], 1).unwrap();
+    assert_eq!(bound.data.names, ["i"]);
+    assert!(bound.data.rows.is_empty());
+}

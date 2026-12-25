@@ -235,3 +235,45 @@ fn view_expansion_limit_is_shared_by_siblings_and_resets_per_statement() {
     assert!(db.execute_one("select * from v11").is_err());
     assert_eq!(db.execute_one(fits).unwrap().rows, [vec![Int(1)]]);
 }
+
+#[test]
+fn direct_sort_respects_view_scope_and_constrained_insert_targets() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int primary key);
+        insert into t values (4), (2);
+        create view top_row as select * from t order by i limit 1;
+        create view local_row as with t(i) as (values (7),(6))
+            select * from t order by i limit 1",
+    )
+    .unwrap();
+    let out = db
+        .execute_one(
+            "with t(i) as (values (9),(8))
+        select * from t order by i limit 1",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(8)]]);
+    let out = db
+        .execute_one(
+            "with t(i) as (values (9),(8))
+        select * from top_row, local_row",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(2), Int(6)]]);
+    assert!(
+        db.execute_one("create table top_row(i int primary key)")
+            .is_err()
+    );
+    assert!(
+        db.execute_one("insert into t select * from top_row")
+            .unwrap_err()
+            .contains("primary key")
+    );
+    db.execute_one("insert into t select * from local_row")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by i").unwrap().rows,
+        [vec![Int(2)], vec![Int(4)], vec![Int(6)]]
+    );
+}
