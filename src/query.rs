@@ -148,6 +148,7 @@ pub(super) struct Aggregate {
     kind: AggregateKind,
     arg: Expr,
     distinct: bool,
+    filter: Option<Box<Expr>>,
 }
 
 #[derive(Default)]
@@ -423,10 +424,19 @@ impl Parser {
             self.expr(0, 0)?
         };
         self.expect(Token::RParen)?;
+        let filter = if self.function("filter") {
+            self.keyword("where");
+            let predicate = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            Some(Box::new(predicate))
+        } else {
+            None
+        };
         Ok(Some(Aggregate {
             kind,
             arg,
             distinct,
+            filter,
         }))
     }
 
@@ -1164,6 +1174,9 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names)?;
+                    if let Some(predicate) = &mut agg.filter {
+                        predicate.bind(&names)?;
+                    }
                     types.push(agg.result_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
                         Value::Int(0)
@@ -1313,6 +1326,11 @@ impl Catalog {
                 0
             };
             for (i, agg, seen) in &mut aggregates {
+                if let Some(predicate) = &agg.filter
+                    && !predicate.matches_filter(&row)?
+                {
+                    continue;
+                }
                 let value = agg.arg.eval(&row)?;
                 if value == Value::Null {
                     continue;

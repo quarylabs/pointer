@@ -51,6 +51,9 @@ or general list operations.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
 project alongside expressions of the group key or constants when grouped.
+Each aggregate can apply FILTER (WHERE predicate) or FILTER (predicate)
+before evaluating its argument or checking DISTINCT. False and NULL skip
+that aggregate only; groups remain even if no rows match.
 Each single-expression aggregate accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
