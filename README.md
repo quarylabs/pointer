@@ -37,9 +37,17 @@ FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
-COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
+COUNT(expr), MIN(expr), MAX(expr) and numeric SUM(expr) can project alongside expressions
 of the group key or constants when grouped. Range values, counts and integer
 sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
+Grouped and ungrouped queries also support numeric AVG and PRODUCT (DOUBLE),
+BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
+These return NULL on empty input. FIRST and LAST include NULLs in encounter
+order; ANY_VALUE takes the first non-NULL value. ARG_MIN and ARG_MAX ignore
+rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
+values and accepts a literal separator (default comma, NULL yields NULL);
+output is limited to 64 MiB per aggregate across groups. No aggregate-local
+ORDER BY or FILTER.
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
@@ -154,6 +162,7 @@ See LICENSE.duckdb for upstream attribution.
 | Named connections and transactions | 51/6173 | 2/905 | 53/7078 |
 | Concurrent loops | 52/6173 | 2/905 | 54/7078 |
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
+| Additional aggregates | 54/6173 | 2/905 | 56/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and

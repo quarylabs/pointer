@@ -1,3 +1,5 @@
+mod reduction;
+use reduction::Reduction;
 mod mutation;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -121,12 +123,21 @@ pub(super) enum Item {
 }
 pub(super) enum Aggregate {
     Count(Option<Expr>),
+    Reduction(Expr, Reduction),
     Min(Expr),
+    Max(Expr),
     Sum(Expr),
 }
 impl Aggregate {
-    fn update(&self, state: &mut Value, row: &[Value], result_type: Type) -> Result<()> {
+    fn update(
+        &mut self,
+        state: &mut Value,
+        group: usize,
+        row: &[Value],
+        result_type: Type,
+    ) -> Result<()> {
         match self {
+            Self::Reduction(x, kind) => kind.update(state, x.eval(row)?, row, group)?,
             Self::Count(arg) => {
                 if let Some(x) = arg
                     && x.eval(row)? == Value::Null
@@ -146,9 +157,16 @@ impl Aggregate {
                     };
                 }
             }
-            Self::Min(x) => {
+            Self::Min(x) | Self::Max(x) => {
                 let value = x.eval(row)?;
-                if value != Value::Null && (*state == Value::Null || value.compare(state)?.is_lt())
+                if value != Value::Null
+                    && (*state == Value::Null
+                        || value.compare(state)?
+                            == if matches!(self, Self::Min(_)) {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Greater
+                            })
                 {
                     *state = value;
                 }
@@ -462,10 +480,16 @@ impl Parser {
                         };
                         self.expect(Token::RParen)?;
                         items.push(Item::Aggregate(Aggregate::Count(arg), self.alias()?))
+                    } else if let Some(agg) = self.reduction()? {
+                        items.push(Item::Aggregate(agg, self.alias()?))
                     } else if self.function("sum") {
                         let arg = self.expr(0, 0)?;
                         self.expect(Token::RParen)?;
                         items.push(Item::Aggregate(Aggregate::Sum(arg), self.alias()?))
+                    } else if self.function("max") {
+                        let arg = self.expr(0, 0)?;
+                        self.expect(Token::RParen)?;
+                        items.push(Item::Aggregate(Aggregate::Max(arg), self.alias()?))
                     } else if self.function("min") {
                         let arg = self.expr(0, 0)?;
                         self.expect(Token::RParen)?;
@@ -916,6 +940,14 @@ impl Catalog {
                             exprs.push(Expr::Literal(Value::Int(0)));
                             types.push(Type::Int);
                         }
+                        Aggregate::Reduction(x, kind) => {
+                            x.bind(&names)?;
+                            if let Reduction::ArgExtreme { key, .. } = kind {
+                                key.bind(&names)?;
+                            }
+                            exprs.push(Expr::Literal(Value::Null));
+                            types.push(kind.result_type(x.ty(&columns))?);
+                        }
                         Aggregate::Sum(x) => {
                             x.bind(&names)?;
                             exprs.push(Expr::Literal(Value::Null));
@@ -925,7 +957,7 @@ impl Catalog {
                                 _ => return Err("expected number in SUM".into()),
                             });
                         }
-                        Aggregate::Min(x) => {
+                        Aggregate::Min(x) | Aggregate::Max(x) => {
                             x.bind(&names)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(x.ty(&columns));
@@ -1039,16 +1071,21 @@ impl Catalog {
             } else {
                 0
             };
-            for (i, agg) in &aggregates {
-                agg.update(&mut out.rows[index][*i], &row, types[*i])?;
+            for (i, agg) in &mut aggregates {
+                agg.update(&mut out.rows[index][*i], index, &row, types[*i])?;
             }
         }
-        if group.is_some() {
-            for (i, _) in aggregates {
-                if types[i] == Type::Double {
-                    for row in &mut out.rows {
-                        row[i] = row[i].clone().cast(Type::Double)?;
+        for (i, agg) in aggregates {
+            if let Aggregate::Reduction(_, Reduction::Avg(counts)) = &agg {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    if let Value::Real(sum) = &mut row[i] {
+                        *sum /= counts[group] as f64;
                     }
+                }
+            }
+            if types[i] == Type::Double && (group.is_some() || matches!(agg, Aggregate::Max(_))) {
+                for row in &mut out.rows {
+                    row[i] = row[i].clone().cast(Type::Double)?;
                 }
             }
         }
