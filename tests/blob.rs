@@ -2,6 +2,18 @@ use Value::{Blob, Int, Null, Text};
 use pointer::{Session, Value};
 
 #[test]
+fn byte_length_binds_returning_columns_and_qualify_aliases() {
+    let mut db = Session::default();
+    db.execute_one("create table t (b bytea)").unwrap();
+    let inserted = db
+        .execute_one(r"insert into t values (blob '\x80') returning octet_length(b)")
+        .unwrap();
+    assert_eq!(inserted.rows[0], [Int(1)]);
+    let selected = db.execute_one("select b || b as payload from t qualify row_number() over () = 1 and octet_length(payload) = 2").unwrap();
+    assert_eq!(selected.rows, [vec![Blob(vec![128, 128].into())]]);
+}
+
+#[test]
 fn mixed_non_binary_concatenation_still_has_a_text_schema() {
     let mut db = Session::default();
     db.execute_one("create table t as select b||b as x from (values (1), ('a')) t(b)")
