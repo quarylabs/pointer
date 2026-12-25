@@ -52,8 +52,19 @@ uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE accepts IF EXISTS.
 
+Each `Session::default()` creates an isolated database. `session.connect()`
+opens a second connection to the same database, not to the caller's uncommitted
+state. Statements autocommit individually unless enclosed in BEGIN and COMMIT
+or ROLLBACK (each optionally followed by TRANSACTION). BEGIN snapshots the
+catalog and rows. Writes copy affected tables on demand. Parse and execution
+errors abort the transaction; COMMIT then rolls back, as does disconnecting.
+
+Commits merge concurrent appends and changes to disjoint rows. Conflicting
+row or schema writes are checked optimistically at commit, not necessarily at
+the statement where DuckDB reports them. No savepoints or durability.
+
 This is a materializing prototype for small trusted inputs. No persistence,
-transactions, optimizer, multi-key grouping or extensions.
+optimizer, multi-key grouping or extensions.
 Types are checked mostly at evaluation, not planned statically. Decimal literals
 use f64, FLOAT casts round through f32, UNION ALL checks width but does not
 infer a common type, and identifier, cast and error behavior are incomplete.
@@ -84,9 +95,12 @@ with unknown totals. CI compares whole-file passes against a fresh base run,
 fails on regressions and uploads TSVs.
 
 Only nonempty, fully checked files pass. Supported records: statement ok, single
-queries with I/R/T width markers and tab-separated rows (nosort or rowsort),
+queries with I/R/T width markers and tab-separated rows (nosort/none or rowsort/sort),
 and statement error with an exact supported runtime message (integer overflow
 or invalid numeric cast). Parse errors never satisfy expected errors.
+A third statement token selects a named connection. A third query token
+selects a named connection unless it is a sort style (valuesort remains
+unsupported). Named and default connections share one database per file.
 Sequential `loop i start end` (nonnegative i32 bounds, exclusive end) and
 `foreach name value ...` can nest and run in the same session until `endloop`.
 Bindings replace `{name}` or `${name}` in SQL only. Foreach supports literal
@@ -113,8 +127,9 @@ See LICENSE.duckdb for upstream attribution.
 | Explicit joins and ORDER BY ALL | 25/6173 | 0/905 | 25/7078 |
 | Table changes and row mutations | 35/6173 | 0/905 | 35/7078 |
 | Row reuse and bounded top-N sorting | 36/6173 | 0/905 | 36/7078 |
+| Including sequential loops and platform requirements | 37/6173 | 0/905 | 37/7078 |
+| Named connections and transactions | 51/6173 | 2/905 | 53/7078 |
 
-The empty repository had no measured baseline. These 36 files cover
-182 records, not a representative percentage of DuckDB functionality.
+Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
 case_insensitive_caps) check only statement success, not query results.

@@ -1,6 +1,7 @@
 //! Run each file in a fresh, resource-limited copy of this executable.
 use pointer::{Output, Session, Value};
 use std::{
+    collections::HashMap,
     env, fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -12,7 +13,7 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
     };
     if types.is_empty()
         || !types.chars().all(|c| "IRT".contains(c))
-        || !matches!(order, [] | ["nosort"] | ["rowsort"])
+        || !matches!(order, [] | ["nosort"] | ["rowsort" | "sort"])
     {
         return Err("unsupported query options".into());
     }
@@ -35,7 +36,7 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
             rows.len()
         ));
     }
-    if order == ["rowsort"] {
+    if matches!(order, ["rowsort" | "sort"]) {
         wanted.sort();
         rows.sort_by_cached_key(|r| r.iter().map(ToString::to_string).collect::<Vec<_>>())
     }
@@ -185,12 +186,38 @@ impl<'a> Loop<'a> {
     }
 }
 
+#[derive(Default)]
+struct Connections {
+    default: Session,
+    named: HashMap<String, Session>,
+}
+
+impl Connections {
+    fn select<'a>(&mut self, header: &'a [&'a str]) -> (&mut Session, &'a [&'a str]) {
+        // DuckDB reserves the query connection slot for sort styles first.
+        let name = match header {
+            ["query", _, "none"] => return (&mut self.default, &header[..2]),
+            ["query", _, "nosort" | "rowsort" | "sort" | "valuesort"] => {
+                return (&mut self.default, header);
+            }
+            ["query", _, name] | ["statement", "ok" | "error", name] => *name,
+            _ => return (&mut self.default, header),
+        };
+        let db = self
+            .named
+            .entry(name.to_owned())
+            .or_insert_with(|| self.default.connect());
+        (db, &header[..2])
+    }
+}
+
 fn record(
-    db: &mut Session,
+    connections: &mut Connections,
     header: &[&str],
     lines: &[&str],
     loops: &[Loop<'_>],
 ) -> Result<(), String> {
+    let (db, header) = connections.select(header);
     let body = &lines[1..];
     let (sql, expected) = match body.iter().position(|s| *s == "----") {
         Some(i) => (&body[..i], Some(&body[i + 1..])),
@@ -230,7 +257,7 @@ fn require(name: &str) -> Result<(), String> {
         "notwindows" => !cfg!(windows),
         "notmingw" => !cfg!(all(windows, target_env = "gnu")),
         "notmusl" => !cfg!(target_env = "musl"),
-        // run owns one in-memory Session for the entire file. There is
+        // run owns one shared in-memory database for the entire file. There is
         // neither forced disk storage nor a between-query reload to disable.
         "skip_reload" | "noforcestorage" | "no_force_storage" => return Ok(()),
         _ => return Err(format!("unsupported requirement: {name}")),
@@ -262,7 +289,7 @@ fn run(input: &str) -> (usize, usize, String) {
             }
         }
     }
-    let mut db = Session::default();
+    let mut db = Connections::default();
     if records.is_empty() {
         return (0, 0, "empty".into());
     }
@@ -558,10 +585,55 @@ select n from t
         );
     }
     #[test]
+    fn names_select_independent_transactions_across_records() {
+        let input = "statement ok
+create table t(i int)
+
+statement ok writer
+begin
+
+statement ok writer
+insert into t values (7)
+
+query I reader
+select count(*) from t
+----
+0
+
+query I writer
+select i from t
+----
+7
+
+statement ok writer
+commit
+
+query I rowsort
+select i from t
+----
+7
+
+statement error reader
+select 'bad'::int
+----
+invalid numeric cast";
+        assert_eq!(run(input).2, "PASS");
+        assert_ne!(
+            run(&input.replace("query I writer", "query I reader")).2,
+            "PASS"
+        );
+    }
+
+    #[test]
     fn rejects_incomplete_or_incorrect_files() {
         for bad in [
             "",
             "# only",
+            "query I valuesort\nselect 1\n----\n1",
+            "query I rowsort label\nselect 1\n----\n1",
+            "statement ok con1 extra\nselect 1",
+            "statement error con1\nunsupported",
+            "query I con1\nselect 2; select 1\n----\n1",
             "query I\nvalues (2),(1)\n----\n1\n2",
             "query I\nselect 1/2\n----\n0.6",
             "statement error\nselect 'bad'::int; unsupported\n----\ninvalid numeric cast",

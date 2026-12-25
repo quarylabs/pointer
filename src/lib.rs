@@ -1,11 +1,16 @@
 mod query;
+mod transaction;
 mod value;
 use query::StoredTable;
 use sqlparser::{
     dialect::DuckDbDialect,
     tokenizer::{Token, Tokenizer},
 };
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use transaction::{Command, Transaction};
 use value::Type;
 pub use value::Value;
 
@@ -20,7 +25,13 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
-    tables: HashMap<String, StoredTable>,
+    committed: Arc<Mutex<Catalog>>,
+    transaction: Option<Transaction>,
+}
+
+#[derive(Clone, Default)]
+struct Catalog {
+    tables: HashMap<String, Arc<StoredTable>>,
 }
 
 struct Parser {
@@ -246,17 +257,20 @@ impl Expr {
 impl Session {
     /// Execute a semicolon-separated batch against this in-memory catalog.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
-        Self::parse(sql)?.into_iter().map(|s| self.run(s)).collect()
+        self.commands(sql)?
+            .into_iter()
+            .map(|s| self.run(s))
+            .collect()
     }
     /// Enforce the one-statement contract before evaluating a test record.
     pub fn execute_one(&mut self, sql: &str) -> Result<Output> {
-        let mut statements = Self::parse(sql)?;
+        let mut statements = self.commands(sql)?;
         if statements.len() != 1 {
             return Err("expected exactly one statement".into());
         }
         self.run(statements.remove(0))
     }
-    fn parse(sql: &str) -> Result<Vec<query::Statement>> {
+    fn parse(sql: &str) -> Result<Vec<Command>> {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
             .tokenize()
             .map_err(|e| e.to_string())?;
@@ -269,7 +283,7 @@ impl Session {
             if parser.eat(Token::SemiColon) {
                 continue;
             }
-            let stmt = parser.statement()?;
+            let stmt = parser.command()?;
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }

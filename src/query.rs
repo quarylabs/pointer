@@ -1,8 +1,9 @@
 mod mutation;
-use super::{Expr, Output, Parser, Result, Session, Token, Type, Value};
+use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::sync::Arc;
 
 #[derive(Hash, PartialEq, Eq)]
 enum GroupKey {
@@ -623,7 +624,7 @@ impl Parser {
     }
 }
 
-impl Session {
+impl Catalog {
     pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
             Statement::Read(q) => return Ok(self.query(q)?.data),
@@ -646,13 +647,9 @@ impl Session {
                     }
                 }
                 Table::cast_rows(&table.types, &mut table.data.rows)?;
-                self.tables.insert(
-                    name,
-                    StoredTable {
-                        defaults: vec![Value::Null; table.types.len()],
-                        table,
-                    },
-                );
+                let defaults = vec![Value::Null; table.types.len()];
+                self.tables
+                    .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
             Statement::Create(name, names, types, defaults) => {
                 if self.tables.contains_key(&name) {
@@ -663,19 +660,15 @@ impl Session {
                     .zip(&types)
                     .map(|(expr, ty)| mutation::default_value(expr, *ty))
                     .collect::<Result<_>>()?;
-                self.tables.insert(
-                    name,
-                    StoredTable {
-                        defaults,
-                        table: Table {
-                            types,
-                            data: Output {
-                                names,
-                                rows: vec![],
-                            },
-                        },
+                let table = Table {
+                    types,
+                    data: Output {
+                        names,
+                        rows: vec![],
                     },
-                );
+                };
+                self.tables
+                    .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
             Statement::Insert(name, columns, q) => {
@@ -684,7 +677,7 @@ impl Session {
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                table.insert(columns, data)?;
+                Arc::make_mut(table).insert(columns, data)?;
             }
         }
         Ok(Output::default())
