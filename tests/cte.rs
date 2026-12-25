@@ -1,6 +1,12 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn recursive_anchor_can_read_an_outer_binding() {
+    let out = Session::default().execute_one("with t(n) as (values (1)) select * from (with recursive t(n) as (select n from t union all select n+1 from t where n<2) select * from t) order by n").unwrap();
+    assert_eq!(out.rows, [vec![Int(1)], vec![Int(2)]]);
+}
+
+#[test]
 fn anchor_values_have_the_declared_type_before_recursion() {
     let out = Session::default().execute_one("with recursive r(x) as (values (2147483647),(1.5) union all select x+1 from r where x=2147483647) select * from r order by x").unwrap();
     assert_eq!(

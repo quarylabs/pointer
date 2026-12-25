@@ -52,9 +52,9 @@ impl Parser {
 impl Query {
     // Walk backwards so a definition can only use earlier bindings. Nested
     // queries contribute just their free names, not names they shadow.
-    fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
+    fn source_names(terms: &[Term]) -> HashSet<String> {
         let mut names = HashSet::new();
-        for term in &self.terms {
+        for term in terms {
             if let Term::Select { sources, .. } = term {
                 for chain in sources {
                     for source in
@@ -71,13 +71,20 @@ impl Query {
                 }
             }
         }
+        names
+    }
+
+    fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
+        let mut names = Self::source_names(&self.terms);
         let mut used = vec![];
         for (index, cte) in self.ctes.iter().enumerate().rev() {
             if names.remove(&cte.name) {
                 used.push(index);
                 let (mut inputs, _) = cte.query.dependencies();
-                if cte.recursive && cte.query.terms.len() > 1 {
+                if cte.recursive && cte.query.terms.len() > 1 && cte.query.ctes.is_empty() {
                     inputs.remove(&cte.name);
+                    // Only the recursive member shadows an outer seed with the same name.
+                    inputs.extend(Self::source_names(&cte.query.terms[..1]));
                 }
                 names.extend(inputs);
             }
@@ -114,7 +121,7 @@ impl Cte {
     fn evaluate(mut self, scope: &Catalog) -> Result<Table> {
         let recursive = self.recursive
             && self.query.terms.len() > 1
-            && self.query.dependencies().0.contains(&self.name);
+            && Query::source_names(&self.query.terms[1..]).contains(&self.name);
         let step = if recursive {
             if self.query.terms.len() != 2
                 || !self.query.ctes.is_empty()
@@ -124,9 +131,6 @@ impl Cte {
                 return Err("expected anchor UNION ALL recursive member".into());
             }
             let member = self.query.terms.pop().unwrap();
-            if self.query.dependencies().0.contains(&self.name) {
-                return Err("recursive reference in anchor".into());
-            }
             Some(Query {
                 terms: vec![member],
                 ..Query::default()
