@@ -1070,32 +1070,45 @@ impl Catalog {
             return Ok(Table { types, data: out });
         }
         let mut groups = HashMap::new();
-        scan::scan(&rows, filter.as_ref(), |selected| {
-            for &row in selected {
-                let index = if let Some(slot) = group {
-                    match groups.entry(GroupKey::new(&row[slot])) {
-                        Entry::Occupied(e) => *e.get(),
-                        Entry::Vacant(e) => {
-                            // Widen only the projected key, not filter or aggregate inputs.
-                            if columns[slot] == Type::Double {
-                                let mut widened = row.clone();
-                                widened[slot] = row[slot].clone().cast(Type::Double)?;
-                                out.rows.push(project(&widened)?);
-                            } else {
-                                out.rows.push(project(row)?);
-                            }
-                            *e.insert(out.rows.len() - 1)
+        let mut consume = |row: &super::Row| -> Result<()> {
+            let index = if let Some(slot) = group {
+                match groups.entry(GroupKey::new(&row[slot])) {
+                    Entry::Occupied(e) => *e.get(),
+                    Entry::Vacant(e) => {
+                        // Widen only the projected key, not filter or aggregate inputs.
+                        if columns[slot] == Type::Double {
+                            let mut widened = row.clone();
+                            widened[slot] = row[slot].clone().cast(Type::Double)?;
+                            out.rows.push(project(&widened)?);
+                        } else {
+                            out.rows.push(project(row)?);
                         }
+                        *e.insert(out.rows.len() - 1)
                     }
-                } else {
-                    0
-                };
-                for (i, agg) in &aggregates {
-                    agg.update(&mut out.rows[index][*i], row, types[*i])?;
                 }
+            } else {
+                0
+            };
+            for (i, agg) in &aggregates {
+                agg.update(&mut out.rows[index][*i], row, types[*i])?;
             }
             Ok(())
-        })?;
+        };
+        match rows {
+            Cow::Borrowed(input) => scan::scan(input, filter.as_ref(), |selected| {
+                selected.iter().try_for_each(|row| consume(row))
+            })?,
+            Cow::Owned(input) => {
+                for row in input {
+                    if let Some(predicate) = &filter
+                        && !predicate.matches_filter(&row)?
+                    {
+                        continue;
+                    }
+                    consume(&row)?;
+                }
+            }
+        }
         if group.is_some() {
             for (i, _) in aggregates {
                 if types[i] == Type::Double {
