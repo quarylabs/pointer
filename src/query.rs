@@ -85,6 +85,7 @@ pub(super) struct Query {
     terms: Vec<Term>,
     order: Vec<SortKey>,
     limit: Option<usize>,
+    offset: usize,
 }
 struct SortKey<C = SortColumn> {
     column: C,
@@ -490,6 +491,39 @@ impl Parser {
             _ => Err("expected identifier".into()),
         }
     }
+    fn table_alias(&mut self) -> Result<Option<String>> {
+        // DuckDB TableAliasWithoutAs takes Identifier, not the narrower BareColLabel.
+        // Pinned PEG keywords outside the unreserved and column-name categories.
+        #[rustfmt::skip]
+        const RESERVED: &[&str] = &[
+            "all", "analyse", "analyze", "and", "anti", "any", "array", "as", "asc", "asof",
+            "asymmetric", "at", "authorization", "binary", "both", "by", "case", "cast", "check",
+            "collate", "collation", "column", "concurrently", "constraint", "create", "cross",
+            "default", "deferrable", "desc", "describe", "distinct", "do", "else", "end",
+            "except", "false", "fetch", "for", "foreign", "freeze", "from", "full", "glob",
+            "group", "having", "ilike", "in", "initially", "inner", "intersect", "into", "is",
+            "isnull", "join", "lambda", "lateral", "leading", "left", "like", "limit",
+            "match_recognize", "natural", "not", "notnull", "null", "offset", "on", "only", "or",
+            "order", "outer", "overlaps", "pivot", "pivot_longer", "pivot_wider", "placing",
+            "positional", "primary", "qualify", "references", "returning", "right", "select",
+            "semi", "show", "similar", "some", "summarize", "symmetric", "table", "tablesample",
+            "then", "to", "trailing", "true", "union", "unique", "unpack", "unpivot", "using",
+            "variadic", "verbose", "when", "where", "window", "with",
+        ];
+        if self.keyword("as") {
+            return self.ident().map(Some);
+        }
+        let Token::Word(word) = self.peek() else {
+            return Ok(None);
+        };
+        let name = word.value.to_ascii_lowercase();
+        if word.quote_style.is_none() && RESERVED.binary_search(&name.as_str()).is_ok() {
+            return Ok(None);
+        }
+        self.tokens.next();
+        Ok(Some(name))
+    }
+
     fn alias(&mut self) -> Result<Option<String>> {
         if self.keyword("as")
             || matches!(self.peek(),Token::Word(w) if w.quote_style.is_some() || w.keyword==sqlparser::keywords::Keyword::NoKeyword)
@@ -580,7 +614,11 @@ impl Parser {
             ))
         } else if self.keyword("update") {
             let name = self.ident()?;
-            let alias = self.alias()?.map(|a| a.to_ascii_lowercase());
+            let alias = if self.at_keyword(0, "set") {
+                None
+            } else {
+                self.table_alias()?
+            };
             self.require("set")?;
             let mut assignments = vec![];
             loop {
@@ -712,14 +750,22 @@ impl Parser {
                 }
             }
         }
-        let limit = self
-            .keyword("limit")
-            .then(|| self.nonnegative_integer())
-            .transpose()?;
+        let mut limit = None;
+        let mut offset = None;
+        loop {
+            if limit.is_none() && self.keyword("limit") {
+                limit = Some(self.nonnegative_integer()?);
+            } else if offset.is_none() && self.keyword("offset") {
+                offset = Some(self.nonnegative_integer()?);
+            } else {
+                break;
+            }
+        }
         Ok(Query {
             terms,
             order,
             limit,
+            offset: offset.unwrap_or_default(),
         })
     }
     fn sort_key<C>(&mut self, column: C) -> Result<SortKey<C>> {
@@ -740,9 +786,10 @@ impl Parser {
     fn nonnegative_integer(&mut self) -> Result<usize> {
         if let Some(Token::Number(n, false)) = self.tokens.next()
             && let Ok(n) = n.parse::<i64>()
-            && let Ok(n) = usize::try_from(n)
+            && n >= 0
         {
-            return Ok(n);
+            // A larger count already exceeds any materializable result on 32-bit.
+            return Ok(usize::try_from(n).unwrap_or(usize::MAX));
         }
         Err("expected nonnegative integer".into())
     }
@@ -836,7 +883,7 @@ impl Parser {
         } else {
             Relation::Table(self.ident()?)
         };
-        let alias = self.alias()?.map(|a| a.to_ascii_lowercase());
+        let alias = self.table_alias()?;
         let mut columns = vec![];
         if alias.is_some() && self.eat(Token::LParen) {
             loop {
@@ -856,6 +903,45 @@ impl Parser {
 }
 
 const MAX_TOP_N: usize = 64;
+
+fn page_indices(
+    len: usize,
+    offset: usize,
+    limit: usize,
+    compare: impl Fn(&usize, &usize) -> std::cmp::Ordering,
+) -> Vec<usize> {
+    if offset >= len || limit == 0 {
+        return vec![];
+    }
+    let end = offset.saturating_add(limit).min(len);
+    if end <= MAX_TOP_N {
+        let mut best: Vec<_> = (0..end).collect();
+        best.sort_unstable_by(&compare);
+        for i in end..len {
+            if compare(&i, &best[end - 1]).is_lt() {
+                let pos = if compare(&i, &best[0]).is_lt() {
+                    0
+                } else {
+                    best.partition_point(|j| compare(j, &i).is_lt())
+                };
+                best.copy_within(pos..end - 1, pos + 1);
+                best[pos] = i;
+            }
+        }
+        best.drain(..offset);
+        return best;
+    }
+
+    // Deep pages need only two partition boundaries, not a fully sorted prefix.
+    let mut indices: Vec<_> = (0..len).collect();
+    if end < len {
+        indices.select_nth_unstable_by(end, &compare);
+    }
+    indices[..end].select_nth_unstable_by(offset, &compare);
+    let page = &mut indices[offset..end];
+    page.sort_unstable_by(compare);
+    page.to_vec()
+}
 
 fn order_by<'a>(
     order: &'a [SortKey],
@@ -934,6 +1020,82 @@ impl Query {
 }
 
 impl Catalog {
+    // Page a simple column projection by row index, cloning only the winners.
+    fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
+        let [
+            Term::Select {
+                items,
+                sources,
+                filter: None,
+                group: None,
+                qualify: None,
+            },
+        ] = q.terms.as_slice()
+        else {
+            return None;
+        };
+        let [from] = sources.as_slice() else {
+            return None;
+        };
+        let Relation::Table(name) = &from.first.relation else {
+            return None;
+        };
+        if !from.joins.is_empty() || !from.first.columns.is_empty() {
+            return None;
+        }
+        let table = &self.tables.get(name)?.table;
+        let rows = &table.data.rows;
+        if rows.len() > MAX_PRODUCT_ROWS {
+            return None;
+        }
+        let mut names = vec![];
+        let mut slots = vec![];
+        for item in items {
+            let Item::Expression(Expr::Column(None, column), None) = item else {
+                return None;
+            };
+            let mut matches = table
+                .data
+                .names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| *n == column);
+            let (slot, _) = matches.next()?;
+            if matches.next().is_some() || table.types[slot] == Type::Mixed {
+                return None;
+            }
+            names.push(column.clone());
+            slots.push(slot);
+        }
+        let mut keys = vec![];
+        for key in &q.order {
+            for i in key.resolve(std::slice::from_ref(&names)).ok()? {
+                if table.types[slots[i]] == Type::TextList {
+                    return None;
+                }
+                keys.push((slots[i], key));
+            }
+        }
+        let page = page_indices(rows.len(), offset, limit, |&a, &b| {
+            for &(i, key) in &keys {
+                let ord = key.compare(&rows[a][i], &rows[b][i]);
+                if !ord.is_eq() {
+                    return ord;
+                }
+            }
+            // Preserve input order across unstable partitions, including boundary ties.
+            a.cmp(&b)
+        });
+        let types = slots.iter().map(|&i| table.types[i]).collect();
+        let rows = page
+            .iter()
+            .map(|&i| slots.iter().map(|&j| rows[i][j].clone()).collect())
+            .collect();
+        Some(Table {
+            types,
+            data: Output { names, rows },
+        })
+    }
     pub(super) fn run(
         &mut self,
         stmt: Statement,
@@ -1047,9 +1209,23 @@ impl Catalog {
         Ok(Expr::Cast(Box::new(Expr::Literal(value)), table.types[0]))
     }
     fn query(&self, q: Query) -> Result<Table> {
+        if let Some(n @ 1..=MAX_TOP_N) = q.limit
+            && !q.order.is_empty()
+            && let Some(page) = self.projected_page(&q, q.offset, n)
+        {
+            return Ok(page);
+        }
+        // A bounded sort must keep the skipped prefix, unless LIMIT is zero.
+        let prefix = q.limit.map(|n| {
+            if n == 0 {
+                0
+            } else {
+                n.saturating_add(q.offset)
+            }
+        });
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
-        if let Some(k @ 0..=MAX_TOP_N) = q.limit
+        if let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
             && let Some(name) = q.direct_scan()
             && let Some(stored) = self.tables.get(name)
@@ -1066,6 +1242,7 @@ impl Catalog {
                     names: table.data.names.clone(),
                     rows: top_n(rows.iter(), k, |a, b| compare(a, b))
                         .into_iter()
+                        .skip(q.offset)
                         .cloned()
                         .collect(),
                 },
@@ -1137,7 +1314,8 @@ impl Catalog {
         }
         if !q.order.is_empty() {
             let compare = order_by(&q.order, &branches, &result.rows)?;
-            match q.limit {
+            match prefix {
+                _ if q.offset >= result.rows.len() => {}
                 Some(0) => {}
                 Some(k) if k <= MAX_TOP_N && k < result.rows.len() => {
                     result.rows = top_n(result.rows.into_iter(), k, compare);
@@ -1145,6 +1323,7 @@ impl Catalog {
                 _ => result.rows.sort_by(compare),
             }
         }
+        result.rows.drain(..q.offset.min(result.rows.len()));
         if let Some(limit) = q.limit {
             result.rows.truncate(limit);
         }

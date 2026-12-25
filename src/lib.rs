@@ -146,8 +146,7 @@ impl Parser {
                 unreachable!()
             };
             Expr::Cast(Box::new(Expr::Literal(Value::Text(s))), Type::Blob)
-        } else if self.keyword("abs") {
-            self.expect(Token::LParen)?;
+        } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))
