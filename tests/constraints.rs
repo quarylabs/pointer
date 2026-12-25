@@ -132,3 +132,37 @@ fn failed_statement_aborts_transaction_and_rollback_releases_keys() {
         [vec![Value::Int(1)]]
     );
 }
+
+#[test]
+fn dense_integer_key_batches_check_existing_rows_and_fallback_atomically() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(v int, k int primary key);
+        insert into t values (0, 4), (0, -1);
+        insert into t select 1, i from generate_series(0, 2) s(i);
+        insert into t values (2, 2147483646), (2, 2147483647)",
+    )
+    .unwrap();
+    let before = db.execute_one("select * from t").unwrap().rows;
+    for (sql, reason) in [
+        (
+            "insert into t select 3, i from generate_series(3, 5) s(i)",
+            "primary key",
+        ),
+        ("insert into t values (3, 2)", "primary key"),
+        ("insert into t values (3, 5), (3, 6), (3, 5)", "primary key"),
+        ("insert into t values (3, 5), (3, null)", "NOT NULL"),
+    ] {
+        rejected(&mut db, sql, reason);
+        assert_eq!(before, db.execute_one("select * from t").unwrap().rows);
+    }
+    db.execute(
+        "insert into t values (3, 5), (3, 8);
+        update t set v=9 where 5=k",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select k from t where v=9").unwrap().rows,
+        [vec![Value::Int(5)]]
+    );
+}
