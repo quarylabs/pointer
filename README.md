@@ -12,7 +12,7 @@ SELECT label, price * 2 AS total FROM items WHERE price > 1;
 SQL
 ```
 
-Expected rows: tea with 3.0 and cake with 9.0. The library exposes
+Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The library exposes
 `Session::execute` (batch) and `Session::execute_one` (one statement).
 
 ## Scope
@@ -33,6 +33,10 @@ Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.
+Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
+and optional ESCAPE. Patterns match the entire value: `_` consumes one
+Unicode scalar, `%` any sequence. ESCAPE takes one byte or an empty string
+to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
@@ -72,8 +76,19 @@ inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
 runs after WHERE and before outer ordering and LIMIT. NULL keys group together
 and sort last by default in either direction. ROW_NUMBER breaks ties in input
 order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
-in this pilot. Use a derived table to rank grouped results or filter ranks.
-Named windows, frames and QUALIFY are not supported.
+in this pilot. Use a derived table to rank grouped results. Named windows
+and frames are not supported.
+
+QUALIFY filters ranked rows before outer ordering and LIMIT. It can reference
+input columns, explicit SELECT aliases and inline rankings not in the output.
+Input names take precedence over bare aliases; use alias.name to disambiguate.
+At least one ranking function must appear in this SELECT or its QUALIFY.
+
+```sql
+SELECT i FROM range(10) t(i)
+QUALIFY row_number() OVER (PARTITION BY i % 2 ORDER BY i DESC) = 1
+ORDER BY i;
+```
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
@@ -97,6 +112,15 @@ for a self join. SET and WHERE see the original target and source rows.
 The target/source product is limited to one million pairs. For duplicate
 matches, all assignments are evaluated but only the last matching source
 row supplies values. Do not rely on a particular order in DuckDB.
+
+INSERT, UPDATE and DELETE accept RETURNING with
+scalar expressions, aliases and wildcards. Results use cast, default-filled
+inserted rows, final updated rows or the original deleted rows. A failed
+projection leaves the whole statement unapplied. Without RETURNING, each
+mutation returns one BIGINT named `Count`, including zero for no matches.
+UPDATE counts matches even when values do not change. UPDATE FROM counts
+every matching pair, including repeated matches for one target. BIGINT is an
+output value here, not a new SQL column type.
 
 CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
 and column NOT NULL. Any NULL component is invalid for primary keys and
