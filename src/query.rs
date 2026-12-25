@@ -46,7 +46,7 @@ pub(super) struct Table {
     data: Output,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IndexMethod {
     Default,
     Art,
@@ -1044,7 +1044,7 @@ impl Catalog {
             .collect();
         let candidates = if let Some(predicate) = filter {
             predicate.bind(&names)?;
-            stored.and_then(|table| table.lookup(predicate))
+            stored.and_then(|table| table.scan_candidates(predicate))
         } else {
             None
         };
