@@ -32,6 +32,7 @@ pub(crate) enum Type {
     Mixed,
     List(Arc<Type>),
     Struct(Arc<Schema>),
+    Map(Arc<(Type, Type)>),
 }
 impl Type {
     pub fn list(self) -> Self {
@@ -51,6 +52,7 @@ impl Type {
         match self {
             Self::List(t) => 1 + t.depth(),
             Self::Struct(s) => s.depth,
+            Self::Map(t) => Self::map_depth(&t.0, &t.1),
             _ => 0,
         }
     }
@@ -59,6 +61,7 @@ impl Type {
             Self::Null => Self::Int,
             Self::List(t) => t.stored().list(),
             Self::Struct(s) => s.stored(),
+            Self::Map(t) => Self::stored_map(&t.0, &t.1),
             _ => self.clone(),
         }
     }
@@ -88,6 +91,7 @@ impl Type {
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("no common type".into()),
             Self::Struct(s) => return s.sql_name(),
+            Self::Map(t) => return Ok(format!("MAP({}, {})", t.0.sql_name()?, t.1.sql_name()?)),
             Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
             Self::Bool => "BOOLEAN",
             Self::Date => "DATE",
@@ -127,6 +131,12 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
+            (Self::Map(a), Self::Map(b)) => Self::map(
+                a.0.clone().common(b.0.clone()),
+                a.1.clone().common(b.1.clone()),
+            )
+            .unwrap_or(Self::Mixed),
+            (Self::Map(_), _) | (_, Self::Map(_)) => Self::Mixed,
             (Self::Struct(a), Self::Struct(b)) => a.common(&b),
             (Self::Struct(_), _) | (_, Self::Struct(_)) => Self::Mixed,
             (Self::List(a), Self::List(b)) => (*a).clone().common((*b).clone()).list(),
@@ -205,6 +215,7 @@ pub enum Value {
     Text(String),
     List(Arc<super::List>),
     Struct(Arc<super::Struct>),
+    Map(Arc<super::Map>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -229,6 +240,7 @@ impl fmt::Display for Value {
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
             Self::Struct(v) => v.fmt(f),
+            Self::Map(v) => v.fmt(f),
             Self::List(l) => l.fmt(f),
         }
     }
@@ -256,6 +268,7 @@ impl Value {
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
             Self::Struct(v) => Type::Struct(v.schema.clone()),
+            Self::Map(v) => Type::Map(v.types.clone()),
             Self::List(l) => l.ty.clone(),
         }
     }
@@ -380,6 +393,11 @@ impl Value {
         }
     }
     pub(crate) fn try_cast(self, t: Type) -> Result<Self> {
+        if let Type::Map(types) = &t
+            && let Self::Map(map) = self
+        {
+            return super::Map::build(types.clone(), Arc::unwrap_or_clone(map).entries, true);
+        }
         if let Type::Struct(schema) = &t
             && let Self::Struct(v) = self
         {
@@ -427,6 +445,12 @@ impl Value {
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
+        }
+        if let Type::Map(types) = t {
+            let Self::Map(map) = self else {
+                return Err("expected map".into());
+            };
+            return super::Map::build(types, Arc::unwrap_or_clone(map).entries, false);
         }
         if let Type::Struct(schema) = t {
             let Self::Struct(v) = self else {
@@ -689,6 +713,7 @@ impl Value {
             return Ok(self.integer().is_none().cmp(&other.integer().is_none()));
         }
         match (self, other) {
+            (Self::Map(a), Self::Map(b)) => a.compare(b),
             (Self::List(a), Self::List(b)) => a.compare(b),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),

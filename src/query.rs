@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 #[derive(Hash, PartialEq, Eq)]
-enum GroupKey {
+pub(super) enum GroupKey {
     Null,
     Bool(bool),
     Date(super::Date),
@@ -14,6 +14,7 @@ enum GroupKey {
     Text(String),
     List(Vec<GroupKey>),
     Struct(Vec<GroupKey>),
+    Map(Vec<(GroupKey, GroupKey)>),
     // Keep exact keys without imposing i128 alignment on the entire hash table.
     Integer([u8; 16]),
     BigNum(Box<num_bigint::BigInt>),
@@ -22,13 +23,21 @@ enum GroupKey {
 }
 
 impl GroupKey {
-    fn new(value: &Value, ty: Type) -> Self {
+    pub(super) fn new(value: &Value, ty: Type) -> Self {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Date(d) => return Self::Date(*d),
             Value::Timestamp(t) => return Self::Timestamp(*t),
             Value::Text(s) => return Self::Text(s.clone()),
+            Value::Map(m) => {
+                return Self::Map(
+                    m.entries
+                        .iter()
+                        .map(|(k, v)| (Self::new(k, k.ty()), Self::new(v, v.ty())))
+                        .collect(),
+                );
+            }
             Value::Struct(s) => {
                 return Self::Struct(s.values.iter().map(|v| Self::new(v, v.ty())).collect());
             }
@@ -1206,7 +1215,7 @@ impl Session {
                 let ty = types[i].clone();
                 if (ty.integer() && ty != Type::TinyInt)
                     || (ty == Type::Timestamp && (!insert_target || !single))
-                    || (matches!(ty, Type::List(..) | Type::Struct(..))
+                    || (matches!(ty, Type::List(..) | Type::Struct(..) | Type::Map(_))
                         && (!insert_target || !single))
                     || (!insert_target && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!insert_target
@@ -1233,7 +1242,7 @@ impl Session {
                     let ty = types[slot].clone();
                     if insert_target
                         && single
-                        && matches!(ty, Type::List(..) | Type::Struct(..))
+                        && matches!(ty, Type::List(..) | Type::Struct(..) | Type::Map(_))
                         && result
                             .rows
                             .iter()
@@ -1256,7 +1265,7 @@ impl Session {
                     {
                         // An empty list compares with any list, so a sample alone cannot
                         // prove the remaining child types are mutually comparable.
-                        if matches!(value, Value::List(_) | Value::Struct(_))
+                        if matches!(value, Value::List(_) | Value::Struct(_) | Value::Map(_))
                             && types[slot] == Type::Mixed
                         {
                             return Err("incompatible list sort types".into());
@@ -1550,7 +1559,7 @@ impl Session {
             for (i, expr) in exprs.iter().enumerate() {
                 let value = expr.eval(if i < input_end { row } else { &values })?;
                 if !matches!(expr, Expr::Slot(_))
-                    && matches!(value, Value::List(_) | Value::Struct(_))
+                    && matches!(value, Value::List(_) | Value::Struct(_) | Value::Map(_))
                 {
                     budget.charge(&value)?;
                 }
@@ -1607,7 +1616,7 @@ impl Session {
             for row in &mut input {
                 row[0] = exprs[0].eval(row)?;
                 if !matches!(exprs[0], Expr::Slot(_))
-                    && matches!(row[0], Value::List(_) | Value::Struct(_))
+                    && matches!(row[0], Value::List(_) | Value::Struct(_) | Value::Map(_))
                 {
                     budget.charge(&row[0])?;
                 }
