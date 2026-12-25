@@ -693,6 +693,9 @@ impl Session {
                 .collect::<Result<super::Row>>()
         };
         if let Some(slot) = group {
+            if columns[slot] == Type::Mixed {
+                return Err("unsupported mixed GROUP BY types".into());
+            }
             if !exprs.iter().all(|x| x.depends_only_on(slot)) {
                 return Err("ungrouped column in projection".into());
             }
@@ -704,13 +707,6 @@ impl Session {
         }
         let mut groups = HashMap::new();
         for mut row in rows {
-            if let Some(slot) = group {
-                match columns[slot] {
-                    Type::Mixed => return Err("unsupported mixed GROUP BY types".into()),
-                    Type::Double => row[slot] = row[slot].clone().cast(Type::Double)?,
-                    _ => {}
-                }
-            }
             if let Some(x) = &filter
                 && !x.matches_filter(&row)?
             {
@@ -720,7 +716,13 @@ impl Session {
                 match groups.entry(GroupKey::new(&row[slot])?) {
                     Entry::Occupied(e) => *e.get(),
                     Entry::Vacant(e) => {
+                        // Widen only the projected key, not filter or aggregate inputs.
+                        let key = row[slot].clone();
+                        if columns[slot] == Type::Double {
+                            row[slot] = key.clone().cast(Type::Double)?;
+                        }
                         out.rows.push(project(&row)?);
+                        row[slot] = key;
                         *e.insert(out.rows.len() - 1)
                     }
                 }

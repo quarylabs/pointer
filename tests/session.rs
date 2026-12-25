@@ -30,6 +30,13 @@ fn grouping_normalizes_numeric_width_before_projection() {
             Session::default().execute_one(&sql).unwrap().rows,
             [vec![Real(1.5), Int(2)]]
         );
+        let filtered = format!(
+            "select x//2,min(x//2),count(*) from (values {rows}) r(x) where x//2=1 group by x"
+        );
+        assert_eq!(
+            Session::default().execute_one(&filtered).unwrap().rows,
+            [vec![Real(1.5), Int(1), Int(1)]]
+        );
     }
 }
 
