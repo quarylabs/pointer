@@ -153,6 +153,16 @@ Commits merge concurrent appends and changes to disjoint rows. Conflicting
 row or schema writes are checked optimistically at commit, not necessarily at
 the statement where DuckDB reports them. No savepoints or durability.
 
+Session variables are local to the connection and survive rollback. For example,
+`SET VARIABLE x = 6 * 7; SELECT getvariable('X'); RESET VARIABLE x;` returns
+42 from the SELECT. Names are ASCII case-insensitive. Missing names return
+NULL from `getvariable`; a missing named `$x` parameter is an error. The
+`$x := expr` shorthand is also supported. Assignments evaluate once and
+can take a parenthesized single-column SELECT, FROM-first or VALUES query
+(zero rows means NULL; multiple rows fail). LIMIT and OFFSET accept
+variable expressions in either order. Named prepared parameters default
+to the session variable unless supplied explicitly. Positional parameters do not.
+
 `SET threads = 4`, `SET GLOBAL worker_threads TO '4'` and `PRAGMA threads=4`
 set a database-wide limit shared by connections, independent of rollback.
 Read it with `current_setting('threads')` (INT in this pilot). RESET or SET

@@ -53,8 +53,8 @@ const MAX_PRODUCT_ROWS: usize = 1_000_000;
 
 #[derive(Clone, Default)]
 pub(super) struct Table {
-    types: Vec<Type>,
-    data: Output,
+    pub(super) types: Vec<Type>,
+    pub(super) data: Output,
 }
 
 pub(super) enum Statement {
@@ -81,9 +81,32 @@ pub(super) enum Statement {
 pub(super) struct Query {
     terms: Vec<Term>,
     order: Vec<SortKey>,
-    limit: Option<usize>,
-    offset: usize,
+    limit: Option<RowCount>,
+    offset: Option<RowCount>,
 }
+
+enum RowCount {
+    Literal(usize),
+    Expression(Box<Expr>),
+}
+
+impl RowCount {
+    fn count(self, null_value: usize, schema_only: bool) -> Result<usize> {
+        match self {
+            Self::Literal(n) => Ok(n),
+            Self::Expression(mut expr) if schema_only => {
+                expr.bind(&[])?;
+                Ok(null_value)
+            }
+            Self::Expression(expr) => match expr.eval(&[])?.cast(Type::Int)? {
+                Value::Int(n) if n >= 0 => Ok(n as usize),
+                Value::Null => Ok(null_value),
+                _ => Err("expected nonnegative row count".into()),
+            },
+        }
+    }
+}
+
 struct SortKey<C = SortColumn> {
     column: C,
     descending: bool,
@@ -687,7 +710,7 @@ impl Parser {
     fn filter(&mut self) -> Result<Option<Expr>> {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
-    fn query(&mut self, depth: u8) -> Result<Query> {
+    pub(super) fn query(&mut self, depth: u8) -> Result<Query> {
         if depth > 24 {
             return Err("query depth limit".into());
         }
@@ -781,9 +804,9 @@ impl Parser {
         let mut offset = None;
         loop {
             if limit.is_none() && self.keyword("limit") {
-                limit = Some(self.nonnegative_integer()?);
+                limit = Some(self.row_count()?);
             } else if offset.is_none() && self.keyword("offset") {
-                offset = Some(self.nonnegative_integer()?);
+                offset = Some(self.row_count()?);
             } else {
                 break;
             }
@@ -792,7 +815,7 @@ impl Parser {
             terms,
             order,
             limit,
-            offset: offset.unwrap_or_default(),
+            offset,
         })
     }
     fn sort_key<C>(&mut self, column: C) -> Result<SortKey<C>> {
@@ -809,6 +832,15 @@ impl Parser {
             descending,
             nulls_first,
         })
+    }
+    fn row_count(&mut self) -> Result<RowCount> {
+        // Bare row counts can be wider than the engine's INT.
+        if matches!(self.peek(), Token::Number(n, false) if n.parse::<i64>().is_ok_and(|n| n > i64::from(i32::MAX)))
+        {
+            self.nonnegative_integer().map(RowCount::Literal)
+        } else {
+            self.expr(0, 0).map(Box::new).map(RowCount::Expression)
+        }
     }
     fn nonnegative_integer(&mut self) -> Result<usize> {
         if let Some(Token::Number(n, false)) = self.tokens.next()
@@ -1240,22 +1272,25 @@ impl Catalog {
         }
         Ok(Output::default())
     }
-    fn query(&self, q: Query) -> Result<Table> {
+    pub(super) fn query(&self, mut q: Query) -> Result<Table> {
+        let limit = q
+            .limit
+            .take()
+            .map(|n| n.count(usize::MAX, self.schema_only))
+            .transpose()?;
+        let offset = q
+            .offset
+            .take()
+            .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
         if !self.schema_only
-            && let Some(n @ 1..=MAX_TOP_N) = q.limit
+            && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
-            && let Some(page) = self.projected_page(&q, q.offset, n)
+            && let Some(page) = self.projected_page(&q, offset, n)
         {
             return Ok(page);
         }
         // A bounded sort must keep the skipped prefix, unless LIMIT is zero.
-        let prefix = q.limit.map(|n| {
-            if n == 0 {
-                0
-            } else {
-                n.saturating_add(q.offset)
-            }
-        });
+        let prefix = limit.map(|n| if n == 0 { 0 } else { n.saturating_add(offset) });
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
         if !self.schema_only
@@ -1276,7 +1311,7 @@ impl Catalog {
                     names: table.data.names.clone(),
                     rows: top_n(rows.iter(), k, |a, b| compare(a, b))
                         .into_iter()
-                        .skip(q.offset)
+                        .skip(offset)
                         .cloned()
                         .collect(),
                 },
@@ -1364,7 +1399,7 @@ impl Catalog {
         if !q.order.is_empty() {
             let compare = order_by(&q.order, &branches, &result.rows)?;
             match prefix {
-                _ if q.offset >= result.rows.len() => {}
+                _ if offset >= result.rows.len() => {}
                 Some(0) => {}
                 Some(k) if k <= MAX_TOP_N && k < result.rows.len() => {
                     result.rows = top_n(result.rows.into_iter(), k, compare);
@@ -1372,8 +1407,8 @@ impl Catalog {
                 _ => result.rows.sort_by(compare),
             }
         }
-        result.rows.drain(..q.offset.min(result.rows.len()));
-        if let Some(limit) = q.limit {
+        result.rows.drain(..offset.min(result.rows.len()));
+        if let Some(limit) = limit {
             result.rows.truncate(limit);
         }
         // A batch keeps each result alive, even after grouping or LIMIT drops most rows.
