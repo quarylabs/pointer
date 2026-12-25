@@ -2,17 +2,18 @@ use super::{Catalog, Output, Parser, Result, Session, query::Statement};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    Prepared(super::prepared::Action),
     Begin,
     Commit,
     Rollback,
-    Sql(
-        Statement,
-        Option<Arc<std::sync::OnceLock<super::threads::Snapshot>>>,
-    ),
+    Sql(Statement, Option<super::Settings>),
 }
 
 impl Parser {
     pub(super) fn command(&mut self) -> Result<Command> {
+        if let Some(action) = self.prepared_action()? {
+            return Ok(Command::Prepared(action));
+        }
         let command = if self.keyword("begin") {
             Command::Begin
         } else if self.keyword("commit") {
@@ -20,10 +21,14 @@ impl Parser {
         } else if self.keyword("rollback") {
             Command::Rollback
         } else {
-            return Ok(Command::Sql(self.statement()?, self.settings.take()));
+            return self.sql_command();
         };
         self.keyword("transaction");
         Ok(command)
+    }
+
+    pub(super) fn sql_command(&mut self) -> Result<Command> {
+        Ok(Command::Sql(self.statement()?, self.settings.take()))
     }
 }
 
@@ -69,12 +74,23 @@ impl Transaction {
 }
 
 impl Session {
+    pub(super) fn init_settings(&self, settings: &super::Settings) {
+        settings.get_or_init(|| {
+            self.committed
+                .lock()
+                .unwrap()
+                .threads
+                .snapshot(self.session_order)
+        });
+    }
+
     /// Open an independent connection to the same in-memory database.
     pub fn connect(&self) -> Self {
         Self {
             committed: self.committed.clone(),
             transaction: None,
             session_order: None,
+            prepared: Default::default(),
         }
     }
 
@@ -90,6 +106,12 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::Prepared(action) => {
+                if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
+                    return Err("transaction is aborted".into());
+                }
+                return self.run_prepared(action).inspect_err(|_| self.abort());
+            }
             Command::Begin => {
                 if self.transaction.is_some() {
                     self.abort();
@@ -111,13 +133,7 @@ impl Session {
             Command::Sql(stmt, settings) => {
                 // Batches parse up front, but settings are stable only within a statement.
                 if let Some(value) = settings {
-                    value.get_or_init(|| {
-                        self.committed
-                            .lock()
-                            .unwrap()
-                            .threads
-                            .snapshot(self.session_order)
-                    });
+                    self.init_settings(&value);
                 }
                 let Some(tx) = &mut self.transaction else {
                     if matches!(stmt, Statement::Read(_)) && Arc::strong_count(&self.committed) > 1

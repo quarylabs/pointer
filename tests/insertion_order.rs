@@ -103,3 +103,34 @@ fn unordered_union_can_grow_the_larger_branch_without_losing_duplicates() {
         .unwrap();
     assert_eq!(db.execute_one(union).unwrap().rows, rows([3, 1, 2, 1]));
 }
+
+#[test]
+fn prepared_arguments_and_union_use_execution_time_settings() {
+    let mut db = Session::default();
+    let mut peer = db.connect();
+    db.execute(
+        "prepare p as select ?, current_setting('preserve_insertion_order');
+        prepare u as select 3 as i union all values (1), (2) limit 1",
+    )
+    .unwrap();
+    let check = |db: &mut Session, preserve: bool, first: i32| {
+        let results = db
+            .execute("execute p(current_setting('preserve_insertion_order')); execute u")
+            .unwrap();
+        assert_eq!(
+            results[0].rows,
+            [[Value::Bool(preserve), Value::Bool(preserve)]]
+        );
+        assert_eq!(results[1].rows, [[Value::Int(first)]]);
+    };
+    check(&mut db, true, 3);
+    peer.execute_one("set global preserve_insertion_order=false")
+        .unwrap();
+    check(&mut db, false, 1);
+    db.execute_one("set session preserve_insertion_order=true")
+        .unwrap();
+    check(&mut db, true, 3);
+    db.execute_one("reset session preserve_insertion_order")
+        .unwrap();
+    check(&mut db, false, 1);
+}
