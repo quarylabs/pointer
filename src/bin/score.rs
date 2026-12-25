@@ -328,6 +328,16 @@ mod tests {
     }
 
     #[test]
+    fn insert_target_binds_before_numeric_source() {
+        for target in ["missing", "t(unknown)", "t(i,i)"] {
+            let input = format!(
+                "statement ok\ncreate table t(i int)\n\nstatement error\ninsert into {target} values (35!)\n----\nValue out of range"
+            );
+            assert_ne!(run(&input).2, "PASS", "{target}");
+        }
+    }
+
+    #[test]
     fn unrelated_failures_and_weak_patterns_never_count() {
         for (sql, wanted) in [
             ("select factorial(-3)", "Value out of range"),

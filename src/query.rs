@@ -969,12 +969,16 @@ impl Session {
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
             Statement::Insert(name, columns, q) => {
-                let data = self.query(q)?.data;
-                let table = self
+                let slots = self
                     .tables
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown table {name}"))?
+                    .insert_slots(columns)?;
+                let data = self.query(q)?.data;
+                self.tables
                     .get_mut(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?;
-                table.insert(columns, data)?;
+                    .expect("query cannot remove its target")
+                    .insert(slots, data)?;
             }
         }
         Ok(Output::default())

@@ -97,18 +97,25 @@ impl StoredTable {
             .ok_or_else(|| format!("unknown column {column}").into())
     }
 
-    pub(super) fn insert(&mut self, columns: Option<Vec<String>>, mut data: Output) -> Result<()> {
-        if let Some(columns) = columns {
-            if columns.len() != data.names.len() {
-                return Err("wrong insert width".into());
+    pub(super) fn insert_slots(&self, columns: Option<Vec<String>>) -> Result<Option<Vec<usize>>> {
+        let Some(columns) = columns else {
+            return Ok(None);
+        };
+        let mut slots = Vec::with_capacity(columns.len());
+        for column in columns {
+            let slot = self.slot(&column)?;
+            if slots.contains(&slot) {
+                return Err(format!("duplicate column {column}").into());
             }
-            let mut slots = vec![];
-            for column in columns {
-                let slot = self.slot(&column)?;
-                if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}").into());
-                }
-                slots.push(slot);
+            slots.push(slot);
+        }
+        Ok(Some(slots))
+    }
+
+    pub(super) fn insert(&mut self, slots: Option<Vec<usize>>, mut data: Output) -> Result<()> {
+        if let Some(slots) = slots {
+            if slots.len() != data.names.len() {
+                return Err("wrong insert width".into());
             }
             for row in &mut data.rows {
                 let values = std::mem::replace(row, self.defaults.clone());
