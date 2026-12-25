@@ -114,9 +114,19 @@ fn tokens<'a>(args: &[&'a str]) -> Result<Vec<&'a str>, String> {
             "<integral>" => values.extend_from_slice(&TYPES[..10]),
             "<numeric>" => values.extend_from_slice(&TYPES[..12]),
             "<alltypes>" => values.extend_from_slice(TYPES),
+            "<" | "<=" | "<>" => values.push(arg),
             _ if arg.starts_with(['<', '!'])
-                || arg.contains(['{', '}'])
-                || arg.contains("__BUILD_DIRECTORY__") =>
+                || [
+                    "{TEST_DIR}",
+                    "{TEMP_DIR}",
+                    "{TEMP_DIR_ABSOLUTE}",
+                    "{DATA_DIR}",
+                    "{WORKING_DIR}",
+                    "{BUILD_DIRECTORY}",
+                    "__BUILD_DIRECTORY__",
+                ]
+                .iter()
+                .any(|key| arg.contains(key)) =>
             {
                 return Err(format!("unsupported foreach token: {arg}"));
             }
@@ -355,6 +365,15 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn foreach_accepts_comparison_operators_and_literal_braces() {
+        let input = "foreach op < <= <>\n\nquery I\nselect 1 {op} 2\n----\n1\n\nendloop";
+        assert_eq!(run(input).2, "PASS");
+        let input = "foreach v '{abc}'\n\nquery T\nselect {v}\n----\n{abc}\n\nendloop";
+        assert_eq!(run(input).2, "PASS");
+        assert!(tokens(&["'{DATA_DIR}'"]).is_err());
+    }
+
     #[test]
     fn nested_loops_share_the_session_and_preserve_order() {
         let input = "statement ok
