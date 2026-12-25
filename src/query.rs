@@ -12,6 +12,7 @@ enum GroupKey {
     Text(String),
     // Keep exact keys without imposing i128 alignment on the entire hash table.
     Integer([u8; 16]),
+    BigNum(Box<num_bigint::BigInt>),
     Number(u64),
 }
 
@@ -21,6 +22,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
+            Value::BigNum(n) => return Self::BigNum(n.clone()),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
             _ if ty == Type::Double => value.real().unwrap(),
@@ -374,6 +376,12 @@ impl Aggregate {
                             *total = total.checked_add(n).ok_or_else(|| {
                                 super::Error::Overflow("Overflow in UHUGEINT addition".into())
                             })?;
+                        }
+                        Value::BigNum(total) => {
+                            let Value::BigNum(n) = value.cast(ty)? else {
+                                unreachable!()
+                            };
+                            **total += *n;
                         }
                         Value::Real(total) => *total += value.real()?,
                         _ => unreachable!(),
@@ -1005,7 +1013,7 @@ impl Session {
     fn query_with_target(&self, mut q: Query, insert_target: bool) -> Result<Table> {
         let mut result = Output::default();
         // Use declared types, not the rows surviving LIMIT or a filter.
-        let mut unsigned_columns = HashSet::new();
+        let mut wide_columns = HashSet::new();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
@@ -1032,8 +1040,9 @@ impl Session {
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
-                            if expr.ty(&[]).unsigned() {
-                                unsigned_columns.insert(i);
+                            let input = expr.ty(&[]);
+                            if input.unsigned() || input == Type::BigNum {
+                                wide_columns.insert(i);
                             }
                             *ty = ty.common(expr.ty(&[]));
                         }
@@ -1060,8 +1069,8 @@ impl Session {
                 return Err("UNION width mismatch".into());
             }
             for (i, ty) in branch_types.iter().enumerate() {
-                if ty.unsigned() {
-                    unsigned_columns.insert(i);
+                if ty.unsigned() || *ty == Type::BigNum {
+                    wide_columns.insert(i);
                 }
             }
             if branches.is_empty() {
@@ -1082,7 +1091,10 @@ impl Session {
         if branches.len() > 1 || has_values {
             for (i, &ty) in types.iter().enumerate() {
                 if (ty.integer() && ty != Type::TinyInt)
-                    || (!insert_target && ty == Type::Double && unsigned_columns.contains(&i))
+                    || ty == Type::BigNum
+                    || ((!insert_target || !q.order.is_empty())
+                        && ty == Type::Double
+                        && wide_columns.contains(&i))
                 {
                     for row in &mut result.rows {
                         if row[i].ty() != ty {
@@ -1277,6 +1289,7 @@ impl Session {
                                 Type::Float | Type::Double => Type::Double,
                                 Type::Bool | Type::Null => Type::HugeInt,
                                 Type::UHugeInt => Type::UHugeInt,
+                                Type::BigNum => Type::BigNum,
                                 ty if ty.integer() => Type::HugeInt,
                                 _ => return Err("expected number in SUM".into()),
                             });

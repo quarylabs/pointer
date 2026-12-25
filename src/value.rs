@@ -1,4 +1,7 @@
 use super::{Error, Result, Token};
+use num_bigint::BigInt;
+use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
+use std::borrow::Cow;
 use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Type {
@@ -16,6 +19,7 @@ pub(crate) enum Type {
     UInt,
     UBigInt,
     UHugeInt,
+    BigNum,
     Float,
     Double,
     Text,
@@ -53,6 +57,7 @@ impl Type {
             Self::UInt => "UINTEGER",
             Self::UBigInt => "UBIGINT",
             Self::UHugeInt => "UHUGEINT",
+            Self::BigNum => "BIGNUM",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
@@ -75,6 +80,9 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
+            (Self::BigNum, t) | (t, Self::BigNum) if t.integer() => Self::BigNum,
+            (Self::BigNum, Self::Float | Self::Double)
+            | (Self::Float | Self::Double, Self::BigNum) => Self::Double,
             (a, b) if a.integer() && b.integer() => {
                 if a.unsigned() == b.unsigned() {
                     return a.max(b);
@@ -110,6 +118,7 @@ impl Type {
             "uinteger" | "uint32" => Ok(Self::UInt),
             "ubigint" | "uint64" => Ok(Self::UBigInt),
             "uhugeint" | "uint128" => Ok(Self::UHugeInt),
+            "bignum" | "varint" => Ok(Self::BigNum),
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
             "double" | "float8" => Ok(Self::Double),
@@ -132,6 +141,7 @@ pub enum Value {
     UInt(u32),
     UBigInt(u64),
     UHugeInt(u128),
+    BigNum(Box<BigInt>),
     Float(f32),
     Real(f64),
     Text(String),
@@ -151,6 +161,7 @@ impl fmt::Display for Value {
             Self::UInt(n) => write!(f, "{n}"),
             Self::UBigInt(n) => write!(f, "{n}"),
             Self::UHugeInt(n) => write!(f, "{n}"),
+            Self::BigNum(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
@@ -172,6 +183,7 @@ impl Value {
             Self::UInt(_) => Type::UInt,
             Self::UBigInt(_) => Type::UBigInt,
             Self::UHugeInt(_) => Type::UHugeInt,
+            Self::BigNum(_) => Type::BigNum,
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
@@ -186,6 +198,7 @@ impl Value {
                 .or_else(|_| n.parse().map(Self::BigInt))
                 .or_else(|_| n.parse().map(Self::HugeInt))
                 .or_else(|_| n.parse().map(Self::UHugeInt))
+                .or_else(|_| parse_bignum(n).map(|v| Self::BigNum(Box::new(v))).ok_or(()))
                 .map_err(|_| "invalid or out of range integer".into())
         }
     }
@@ -235,6 +248,26 @@ impl Value {
             _ => None,
         }
     }
+    fn exact_integer(&self) -> Option<Cow<'_, BigInt>> {
+        Some(match self {
+            Self::BigNum(n) => Cow::Borrowed(n),
+            Self::UHugeInt(n) => Cow::Owned((*n).into()),
+            _ => Cow::Owned(self.integer()?.into()),
+        })
+    }
+    fn to_bignum(&self) -> Result<BigInt> {
+        match self {
+            Self::Text(s) => parse_bignum(s).ok_or_else(|| {
+                Error::BigNumConversion(format!("Could not convert string '{s}' to Bignum"))
+            }),
+            Self::Float(_) | Self::Real(_) => BigInt::from_f64(self.real()?.round_ties_even())
+                .ok_or(Error::Conversion("Cannot cast non-finite value to BIGNUM")),
+            _ => self
+                .exact_integer()
+                .map(Cow::into_owned)
+                .ok_or_else(|| "unsupported BIGNUM cast".into()),
+        }
+    }
     pub(crate) fn real(&self) -> Result<f64> {
         match self {
             Self::TinyInt(n) => Ok((*n).into()),
@@ -247,6 +280,9 @@ impl Value {
             Self::UInt(n) => Ok((*n).into()),
             Self::UBigInt(n) => Ok(*n as f64),
             Self::UHugeInt(n) => Ok(*n as f64),
+            Self::BigNum(n) => n.to_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                Error::BigNumConversion(format!("Could not convert bignum '{n}' to Double"))
+            }),
             Self::Float(n) => Ok((*n).into()),
             Self::Real(n) => Ok(*n),
             _ => Err("expected number".into()),
@@ -258,6 +294,26 @@ impl Value {
         }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
+        }
+        if t == Type::BigNum {
+            return self.to_bignum().map(|n| Self::BigNum(Box::new(n)));
+        }
+        if let Self::BigNum(n) = &self {
+            if t == Type::Double {
+                return self.real().map(Self::Real);
+            }
+            if !t.integer() {
+                return Err("unsupported BIGNUM cast".into());
+            }
+            let value = if t.unsigned() {
+                n.to_u128().and_then(|v| Self::from_unsigned(v, t))
+            } else {
+                n.to_i128().and_then(|v| Self::from_integer(v, t))
+            };
+            let name = t.sql_name()?;
+            return value.ok_or_else(|| {
+                Error::BigNumConversion(format!("BIGNUM value {n} is out of range for type {name}"))
+            });
         }
         if let Self::Text(s) = &self {
             let s = s.trim();
@@ -351,6 +407,9 @@ impl Value {
         }
     }
     pub(crate) fn unary(self, abs: bool) -> Result<Self> {
+        if let Self::BigNum(n) = self {
+            return Ok(Self::BigNum(Box::new(if abs { n.abs() } else { -*n })));
+        }
         if let Some(n) = self.unsigned() {
             return if abs || n == 0 {
                 Ok(self)
@@ -385,6 +444,11 @@ impl Value {
         }
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        if self.ty().common(other.ty()) == Type::BigNum
+            && let (Some(a), Some(b)) = (self.exact_integer(), other.exact_integer())
+        {
+            return Ok(a.cmp(&b));
+        }
         if let (Some(a), Some(b)) = (self.unsigned(), other.unsigned()) {
             return Ok(a.cmp(&b));
         }
@@ -424,6 +488,20 @@ impl Value {
             }));
         }
         let ty = self.ty().common(r.ty());
+        if ty == Type::BigNum && *op != Div {
+            let a = self.exact_integer().ok_or("expected integer")?;
+            let b = r.exact_integer().ok_or("expected integer")?;
+            let n = match op {
+                Plus => &*a + &*b,
+                Minus => &*a - &*b,
+                Mul => &*a * &*b,
+                Mod | DuckIntDiv if b.is_zero() => return Err(Error::DivisionByZero),
+                Mod => &*a % &*b,
+                DuckIntDiv => &*a / &*b,
+                _ => unreachable!(),
+            };
+            return Ok(Self::BigNum(Box::new(n)));
+        }
         if *op != Div
             && let (Some(a), Some(b)) = (self.unsigned(), r.unsigned())
         {
@@ -481,6 +559,28 @@ impl Value {
             _ => unreachable!(),
         }))
     }
+}
+
+// Unlike fixed-width casts, BIGNUM accepts neither exponents nor whitespace.
+fn parse_bignum(s: &str) -> Option<BigInt> {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut n = match whole.trim_start_matches('0') {
+        "" => BigInt::zero(),
+        digits => digits.parse::<BigInt>().ok()?,
+    };
+    if fraction.as_bytes().first().is_some_and(|&d| d >= b'5') {
+        n += 1;
+    }
+    Some(if s.starts_with('-') { -n } else { n })
 }
 
 // Text rounds half away from zero. Shift the decimal point before rounding

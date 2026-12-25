@@ -167,15 +167,20 @@ impl Parser {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))
-        } else if self.keyword("cast") {
-            self.expect(Token::LParen)?;
+        } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
+            && w.quote_style.is_none()
+            && (w.value.eq_ignore_ascii_case("cast") || w.value.eq_ignore_ascii_case("try_cast"))
+        {
+            let fallible = w.value.eq_ignore_ascii_case("try_cast");
+            self.tokens.next();
+            self.tokens.next();
             let x = self.expr(0, depth + 1)?;
             if !self.keyword("as") {
                 return Err("expected AS".into());
             }
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+            Expr::Cast(Box::new(x), ty, fallible)
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -200,7 +205,7 @@ impl Parser {
         let mut chain = 0;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                left = Expr::Cast(Box::new(left), self.ty()?, false);
             } else if self.eat(Token::ExclamationMark) {
                 left = Expr::Numeric(NumericFn::Factorial, vec![left], Type::Null);
             } else if min <= 2 && self.keyword("and") {
@@ -253,7 +258,7 @@ enum Expr {
     TypeOf(Box<Expr>, Type),
     Numeric(NumericFn, Vec<Expr>, Type),
     TextCall(TextFn, Vec<Expr>),
-    Cast(Box<Expr>, Type),
+    Cast(Box<Expr>, Type, bool),
     Binary(Box<Expr>, Token, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
 }
@@ -269,7 +274,7 @@ impl Expr {
             Self::Literal(_) => true,
             Self::TypeOf(x, _) => x.depends_only_on(slot),
             Self::Column(..) => false,
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
                 x.depends_only_on(slot)
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::NullIf(l, r) => {
@@ -327,7 +332,7 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
                 x.bind(names, columns)?
             }
             Self::Binary(l, op, r) => {
@@ -378,7 +383,7 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
             Self::IsNull(..) | Self::And(..) => Type::Bool,
-            Self::Cast(_, t) => *t,
+            Self::Cast(_, t, _) => *t,
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -387,6 +392,7 @@ impl Expr {
                 _ => match (l.ty(columns), r.ty(columns)) {
                     (Type::Float, Type::Float) => Type::Float,
                     _ if *op == Token::Div => Type::Double,
+                    (Type::BigNum, t) | (t, Type::BigNum) => Type::BigNum.common(t),
                     (a, b) if a.integer() && b.integer() => a.common(b),
                     (Type::Null, t) | (t, Type::Null) => t,
                     (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
@@ -455,7 +461,15 @@ impl Expr {
             Self::Literal(v) => Ok(v.clone()),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Abs(x) => x.eval(row)?.unary(true),
-            Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Cast(x, t, try_cast) => match x.eval(row)?.cast(*t) {
+                Err(
+                    Error::Conversion(_)
+                    | Error::IntegerConversion(_)
+                    | Error::BigNumConversion(_)
+                    | Error::InvalidNumericText,
+                ) if *try_cast => Ok(Value::Null),
+                result => result,
+            },
             Self::Binary(l, op, r) => {
                 let left = match l.as_ref() {
                     Self::Literal(v) => v,
