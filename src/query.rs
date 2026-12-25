@@ -1,4 +1,5 @@
 mod mutation;
+pub(super) mod stats;
 use super::{Expr, Output, Parser, Result, Session, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
@@ -1484,7 +1485,7 @@ impl Session {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    x.bind(&names, &columns)?;
+                    x.bind_with_rows(&names, &columns, Some(&rows))?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -1542,6 +1543,12 @@ impl Session {
             }
         }
         let mut budget = super::list::Budget::default();
+        // A folded STRUCT literal shares its payload across the entire projection.
+        for expr in &exprs {
+            if let Expr::Literal(value @ Value::Struct(_)) = expr {
+                budget.charge(value)?;
+            }
+        }
         let mut project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
@@ -1549,7 +1556,9 @@ impl Session {
                 .map_err(|_| "not enough memory for projection")?;
             for (i, expr) in exprs.iter().enumerate() {
                 let value = expr.eval(if i < input_end { row } else { &values })?;
-                if !matches!(expr, Expr::Slot(_))
+                if matches!(expr, Expr::Literal(Value::Struct(_))) {
+                    budget.charge_shared_slot()?;
+                } else if !matches!(expr, Expr::Slot(_))
                     && matches!(value, Value::List(_) | Value::Struct(_))
                 {
                     budget.charge(&value)?;
@@ -1603,10 +1612,11 @@ impl Session {
             && columns.len() == 1
             && let Cow::Owned(mut input) = rows
         {
-            let mut budget = super::list::Budget::default();
             for row in &mut input {
                 row[0] = exprs[0].eval(row)?;
-                if !matches!(exprs[0], Expr::Slot(_))
+                if matches!(exprs[0], Expr::Literal(Value::Struct(_))) {
+                    budget.charge_shared_slot()?;
+                } else if !matches!(exprs[0], Expr::Slot(_))
                     && matches!(row[0], Value::List(_) | Value::Struct(_))
                 {
                     budget.charge(&row[0])?;

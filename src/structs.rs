@@ -4,8 +4,8 @@ use std::{cmp::Ordering, fmt, sync::Arc};
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Schema {
     pub depth: usize,
-    named: bool,
-    fields: Vec<(Option<String>, Type)>,
+    pub(crate) named: bool,
+    pub(crate) fields: Vec<(Option<String>, Type)>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Struct {
@@ -157,6 +157,8 @@ impl fmt::Display for Struct {
 }
 
 pub(super) enum StructFn {
+    Stats,
+    FailedStats(Box<crate::Error>),
     Pack(bool, Vec<Option<String>>),
     Modify { replace: bool, slots: Vec<usize> },
     Extract,
@@ -200,6 +202,8 @@ impl Parser {
         let named = brace || modify || self.function("struct_pack");
         let op = if named || self.function("row") {
             StructFn::Pack(named, vec![])
+        } else if self.function("stats") {
+            StructFn::Stats
         } else if self.function("struct_extract") {
             StructFn::Extract
         } else if self.function("struct_extract_at") {
@@ -262,7 +266,7 @@ impl Parser {
     }
 }
 impl Schema {
-    fn checked(named: bool, fields: Vec<(Option<String>, Type)>) -> Result<Type> {
+    pub(super) fn checked(named: bool, fields: Vec<(Option<String>, Type)>) -> Result<Type> {
         let mut seen = std::collections::HashSet::new();
         for (key, _) in &fields {
             if let Some(name) = key
@@ -358,10 +362,13 @@ impl StructFn {
                 *self = Self::Field(index);
                 Ok(ty.clone())
             }
-            Self::Field(_) => unreachable!(),
+            Self::Stats | Self::FailedStats(_) | Self::Field(_) => unreachable!(),
         }
     }
     pub(super) fn eval(&self, args: &[Expr], ty: &Type, row: &[Value]) -> Result<Value> {
+        if let Self::FailedStats(error) = self {
+            return Err((**error).clone());
+        }
         if let Self::Field(index) = self {
             return match args[0].eval(row)? {
                 Value::Null => Ok(Value::Null),
