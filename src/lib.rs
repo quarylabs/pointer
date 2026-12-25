@@ -78,7 +78,7 @@ impl Parser {
         if depth > 64 {
             return Err("expression depth limit".into());
         }
-        let left = if self.eat(Token::LParen) {
+        let mut left = if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             x
@@ -126,7 +126,8 @@ impl Parser {
                 t => return Err(format!("unsupported expression {t:?}")),
             }
         };
-        self.expr_tail(left, min, depth)
+        left = self.expr_tail(left, min, depth)?;
+        Ok(left)
     }
 
     fn expr_tail(&mut self, mut left: Expr, min: u8, depth: u8) -> Result<Expr> {
