@@ -2,7 +2,7 @@ mod query;
 mod threads;
 mod transaction;
 mod value;
-use query::StoredTable;
+use query::{StoredTable, membership};
 use sqlparser::{
     dialect::DuckDbDialect,
     tokenizer::{Token, Tokenizer},
@@ -37,6 +37,9 @@ struct Catalog {
 }
 
 struct Parser {
+    inputs: Vec<membership::Input>,
+    query_depth: u8,
+    outer_depth: u8,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
 }
@@ -52,9 +55,11 @@ impl Parser {
             false
         }
     }
+    fn at_keyword(&self, offset: usize, k: &str) -> bool {
+        matches!(self.tokens.as_slice().get(offset), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(k))
+    }
     fn keyword(&mut self, k: &str) -> bool {
-        if matches!(self.peek(), Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(k))
-        {
+        if self.at_keyword(0, k) {
             self.tokens.next();
             true
         } else {
@@ -75,10 +80,12 @@ impl Parser {
         }
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
-        if depth > 64 {
+        if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if self.eat(Token::LParen) {
+        let mut left = if self.keyword("not") {
+            Expr::Not(Box::new(self.expr(3, depth + 1)?))
+        } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             x
@@ -132,6 +139,11 @@ impl Parser {
                 left = Expr::Cast(Box::new(left), self.ty()?);
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
+            } else if min <= 4
+                && (self.at_keyword(0, "in")
+                    || self.at_keyword(0, "not") && self.at_keyword(1, "in"))
+            {
+                left = self.membership(left, depth)?;
             } else if min <= 3 && self.keyword("is") {
                 let negated = self.keyword("not");
                 self.require("null")?;
@@ -163,9 +175,11 @@ enum Expr {
     Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
+    In(Box<membership::Predicate>),
 
     Literal(Value),
     Neg(Box<Expr>),
+    Not(Box<Expr>),
     Abs(Box<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -177,7 +191,8 @@ impl Expr {
             Self::Slot(i) => *i == slot,
             Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::In(p) => p.depends_only_on(slot),
+            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
             Self::Binary(l, _, r) | Self::And(l, r) => {
@@ -185,7 +200,7 @@ impl Expr {
             }
         }
     }
-    fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
+    fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
         match self {
             Self::Column(qualifier, name) => {
                 let mut slots = names
@@ -201,10 +216,13 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
+            Self::In(p) => p.bind(names, columns)?,
+            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+                x.bind(names, columns)?
+            }
             Self::Binary(l, _, r) | Self::And(l, r) => {
-                l.bind(names)?;
-                r.bind(names)?;
+                l.bind(names, columns)?;
+                r.bind(names, columns)?;
             }
             _ => {}
         }
@@ -216,7 +234,7 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::IsNull(..) | Self::And(..) => Type::Bool,
+            Self::Not(_) | Self::In(_) | Self::IsNull(..) | Self::And(..) => Type::Bool,
             Self::Cast(_, t) => *t,
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
@@ -235,6 +253,9 @@ impl Expr {
         }
     }
     fn matches_filter(&self, row: &[Value]) -> Result<bool> {
+        if let Self::In(p) = self {
+            return Ok(p.eval(row, true)? == Value::Bool(true));
+        }
         if let Self::And(l, r) = self {
             return Ok(l.matches_filter(row)? && r.matches_filter(row)?);
         }
@@ -248,6 +269,12 @@ impl Expr {
         match self {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::In(p) => p.eval(row, false),
+            Self::Not(x) => match x.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Bool(b) => Ok(Value::Bool(!b)),
+                _ => Err("expected boolean NOT operand".into()),
+            },
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
@@ -290,6 +317,9 @@ impl Session {
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
             current_threads: None,
+            inputs: vec![],
+            query_depth: 0,
+            outer_depth: 0,
             tokens: tokens.into_iter(),
         };
         let mut results = vec![];
@@ -298,6 +328,9 @@ impl Session {
                 continue;
             }
             let stmt = parser.command()?;
+            if !parser.inputs.is_empty() {
+                return Err("IN subqueries require a query context".into());
+            }
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }

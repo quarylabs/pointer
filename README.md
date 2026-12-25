@@ -31,7 +31,13 @@ A nonnegative integer LIMIT applies after sorting the combined result.
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
-one million rows. WHERE supports three-valued AND.
+one million rows. WHERE supports three-valued AND and boolean NOT.
+IN and NOT IN accept parenthesized scalar expressions, bracketed list literals
+and uncorrelated single-column SELECT or VALUES queries. A match wins over a NULL
+in the candidates. Otherwise a NULL makes the result unknown, except that
+bracketed lists ignore NULL elements and an empty subquery never matches,
+even for a NULL probe. Subqueries are materialized once per enclosing query
+or UPDATE/DELETE. No correlated or multi-column membership.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
@@ -154,6 +160,7 @@ See LICENSE.duckdb for upstream attribution.
 | Named connections and transactions | 51/6173 | 2/905 | 53/7078 |
 | Concurrent loops | 52/6173 | 2/905 | 54/7078 |
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
+| IN and NOT IN predicates | 54/6173 | 2/905 | 56/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
