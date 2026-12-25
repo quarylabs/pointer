@@ -69,6 +69,7 @@ impl Transaction {
                 return Err("transaction conflict: table created".into());
             }
         }
+        next.validate_index_names()?;
         *committed = next;
         Ok(())
     }

@@ -16,7 +16,7 @@ pub(super) struct SelectAlias {
     pub(super) used: bool,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Hash, PartialEq, Eq, Clone)]
 enum GroupKey {
     Null,
     Bool(bool),
@@ -58,6 +58,8 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
+    CreateIndex(String, String, String, bool),
+    DropIndex(String, bool),
     Threads(Option<Expr>),
     Create(
         String,
@@ -498,6 +500,9 @@ impl Parser {
             self.expect(Token::Eq)?;
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
+            if self.keyword("index") {
+                return self.create_index();
+            }
             self.require("table")?;
             let name = self.declared_name()?;
             if self.keyword("as") {
@@ -603,6 +608,13 @@ impl Parser {
             self.require("table")?;
             Ok(Statement::Mutate(self.ident()?, self.alter()?))
         } else if self.keyword("drop") {
+            if self.keyword("index") {
+                let optional = self.keyword("if");
+                if optional {
+                    self.require("exists")?;
+                }
+                return Ok(Statement::DropIndex(self.ident()?, optional));
+            }
             self.require("table")?;
             let if_exists = self.keyword("if");
             if if_exists {
@@ -927,6 +939,10 @@ impl Catalog {
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
+            Statement::CreateIndex(name, table, column, optional) => {
+                self.add_index(name, table, column, optional)?
+            }
+            Statement::DropIndex(name, optional) => self.drop_index(name, optional)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q) => {
                 let name = display_name.to_ascii_lowercase();
@@ -1117,15 +1133,24 @@ impl Catalog {
             data: result,
         })
     }
-    fn scan(&self, source: Source) -> Result<Input> {
+    fn scan(&self, source: Source, filter: Option<&mut Expr>) -> Result<Input> {
         let qualifier = source.qualifier().map(str::to_owned);
+        let mut stored = None;
         let mut data = match source.relation {
-            Relation::Table(n) => self
-                .tables
-                .get(&n)
-                .ok_or_else(|| format!("unknown table {n}"))?
-                .table
-                .clone(),
+            Relation::Table(n) => {
+                let table = self
+                    .tables
+                    .get(&n)
+                    .ok_or_else(|| format!("unknown table {n}"))?;
+                stored = Some(table);
+                Table {
+                    types: table.table.types.clone(),
+                    data: Output {
+                        names: table.table.data.names.clone(),
+                        rows: vec![],
+                    },
+                }
+            }
             Relation::Derived(q) => self.query(q)?,
             Relation::Range(args) => range(args, &self.threads)?,
         };
@@ -1137,26 +1162,42 @@ impl Catalog {
                 *name = alias.clone()
             }
         }
-        if data.data.rows.len() > MAX_PRODUCT_ROWS {
+        let rows = stored.map_or(&data.data.rows, |t| &t.table.data.rows);
+        if rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
+        let names: Vec<_> = data
+            .data
+            .names
+            .into_iter()
+            .map(|n| (qualifier.clone(), n))
+            .collect();
+        let candidates = if let Some(predicate) = filter {
+            predicate.bind(&names)?;
+            stored.and_then(|table| table.scan_candidates(predicate))
+        } else {
+            None
+        };
+        let rows = if stored.is_some() {
+            match candidates {
+                Some(indices) => indices.into_iter().map(|i| rows[i].clone()).collect(),
+                None => rows.clone(),
+            }
+        } else {
+            data.data.rows
+        };
         Ok(Input {
-            names: data
-                .data
-                .names
-                .into_iter()
-                .map(|n| (qualifier.clone(), n))
-                .collect(),
+            names,
             columns: data.types,
-            rows: data.data.rows,
+            rows,
         })
     }
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input> {
         let mut input: Option<Input> = None;
         for source in sources {
-            let mut chain = self.scan(source.first)?;
+            let mut chain = self.scan(source.first, None)?;
             for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right)?, on)?;
+                chain.join(kind, self.scan(right, None)?, on)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, None)?;
@@ -1184,10 +1225,15 @@ impl Catalog {
             names,
             columns,
             rows,
-        } = self.scan_sources(sources)?;
-        if let Some(x) = &mut filter {
-            x.bind(&names)?
-        }
+        } = if sources.len() == 1 && sources[0].joins.is_empty() {
+            self.scan(sources.into_iter().next().unwrap().first, filter.as_mut())?
+        } else {
+            let input = self.scan_sources(sources)?;
+            if let Some(x) = &mut filter {
+                x.bind(&input.names)?;
+            }
+            input
+        };
         let group = if let Some(mut key) = group {
             key.bind(&names)?;
             let Expr::Slot(slot) = key else {
