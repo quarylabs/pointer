@@ -29,6 +29,9 @@ NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
+Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
+or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.

@@ -692,9 +692,19 @@ impl Parser {
             if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
-                self.require("select")?;
+                let leading = self.parse_from_clause(depth)?;
+                let implicit_star = if leading.is_empty() {
+                    self.require("select")?;
+                    false
+                } else {
+                    !self.keyword("select")
+                };
                 let mut items = vec![];
                 loop {
+                    if implicit_star {
+                        items.push(Item::Star);
+                        break;
+                    }
                     if self.eat(Token::Mul) {
                         items.push(Item::Star)
                     } else if let Some(agg) = self.aggregate()? {
@@ -710,6 +720,11 @@ impl Parser {
                 }
                 let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
+                let sources = match (leading.is_empty(), sources.is_empty()) {
+                    (true, _) => sources,
+                    (false, true) => leading,
+                    (false, false) => return Err("duplicate FROM clause".into()),
+                };
                 let group = if self.keyword("group") {
                     self.require("by")?;
                     Some(self.expr(0, 0)?)
