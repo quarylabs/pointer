@@ -208,6 +208,7 @@ impl Snapshot {
         }
         Ok(Session {
             temporary: Some(self.file),
+            prepared: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,
         })
@@ -274,11 +275,19 @@ mod tests {
             "set threads=1;
                     create table t(i int, f float, d double, b boolean, s varchar);
                     insert into t values (1, 1.25, -4.5, true, 'λ'), (null,null,null,null,null);
-                    create table empty_table(x int)",
+                    create table empty_table(x int);
+                    prepare p as select $1",
         )
         .unwrap();
         let expected = db.execute_one("select * from t").unwrap();
         let mut reopened = db.restart().unwrap();
+        assert_eq!(
+            reopened
+                .execute_one("execute p(1)")
+                .unwrap_err()
+                .to_string(),
+            "unknown prepared statement"
+        );
         let actual = reopened.execute_one("select * from t").unwrap();
         assert_eq!(actual.names, expected.names);
         assert_eq!(actual.rows, expected.rows);

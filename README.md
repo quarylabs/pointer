@@ -41,6 +41,14 @@ COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
 of the group key or constants when grouped. Range values, counts and integer
 sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
 
+Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
+inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
+runs after WHERE and before outer ordering and LIMIT. NULL keys group together
+and sort last by default in either direction. ROW_NUMBER breaks ties in input
+order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
+in this pilot. Use a derived table to rank grouped results or filter ranks.
+Named windows, frames and QUALIFY are not supported.
+
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
@@ -67,6 +75,15 @@ state. Statements autocommit individually unless enclosed in BEGIN and COMMIT
 or ROLLBACK (each optionally followed by TRANSACTION). BEGIN snapshots the
 catalog and rows. Writes copy affected tables on demand. Parse and execution
 errors abort the transaction; COMMIT then rolls back, as does disconnecting.
+
+Prepared statements are private to each connection. For example:
+`PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.
+SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:
+`?` in occurrence order, one-based `$1` or `?1`, or named `$x` with
+`EXECUTE p(x := 42)`. Do not mix named and positional parameters.
+PREPARE validates syntax and stores tokens, not a cached query plan.
+EXECUTE binds scalar arguments as typed values and resolves tables and
+columns against the current transaction. Preparing the same name replaces it.
 
 Commits merge concurrent appends and changes to disjoint rows. Conflicting
 row or schema writes are checked optimistically at commit, not necessarily at
@@ -131,7 +148,7 @@ all connections with a fresh database, even for a repeated name. The label
 is never a host path: after loop expansion, only dot-separated nonempty
 alphanumeric, underscore or hyphen components ending in `.db` or `.duckdb`
 are accepted. Storage is a private anonymous temporary file.
-`restart` requires such a load. It disconnects named sessions, discards open
+`restart` requires such a load. It disconnects named sessions, clears prepared statements, discards open
 transactions, writes committed tables (names, types, defaults, constraints and rows), then
 rebuilds a new catalog from the file and restores the thread limit. Clean
 completion also flushes before disposal. This is a private paged snapshot
@@ -180,7 +197,8 @@ See LICENSE.duckdb for upstream attribution.
 | Concurrent loops | 52/6173 | 2/905 | 54/7078 |
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
 | Primary keys and uniqueness | 59/6173 | 2/905 | 61/7078 |
-| Private temporary loads and restarts | 75/6173 | 6/905 | 81/7078 |
+| Ranking and prepared statements | 62/6173 | 2/905 | 64/7078 |
+| Private temporary loads and restarts | 79/6173 | 3/905 | 82/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
