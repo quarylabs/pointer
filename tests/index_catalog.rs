@@ -67,6 +67,20 @@ fn explicit_indexes_report_declared_names_and_current_slots() {
 }
 
 #[test]
+fn optional_clause_keyword_round_trips_as_index_name() {
+    let mut db = Session::default();
+    db.execute(r#"create table t(i int); create index "If" on t(i)"#)
+        .unwrap();
+    let result = db.execute_one("select sql from duckdb_indexes()").unwrap();
+    let Value::Text(sql) = &result.rows[0][0] else {
+        panic!()
+    };
+    db.execute(r#"drop index "If""#).unwrap();
+    db.execute_one(sql).unwrap();
+    assert_eq!(indexes(&mut db)[0][0], Value::Text("If".into()));
+}
+
+#[test]
 fn shared_keys_have_independent_snapshot_identities() {
     let mut a = Session::default();
     let mut b = a.connect();
