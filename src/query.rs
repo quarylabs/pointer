@@ -716,15 +716,19 @@ impl Catalog {
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
+        self.query_with_aliases(q, &mut vec![])
+    }
+    fn query_with_aliases(&self, q: Query, aliases: &mut Vec<Vec<String>>) -> Result<Table> {
+        let mut nested = vec![];
         let (
             Table {
                 types,
                 data: mut result,
             },
-            branches,
+            mut branches,
         ) = set::evaluate(q.terms, q.ops, |term, prior| {
             Ok(match term {
-                Term::Nested(query) => self.query(*query)?,
+                Term::Nested(query) => self.query_with_aliases(*query, &mut nested)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     let mut types = vec![Type::Null; width];
@@ -752,6 +756,7 @@ impl Catalog {
                 } => self.select(items, sources, filter, group, prior)?,
             })
         })?;
+        branches.append(&mut nested);
         if !q.order.is_empty() {
             let mut keys = vec![];
             for key in &q.order {
@@ -800,7 +805,8 @@ impl Catalog {
         if result.rows.len() < result.rows.capacity() / 2 {
             result.rows.shrink_to_fit();
         }
-        result.names = branches.into_iter().next().unwrap();
+        result.names = branches.remove(0);
+        aliases.append(&mut branches);
         Ok(Table {
             types,
             data: result,

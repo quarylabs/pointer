@@ -52,6 +52,15 @@ fn precedence_parentheses_and_branch_ordering() {
         .unwrap();
     assert_eq!(out.names, ["x"]);
     assert_eq!(out.rows, [vec![Int(2)]]);
+    let out = db
+        .execute_one("select 3 as x union (select 1 union select 2 as z) order by z limit 1")
+        .unwrap();
+    assert_eq!(out.names, ["x"]);
+    assert_eq!(out.rows, [vec![Int(1)]]);
+    assert!(
+        db.execute_one("select 1 as x, 2 union (select 3,4 union select 5,6 as x) order by x")
+            .is_err()
+    );
 }
 
 #[test]
