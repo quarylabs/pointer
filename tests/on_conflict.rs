@@ -213,3 +213,22 @@ fn conflict_conditions_keep_bare_names_bound_to_the_target_under_not_and_between
         [vec![Int(5)], vec![Int(5)]]
     );
 }
+
+#[test]
+fn regex_and_or_keep_excluded_columns_qualified_only() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int primary key, label varchar);
+         insert into t values (1,'old'), (2,'keep'), (3,'keep');
+         insert into t values (1,'new'), (2,'force'), (3,'old')
+           on conflict do update set label=excluded.label
+           where regexp_matches(label,'^old') or excluded.label='force'",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select label from t order by label")
+            .unwrap()
+            .rows,
+        ["force", "keep", "new"].map(|s| vec![pointer::Value::Text(s.into())])
+    );
+}
