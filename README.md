@@ -26,7 +26,11 @@ comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
-A nonnegative integer LIMIT applies after sorting the combined result.
+After sorting the combined result, OFFSET skips rows and LIMIT caps the
+remaining rows. Both accept nonnegative integers, alone or in either order.
+
+Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
+or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
 
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
@@ -85,7 +89,10 @@ ORDER BY i;
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
-columns default to INT.
+columns default to INT. Successful creation returns one BIGINT `Count` row
+with the number of rows stored (zero for an empty result). With CREATE TABLE
+IF NOT EXISTS ... AS, an existing table skips execution after binding and
+returns the Count column with no rows. Plain column definitions emit no rows.
 
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,
@@ -146,6 +153,16 @@ Commits merge concurrent appends and changes to disjoint rows. Conflicting
 row or schema writes are checked optimistically at commit, not necessarily at
 the statement where DuckDB reports them. No savepoints or durability.
 
+Session variables are local to the connection and survive rollback. For example,
+`SET VARIABLE x = 6 * 7; SELECT getvariable('X'); RESET VARIABLE x;` returns
+42 from the SELECT. Names are ASCII case-insensitive. Missing names return
+NULL from `getvariable`; a missing named `$x` parameter is an error. The
+`$x := expr` shorthand is also supported. Assignments evaluate once and
+can take a parenthesized single-column SELECT, FROM-first or VALUES query
+(zero rows means NULL; multiple rows fail). LIMIT and OFFSET accept
+variable expressions in either order. Named prepared parameters default
+to the session variable unless supplied explicitly. Positional parameters do not.
+
 `SET threads = 4`, `SET GLOBAL worker_threads TO '4'` and `PRAGMA threads=4`
 set a database-wide limit shared by connections, independent of rollback.
 Read it with `current_setting('threads')` (INT in this pilot). RESET or SET
@@ -205,8 +222,8 @@ all connections with a fresh database, even for a repeated name. The label
 is never a host path: after loop expansion, only dot-separated nonempty
 alphanumeric, underscore or hyphen components ending in `.db` or `.duckdb`
 are accepted. Storage is a private anonymous temporary file.
-`restart` requires such a load. It disconnects named sessions, clears prepared
-statements, discards open transactions and writes committed tables (including
+`restart` requires such a load. It disconnects named sessions, clears variables
+and prepared statements, discards open transactions and writes committed tables (including
 declared names, types, default values and expressions, constraints and rows).
 It rebuilds a new catalog from the file and restores the thread limit. Clean
 completion also flushes before disposal. This is a private paged snapshot
@@ -259,7 +276,8 @@ See LICENSE.duckdb for upstream attribution.
 | Catalog inspection and BETWEEN | 66/6173 | 2/905 | 68/7078 |
 | Through regular expressions | 74/6173 | 2/905 | 76/7078 |
 | Through integer series | 82/6173 | 2/905 | 84/7078 |
-| Private temporary loads and restarts | 106/6173 | 6/905 | 112/7078 |
+| Through session variables | 86/6173 | 3/905 | 89/7078 |
+| Private temporary loads and restarts | 113/6173 | 6/905 | 119/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and

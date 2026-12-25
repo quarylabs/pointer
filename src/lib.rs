@@ -5,6 +5,7 @@ mod regexp;
 mod threads;
 mod transaction;
 mod value;
+mod variables;
 use query::StoredTable;
 use sqlparser::{
     dialect::DuckDbDialect,
@@ -30,6 +31,7 @@ pub struct Output {
 #[derive(Default)]
 pub struct Session {
     temporary: Option<std::fs::File>,
+    variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
@@ -37,12 +39,14 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    schema_only: bool,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }
 
 #[derive(Default)]
 struct Parser {
+    lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
@@ -98,6 +102,13 @@ impl Parser {
             x
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+        } else if self.function("getvariable") {
+            // Resolve names before rows exist, never against QUALIFY window slots.
+            let windows = self.qualify_windows.take();
+            let name = self.expr(0, depth + 1)?;
+            self.qualify_windows = windows;
+            self.expect(Token::RParen)?;
+            self.lookup(name, false)
         } else if let Some(expr) = self.like_function(depth)? {
             expr
         } else if let Some(call) = self.regexp(depth)? {
@@ -109,8 +120,7 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
-        } else if self.keyword("abs") {
-            self.expect(Token::LParen)?;
+        } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))
@@ -204,6 +214,7 @@ impl Parser {
 enum Expr {
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
+    Variable(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -226,7 +237,7 @@ impl Expr {
             Self::Like(_, args) => args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
-            Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -303,7 +314,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
-            Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Like(..) => Type::Bool,
@@ -362,7 +373,9 @@ impl Expr {
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
-            Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").1.clone()),
+            Self::Variable(slot) | Self::Parameter(slot) => {
+                Ok(slot.get().expect("parameter bound").1.clone())
+            }
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),

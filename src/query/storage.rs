@@ -215,6 +215,7 @@ impl Snapshot {
         }
         Ok(Session {
             temporary: Some(self.file),
+            variables: Default::default(),
             prepared: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,
@@ -283,11 +284,19 @@ mod tests {
                     create table t(i int, f float, d double, b boolean, s varchar);
                     insert into t values (1, 1.25, -4.5, true, 'λ'), (null,null,null,null,null);
                     create table empty_table(x int);
+                    set variable n=42;
                     prepare p as select $1",
         )
         .unwrap();
         let expected = db.execute_one("select * from t").unwrap();
         let mut reopened = db.restart().unwrap();
+        assert_eq!(
+            reopened
+                .execute_one("select getvariable('n')")
+                .unwrap()
+                .rows,
+            [vec![Value::Null]]
+        );
         assert_eq!(
             reopened
                 .execute_one("execute p(1)")
