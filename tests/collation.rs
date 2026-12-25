@@ -104,3 +104,20 @@ fn invalid_and_incompatible_collations_fail_even_without_rows() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn combined_text_keeps_the_rightmost_explicit_collation() {
+    let mut db = Session::default();
+    for source in [
+        "SELECT 'A' COLLATE noaccent UNION ALL SELECT 'a' COLLATE nocase",
+        "VALUES ('A' COLLATE noaccent), ('a' COLLATE nocase)",
+    ] {
+        assert_eq!(
+            rows(
+                &mut db,
+                &format!("SELECT s='a', s COLLATE C='a' FROM ({source}) t(s)")
+            ),
+            [["true", "false"], ["true", "true"]]
+        );
+    }
+}

@@ -16,7 +16,8 @@ impl Type {
     pub fn common(self, other: Self) -> Self {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
-            (t @ Self::Collated(_), Self::Text) | (Self::Text, t @ Self::Collated(_)) => t,
+            (t @ Self::Collated(_), Self::Text)
+            | (Self::Text | Self::Collated(_), t @ Self::Collated(_)) => t,
             (a, b) if a == b => a,
             (Self::Int | Self::Float | Self::Double, Self::Int | Self::Float | Self::Double) => {
                 Self::Double
