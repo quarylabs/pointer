@@ -136,6 +136,11 @@ pub(super) fn cast(input: Value, target: Type) -> Result<Value> {
         Node::Number(s) if s.contains(['.', 'e', 'E']) => {
             Value::Real(s.parse().map_err(|_| "invalid JSON number")?).cast(target)
         }
+        Node::String(s) if target == Type::Bool => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "t" | "yes" | "y" | "1" => Ok(Value::Bool(true)),
+            "false" | "f" | "no" | "n" | "0" => Ok(Value::Bool(false)),
+            _ => Err("invalid JSON boolean".into()),
+        },
         Node::Number(s) | Node::String(s) => Value::Text(s).cast(target),
         _ => Err("cannot cast JSON container to scalar".into()),
     }

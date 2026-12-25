@@ -140,3 +140,16 @@ fn json_fractional_numbers_use_numeric_rounding() {
         [Int(2), Int(-2), Int(4)]
     );
 }
+
+#[test]
+fn json_string_boolean_cast() {
+    assert_eq!(
+        row(r#"select '"true"'::json::boolean, '"False"'::json::boolean"#),
+        [Bool(true), Bool(false)]
+    );
+    assert!(
+        Session::default()
+            .execute_one(r#"select '"other"'::json::boolean"#)
+            .is_err()
+    );
+}
