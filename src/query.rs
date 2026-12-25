@@ -1,3 +1,4 @@
+mod constraint;
 mod mutation;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -43,7 +44,13 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
-    Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
+    Create(
+        String,
+        Vec<String>,
+        Vec<Type>,
+        Vec<Option<Expr>>,
+        Vec<constraint::Definition>,
+    ),
     CreateAs(String, Query),
     Insert(String, Option<Vec<String>>, Query),
     Mutate(String, Mutation),
@@ -346,20 +353,25 @@ impl Parser {
             let mut names = vec![];
             let mut types = vec![];
             let mut defaults = vec![];
+            let mut constraints = vec![];
             loop {
-                let col = self.ident()?;
-                if names.contains(&col) {
-                    return Err(format!("duplicate column {col}"));
+                if let Some(key) = self.table_key()? {
+                    constraints.push(key);
+                } else {
+                    let col = self.ident()?;
+                    if names.contains(&col) {
+                        return Err(format!("duplicate column {col}"));
+                    }
+                    types.push(self.ty()?);
+                    defaults.push(self.column_constraints(&col, &mut constraints)?);
+                    names.push(col);
                 }
-                names.push(col);
-                types.push(self.ty()?);
-                defaults.push(self.column_default()?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
             }
             self.expect(Token::RParen)?;
-            Ok(Statement::Create(name, names, types, defaults))
+            Ok(Statement::Create(name, names, types, defaults, constraints))
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
@@ -651,7 +663,7 @@ impl Catalog {
                 self.tables
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
-            Statement::Create(name, names, types, defaults) => {
+            Statement::Create(name, names, types, defaults, constraints) => {
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
@@ -667,8 +679,11 @@ impl Catalog {
                         rows: vec![],
                     },
                 };
-                self.tables
-                    .insert(name, Arc::new(StoredTable::new(table, defaults)));
+                let mut stored = StoredTable::new(table, defaults);
+                for def in constraints {
+                    stored.add_constraint(def)?;
+                }
+                self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
             Statement::Insert(name, columns, q) => {
