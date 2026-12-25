@@ -165,12 +165,79 @@ pub(super) struct FromItem {
 #[derive(Clone, Copy, PartialEq)]
 enum Join {
     Cross,
+    AsofInner,
+    AsofLeft,
     Inner,
     Left,
     Right,
     Full,
     Semi,
     Anti,
+}
+
+struct AsofKey<'a> {
+    right: &'a Expr,
+    prefer: std::cmp::Ordering,
+}
+
+impl<'a> AsofKey<'a> {
+    fn find(expr: &'a Expr, width: usize) -> Result<Option<Self>> {
+        use std::cmp::Ordering::{Greater, Less};
+        if let Expr::And(l, r) = expr {
+            return match (Self::find(l, width)?, Self::find(r, width)?) {
+                (Some(_), Some(_)) => Err("multiple ASOF inequalities".into()),
+                (l, r) => Ok(l.or(r)),
+            };
+        }
+        let Expr::Binary(l, op, r) = expr else {
+            return Ok(None);
+        };
+        let prefer = match op {
+            Token::Gt | Token::GtEq => Greater,
+            Token::Lt | Token::LtEq => Less,
+            _ => return Ok(None),
+        };
+        // Constants satisfy both tests; only opposite, nonempty sides order matches.
+        let side = |e: &Expr| {
+            (
+                e.slots_match(&|i| i < width),
+                e.slots_match(&|i| i >= width),
+            )
+        };
+        Ok(match (side(l), side(r)) {
+            ((true, false), (false, true)) => Some(Self { right: r, prefer }),
+            ((false, true), (true, false)) => Some(Self {
+                right: l,
+                prefer: prefer.reverse(),
+            }),
+            _ => None,
+        })
+    }
+
+    fn nearest<'r>(
+        &self,
+        left: &mut super::Row,
+        right: &'r [super::Row],
+        predicate: &Expr,
+    ) -> Result<Option<&'r super::Row>> {
+        let width = left.len();
+        let mut best: Option<(Value, &super::Row)> = None;
+        for row in right {
+            left.extend_from_slice(row);
+            if predicate.matches_filter(left)? {
+                let candidate = self.right.eval(left)?;
+                let better = match &best {
+                    None => true,
+                    Some((current, _)) => candidate.compare(current)? == self.prefer,
+                };
+                if better {
+                    best = Some((candidate, row));
+                }
+            }
+            left.truncate(width);
+        }
+        Ok(best.map(|(_, row)| row))
+    }
 }
 
 struct Input {
@@ -195,6 +262,23 @@ impl Input {
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
+        }
+        if matches!(kind, Join::AsofInner | Join::AsofLeft) {
+            let predicate = on.as_ref().ok_or("ASOF requires ON")?;
+            let key = AsofKey::find(predicate, left_width)?.ok_or("missing ASOF inequality")?;
+            let mut rows = vec![];
+            for mut left in self.rows.drain(..) {
+                if let Some(r) = key.nearest(&mut left, &right.rows, predicate)? {
+                    left.extend_from_slice(r);
+                } else if kind == Join::AsofLeft {
+                    left.resize(left_width + right_width, Value::Null);
+                } else {
+                    continue;
+                }
+                rows.push(left);
+            }
+            self.rows = rows;
+            return Ok(());
         }
         let mut rows = vec![];
         let mut matched_right = vec![false; right.rows.len()];
@@ -587,6 +671,17 @@ impl Parser {
         Ok(Term::Values(rows))
     }
     fn join_kind(&mut self) -> Result<Option<Join>> {
+        if self.keyword("asof") {
+            let kind = if self.keyword("left") {
+                self.keyword("outer");
+                Join::AsofLeft
+            } else {
+                self.keyword("inner");
+                Join::AsofInner
+            };
+            self.require("join")?;
+            return Ok(Some(kind));
+        }
         if self.keyword("join") {
             return Ok(Some(Join::Inner));
         }
@@ -965,7 +1060,7 @@ impl Catalog {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.depends_only_on(slot)) {
+            if !exprs.iter().all(|x| x.slots_match(&|i| i == slot)) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {

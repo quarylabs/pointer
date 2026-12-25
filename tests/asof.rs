@@ -1,0 +1,110 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn nearest_key_in_both_directions_and_operand_orders() {
+    for (condition, expected) in [
+        ("l.x >= r.y", 5),
+        ("r.y < l.x", 4),
+        ("l.x <= r.y", 5),
+        ("r.y > l.x", 6),
+        ("l.x > r.y", 4),
+        ("l.x < r.y", 6),
+        ("r.y >= l.x + 1", 6),
+        ("r.y + 1 <= l.x", 4),
+    ] {
+        let sql = format!(
+            "select r.y from (values (5)) l(x)
+            asof inner join (values (7),(4),(6),(5),(1),(9),(null)) r(y) on {condition}"
+        );
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap().rows,
+            [vec![Int(expected)]],
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn qualify_before_ranking_and_pad_only_unmatched_left_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table probes(id int, t int, k int);
+        insert into probes values (1,6,1),(2,5,2),(3,null,1),(4,6,1),(5,6,null);
+        create table quotes(t int, k int, price int, active boolean);
+        insert into quotes values (5,1,9,true),(4,1,3,false),(3,1,2,true),
+            (3,1,1,true),(6,2,1,true),(6,null,1,true),(2,1,1,true)",
+    )
+    .unwrap();
+    let sql = "select id, price from probes asof left outer join quotes
+        on id < 4 and probes.k = quotes.k and probes.t >= quotes.t
+        and active and price + id < 10 order by 1";
+    assert_eq!(
+        db.execute_one(sql).unwrap().rows,
+        [
+            vec![Int(1), Int(2)],
+            vec![Int(2), Null],
+            vec![Int(3), Null],
+            vec![Int(4), Null],
+            vec![Int(5), Null]
+        ]
+    );
+    assert_eq!(
+        db.execute_one(&sql.replace("left outer ", ""))
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(2)]]
+    );
+    assert!(
+        db.execute_one(&sql.replace("order by", "where price = 1 order by"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn empty_inputs_and_false_conditions() {
+    for (l, r, kind, predicate, padded) in [
+        (1, 0, "left", "true", true),
+        (0, 1, "left", "true", false),
+        (1, 0, "inner", "true", false),
+        (1, 1, "left", "false", true),
+        (1, 1, "inner", "null", false),
+    ] {
+        let sql = format!(
+            "select * from (select 1 as x limit {l}) l
+            asof {kind} join (select 1 as y limit {r}) r on x >= y and {predicate}"
+        );
+        let result = Session::default().execute_one(&sql).unwrap();
+        assert_eq!(
+            result.rows,
+            if padded {
+                vec![vec![Int(1), Null]]
+            } else {
+                vec![]
+            }
+        );
+    }
+}
+
+#[test]
+fn duplicate_probes_survive_chained_joins() {
+    let sql = "select * from (values (3),(3)) l(x)
+        asof join (values (2),(1)) r(y) on x > y
+        asof left join (values (3),(5)) s(z) on y < z";
+    assert_eq!(
+        Session::default().execute_one(sql).unwrap().rows,
+        vec![vec![Int(3), Int(2), Int(3)]; 2]
+    );
+}
+
+#[test]
+fn require_one_cross_input_ordering_even_without_rows() {
+    for condition in ["x = y", "x > 0 and y <= 1", "x + y < 1", "x > y and y < x"] {
+        let sql = format!(
+            "select * from (select 1 as x limit 0) l
+            asof join (select 2 as y) r on {condition}"
+        );
+        assert!(Session::default().execute_one(&sql).is_err(), "{condition}");
+    }
+}
