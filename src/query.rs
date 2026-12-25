@@ -1491,8 +1491,27 @@ impl Session {
             }
         }
         // Keep input sort keys out of the visible schema and positional ORDER BY.
+        let mut alias_keys = vec![];
         if group.is_none() && aggregates.is_empty() {
             for key in order {
+                if let SortColumn::Field(expr) = &key.column {
+                    let mut root = expr.as_ref();
+                    while let Expr::StructCall(_, args, _) = root {
+                        let Some(first) = args.first() else { break };
+                        root = first;
+                    }
+                    if let Expr::Column(q, name) = root {
+                        let base = q.as_ref().unwrap_or(name);
+                        if out.names.contains(base)
+                            && !names.iter().any(|(table, col)| {
+                                col == base || (q.is_some() && table == q && col == name)
+                            })
+                        {
+                            alias_keys.push(key);
+                            continue;
+                        }
+                    }
+                }
                 let mut expr = match &mut key.column {
                     SortColumn::Field(x) => {
                         std::mem::replace(x.as_mut(), Expr::Literal(Value::Null))
@@ -1508,14 +1527,28 @@ impl Session {
                 exprs.push(expr);
             }
         }
+        let input_end = exprs.len();
+        if !alias_keys.is_empty() {
+            let aliases: Vec<_> = out.names.iter().cloned().map(|n| (None, n)).collect();
+            for key in alias_keys {
+                let SortColumn::Field(mut expr) =
+                    std::mem::replace(&mut key.column, SortColumn::Hidden(exprs.len()))
+                else {
+                    unreachable!()
+                };
+                expr.bind(&aliases, &types)?;
+                types.push(expr.ty(&types));
+                exprs.push(*expr);
+            }
+        }
         let mut budget = super::list::Budget::default();
         let mut project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
                 .try_reserve_exact(exprs.len())
                 .map_err(|_| "not enough memory for projection")?;
-            for expr in &exprs {
-                let value = expr.eval(row)?;
+            for (i, expr) in exprs.iter().enumerate() {
+                let value = expr.eval(if i < input_end { row } else { &values })?;
                 if !matches!(expr, Expr::Slot(_))
                     && matches!(value, Value::List(_) | Value::Struct(_))
                 {

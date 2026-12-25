@@ -184,3 +184,16 @@ fn field_order() {
         assert_eq!(result.rows[0], [Value::Int(1)]);
     }
 }
+
+#[test]
+fn alias_order() {
+    for key in ["s.x", "s['x']", "struct_extract_at(s,1)"] {
+        let result = Session::default()
+            .execute_one(&format!(
+                "select i, {{x:i}} as s from (values (2),(1)) t(i) order by {key}, i desc"
+            ))
+            .unwrap();
+        assert_eq!(result.rows[0][0], Value::Int(1));
+        assert_eq!(result.rows[0].len(), 2);
+    }
+}
