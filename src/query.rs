@@ -56,7 +56,7 @@ pub(super) enum Statement {
         Vec<constraint::Definition>,
     ),
     CreateAs(String, Query),
-    Insert(String, Option<Vec<String>>, Query),
+    Insert(String, Option<Vec<String>>, Query, bool),
     Mutate(String, Mutation),
     Read(Query),
 }
@@ -421,7 +421,14 @@ impl Parser {
             } else {
                 None
             };
-            Ok(Statement::Insert(name, columns, self.query(0)?))
+            let query = self.query(0)?;
+            let skip_conflicts = self.keyword("on");
+            if skip_conflicts {
+                self.require("conflict")?;
+                self.require("do")?;
+                self.require("nothing")?;
+            }
+            Ok(Statement::Insert(name, columns, query, skip_conflicts))
         } else if self.keyword("update") {
             let name = self.ident()?;
             self.require("set")?;
@@ -821,13 +828,13 @@ impl Catalog {
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
-            Statement::Insert(name, columns, q) => {
+            Statement::Insert(name, columns, q, skip_conflicts) => {
                 let data = self.query(q)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data)?;
+                Arc::make_mut(table).insert(columns, data, skip_conflicts)?;
             }
         }
         Ok(Output::default())

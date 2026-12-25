@@ -74,6 +74,10 @@ data. Key columns can be renamed but not dropped or retyped. Constraint names
 are accepted but not stored. Writes check the final rows using temporary hash
 sets, not persistent indexes; repeated single-row inserts can be quadratic.
 Concurrent writes that would create duplicate keys fail at commit.
+INSERT ... ON CONFLICT DO NOTHING skips rows conflicting with stored keys or
+earlier accepted rows in input order. It requires a PRIMARY KEY or UNIQUE
+constraint. Cast and NOT NULL failures still reject the whole statement.
+Explicit conflict targets and DO UPDATE are not supported.
 
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
