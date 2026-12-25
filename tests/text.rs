@@ -1,6 +1,21 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn untyped_null_concat_allows_numeric_fallbacks() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select coalesce(null || null, 42), ifnull(null || 'z', 1), ifnull('z' || null, 2)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(42), Int(1), Int(2)]]);
+    assert!(
+        db.execute_one("select coalesce(null::varchar || 'z', 42)")
+            .is_err()
+    );
+}
+
+#[test]
 fn searches_count_characters_not_bytes() {
     let result = Session::default()
         .execute_one(

@@ -304,6 +304,11 @@ impl Expr {
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::Concat(_) => Type::Text,
+            Self::TextCall(TextFn::Concat, args)
+                if args.iter().any(|arg| arg.ty(columns) == Type::Null) =>
+            {
+                Type::Null
+            }
             Self::TextCall(function, _) => function.ty(),
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
