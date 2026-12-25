@@ -26,7 +26,8 @@ comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
-A nonnegative integer LIMIT applies after sorting the combined result.
+After sorting the combined result, OFFSET skips rows and LIMIT caps the
+remaining rows. Both accept nonnegative integers, alone or in either order.
 
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate

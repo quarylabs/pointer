@@ -1,6 +1,53 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn offset_slices_each_query_after_ordering() {
+    let mut db = Session::default();
+    for clause in ["limit 2 offset 1", "offset 1 limit 2"] {
+        let sql = format!(
+            "select x,k from (values (3,1),(2,2),(1,2),(4,3),(5,1)) t(x,k)
+             order by k desc {clause}"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [vec![Int(2), Int(2)], vec![Int(1), Int(2)]]
+        );
+    }
+    let out = db
+        .execute_one(
+            "select * from (select 1 union all select 3 union all select 2 offset 1) t
+         order by 1 offset 1",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(3)]]);
+}
+
+#[test]
+fn offset_bounds_and_invalid_modifiers() {
+    let mut db = Session::default();
+    for clause in [
+        "offset 2",
+        "limit 0 offset 1",
+        "order by 1 limit 2 offset 9223372036854775807",
+    ] {
+        let sql = format!("values (2),(1) {clause}");
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+    }
+    let out = db
+        .execute_one("values (2),(1) order by 1 limit 9223372036854775807 offset 1")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(2)]]);
+    for clause in [
+        "offset",
+        "offset -1",
+        "offset 1 offset 2",
+        "offset 9223372036854775808",
+    ] {
+        assert!(db.execute_one(&format!("select 1 {clause}")).is_err());
+    }
+}
+
+#[test]
 fn order_by_all_distinguishes_quoted_alias() {
     let mut db = Session::default();
     let select = r#"select x, y as "all" from (values (1,2),(2,1)) t(x,y)"#;

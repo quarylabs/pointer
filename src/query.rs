@@ -55,6 +55,7 @@ pub(super) struct Query {
     terms: Vec<Term>,
     order: Vec<SortKey>,
     limit: Option<usize>,
+    offset: usize,
 }
 struct SortKey {
     column: SortColumn,
@@ -547,14 +548,22 @@ impl Parser {
                 }
             }
         }
-        let limit = self
-            .keyword("limit")
-            .then(|| self.nonnegative_integer())
-            .transpose()?;
+        let mut limit = None;
+        let mut offset = None;
+        loop {
+            if limit.is_none() && self.keyword("limit") {
+                limit = Some(self.nonnegative_integer()?);
+            } else if offset.is_none() && self.keyword("offset") {
+                offset = Some(self.nonnegative_integer()?);
+            } else {
+                break;
+            }
+        }
         Ok(Query {
             terms,
             order,
             limit,
+            offset: offset.unwrap_or_default(),
         })
     }
     fn nonnegative_integer(&mut self) -> Result<usize> {
@@ -790,7 +799,13 @@ impl Catalog {
                     .find(|ord| !ord.is_eq())
                     .unwrap_or(std::cmp::Ordering::Equal)
             };
-            match q.limit {
+            // Top-N must retain the skipped rows too, unless the page is empty.
+            let prefix = if q.offset >= result.rows.len() || q.limit == Some(0) {
+                Some(0)
+            } else {
+                q.limit.map(|n| n.saturating_add(q.offset))
+            };
+            match prefix {
                 Some(0) => {}
                 Some(k) if k <= 64 && k < result.rows.len() => {
                     // Keep a stable, sorted prefix; ties follow earlier rows.
@@ -807,6 +822,7 @@ impl Catalog {
                 _ => result.rows.sort_by(compare),
             }
         }
+        result.rows.drain(..q.offset.min(result.rows.len()));
         if let Some(limit) = q.limit {
             result.rows.truncate(limit);
         }
