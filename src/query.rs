@@ -59,14 +59,14 @@ pub(super) struct Query {
 
 enum Limit {
     Literal(usize),
-    Variable(Box<Expr>),
+    Expression(Box<Expr>),
 }
 
 impl Limit {
     fn count(&self) -> Result<usize> {
         match self {
             Self::Literal(n) => Ok(*n),
-            Self::Variable(expr) => match expr.eval(&[])? {
+            Self::Expression(expr) => match expr.eval(&[])? {
                 Value::Int(n) if n >= 0 => Ok(n as usize),
                 Value::Null => Ok(usize::MAX),
                 _ => Err("expected nonnegative integer limit".into()),
@@ -569,11 +569,16 @@ impl Parser {
         let limit = self
             .keyword("limit")
             .then(|| {
-                if matches!(self.peek(), Token::Placeholder(_)) || self.keyword_at(0, "getvariable")
+                // Bare integer limits can be wider than the engine's INT.
+                if matches!(self.peek(), Token::Number(n, false) if n.parse::<i64>().is_ok())
+                    && matches!(
+                        self.tokens.as_slice().get(1),
+                        None | Some(Token::RParen | Token::SemiColon)
+                    )
                 {
-                    self.expr(0, 0).map(Box::new).map(Limit::Variable)
-                } else {
                     self.nonnegative_integer().map(Limit::Literal)
+                } else {
+                    self.expr(0, 0).map(Box::new).map(Limit::Expression)
                 }
             })
             .transpose()?;

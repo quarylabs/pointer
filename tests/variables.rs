@@ -134,3 +134,13 @@ fn limits_resolve_at_statement_start() {
     assert!(db.execute_one("select 1 limit $missing").is_err());
     assert!(db.execute("set variable n=-1; select 1 limit $n").is_err());
 }
+
+#[test]
+fn limits_accept_parentheses_and_either_operand_order() {
+    let mut db = Session::default();
+    db.execute_one("set variable n=1").unwrap();
+    for limit in ["(getvariable('n')) + 1", "1 + $n", "($n + 1)"] {
+        let sql = format!("select 1 from range(4) limit {limit}");
+        assert_eq!(db.execute_one(&sql).unwrap().rows.len(), 2);
+    }
+}
