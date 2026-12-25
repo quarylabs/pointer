@@ -781,7 +781,7 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
+                    *ty = combine(*ty, other);
                 }
             }
             branches.push(data.names);

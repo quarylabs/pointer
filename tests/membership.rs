@@ -199,3 +199,9 @@ fn inserts_cast_values_directly_to_the_destination() {
         ]
     );
 }
+
+#[test]
+fn union_branches_share_a_membership_type() {
+    let out = Session::default().execute_one("select 1 in (select true union all select 2), 0 not in (select 2 union all select false)").unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(false)]]);
+}
