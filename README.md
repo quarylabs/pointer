@@ -33,9 +33,12 @@ Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. WHERE supports three-valued AND.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
-FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
+FULL, SEMI and ANTI JOIN with ON or USING (key, ...). Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
-columns. No USING, lateral references, hash joins or filter pushdown.
+columns. USING matches all listed keys by equality and emits each key once
+in its left position for * and bare references (right value for RIGHT,
+coalesced for FULL). Qualified columns and table.* retain both inputs.
+No lateral references, hash joins or filter pushdown.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
 of the group key or constants when grouped. Range values, counts and integer

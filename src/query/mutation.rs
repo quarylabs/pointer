@@ -281,12 +281,13 @@ impl StoredTable {
         Ok(())
     }
 
-    fn bindings(&self, name: &str) -> Vec<(Option<String>, String)> {
+    fn bindings(&self, name: &str) -> Vec<crate::Binding> {
         self.table
             .data
             .names
             .iter()
-            .map(|c| (Some(name.to_owned()), c.clone()))
+            .enumerate()
+            .map(|(slot, c)| crate::Binding::new(Some(name.to_owned()), c.clone(), slot))
             .collect()
     }
 
@@ -392,7 +393,8 @@ impl Catalog {
                 let target = alias.as_deref().unwrap_or(&name);
                 let mut bindings = stored.bindings(target);
                 if let Some(input) = &source {
-                    bindings.extend(input.names.iter().cloned());
+                    let width = bindings.len();
+                    bindings.extend(input.names.iter().cloned().map(|b| b.offset(width)));
                 }
                 let mut updates = vec![];
                 for (col, mut expr) in assignments {
