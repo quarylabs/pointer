@@ -440,7 +440,7 @@ impl Parser {
     fn filter(&mut self) -> Result<Option<Expr>> {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
-    fn query(&mut self, depth: u8) -> Result<Query> {
+    pub(super) fn query(&mut self, depth: u8) -> Result<Query> {
         if depth > 24 {
             return Err("query depth limit".into());
         }

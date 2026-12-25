@@ -2,6 +2,7 @@ mod query;
 mod threads;
 mod transaction;
 mod value;
+mod variables;
 use query::StoredTable;
 use sqlparser::{
     dialect::DuckDbDialect,
@@ -26,6 +27,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    variables: HashMap<String, Value>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
 }
@@ -37,6 +39,7 @@ struct Catalog {
 }
 
 struct Parser {
+    lookups: Vec<variables::Lookup>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
 }
@@ -84,6 +87,12 @@ impl Parser {
             x
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+        } else if self.function("getvariable") {
+            let name = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            self.lookup(name, false)
+        } else if let Some(name) = self.parameter() {
+            self.lookup(Expr::Literal(Value::Text(name)), true)
         } else if self.function("current_setting") {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
@@ -159,6 +168,7 @@ impl Parser {
     }
 }
 enum Expr {
+    Variable(Arc<OnceLock<Value>>),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -175,7 +185,7 @@ impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Slot(i) => *i == slot,
-            Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -215,6 +225,7 @@ impl Expr {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
+            Self::Variable(v) => v.get().expect("statement initialized").ty(),
             Self::Threads(_) => Type::Int,
             Self::IsNull(..) | Self::And(..) => Type::Bool,
             Self::Cast(_, t) => *t,
@@ -250,6 +261,7 @@ impl Expr {
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
+            Self::Variable(v) => Ok(v.get().expect("statement initialized").clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Abs(x) => x.eval(row)?.unary(true),
@@ -290,6 +302,7 @@ impl Session {
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
             current_threads: None,
+            lookups: vec![],
             tokens: tokens.into_iter(),
         };
         let mut results = vec![];

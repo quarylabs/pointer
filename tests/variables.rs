@@ -1,0 +1,107 @@
+use pointer::{
+    Session,
+    Value::{Bool, Int, Null, Text},
+};
+
+#[test]
+fn batch_resolves_each_statement_once_in_order() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "SET VARIABLE x = abs(-3) * 2;
+        SET VARIABLE key TO 'X';
+        SET VARIABLE saved = getvariable(getvariable('key'));
+        SET VARIABLE X = getvariable('x') + 1;
+        SELECT getvariable('saved'), getvariable('x'), getvariable('X') > 5;
+        SET VARIABLE x = 'duck';
+        SELECT getvariable('x');
+        RESET VARIABLE X;
+        SELECT getvariable('x'), getvariable('missing'), getvariable(NULL);
+        RESET VARIABLE missing",
+        )
+        .unwrap();
+    assert_eq!(out[4].rows, [[Int(6), Int(7), Bool(true)]]);
+    assert_eq!(out[6].rows, [[Text("duck".into())]]);
+    assert_eq!(out[8].rows, [[Null, Null, Null]]);
+}
+
+#[test]
+fn connections_share_tables_but_not_variables() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select range::int as i from range(4);
+        set variable n = 2",
+    )
+    .unwrap();
+    let mut other = db.connect();
+    assert_eq!(
+        other.execute_one("select getvariable('n')").unwrap().rows,
+        [[Null]]
+    );
+    other
+        .execute("begin; set variable n = 1; rollback")
+        .unwrap();
+    let sql = "select i * getvariable('n') from t where i < getvariable('n') order by 1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(0)], [Int(2)]]);
+    assert_eq!(other.execute_one(sql).unwrap().rows, [[Int(0)]]);
+    db.execute_one("reset variable n").unwrap();
+    assert_eq!(other.execute_one(sql).unwrap().rows, [[Int(0)]]);
+}
+
+#[test]
+fn assignment_reads_transaction_snapshot_and_checks_cardinality() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "begin; create table t(i int); insert into t values (7), (8);
+        set variable x = (select min(i) from t);
+        set variable y = (select i from t where i < 0);
+        rollback; select getvariable('x'), getvariable('y')",
+        )
+        .unwrap();
+    assert_eq!(out[6].rows, [[Int(7), Null]]);
+    for sql in [
+        "set variable x = (values (1), (2))",
+        "set variable x = (select 1,2)",
+        "set variable x = cast('bad' as int)",
+        "set variable x = 1; reset variable x",
+        "select getvariable(range) from range(2)",
+        "set variable x = 1, 2",
+        "set bogus = 1",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("select getvariable('x')").unwrap().rows,
+        [[Int(7)]]
+    );
+}
+
+#[test]
+fn shorthand_distinguishes_missing_from_explicit_null() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "$x := 4; $a1 := $x * 3; select $A1, getvariable('x');
+        set variable x = null; select $x; reset variable x",
+        )
+        .unwrap();
+    assert_eq!(out[2].rows, [[Int(12), Int(4)]]);
+    assert_eq!(out[4].rows, [[Null]]);
+    assert!(
+        db.execute_one("select $x")
+            .unwrap_err()
+            .contains("Values were not provided")
+    );
+    assert!(db.execute_one("select $1").is_err());
+}
+
+#[test]
+fn settings_and_user_variables_are_separate() {
+    let mut db = Session::default();
+    let out = db.execute(r#"set threads=2; set variable threads = current_setting('threads')+1;
+        set variable "My Var" = a.b.c; select getvariable('my var'), getvariable('threads'), current_setting('threads');
+        set variable threads = default; select getvariable('threads')"#).unwrap();
+    assert_eq!(out[3].rows, [[Text("a.b.c".into()), Int(3), Int(2)]]);
+    assert_eq!(out[5].rows, [[Null]]);
+}

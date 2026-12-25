@@ -1,3 +1,4 @@
+use super::variables::{Action, Lookup};
 use super::{Catalog, Output, Parser, Result, Session, query::Statement};
 use std::sync::Arc;
 
@@ -5,7 +6,7 @@ pub(super) enum Command {
     Begin,
     Commit,
     Rollback,
-    Sql(Statement, Option<Arc<std::sync::OnceLock<i32>>>),
+    Sql(Action, Option<Arc<std::sync::OnceLock<i32>>>, Vec<Lookup>),
 }
 
 impl Parser {
@@ -17,7 +18,11 @@ impl Parser {
         } else if self.keyword("rollback") {
             Command::Rollback
         } else {
-            return Ok(Command::Sql(self.statement()?, self.current_threads.take()));
+            return Ok(Command::Sql(
+                self.action()?,
+                self.current_threads.take(),
+                std::mem::take(&mut self.lookups),
+            ));
         };
         self.keyword("transaction");
         Ok(command)
@@ -71,6 +76,7 @@ impl Session {
         Self {
             committed: self.committed.clone(),
             transaction: None,
+            variables: Default::default(),
         }
     }
 
@@ -104,26 +110,31 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(stmt, current_threads) => {
+            Command::Sql(action, current_threads, lookups) => {
+                if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
+                    return Err("transaction is aborted".into());
+                }
                 // Batches parse up front, but settings are stable only within a statement.
                 if let Some(value) = current_threads {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());
                 }
-                let Some(tx) = &mut self.transaction else {
-                    if matches!(stmt, Statement::Read(_)) && Arc::strong_count(&self.committed) > 1
-                    {
-                        // Keep a consistent view without locking out other connections during evaluation.
-                        let mut snapshot = self.committed.lock().unwrap().clone();
-                        return snapshot.run(stmt);
-                    }
-                    return self.committed.lock().unwrap().run(stmt);
-                };
-                if tx.aborted {
-                    return Err("transaction is aborted".into());
-                }
-                return tx.working.run(stmt).inspect_err(|_| self.abort());
+                return self
+                    .execute_action(action, lookups)
+                    .inspect_err(|_| self.abort());
             }
         }
         Ok(Output::default())
+    }
+
+    pub(super) fn run_statement(&mut self, stmt: Statement) -> Result<Output> {
+        let Some(tx) = &mut self.transaction else {
+            if matches!(stmt, Statement::Read(_)) && Arc::strong_count(&self.committed) > 1 {
+                // Keep a consistent view without locking out other connections during evaluation.
+                let mut snapshot = self.committed.lock().unwrap().clone();
+                return snapshot.run(stmt);
+            }
+            return self.committed.lock().unwrap().run(stmt);
+        };
+        tx.working.run(stmt)
     }
 }
