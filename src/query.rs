@@ -1119,8 +1119,14 @@ impl Session {
                         .map(|row| &row[slot])
                         .filter(|v| **v != Value::Null)
                     {
-                        if types[slot] == Type::Double && matches!(value, Value::BigNum(_)) {
-                            value.real()?;
+                        if matches!(value, Value::BigNum(_)) {
+                            match types[slot] {
+                                Type::Mixed => return Err("incompatible BIGNUM sort types".into()),
+                                Type::Double => {
+                                    value.real()?;
+                                }
+                                _ => {}
+                            }
                         }
                         value.compare(sample.get_or_insert(value))?;
                     }

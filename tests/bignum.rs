@@ -1,6 +1,12 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn incompatible_sort_types_fail_before_comparison() {
+    let sql = "values (1),(null::varchar),(repeat('9',400)::bignum),(2::double) order by 1";
+    assert!(Session::default().execute_one(sql).is_err());
+}
+
+#[test]
 fn decimal_text_and_binary_floats_round_differently() {
     let mut db = Session::default();
     let row = db
