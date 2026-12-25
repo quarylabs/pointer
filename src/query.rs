@@ -11,6 +11,7 @@ enum GroupKey {
     Bool(bool),
     Date(super::Date),
     Timestamp(super::Timestamp),
+    Interval(super::Interval),
     Text(String),
     List(Vec<GroupKey>),
     // Keep exact keys without imposing i128 alignment on the entire hash table.
@@ -27,6 +28,7 @@ impl GroupKey {
             Value::Bool(b) => return Self::Bool(*b),
             Value::Date(d) => return Self::Date(*d),
             Value::Timestamp(t) => return Self::Timestamp(*t),
+            Value::Interval(i) => return Self::Interval(*i),
             Value::Text(s) => return Self::Text(s.clone()),
             Value::List(l) => {
                 return Self::List(l.values.iter().map(|v| Self::new(v, v.ty())).collect());
@@ -1040,12 +1042,17 @@ impl Session {
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
             Statement::Insert(name, columns, q) => {
-                let slots = self
+                let target = self
                     .tables
                     .get(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?
-                    .insert_slots(columns)?;
-                let data = self.query_with_target(q, true)?.data;
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                let types = &target.table.types;
+                let targets: Vec<_> = match &slots {
+                    Some(indices) => indices.iter().map(|&i| types[i]).collect(),
+                    None => types.to_vec(),
+                };
+                let data = self.query_with_target(q, Some(&targets))?.data;
                 self.tables
                     .get_mut(&name)
                     .expect("query cannot remove its target")
@@ -1055,9 +1062,9 @@ impl Session {
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
-        self.query_with_target(q, false)
+        self.query_with_target(q, None)
     }
-    fn query_with_target(&self, mut q: Query, insert_target: bool) -> Result<Table> {
+    fn query_with_target(&self, mut q: Query, targets: Option<&[Type]>) -> Result<Table> {
         let mut result = Output::default();
         // Use declared types, not the rows surviving LIMIT or a filter.
         #[derive(Default)]
@@ -1082,6 +1089,7 @@ impl Session {
         let mut branches: Vec<Vec<String>> = vec![];
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         let single = q.terms.len() == 1;
+        let insert_target = targets.is_some();
         for term in q.terms {
             let values = matches!(term, Term::Values(_));
             let Table {
@@ -1101,8 +1109,18 @@ impl Session {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        for expr in &mut row {
+                        for (i, expr) in row.iter_mut().enumerate() {
                             expr.bind(&[], &[])?;
+                            // Direct VALUES uses the destination type before ORDER BY and LIMIT.
+                            if single
+                                && let Some(target) = targets.and_then(|t| t.get(i))
+                                && matches!(
+                                    (target, expr.ty(&[])),
+                                    (Type::Interval, Type::Text) | (Type::Text, Type::Interval)
+                                )
+                            {
+                                expr.coerce(*target);
+                            }
                         }
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
@@ -1115,9 +1133,9 @@ impl Session {
                             *ty = ty.common(t);
                         }
                     }
-                    // Bare strings can adopt TIMESTAMP, unlike explicit VARCHAR.
+                    // Bare strings can adopt TIMESTAMP or INTERVAL, unlike explicit VARCHAR.
                     for (ty, inferred) in types.iter_mut().zip(non_literals) {
-                        if inferred == Type::Timestamp {
+                        if matches!(inferred, Type::Timestamp | Type::Interval) {
                             *ty = inferred;
                         }
                     }
@@ -1177,7 +1195,8 @@ impl Session {
                 }
                 let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
-                    || (ty == Type::Timestamp && (!insert_target || !single))
+                    || (matches!(ty, Type::Timestamp | Type::Interval)
+                        && (!insert_target || !single))
                     || (matches!(ty, Type::List(..)) && (!insert_target || !single))
                     || (!insert_target && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!insert_target

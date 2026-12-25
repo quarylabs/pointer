@@ -126,8 +126,16 @@ units from days through microseconds. A text cast can include a local clock
 from the Unix epoch. Excess fractional digits round to nearest, ties to even.
 The local clock is preserved for accepted zone suffixes such as Z or +05:30.
 DATE converts to midnight; converting back drops the time. Calendar functions
-also accept TIMESTAMP. TIME, TIMESTAMPTZ, other timestamp precisions and
-INTERVAL arithmetic aren't supported.
+also accept TIMESTAMP. TIME, TIMESTAMPTZ and other timestamp precisions
+aren't supported.
+
+INTERVAL stores signed months, days and microseconds independently. Use
+`INTERVAL '1 month -2 days 04:30:00'`, `INTERVAL (n) DAY` or text casts.
+DATE and TIMESTAMP shifts clamp month ends before adding days and time;
+timestamp differences return intervals. Comparison and grouping use 30-day
+months, not calendar shifts. Supports interval addition, subtraction,
+numeric scaling and selected constant date parts, not ISO duration strings
+or multi-field qualifiers such as YEAR TO MONTH.
 
 In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
