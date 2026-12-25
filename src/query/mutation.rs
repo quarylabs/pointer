@@ -176,7 +176,18 @@ impl StoredTable {
         self.delete(deleted);
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
-        self.append(local.table.data.rows[first..].to_vec());
+        // Keep private gaps unless a newer allocation forces IDs forward.
+        self.versions();
+        for &(id, revision) in &local.versions()[first..] {
+            let id = id.max(self.next_id);
+            self.versions.get_mut().unwrap().push((id, revision));
+            self.next_id = id + 1;
+        }
+        self.next_id = self.next_id.max(local.next_id);
+        self.table
+            .data
+            .rows
+            .extend_from_slice(&local.table.data.rows[first..]);
         Ok(())
     }
 

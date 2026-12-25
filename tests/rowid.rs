@@ -136,3 +136,21 @@ fn snapshots_keep_old_ids_and_merge_disjoint_appends() {
         ]
     );
 }
+
+#[test]
+fn concurrent_update_does_not_close_private_rowid_gaps() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (0)")
+        .unwrap();
+    let mut other = db.connect();
+    db.execute("begin; insert into t values (1),(2); delete from t where rowid=1")
+        .unwrap();
+    other.execute_one("update t set i=10 where i=0").unwrap();
+    db.execute("commit; insert into t values (3)").unwrap();
+    assert_eq!(
+        db.execute_one("select rowid from t order by rowid")
+            .unwrap()
+            .rows,
+        [vec![BigInt(0)], vec![BigInt(2)], vec![BigInt(3)]]
+    );
+}
