@@ -254,3 +254,12 @@ fn tuple_search_rejects_non_tuples_and_wrong_arity_at_bind_time() {
         );
     }
 }
+
+#[test]
+fn boolean_needle_can_widen_through_integer_to_numeric() {
+    assert_eq!(
+        row("select struct_contains(row(1, 2::double), true),
+             struct_position(row(2, 0.0), false)"),
+        ["true", "2"]
+    );
+}

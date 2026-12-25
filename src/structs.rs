@@ -220,7 +220,7 @@ impl TupleSearch {
 
     fn cast(&self, value: Value) -> Result<Value> {
         if let Value::Bool(b) = value
-            && self.target.integer()
+            && self.target != Type::Bool
         {
             return Value::Int(i32::from(b)).cast_to(&self.target);
         }
