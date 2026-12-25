@@ -190,6 +190,7 @@ impl Parser {
 }
 enum Expr {
     Parameter(prepared::Slot),
+    Variable(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -208,7 +209,7 @@ impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Slot(i) => *i == slot,
-            Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -255,7 +256,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
-            Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) => Type::Bool,
@@ -291,7 +292,9 @@ impl Expr {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
-            Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").1.clone()),
+            Self::Variable(slot) | Self::Parameter(slot) => {
+                Ok(slot.get().expect("parameter bound").1.clone())
+            }
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),

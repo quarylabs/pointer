@@ -27,7 +27,7 @@ impl Parser {
             required,
             value: value.clone(),
         });
-        Expr::Parameter(value)
+        Expr::Variable(value)
     }
 
     fn parameter(&mut self) -> Option<String> {

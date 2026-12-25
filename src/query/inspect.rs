@@ -175,15 +175,25 @@ impl Expr {
                 if *not { "NOT " } else { "" }
             ),
             Self::Threads(_) => "current_setting('threads')".into(),
-            Self::Parameter(slot) if let Some((_, value)) = slot.get() => match value {
-                Value::Float(_) => format!("CAST({value} AS FLOAT)"),
-                _ => Self::Literal(value.clone()).default_sql()?,
-            },
+            Self::Variable(slot) => {
+                let (_, value) = slot.get().ok_or("invalid column default")?;
+                match value {
+                    Value::Float(_) => format!("CAST({value} AS FLOAT)"),
+                    _ => Self::Literal(value.clone()).default_sql()?,
+                }
+            }
             Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
                 return Err("invalid column default".into());
             }
         })
     }
+}
+
+#[test]
+fn only_variable_slots_render_as_defaults() {
+    let slot = std::sync::Arc::new(std::sync::OnceLock::from((Type::Int, Value::Int(7))));
+    assert_eq!(Expr::Variable(slot.clone()).default_sql().unwrap(), "7");
+    assert!(Expr::Parameter(slot).default_sql().is_err());
 }
 
 #[test]
