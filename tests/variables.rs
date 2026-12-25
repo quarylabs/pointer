@@ -109,6 +109,7 @@ fn assignment_reads_transaction_snapshot_and_checks_cardinality() {
         "set variable x = cast('bad' as int)",
         "set variable x = 1; reset variable x",
         "select getvariable(range) from range(2)",
+        "select 1 qualify getvariable(row_number() over ()::varchar) is null",
         "set variable x = 1, 2",
         "set bogus = 1",
     ] {
