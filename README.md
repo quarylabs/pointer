@@ -66,8 +66,19 @@ inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
 runs after WHERE and before outer ordering and LIMIT. NULL keys group together
 and sort last by default in either direction. ROW_NUMBER breaks ties in input
 order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
-in this pilot. Use a derived table to rank grouped results or filter ranks.
-Named windows, frames and QUALIFY are not supported.
+in this pilot. Use a derived table to rank grouped results. Named windows
+and frames are not supported.
+
+QUALIFY filters ranked rows before outer ordering and LIMIT. It can reference
+input columns, explicit SELECT aliases and inline rankings not in the output.
+Input names take precedence over bare aliases; use alias.name to disambiguate.
+At least one ranking function must appear in this SELECT or its QUALIFY.
+
+```sql
+SELECT i FROM range(10) t(i)
+QUALIFY row_number() OVER (PARTITION BY i % 2 ORDER BY i DESC) = 1
+ORDER BY i;
+```
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
