@@ -1,6 +1,15 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn mixed_derived_rows_use_the_bound_float_type() {
+    let sql = "select x // 2::bignum, 5::bignum // x from (values (3),(3::double)) t(x)";
+    assert_eq!(
+        Session::default().execute_one(sql).unwrap().rows,
+        vec![vec![Real(1.5), Real(5.0 / 3.0)]; 2]
+    );
+}
+
+#[test]
 fn bignum_covers_signed_and_unsigned_inputs_in_any_order() {
     for source in [
         "values (-1),(340282366920938463463374607431768211455),(0::bignum)",

@@ -338,6 +338,18 @@ impl Expr {
             Self::Binary(l, op, r) => {
                 l.bind(names, columns)?;
                 r.bind(names, columns)?;
+                // A DOUBLE derived column can still contain integer rows.
+                // Resolve BIGNUM operations by the bound type, not each row.
+                let floating = match (l.ty(columns), r.ty(columns)) {
+                    (Type::BigNum, Type::Float | Type::Double) => Some(r.as_mut()),
+                    (Type::Float | Type::Double, Type::BigNum) => Some(l.as_mut()),
+                    _ => None,
+                };
+                if let Some(expr) = floating {
+                    let input = std::mem::replace(expr, Self::Literal(Value::Null));
+                    *expr = Self::Cast(Box::new(input), Type::Double, false);
+                    return Ok(());
+                }
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
