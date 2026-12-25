@@ -28,6 +28,13 @@ positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
 A nonnegative integer LIMIT applies after sorting the combined result.
 
+VARCHAR (also TEXT or STRING) columns and expressions accept COLLATE NOCASE,
+NOACCENT, or both separated by a dot in either order. Comparisons, BETWEEN,
+ordering, ranking, MIN/MAX, DISTINCT aggregates and single-column grouping use Unicode lowercase and/or
+canonical decomposition with combining marks removed. Projection and storage
+keep the original strings. Uncollated text, C, POSIX and BINARY use byte order;
+key constraints remain binary. No locale-specific or session default collations.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.

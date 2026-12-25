@@ -2,7 +2,7 @@ mod constraint;
 mod inspect;
 mod mutation;
 mod window;
-use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
+use super::{Catalog, Collation, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -27,6 +27,13 @@ enum GroupKey {
 }
 
 impl GroupKey {
+    fn group(value: &Value, collation: Option<Collation>) -> Self {
+        if let (Some(c), Value::Text(s)) = (collation, value) {
+            Self::Text(c.fold(s).into_boxed_str())
+        } else {
+            Self::new(value)
+        }
+    }
     fn new(value: &Value) -> Self {
         let n = match value {
             Value::Null => return Self::Null,
@@ -85,6 +92,7 @@ pub(super) struct Query {
 }
 struct SortKey<C = SortColumn> {
     column: C,
+    collation: Option<Collation>,
     descending: bool,
     nulls_first: bool,
 }
@@ -116,7 +124,7 @@ impl SortKey {
     }
 }
 impl<C> SortKey<C> {
-    fn compare(&self, a: &Value, b: &Value) -> std::cmp::Ordering {
+    fn compare(&self, collation: Collation, a: &Value, b: &Value) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
             return if self.nulls_first {
@@ -125,7 +133,7 @@ impl<C> SortKey<C> {
                 a_null.cmp(&b_null)
             };
         }
-        let order = a.compare(b).expect("validated sort column");
+        let order = collation.compare(a, b).expect("validated sort column");
         if self.descending {
             order.reverse()
         } else {
@@ -168,13 +176,14 @@ pub(super) struct Aggregate {
 
 #[derive(Default)]
 struct Distinct {
+    collation: Option<Collation>,
     small: Vec<u64>,
     seen: HashSet<(usize, GroupKey)>,
 }
 
 impl Distinct {
     fn insert(&mut self, group: usize, value: &Value) -> Result<bool> {
-        let key = GroupKey::new(value);
+        let key = GroupKey::group(value, self.collation);
         // A single word per group avoids hashing small integral keys. Use
         // the normalized key so 1 and 1.0 always take the same path.
         if let GroupKey::Number(bits) = key {
@@ -241,7 +250,13 @@ impl Aggregate {
                 } else {
                     std::cmp::Ordering::Greater
                 };
-                if *state == Value::Null || value.compare(state)? == better {
+                if *state == Value::Null
+                    || result_type
+                        .collation()
+                        .unwrap_or(Collation::Binary)
+                        .compare(&value, state)?
+                        == better
+                {
                     *state = value;
                 }
             }
@@ -277,14 +292,14 @@ impl Input {
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
+        self.columns.extend(right.columns);
         if let Some(expr) = &mut on {
-            expr.bind(&self.names)?;
+            expr.bind(&self.names, &self.columns)?;
         }
         let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
             self.names.truncate(left_width);
-        } else {
-            self.columns.extend(right.columns);
+            self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
@@ -373,7 +388,8 @@ impl RangeKind {
 fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
-    for arg in args {
+    for mut arg in args {
+        arg.bind(&[], &[])?;
         match arg.eval(&[])? {
             Value::Int(n) => bounds.push(i64::from(n)),
             Value::Null => empty = true,
@@ -536,7 +552,7 @@ impl Parser {
                     if names.iter().any(|n: &String| n.eq_ignore_ascii_case(&col)) {
                         return Err(format!("duplicate column {col}"));
                     }
-                    types.push(self.ty()?);
+                    types.push(self.column_type()?);
                     defaults.push(
                         self.column_constraints(&col.to_ascii_lowercase(), &mut constraints)?,
                     );
@@ -720,6 +736,10 @@ impl Parser {
         })
     }
     fn sort_key<C>(&mut self, column: C) -> Result<SortKey<C>> {
+        let collation = self
+            .keyword("collate")
+            .then(|| self.collation())
+            .transpose()?;
         let descending = !self.keyword("asc") && self.keyword("desc");
         let nulls_first = self.keyword("nulls")
             && if self.keyword("first") {
@@ -729,6 +749,7 @@ impl Parser {
                 false
             };
         Ok(SortKey {
+            collation,
             column,
             descending,
             nulls_first,
@@ -857,6 +878,7 @@ const MAX_TOP_N: usize = 64;
 fn order_by<'a>(
     order: &'a [SortKey],
     branches: &[Vec<String>],
+    types: &[Type],
     untyped: &[super::Row],
 ) -> Result<impl Fn(&super::Row, &super::Row) -> std::cmp::Ordering + use<'a>> {
     let mut keys = vec![];
@@ -871,12 +893,21 @@ fn order_by<'a>(
             {
                 value.compare(sample.get_or_insert(value))?;
             }
-            keys.push((slot, key));
+            if let Some(c) = key.collation {
+                c.apply(types[slot])?;
+            }
+            keys.push((
+                slot,
+                key,
+                key.collation
+                    .or(types[slot].collation())
+                    .unwrap_or(Collation::Binary),
+            ));
         }
     }
     Ok(move |a: &super::Row, b: &super::Row| {
-        for &(slot, key) in &keys {
-            let ord = key.compare(&a[slot], &b[slot]);
+        for &(slot, key, c) in &keys {
+            let ord = key.compare(c, &a[slot], &b[slot]);
             if !ord.is_eq() {
                 return ord;
             }
@@ -1044,7 +1075,12 @@ impl Catalog {
             if rows.len() > MAX_PRODUCT_ROWS {
                 return Err("cross product limit".into());
             }
-            let compare = order_by(&q.order, std::slice::from_ref(&table.data.names), &[])?;
+            let compare = order_by(
+                &q.order,
+                std::slice::from_ref(&table.data.names),
+                &table.types,
+                &[],
+            )?;
             return Ok(Table {
                 types: table.types.clone(),
                 data: Output {
@@ -1074,7 +1110,10 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for row in rows {
+                    for mut row in rows {
+                        for x in &mut row {
+                            x.bind(&[], &[])?;
+                        }
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
@@ -1118,7 +1157,7 @@ impl Catalog {
             }
         }
         if !q.order.is_empty() {
-            let compare = order_by(&q.order, &branches, &result.rows)?;
+            let compare = order_by(&q.order, &branches, &types, &result.rows)?;
             match q.limit {
                 Some(0) => {}
                 Some(k) if k <= MAX_TOP_N && k < result.rows.len() => {
@@ -1173,7 +1212,7 @@ impl Catalog {
             })
             .collect();
         if let Some(predicate) = filter {
-            predicate.bind(&names)?;
+            predicate.bind(&names, &table.types)?;
         }
         // Only a single source can apply WHERE before joins. For integer
         // equality the comparison cannot fail, so copy just the matching rows.
@@ -1242,18 +1281,23 @@ impl Catalog {
         } else {
             let input = self.scan_sources(sources)?;
             if let Some(x) = &mut filter {
-                x.bind(&input.names)?;
+                x.bind(&input.names, &input.columns)?;
             }
             input
         };
-        let group = if let Some(mut key) = group {
-            key.bind(&names)?;
-            let Expr::Slot(slot) = key else {
+        let (group, group_type) = if let Some(mut key) = group {
+            key.bind(&names, &columns)?;
+            let ty = key.ty(&columns);
+            let mut column = &key;
+            while let Expr::Collate(inner, _) = column {
+                column = inner;
+            }
+            let Expr::Slot(slot) = column else {
                 return Err("expected GROUP BY column".into());
             };
-            Some(slot)
+            (Some(*slot), ty)
         } else {
-            None
+            (None, Type::Null)
         };
         let mut out = Output::default();
         let mut exprs = vec![];
@@ -1273,7 +1317,8 @@ impl Catalog {
             match item {
                 Item::Window(mut window, alias) => {
                     for key in &mut window.keys {
-                        key.column.bind(&names)?;
+                        key.column.bind(&names, &columns)?;
+                        key.collation = key.column.ty(&columns).collation();
                     }
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
@@ -1287,7 +1332,7 @@ impl Catalog {
                             .map(|a| a.to_ascii_lowercase())
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
-                    agg.arg.bind(&names)?;
+                    agg.arg.bind(&names, &columns)?;
                     types.push(agg.result_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
                         Value::Int(0)
@@ -1297,7 +1342,10 @@ impl Catalog {
                     // Extrema are duplicate-insensitive, so don't retain their inputs.
                     let seen = (agg.distinct
                         && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))
-                    .then(Distinct::default);
+                    .then(|| Distinct {
+                        collation: agg.arg.ty(&columns).collation(),
+                        ..Default::default()
+                    });
                     aggregates.push((exprs.len() - 1, agg, seen));
                 }
                 Item::Star => {
@@ -1320,7 +1368,7 @@ impl Catalog {
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
-                    x.bind(&names)?;
+                    x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -1338,7 +1386,7 @@ impl Catalog {
             if windows.is_empty() && q.windows.is_empty() {
                 return Err("QUALIFY requires a window function".into());
             }
-            q.bind(&names, &mut aliases)?;
+            q.bind(&types, &names, &columns, &mut aliases)?;
             for (i, window) in q.windows.drain(..).enumerate() {
                 windows.push((exprs.len() + i, window));
             }
@@ -1409,7 +1457,7 @@ impl Catalog {
                 seen.try_reserve(out.rows.len())
                     .map_err(|_| "GROUP BY allocation failed")?;
                 out.rows
-                    .retain(|row| seen.insert(GroupKey::new(&row[slot])));
+                    .retain(|row| seen.insert(GroupKey::group(&row[slot], group_type.collation())));
             }
             return Ok(Table { types, data: out });
         }
@@ -1441,7 +1489,7 @@ impl Catalog {
                 continue;
             }
             let index = if let Some(slot) = group {
-                match groups.entry(GroupKey::new(&row[slot])) {
+                match groups.entry(GroupKey::group(&row[slot], group_type.collation())) {
                     Entry::Occupied(e) => *e.get(),
                     Entry::Vacant(e) => {
                         // Widen only the projected key, not filter or aggregate inputs.

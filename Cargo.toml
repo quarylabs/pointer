@@ -7,3 +7,4 @@ default-run = "pointer"
 [dependencies]
 regex = "1.12.2"
 sqlparser = { version = "0.58", default-features = false, features = ["std"] }
+unicode-normalization = "0.1.24"

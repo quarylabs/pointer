@@ -1,5 +1,5 @@
 use super::{Expr, Parser, Result, SortKey, Token, Value};
-use crate::Row;
+use crate::{Row, Type};
 use std::cmp::Ordering;
 
 pub(crate) struct Qualify {
@@ -26,16 +26,17 @@ impl Predicate {
     fn bind(
         &mut self,
         names: &[(Option<String>, String)],
+        columns: &[Type],
         aliases: &mut [super::SelectAlias],
         offset: usize,
     ) -> Result<()> {
         match self {
             Self::And(l, r) | Self::Or(l, r) => {
-                l.bind(names, aliases, offset)?;
-                r.bind(names, aliases, offset)
+                l.bind(names, columns, aliases, offset)?;
+                r.bind(names, columns, aliases, offset)
             }
             Self::Leaf(expr, slots) => {
-                expr.bind_scope(names, aliases, offset)?;
+                expr.bind_scope(names, columns, aliases, offset)?;
                 for alias in aliases {
                     if std::mem::take(&mut alias.used) {
                         slots.push(alias.slot);
@@ -86,15 +87,22 @@ impl Parser {
 impl Qualify {
     pub(super) fn bind(
         &mut self,
+        types: &[Type],
         names: &[(Option<String>, String)],
+        columns: &[Type],
         aliases: &mut [super::SelectAlias],
     ) -> Result<()> {
         for window in &mut self.windows {
             for key in &mut window.keys {
-                key.column.bind(names)?;
+                key.column.bind(names, columns)?;
+                key.collation = key.column.ty(columns).collation();
             }
         }
-        self.predicate.bind(names, aliases, self.windows.len())
+        let mut scope = vec![Type::Int; self.windows.len()];
+        scope.extend_from_slice(columns);
+        scope.extend_from_slice(types);
+        self.predicate
+            .bind(names, &scope, aliases, self.windows.len())
     }
 
     pub(super) fn filter(
@@ -167,6 +175,7 @@ impl Parser {
             self.require("by")?;
             loop {
                 keys.push(SortKey {
+                    collation: None,
                     column: self.expr(0, 0)?,
                     descending: false,
                     nulls_first: false,
@@ -203,7 +212,11 @@ impl Window {
         for key in self.keys {
             let values = rows
                 .iter()
-                .map(|row| key.column.eval(row))
+                .map(|row| {
+                    key.column
+                        .eval(row)
+                        .map(|v| key.collation.unwrap_or(crate::Collation::Binary).key(v))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let mut sample = None;
             for value in values.iter().filter(|v| **v != Value::Null) {
@@ -215,7 +228,7 @@ impl Window {
         let compare = |a: usize, b: usize, count: usize| {
             keys.iter()
                 .take(count)
-                .map(|(key, values)| key.compare(&values[a], &values[b]))
+                .map(|(key, values)| key.compare(crate::Collation::Binary, &values[a], &values[b]))
                 .find(|ord| !ord.is_eq())
                 .unwrap_or(Ordering::Equal)
         };

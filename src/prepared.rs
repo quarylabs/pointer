@@ -160,7 +160,7 @@ impl Session {
                         .slots
                         .remove(&key)
                         .ok_or("unknown or duplicate parameter")?;
-                    expr.bind(&[])?;
+                    expr.bind(&[], &[])?;
                     let value = expr.eval(&[])?;
                     slot.get_or_init(|| (expr.ty(&[]), value));
                 }

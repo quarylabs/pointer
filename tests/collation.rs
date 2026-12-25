@@ -1,0 +1,174 @@
+use pointer::{Session, Value};
+
+fn rows(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
+    db.execute_one(sql)
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r.iter().map(Value::to_string).collect())
+        .collect()
+}
+
+#[test]
+fn returning_and_qualify_use_collated_slots() {
+    let mut db = Session::default();
+    db.execute_one("CREATE TABLE t(s VARCHAR COLLATE nocase)")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut db,
+            "INSERT INTO t VALUES ('A'), ('a') RETURNING s, s='a'"
+        ),
+        [["A", "true"], ["a", "true"]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s AS x FROM t QUALIFY rank() OVER (ORDER BY s)=1 AND x='A' ORDER BY x COLLATE C"
+        ),
+        [["A"], ["a"]]
+    );
+}
+
+#[test]
+fn comparison_keys_do_not_replace_results() {
+    let mut db = Session::default();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT 'É' = 'é', 'É' COLLATE nocase = 'é', 'É' COLLATE nocase = 'e',
+    'É' = 'E' COLLATE noaccent, 'É' COLLATE noaccent = 'e', 'É' COLLATE nocase.noaccent = 'e',
+    'é' COLLATE noaccent.nocase = 'E', 'É' COLLATE nocase, NULL COLLATE nocase = 'a'"
+        ),
+        [[
+            "false", "true", "false", "true", "false", "true", "true", "É", "NULL"
+        ]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT 'B' < 'a', 'B' COLLATE nocase > 'a', 'B' <> 'b' COLLATE nocase, 'B' BETWEEN 'a' AND 'c' COLLATE nocase"
+        ),
+        [["true", "true", "false", "true"]]
+    );
+}
+
+#[test]
+fn metadata_survives_aliases_joins_and_writes() {
+    let mut db = Session::default();
+    db.execute(
+        "CREATE TABLE t(s STRING COLLATE NOACCENT.NOCASE);
+    INSERT INTO t VALUES ('Hëllö'), ('World'), (NULL);
+    CREATE TABLE u AS SELECT s AS label FROM t;
+    UPDATE u SET label='WÖRLD' WHERE label='world';
+    DELETE FROM u WHERE 'hello'=label;",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT s, label FROM t JOIN u ON s=label"),
+        [["World", "WÖRLD"]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT v FROM (SELECT 'Crème' COLLATE nocase.noaccent AS v) d WHERE v='creme'"
+        ),
+        [["Crème"]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT s FROM t WHERE s COLLATE C='hello'").len(),
+        0
+    );
+}
+
+#[test]
+fn ordering_grouping_and_peer_comparisons_preserve_spelling() {
+    let mut db = Session::default();
+    db.execute(
+        "CREATE TABLE t(s VARCHAR COLLATE NOCASE); INSERT INTO t VALUES ('Z'),('a'),('A'),(NULL)",
+    )
+    .unwrap();
+    assert_eq!(rows(&mut db, "SELECT * FROM t ORDER BY s LIMIT 1"), [["a"]]);
+    assert_eq!(
+        rows(&mut db, "SELECT s FROM t ORDER BY 1 COLLATE posix"),
+        [["A"], ["Z"], ["a"], ["NULL"]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT s, count(*) FROM t GROUP BY s ORDER BY s"),
+        [["a", "2"], ["Z", "1"], ["NULL", "1"]]
+    );
+    assert_eq!(rows(&mut db, "SELECT min(s) FROM t"), [["a"]]);
+    assert_eq!(
+        rows(&mut db, "SELECT max(s), count(distinct s) FROM t"),
+        [["Z", "2"]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s, rank() OVER (ORDER BY s) FROM t ORDER BY s"
+        ),
+        [["a", "1"], ["A", "1"], ["Z", "3"], ["NULL", "4"]]
+    );
+}
+
+#[test]
+fn invalid_and_incompatible_collations_fail_even_without_rows() {
+    let mut db = Session::default();
+    db.execute_one("CREATE TABLE t(s VARCHAR COLLATE nocase)")
+        .unwrap();
+    for sql in [
+        "SELECT 'x' COLLATE unknown",
+        "CREATE TABLE bad(i INT COLLATE nocase)",
+        "SELECT 42 COLLATE nocase",
+        "SELECT s FROM t WHERE s='x' COLLATE noaccent",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn combined_text_keeps_the_rightmost_explicit_collation() {
+    let mut db = Session::default();
+    for source in [
+        "SELECT 'A' COLLATE noaccent UNION ALL SELECT 'a' COLLATE nocase",
+        "VALUES ('A' COLLATE noaccent), ('a' COLLATE nocase)",
+    ] {
+        assert_eq!(
+            rows(
+                &mut db,
+                &format!("SELECT s='a', s COLLATE C='a' FROM ({source}) t(s)")
+            ),
+            [["true", "false"], ["true", "true"]]
+        );
+    }
+}
+
+#[test]
+fn explicit_grouping_uses_its_own_key() {
+    let mut db = Session::default();
+    db.execute("CREATE TABLE t(s VARCHAR); INSERT INTO t VALUES ('A'),('a')")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s COLLATE nocase, count(*) FROM t GROUP BY s COLLATE nocase"
+        ),
+        [["A", "2"]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT * FROM t GROUP BY s COLLATE nocase"),
+        [["A"]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT * FROM t GROUP BY s ORDER BY s"),
+        [["A"], ["a"]]
+    );
+}
+
+#[test]
+fn invalid_setting_expression_cannot_mutate_threads() {
+    let mut db = Session::default();
+    db.execute_one("SET threads=1").unwrap();
+    assert!(db.execute_one("SET threads=4 COLLATE nocase").is_err());
+    assert_eq!(rows(&mut db, "SELECT current_setting('threads')"), [["1"]]);
+}
