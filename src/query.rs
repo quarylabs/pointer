@@ -1095,7 +1095,7 @@ impl Catalog {
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                            *ty = ty.common(expr.infer_type(&[], self.schema_only));
                         }
                     }
                     Table { types, data }
@@ -1279,7 +1279,7 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names)?;
-                    types.push(agg.result_type(agg.arg.ty(&columns))?);
+                    types.push(agg.result_type(agg.arg.infer_type(&columns, self.schema_only))?);
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
                         Value::Int(0)
                     } else {
@@ -1312,7 +1312,7 @@ impl Catalog {
                                 }),
                         );
                     x.bind(&names)?;
-                    types.push(x.ty(&columns));
+                    types.push(x.infer_type(&columns, self.schema_only));
                     exprs.push(x);
                 }
             }

@@ -382,6 +382,41 @@ fn mixed_source_division_still_binds_after_filtering() {
 }
 
 #[test]
+fn metadata_does_not_promise_double_for_mixed_float_division() {
+    let mut db = Session::default();
+    db.execute_one(
+        "prepare p as select v / 2::float from (values (1, 4::float), (2, 'bad')) t(k,v) where k=1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [vec![Null]]
+    );
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Float(2.)]]);
+}
+
+#[test]
+fn integer_division_is_double_even_before_parameter_binding() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); prepare p as insert into t values (4) returning i / ?, ? / i",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [vec![types(&["DOUBLE", "DOUBLE"])]]
+    );
+    assert_eq!(
+        db.execute_one("execute p(2::float, 8)").unwrap().rows,
+        [vec![Real(2.), Real(2.)]]
+    );
+}
+
+#[test]
 fn returning_division_depends_on_the_bound_parameter_type() {
     let mut db = Session::default();
     db.execute("create table t(f float); prepare p as insert into t values (4) returning f / ?")
