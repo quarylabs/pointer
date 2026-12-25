@@ -711,6 +711,7 @@ impl Catalog {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
+        let union = q.terms.len() > 1;
         for term in q.terms {
             let Table {
                 types: branch_types,
@@ -742,7 +743,9 @@ impl Catalog {
                     group,
                 } => self.select(items, sources, filter, group, result.rows.len())?,
             };
-            check_union_size(result.rows.len(), data.rows.len())?;
+            if union {
+                check_union_size(result.rows.len(), data.rows.len())?;
+            }
             if branches
                 .first()
                 .is_some_and(|names| names.len() != data.names.len())
