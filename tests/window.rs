@@ -212,3 +212,13 @@ fn prepared_qualify_rebinds_parameters_before_limited_table_sort() {
         );
     }
 }
+
+#[test]
+fn qualify_not_between_binds_alias_and_source_after_hidden_rank() {
+    check(
+        "select i, rank() over (order by i) as r from range(5) t(i)
+         qualify not (r between i and 3) and row_number() over (order by i desc) <= 3
+         order by i",
+        &["3,4", "4,5"],
+    );
+}
