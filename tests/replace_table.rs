@@ -82,3 +82,24 @@ fn replacement_cannot_overwrite_a_concurrent_append() {
     assert!(db.execute_one("commit").is_err());
     assert_eq!(values(&mut db), [Value::Int(8)]);
 }
+
+#[test]
+fn replacement_validates_new_keys_before_discarding_old_keys() {
+    let mut db = Session::default();
+    db.execute("create table t(i int primary key); insert into t values (1)")
+        .unwrap();
+    assert!(
+        db.execute_one("create or replace table t(j int, primary key(missing))")
+            .is_err()
+    );
+    assert!(db.execute_one("insert into t values (1)").is_err());
+    assert_eq!(values(&mut db), [Value::Int(1)]);
+
+    db.execute(
+        "create or replace table t(i int, j int unique);
+                insert into t values (1, 2), (1, 3)",
+    )
+    .unwrap();
+    assert!(db.execute_one("insert into t values (4, 2)").is_err());
+    assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 2);
+}
