@@ -287,10 +287,11 @@ impl StoredTable {
         let is_local =
             |i| i >= self.table.data.rows.len() || local.is_some_and(|keys| keys.contains(self, i));
         for key in &self.constraints {
-            key.check(
+            key.check_insert(
                 name,
                 &self.table.data.names,
-                self.table.data.rows.iter().chain(&data.rows),
+                &self.table.data.rows,
+                &data.rows,
                 Check::Insert {
                     start: self.table.data.rows.len(),
                     ends,

@@ -6,6 +6,105 @@ fn rejected(db: &mut Session, sql: &str, reason: &str) {
 }
 
 #[test]
+fn ordered_primary_keys_check_the_entire_append() {
+    use pointer::{Conflict, Error, Violation};
+
+    let mut db = Session::default();
+    db.execute(
+        "create table t(v int, id int primary key);
+         insert into t select 0, range from range(100000);
+         insert into t values (0,100000),(0,100001)",
+    )
+    .unwrap();
+    for (values, expected) in [
+        ("(0,100001),(0,100002)", Conflict::Existing),
+        ("(0,-3),(0,-2),(0,-3)", Conflict::Batch),
+        ("(0,-3),(0,-3),(0,42)", Conflict::Existing),
+        ("(0,null),(0,42)", Conflict::Existing),
+        ("(0,100002),(0,100003),(0,100002)", Conflict::Batch),
+    ] {
+        let err = db
+            .execute_one_detailed(&format!("insert into t values {values}"))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Constraint(Violation::Duplicate { conflict, .. }) if conflict == expected)
+        );
+    }
+    rejected(
+        &mut db,
+        "insert into t values (0,100002),(0,null)",
+        "NOT NULL",
+    );
+    db.execute("insert into t values (0,100003),(0,100002)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select id from t where id >= 100002 order by id")
+            .unwrap()
+            .rows,
+        [vec![Value::Int(100002)], vec![Value::Int(100003)]]
+    );
+}
+
+#[test]
+fn overlapping_ordered_keys_keep_original_chunk_and_local_row_indices() {
+    use pointer::{Conflict, Error, Violation};
+
+    for (last, expected, value) in [
+        (2047, Conflict::Existing, "2047"),
+        (2048, Conflict::Batch, "2046"),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i int primary key);
+             insert into t values (2046),({last});
+             begin; update t set i=i where i=2046"
+        ))
+        .unwrap();
+        let err = db
+            .execute_one_detailed("insert into t select * from range(2049)")
+            .unwrap_err();
+        let Error::Constraint(Violation::Duplicate { conflict, key, .. }) = err else {
+            panic!("{err}")
+        };
+        assert_eq!(conflict, expected);
+        assert_eq!(key[0].1, value);
+        db.execute_one("rollback").unwrap();
+        assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 2);
+    }
+}
+
+#[test]
+fn late_primary_key_collision_preserves_transaction_visibility() {
+    use pointer::{Conflict, Error, Violation};
+
+    let mut db = Session::default();
+    db.execute("create table t(i int primary key)").unwrap();
+    for (begin, expected) in [("begin;", Conflict::Batch), ("", Conflict::Existing)] {
+        db.execute(&format!(
+            "{begin} insert into t select * from range(1000000)"
+        ))
+        .unwrap();
+        let err = db
+            .execute_one_detailed("insert into t values (42)")
+            .unwrap_err();
+        let Error::Constraint(Violation::Duplicate { conflict, key, .. }) = err else {
+            panic!("{err}")
+        };
+        assert_eq!(conflict, expected);
+        assert_eq!(key, [("i".to_owned(), "42".to_owned())]);
+        if !begin.is_empty() {
+            assert!(db.execute_one("select * from t where i=42").is_err());
+            db.execute_one("rollback").unwrap();
+            assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+        }
+    }
+    assert_eq!(
+        db.execute_one("select * from t where i=42").unwrap().rows,
+        [vec![Value::Int(42)]]
+    );
+}
+
+#[test]
 fn keys_bind_after_columns_and_check_cast_rows_atomically() {
     let mut db = Session::default();
     db.execute(

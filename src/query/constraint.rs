@@ -152,6 +152,20 @@ pub(super) enum Check<'a> {
     Commit,
 }
 
+fn ordered_ints(rows: &[Row], slot: usize) -> bool {
+    let mut previous = i64::MIN;
+    for row in rows {
+        let Value::Int(n) = row[slot] else {
+            return false;
+        };
+        if i64::from(n) <= previous {
+            return false;
+        }
+        previous = i64::from(n);
+    }
+    true
+}
+
 impl Constraint {
     pub(super) fn includes(&self, slot: usize) -> bool {
         self.columns.contains(&slot)
@@ -177,21 +191,131 @@ impl Constraint {
         true
     }
 
+    pub(super) fn check_insert(
+        &self,
+        table: &str,
+        names: &[String],
+        stored: &[Row],
+        input: &[Row],
+        check: Check<'_>,
+    ) -> Result<()> {
+        if self.primary()
+            && let &[slot] = self.columns.as_slice()
+            && ordered_ints(input, slot)
+            && ordered_ints(stored, slot)
+        {
+            let Some(first) = stored.first() else {
+                return Ok(());
+            };
+            // Only the overlapping interval can collide. Keep the original
+            // input offsets for chunk ordering and stored indices for local keys.
+            let key = |row: &Row| match row[slot] {
+                Value::Int(n) => n,
+                _ => unreachable!(),
+            };
+            let low = key(first);
+            let high = key(stored.last().unwrap());
+            let begin = input.partition_point(|row| key(row) < low);
+            let end = input.partition_point(|row| key(row) <= high);
+            let overlap = input[begin..end]
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (stored.len() + begin + i, row));
+            return self.check_keys(table, names, overlap, check, |row, _| {
+                stored.binary_search_by_key(&key(row), key).ok()
+            });
+        }
+        self.check(table, names, stored.iter().chain(input), check)
+    }
+
     pub(super) fn check<'a>(
         &self,
         table: &str,
         names: &[String],
-        rows: impl Iterator<Item = &'a Row>,
-        mut check: Check<'_>,
+        rows: impl Iterator<Item = &'a Row> + Clone,
+        check: Check<'_>,
     ) -> Result<()> {
-        // Every primary key needs an entry; avoid rehashing large appends.
+        if self.primary()
+            && let &[slot] = self.columns.as_slice()
+        {
+            // Keep strictly ordered writes allocation free. A late collision
+            // shouldn't force every preceding key into a heap-allocated tuple.
+            let mut previous = None;
+            let mut prefix_len = None;
+            let mut sorted_tail = true;
+            if rows.clone().enumerate().all(|(index, row)| {
+                match row[slot] {
+                    Value::Int(n) => {
+                        if previous.replace(n).is_some_and(|last| last >= n) {
+                            if prefix_len.is_some() {
+                                sorted_tail = false;
+                            } else {
+                                prefix_len = Some(index);
+                            }
+                        }
+                    }
+                    Value::Null => {
+                        prefix_len.get_or_insert(index);
+                    }
+                    _ => return false,
+                }
+                true
+            }) {
+                let Some(prefix_len) = prefix_len else {
+                    return Ok(());
+                };
+                let mut rows = rows.enumerate();
+                let prefix: Vec<_> = rows
+                    .by_ref()
+                    .take(prefix_len)
+                    .map(|(_, row)| {
+                        let Value::Int(n) = row[slot] else {
+                            unreachable!()
+                        };
+                        n
+                    })
+                    .collect();
+                // Two ordered runs need only cross-run probes. For a disordered
+                // tail, remember just its new keys with their original indices.
+                let mut tail =
+                    HashMap::with_capacity(if sorted_tail { 0 } else { rows.size_hint().0 });
+                return self.check_keys(table, names, rows, check, |row, index| {
+                    let Value::Int(n) = row[slot] else {
+                        unreachable!()
+                    };
+                    match prefix.binary_search(&n) {
+                        Ok(i) => Some(i),
+                        Err(_) if sorted_tail => None,
+                        Err(_) => tail.insert(n, index),
+                    }
+                });
+            }
+        }
         let mut seen = HashMap::with_capacity(if self.primary() {
             rows.size_hint().0
         } else {
             0
         });
+        self.check_keys(table, names, rows.enumerate(), check, |row, index| {
+            let key: Vec<_> = self
+                .columns
+                .iter()
+                .map(|&i| GroupKey::new(&row[i]))
+                .collect();
+            seen.insert(key, index)
+        })
+    }
+
+    fn check_keys<'a>(
+        &self,
+        table: &str,
+        names: &[String],
+        rows: impl Iterator<Item = (usize, &'a Row)>,
+        mut check: Check<'_>,
+        mut previous_index: impl FnMut(&Row, usize) -> Option<usize>,
+    ) -> Result<()> {
         let mut batch_duplicate = None;
-        for (index, row) in rows.enumerate() {
+        for (index, row) in rows {
             if let Some(&slot) = self
                 .columns
                 .iter()
@@ -221,12 +345,7 @@ impl Constraint {
             if self.kind == Kind::NotNull {
                 continue;
             }
-            let key: Vec<_> = self
-                .columns
-                .iter()
-                .map(|&i| GroupKey::new(&row[i]))
-                .collect();
-            if let Some(previous) = seen.insert(key, index) {
+            if let Some(previous) = previous_index(row, index) {
                 // Duplicates within a single write fail while building the new keys,
                 // unlike a lookup that collides with an existing row.
                 let conflict = match &mut check {
