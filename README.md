@@ -34,7 +34,12 @@ join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
-FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
+FULL, SEMI and ANTI JOIN with ON.
+ASOF [INNER] JOIN and ASOF LEFT [OUTER] JOIN require one ON
+inequality between left and right expressions. Among rows satisfying the
+whole condition, left > or >= right picks the greatest right key, while
+< or <= picks the least. Ties keep the first eligible input row.
+The same candidate product cap applies. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
 String filters support NOT, regexp_matches (search) and regexp_full_match.
