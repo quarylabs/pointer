@@ -5,7 +5,7 @@ pub(super) enum Command {
     Begin,
     Commit,
     Rollback,
-    Sql(Statement),
+    Sql(Statement, Option<Arc<std::sync::OnceLock<i32>>>),
 }
 
 impl Parser {
@@ -17,7 +17,7 @@ impl Parser {
         } else if self.keyword("rollback") {
             Command::Rollback
         } else {
-            return self.statement().map(Command::Sql);
+            return Ok(Command::Sql(self.statement()?, self.current_threads.take()));
         };
         self.keyword("transaction");
         Ok(command)
@@ -104,7 +104,11 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(stmt) => {
+            Command::Sql(stmt, current_threads) => {
+                // Batches parse up front, but settings are stable only within a statement.
+                if let Some(value) = current_threads {
+                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                }
                 let Some(tx) = &mut self.transaction else {
                     if matches!(stmt, Statement::Read(_)) && Arc::strong_count(&self.committed) > 1
                     {

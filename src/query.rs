@@ -43,6 +43,7 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
+    Threads(Option<Expr>),
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
     Insert(String, Option<Vec<String>>, Query),
@@ -252,7 +253,7 @@ enum Relation {
     Range(Vec<Expr>),
 }
 
-fn range(args: Vec<Expr>) -> Result<Table> {
+fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
     for arg in args {
@@ -279,11 +280,14 @@ fn range(args: Vec<Expr>) -> Result<Table> {
     if len > MAX_PRODUCT_ROWS as i64 {
         return Err("range limit".into());
     }
-    Ok(Table::range(
-        (0..len)
-            .map(|i| vec![Value::Int((start + i * step) as i32)])
-            .collect(),
-    ))
+    let mut rows = vec![vec![]; len as usize];
+    threads.for_rows(&mut rows, |offset, chunk| {
+        for (i, row) in chunk.iter_mut().enumerate() {
+            *row = vec![Value::Int((start + (offset + i) as i64 * step) as i32)];
+        }
+        Ok(())
+    })?;
+    Ok(Table::range(rows))
 }
 
 impl Table {
@@ -308,7 +312,7 @@ impl Table {
 }
 
 impl Parser {
-    fn function(&mut self, name: &str) -> bool {
+    pub(super) fn function(&mut self, name: &str) -> bool {
         matches!(self.tokens.as_slice().get(1), Some(Token::LParen))
             && self.keyword(name)
             && self.eat(Token::LParen)
@@ -336,7 +340,27 @@ impl Parser {
         }
     }
     pub(super) fn statement(&mut self) -> Result<Statement> {
-        if self.keyword("create") {
+        if self.keyword("set") {
+            self.keyword("global");
+            super::threads::check_name(&self.ident()?)?;
+            if !self.keyword("to") {
+                self.expect(Token::Eq)?;
+            }
+            let value = if self.keyword("default") {
+                None
+            } else {
+                Some(self.expr(0, 0)?)
+            };
+            Ok(Statement::Threads(value))
+        } else if self.keyword("reset") {
+            self.keyword("global");
+            super::threads::check_name(&self.ident()?)?;
+            Ok(Statement::Threads(None))
+        } else if self.keyword("pragma") {
+            super::threads::check_name(&self.ident()?)?;
+            self.expect(Token::Eq)?;
+            Ok(Statement::Threads(Some(self.expr(0, 0)?)))
+        } else if self.keyword("create") {
             self.require("table")?;
             let name = self.ident()?;
             if self.keyword("as") {
@@ -627,6 +651,7 @@ impl Parser {
 impl Catalog {
     pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
+            Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(name, q) => {
                 if self.tables.contains_key(&name) {
@@ -715,8 +740,9 @@ impl Catalog {
                     sources,
                     filter,
                     group,
-                } => self.select(items, sources, filter, group)?,
+                } => self.select(items, sources, filter, group, result.rows.len())?,
             };
+            check_union_size(result.rows.len(), data.rows.len())?;
             if branches
                 .first()
                 .is_some_and(|names| names.len() != data.names.len())
@@ -802,7 +828,10 @@ impl Catalog {
                 source.alias.or(Some(n)),
             ),
             Relation::Derived(q) => (self.query(q)?, source.alias),
-            Relation::Range(args) => (range(args)?, source.alias.or_else(|| Some("range".into()))),
+            Relation::Range(args) => (
+                range(args, &self.threads)?,
+                source.alias.or_else(|| Some("range".into())),
+            ),
         };
         if source.columns.len() > data.data.names.len() {
             return Err("too many column aliases".into());
@@ -832,6 +861,7 @@ impl Catalog {
         sources: Vec<FromItem>,
         mut filter: Option<Expr>,
         group: Option<Expr>,
+        prior_rows: usize,
     ) -> Result<Table> {
         let mut types = vec![];
         let mut input: Option<Input> = None;
@@ -941,6 +971,10 @@ impl Catalog {
             }
             out.rows.push(project(&[])?);
         }
+        // Reject a known oversized UNION before widening its next branch.
+        if filter.is_none() && group.is_none() && aggregates.is_empty() {
+            check_union_size(prior_rows, rows.len())?;
+        }
         // Identity projections can reuse the scan, unless grouping must widen the key.
         if filter.is_none()
             && exprs.len() == columns.len()
@@ -955,6 +989,26 @@ impl Catalog {
                 let mut seen = HashSet::new();
                 out.rows
                     .retain(|row| seen.insert(GroupKey::new(&row[slot])));
+            }
+            return Ok(Table { types, data: out });
+        }
+        if group.is_none() && aggregates.is_empty() {
+            out.rows = rows;
+            self.threads.for_rows(&mut out.rows, |_, chunk| {
+                for row in chunk {
+                    if let Some(x) = &filter
+                        && !x.matches_filter(row)?
+                    {
+                        // A projection always has at least one column.
+                        row.clear();
+                    } else {
+                        *row = project(row)?;
+                    }
+                }
+                Ok(())
+            })?;
+            if filter.is_some() {
+                out.rows.retain(|row| !row.is_empty());
             }
             return Ok(Table { types, data: out });
         }
@@ -979,9 +1033,6 @@ impl Catalog {
                         *e.insert(out.rows.len() - 1)
                     }
                 }
-            } else if aggregates.is_empty() {
-                out.rows.push(project(&row)?);
-                continue;
             } else {
                 0
             };
@@ -1000,4 +1051,11 @@ impl Catalog {
         }
         Ok(Table { types, data: out })
     }
+}
+
+fn check_union_size(prior: usize, additional: usize) -> Result<()> {
+    if prior.saturating_add(additional) > MAX_PRODUCT_ROWS {
+        return Err("UNION ALL row limit".into());
+    }
+    Ok(())
 }
