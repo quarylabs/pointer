@@ -1,10 +1,56 @@
 //! Run each file in a fresh, resource-limited copy of this executable.
-use pointer::{Output, Session, Value};
+use pointer::{Error, Output, Session, Value};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
+
+// DuckDB also uses <REGEX> with literal phrases separated by .*. Accept only
+// that subset, anchored to a class and a detail, or the complete detail.
+fn diagnostic_pattern(pattern: &str, class: &str, detail: &str) -> bool {
+    let body = pattern.strip_prefix(".*").unwrap_or(pattern);
+    let Some((prefix, rest)) = body.split_once(".*") else {
+        return pattern.starts_with(".*") && body == detail && literal(body);
+    };
+    if prefix == detail && pattern.starts_with(".*") && rest.is_empty() && literal(prefix) {
+        return true;
+    }
+    if prefix != class {
+        return false;
+    }
+    let phrase = rest.strip_suffix(".*").unwrap_or(rest);
+    if !literal(phrase) || phrase.split_whitespace().count() < 2 {
+        return false;
+    }
+    detail.match_indices(phrase).any(|(i, _)| {
+        let end = i + phrase.len();
+        (i == 0 || detail[..i].ends_with(' '))
+            && (end == detail.len() || (rest.ends_with(".*") && detail[end..].starts_with(' ')))
+    })
+}
+
+fn literal(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ')
+}
+
+fn verified_error(error: &Error, expected: &str) -> bool {
+    let Some((class, detail)) = error.numeric_diagnostic() else {
+        return false;
+    };
+    if matches!(error, Error::Overflow(_))
+        && matches!(expected, "Overflow" | "Out of Range Error: Overflow")
+    {
+        return true;
+    }
+    if matches!(error, Error::InvalidNumericText) && expected == "invalid numeric cast" {
+        return true;
+    }
+    match expected.strip_prefix("<REGEX>:") {
+        Some(pattern) => diagnostic_pattern(pattern, class, detail),
+        None => expected == detail || expected == class || expected == error.to_string(),
+    }
+}
 
 fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), String> {
     let ["query", types, order @ ..] = header else {
@@ -100,9 +146,12 @@ fn record(db: &mut Session, lines: &[&str]) -> Result<(), String> {
         ["statement", "ok"] if expected.is_none() => db.execute_one(&sql).map(|_| ()),
         ["statement", "error"] => {
             // Only accept explicitly checked execution errors, never parse/feature failures.
-            let err = db.execute_one(&sql).err().ok_or("expected error")?;
-            if matches!(err.as_str(), "integer overflow" | "invalid numeric cast")
-                && expected == Some(&[err.as_str()][..])
+            let err = db
+                .execute_one_detailed(&sql)
+                .err()
+                .ok_or("expected error")?;
+            if let Some([wanted]) = expected
+                && verified_error(&err, wanted)
             {
                 Ok(())
             } else {
@@ -232,6 +281,113 @@ mod tests {
             "PASS"
         );
     }
+    #[test]
+    fn numeric_errors_require_the_right_runtime_diagnostic() {
+        for (sql, wanted) in [
+            (
+                "select factorial(-4)",
+                "factorial of a negative number is undefined",
+            ),
+            ("select 34!", "<REGEX>:.*Out of Range Error.*out of range.*"),
+            ("select binom(140,70)", "Value out of range"),
+            (
+                "select binom(4,-2)",
+                "binom with negative input is undefined",
+            ),
+            (
+                "select lcm(9223372036854775807,2)",
+                "lcm value is out of range",
+            ),
+            ("select 128::tinyint", "Conversion Error"),
+            (
+                "select 'hello'::int",
+                "<REGEX>:.*Conversion Error.*Could not convert string.*",
+            ),
+            (
+                "select gcd(-9223372036854775808,0)",
+                "Overflow on abs(-9223372036854775808)",
+            ),
+            (
+                "select sum(170141183460469231731687303715884105727) from range(2)",
+                "Overflow in HUGEINT addition",
+            ),
+            (
+                "select 127::tinyint + 1",
+                "Out of Range Error: Overflow in addition of INT8 (127 + 1)!",
+            ),
+            ("select 1//0", "<REGEX>:.*Division by zero.*"),
+            (
+                "select (-32768)::smallint // -1",
+                "<REGEX>:Out of Range Error.*Overflow in division.*",
+            ),
+        ] {
+            let input =
+                format!("statement error\n{sql}\n----\n{wanted}\n\nquery I\nselect 42\n----\n42");
+            assert_eq!(run(&input).2, "PASS", "{input}");
+        }
+    }
+
+    #[test]
+    fn insert_target_binds_before_numeric_source() {
+        for target in ["missing", "t(unknown)", "t(i,i)"] {
+            let input = format!(
+                "statement ok\ncreate table t(i int)\n\nstatement error\ninsert into {target} values (35!)\n----\nValue out of range"
+            );
+            assert_ne!(run(&input).2, "PASS", "{target}");
+        }
+    }
+
+    #[test]
+    fn unrelated_failures_and_weak_patterns_never_count() {
+        for (sql, wanted) in [
+            ("select factorial(-3)", "Value out of range"),
+            ("select factorial(-3)", "factorial"),
+            ("select factorial(-3)", "<REGEX>:.*"),
+            ("select factorial(-3)", "<REGEX>:.*Error.*"),
+            (
+                "select factorial(-3)",
+                "<REGEX>:.*Out of Range Error.*out of range.*",
+            ),
+            ("select 35!", "<REGEX>:.*Out of Range Error.*[.*"),
+            ("select 35!", "Value out of range\nignored"),
+            ("select 35!", ""),
+            (
+                "select 170141183460469231731687303715884105727 + 1",
+                "Overflow in HUGEINT addition",
+            ),
+            ("select '0xFF'::int", "Conversion Error"),
+            ("select '1_000'::int", "Conversion Error"),
+            ("select '1e-9999999999'::int", "Conversion Error"),
+            ("select 'true'::boolean", "Conversion Error"),
+            ("select '1e100'::float", "Conversion Error"),
+            ("select 35!; select 2", "Value out of range"),
+            ("select 35!; unsupported", "Value out of range"),
+            ("select factorial(3.5)", "invalid argument to Factorial"),
+            (
+                "select missing(42)",
+                "<REGEX>:.*Out of Range Error.*out of range.*",
+            ),
+            (
+                "select 127::tinyint + 1",
+                "<REGEX>:Out of Range Error.*Overflow in division.*",
+            ),
+            (
+                "select 127::tinyint + 1",
+                "Out of Range Error: Overflow in addition of INT8 (127 + 2)!",
+            ),
+            ("select 127::tinyint + 1", "Conversion Error"),
+            ("select 1//0", "Out of Range Error"),
+            ("select null", "Value out of range"),
+        ] {
+            let input = format!("statement error\n{sql}\n----\n{wanted}");
+            assert_ne!(run(&input).2, "PASS", "{input}");
+        }
+        assert!(!verified_error(
+            &Error::Other("Value out of range".into()),
+            "Value out of range"
+        ));
+    }
+
     #[test]
     fn rejects_incomplete_or_incorrect_files() {
         for bad in [
