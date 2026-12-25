@@ -197,3 +197,19 @@ fn upsert_revisions_conflict_with_concurrent_updates() {
         [vec![Int(1), Int(4)]]
     );
 }
+
+#[test]
+fn conflict_conditions_keep_bare_names_bound_to_the_target_under_not_and_between() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int primary key, v int);
+         insert into t values (1,2), (2,5);
+         insert into t values (1,3), (2,4) on conflict(id)
+           do update set v=v+excluded.v where not (v between excluded.v and 10)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select v from t order by v").unwrap().rows,
+        [vec![Int(5)], vec![Int(5)]]
+    );
+}
