@@ -172,3 +172,18 @@ fn re2_literals_are_not_rust_operators() {
         [Value::Bool(true), Value::Bool(false), Value::Bool(true)]
     );
 }
+
+#[test]
+fn later_pattern_error_does_not_undo_commit() {
+    let mut db = Session::default();
+    db.execute("CREATE TABLE t(i INT); BEGIN; INSERT INTO t VALUES (42)")
+        .unwrap();
+    assert!(
+        db.execute("COMMIT; SELECT regexp_matches('a', '(')")
+            .is_err()
+    );
+    assert_eq!(
+        db.connect().execute_one("SELECT i FROM t").unwrap().rows,
+        [vec![Value::Int(42)]]
+    );
+}

@@ -100,16 +100,13 @@ impl Parser {
         } else {
             Some(0)
         };
-        let mut call = Call {
+        let call = Call {
             kind,
             args,
             options,
             group,
             compiled: None,
         };
-        if let Some(Expr::Literal(Value::Text(pattern))) = call.args.get(1) {
-            call.compiled = Some(call.compile(pattern)?);
-        }
         Ok(Some(Expr::Regex(Box::new(call))))
     }
 }
@@ -124,6 +121,13 @@ fn constant_group(expr: &Expr) -> bool {
 }
 
 impl Call {
+    pub(super) fn bind_pattern(&mut self) -> Result<()> {
+        if let Some(Expr::Literal(Value::Text(pattern))) = self.args.get(1) {
+            self.compiled = Some(self.compile(pattern)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn ty(&self) -> Type {
         match self.kind {
             Kind::Matches | Kind::Full => Type::Bool,

@@ -196,6 +196,7 @@ impl Expr {
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
         match self {
             Self::Regex(call) => {
+                call.bind_pattern()?;
                 for arg in &mut call.args {
                     arg.bind(names)?;
                 }
