@@ -117,7 +117,7 @@ pub(super) enum Term {
 pub(super) enum Item {
     Star,
     Expression(Expr, Option<String>),
-    Aggregate(Aggregate, Option<String>),
+    Aggregate(Aggregate, Option<Box<Expr>>, Option<String>),
 }
 pub(super) enum Aggregate {
     Count(Option<Expr>),
@@ -330,6 +330,18 @@ impl Parser {
             _ => Err("expected identifier".into()),
         }
     }
+    fn aggregate_item(&mut self, agg: Aggregate) -> Result<Item> {
+        let predicate = if self.function("filter") {
+            self.keyword("where");
+            let expr = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            Some(Box::new(expr))
+        } else {
+            None
+        };
+        Ok(Item::Aggregate(agg, predicate, self.alias()?))
+    }
+
     fn alias(&mut self) -> Result<Option<String>> {
         if self.keyword("as")
             || matches!(self.peek(),Token::Word(w) if w.quote_style.is_some() || w.keyword==sqlparser::keywords::Keyword::NoKeyword)
@@ -461,15 +473,15 @@ impl Parser {
                             Some(self.expr(0, 0)?)
                         };
                         self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Count(arg), self.alias()?))
+                        items.push(self.aggregate_item(Aggregate::Count(arg))?)
                     } else if self.function("sum") {
                         let arg = self.expr(0, 0)?;
                         self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Sum(arg), self.alias()?))
+                        items.push(self.aggregate_item(Aggregate::Sum(arg))?)
                     } else if self.function("min") {
                         let arg = self.expr(0, 0)?;
                         self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Min(arg), self.alias()?))
+                        items.push(self.aggregate_item(Aggregate::Min(arg))?)
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
@@ -905,7 +917,10 @@ impl Catalog {
         let mut aggregates = vec![];
         for item in items {
             match item {
-                Item::Aggregate(mut agg, alias) => {
+                Item::Aggregate(mut agg, mut predicate, alias) => {
+                    if let Some(expr) = &mut predicate {
+                        expr.bind(&names)?;
+                    }
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
                     match &mut agg {
@@ -931,7 +946,7 @@ impl Catalog {
                             types.push(x.ty(&columns));
                         }
                     }
-                    aggregates.push((exprs.len() - 1, agg));
+                    aggregates.push((exprs.len() - 1, agg, predicate));
                 }
                 Item::Star => {
                     if names.is_empty() {
@@ -1039,12 +1054,17 @@ impl Catalog {
             } else {
                 0
             };
-            for (i, agg) in &aggregates {
+            for (i, agg, predicate) in &aggregates {
+                if let Some(expr) = predicate
+                    && !expr.matches_filter(&row)?
+                {
+                    continue;
+                }
                 agg.update(&mut out.rows[index][*i], &row, types[*i])?;
             }
         }
         if group.is_some() {
-            for (i, _) in aggregates {
+            for (i, _, _) in aggregates {
                 if types[i] == Type::Double {
                     for row in &mut out.rows {
                         row[i] = row[i].clone().cast(Type::Double)?;

@@ -38,8 +38,11 @@ outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
-of the group key or constants when grouped. Range values, counts and integer
-sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
+of the group key or constants when grouped. Each aggregate can apply its own
+FILTER (WHERE predicate) or FILTER (predicate) before evaluating its argument.
+False and NULL skip that aggregate only; groups remain even if no rows match.
+Range values, counts and integer sums use checked INT, not DuckDB's wider
+result types. Floating sums use DOUBLE.
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
