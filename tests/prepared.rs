@@ -133,3 +133,19 @@ fn replacement_resets_slots_and_batches_validate_before_execution() {
     db.execute_one("prepare p as select 42").unwrap();
     assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
 }
+
+#[test]
+fn anonymous_positions_follow_the_highest_explicit_position() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as values ($2, ?, $1, ?2, ?)")
+        .unwrap();
+    assert!(db.execute_one("execute p(1, 2)").is_err());
+    assert_eq!(
+        db.execute_one("execute p(1, 2, 3, 4)").unwrap().rows,
+        [vec![Int(2), Int(3), Int(1), Int(2), Int(4)]]
+    );
+    assert!(
+        db.execute_one(&format!("prepare q as select ${}, ?", usize::MAX))
+            .is_err()
+    );
+}

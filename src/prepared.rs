@@ -8,7 +8,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
-    named: bool,
+    highest_position: usize,
     slots: HashMap<String, Slot>,
 }
 
@@ -23,6 +23,12 @@ pub(super) enum Action {
 }
 
 pub(super) struct Template(Vec<Token>);
+
+impl Parameters {
+    fn named(&self) -> bool {
+        self.highest_position == 0
+    }
+}
 
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
@@ -47,19 +53,25 @@ impl Parser {
             .ok_or("parameter outside PREPARE")?;
         let suffix = &key[1..];
         let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
-        if !params.slots.is_empty() && params.named != named {
+        if !params.slots.is_empty() && params.named() != named {
             return Err("cannot mix named and positional parameters".into());
         }
-        params.named = named;
-        let name = if key == "?" {
-            (params.slots.len() + 1).to_string()
-        } else if named {
+        let name = if named {
             suffix.to_ascii_lowercase()
         } else {
-            suffix
-                .parse::<std::num::NonZeroUsize>()
-                .map_err(|_| "invalid parameter index")?
-                .to_string()
+            let position = if key == "?" {
+                params
+                    .highest_position
+                    .checked_add(1)
+                    .ok_or("parameter index overflow")?
+            } else {
+                suffix
+                    .parse::<std::num::NonZeroUsize>()
+                    .map_err(|_| "invalid parameter index")?
+                    .get()
+            };
+            params.highest_position = params.highest_position.max(position);
+            position.to_string()
         };
         Ok(Expr::Parameter(
             params.slots.entry(name).or_default().clone(),
@@ -140,7 +152,7 @@ impl Session {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());
                 }
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
-                    if key.is_some() != params.named {
+                    if key.is_some() != params.named() {
                         return Err("expected matching parameter style".into());
                     }
                     let key = key.unwrap_or_else(|| (index + 1).to_string());
