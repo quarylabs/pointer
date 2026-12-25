@@ -43,7 +43,7 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
-    PreserveInsertionOrder { session: bool, value: Option<Expr> },
+    PreserveInsertionOrder(bool, Option<Expr>),
     Threads(Option<Expr>),
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
@@ -361,7 +361,7 @@ impl Parser {
             Setting::Threads if session => Err("threads is global only".into()),
             Setting::Threads => Ok(Statement::Threads(value)),
             Setting::PreserveInsertionOrder => {
-                Ok(Statement::PreserveInsertionOrder { session, value })
+                Ok(Statement::PreserveInsertionOrder(session, value))
             }
         }
     }
@@ -673,7 +673,7 @@ impl Catalog {
     ) -> Result<Output> {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
-            Statement::PreserveInsertionOrder { session, value } => {
+            Statement::PreserveInsertionOrder(session, value) => {
                 let order = value.map(super::threads::boolean).transpose()?;
                 if session {
                     *session_order = order;
