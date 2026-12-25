@@ -3,7 +3,7 @@ use pointer::{Session, Value::Int};
 #[test]
 fn implicit_table_aliases_accept_nonreserved_keywords() {
     let mut db = Session::default();
-    for alias in ["days", "HOURS", "Format", "timestamp", "rows"] {
+    for alias in ["days", "HOURS", "Format", "timestamp", "rows", "abs"] {
         let sql = format!(
             "select {alias}.n from (select i as n from (values (0),(1),(2)) tbl(i)) {alias}
              where {alias}.n = 1"
