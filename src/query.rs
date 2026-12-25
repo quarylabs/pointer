@@ -43,8 +43,8 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
-    Threads(Option<Expr>),
     PreserveInsertionOrder { session: bool, value: Option<Expr> },
+    Threads(Option<Expr>),
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
     Insert(String, Option<Vec<String>>, Query),
