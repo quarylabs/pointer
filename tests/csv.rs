@@ -15,6 +15,14 @@ fn typed_first_row_is_not_a_header() {
 }
 
 #[test]
+fn explicit_single_column_preserves_blank_records() {
+    let result = csv("\r\n1\n\n")
+        .execute_one("from read_csv('test', columns={'id':'int'}, header=false)")
+        .unwrap();
+    assert_eq!(result.rows, vec![vec![Null], vec![Int(1)], vec![Null]]);
+}
+
+#[test]
 fn handles_quotes_newlines_and_inferred_types() {
     let mut db = csv(
         "\u{feff}ID;Price;ok;Note;Note\r\n2;2.5;true;\"a;\"\"b\"\"\r\nc\";\"\"\r\n1;1;false;;x",

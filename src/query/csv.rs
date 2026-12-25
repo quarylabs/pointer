@@ -158,7 +158,7 @@ impl Scan {
                 }
                 break;
             }
-            if !blank || records.first().is_some_and(|r| r.len() == 1) {
+            if !blank || self.columns.len() == 1 || records.first().is_some_and(|r| r.len() == 1) {
                 if records
                     .first()
                     .is_some_and(|first| first.len() != row.len())
