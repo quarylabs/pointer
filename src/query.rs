@@ -669,6 +669,83 @@ impl Parser {
     }
 }
 
+const MAX_TOP_N: usize = 64;
+
+fn order_by<'a>(
+    order: &'a [SortKey],
+    branches: &[Vec<String>],
+    untyped: &[super::Row],
+) -> Result<impl Fn(&super::Row, &super::Row) -> std::cmp::Ordering + use<'a>> {
+    let mut keys = vec![];
+    for key in order {
+        for slot in key.resolve(branches)? {
+            // VALUES and UNION ALL may mix incomparable types.
+            let mut sample = None;
+            for value in untyped
+                .iter()
+                .map(|row| &row[slot])
+                .filter(|v| **v != Value::Null)
+            {
+                value.compare(sample.get_or_insert(value))?;
+            }
+            keys.push((slot, key));
+        }
+    }
+    Ok(move |a: &super::Row, b: &super::Row| {
+        for &(slot, key) in &keys {
+            let ord = key.compare(&a[slot], &b[slot]);
+            if !ord.is_eq() {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    })
+}
+
+fn top_n<T>(
+    mut rows: impl Iterator<Item = T>,
+    k: usize,
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Vec<T> {
+    if k == 0 {
+        return vec![];
+    }
+    let mut best: Vec<_> = rows.by_ref().take(k).collect();
+    best.sort_by(&compare);
+    for row in rows {
+        if compare(&row, &best[k - 1]).is_lt() {
+            // Insert after existing ties to retain the input order.
+            let pos = best.partition_point(|r| !compare(&row, r).is_lt());
+            best[pos..].rotate_right(1);
+            best[pos] = row;
+        }
+    }
+    best
+}
+
+impl Query {
+    fn direct_scan(&self) -> Option<&str> {
+        if let [
+            Term::Select {
+                items,
+                sources,
+                filter: None,
+                group: None,
+            },
+        ] = self.terms.as_slice()
+            && matches!(items.as_slice(), [Item::Star])
+            && let [from] = sources.as_slice()
+            && from.joins.is_empty()
+            && from.first.columns.is_empty()
+            && let Relation::Table(name) = &from.first.relation
+        {
+            Some(name)
+        } else {
+            None
+        }
+    }
+}
+
 impl Catalog {
     pub(super) fn run(
         &mut self,
@@ -751,6 +828,30 @@ impl Catalog {
         self.query_with_defaults(q, &[])
     }
     fn query_with_defaults(&self, q: Query, defaults: &[Expr]) -> Result<Table> {
+        // Stored columns are already cast. For a direct scan, keep references
+        // to the winners instead of cloning the table before sorting it.
+        if let Some(k @ 0..=MAX_TOP_N) = q.limit
+            && !q.order.is_empty()
+            && let Some(name) = q.direct_scan()
+            && let Some(stored) = self.tables.get(name)
+        {
+            let table = &stored.table;
+            let rows = &table.data.rows;
+            if rows.len() > MAX_PRODUCT_ROWS {
+                return Err("cross product limit".into());
+            }
+            let compare = order_by(&q.order, std::slice::from_ref(&table.data.names), &[])?;
+            return Ok(Table {
+                types: table.types.clone(),
+                data: Output {
+                    names: table.data.names.clone(),
+                    rows: top_n(rows.iter(), k, |a, b| compare(a, b))
+                        .into_iter()
+                        .cloned()
+                        .collect(),
+                },
+            });
+        }
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
@@ -833,42 +934,11 @@ impl Catalog {
             }
         }
         if !q.order.is_empty() {
-            let mut keys = vec![];
-            for key in &q.order {
-                for slot in key.resolve(&branches)? {
-                    // UNION ALL and VALUES may contain mixed types. Reject incomparable
-                    // keys before handing an infallible comparator to sort_by.
-                    let mut sample = None;
-                    for value in result
-                        .rows
-                        .iter()
-                        .map(|row| &row[slot])
-                        .filter(|v| **v != Value::Null)
-                    {
-                        value.compare(sample.get_or_insert(value))?;
-                    }
-                    keys.push((slot, key));
-                }
-            }
-            let compare = |a: &super::Row, b: &super::Row| {
-                keys.iter()
-                    .map(|(i, key)| key.compare(&a[*i], &b[*i]))
-                    .find(|ord| !ord.is_eq())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            };
+            let compare = order_by(&q.order, &branches, &result.rows)?;
             match q.limit {
                 Some(0) => {}
-                Some(k) if k <= 64 && k < result.rows.len() => {
-                    // Keep a stable, sorted prefix; ties follow earlier rows.
-                    let (best, rest) = result.rows.split_at_mut(k);
-                    best.sort_by(&compare);
-                    for row in rest {
-                        if compare(row, &best[k - 1]).is_lt() {
-                            let pos = best.partition_point(|r| !compare(row, r).is_lt());
-                            best[pos..].rotate_right(1);
-                            std::mem::swap(row, &mut best[pos]);
-                        }
-                    }
+                Some(k) if k <= MAX_TOP_N && k < result.rows.len() => {
+                    result.rows = top_n(result.rows.into_iter(), k, compare);
                 }
                 _ => result.rows.sort_by(compare),
             }
