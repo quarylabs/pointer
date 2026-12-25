@@ -4,6 +4,57 @@ use pointer::{
 };
 
 #[test]
+fn from_first_variable_pages_report_created_rows() {
+    use pointer::Value::BigInt;
+    let mut db = Session::default();
+    db.execute(
+        "create table src as from range(5) r(i); set variable n=2;
+                set variable skip=(from src select i order by i limit 1 offset $n)",
+    )
+    .unwrap();
+    let created = db.execute_one("create table page as from src select i order by i desc offset getvariable('skip') limit $n").unwrap();
+    assert_eq!(created.names, ["Count"]);
+    assert_eq!(created.rows, [[BigInt(2)]]);
+    assert_eq!(
+        db.execute_one("from page order by i desc").unwrap().rows,
+        [[Int(2)], [Int(1)]]
+    );
+    let empty = db
+        .execute_one("create table empty_page as from src order by i limit $n offset 5")
+        .unwrap();
+    assert_eq!(empty.rows, [[BigInt(0)]]);
+    db.execute_one("prepare p as from src order by i limit $n offset $skip")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [[Int(2)], [Int(3)]]
+    );
+}
+
+#[test]
+fn skipped_ctas_binds_but_does_not_evaluate_page_counts() {
+    let mut db = Session::default();
+    db.execute("create table t as select 1 as i; set variable bad='bad'")
+        .unwrap();
+    for source in [
+        "from t order by i limit $bad::int offset 1",
+        "from t select i order by i limit 1 offset getvariable('bad')::int",
+    ] {
+        let skipped = db
+            .execute_one(&format!("create table if not exists t as {source}"))
+            .unwrap();
+        assert_eq!(skipped.names, ["Count"]);
+        assert!(skipped.rows.is_empty());
+        assert!(db.execute_one(source).is_err());
+    }
+    assert!(
+        db.execute_one("create table if not exists t as from t limit missing")
+            .is_err()
+    );
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(1)]]);
+}
+
+#[test]
 fn wide_page_counts_before_insert_clauses() {
     let mut db = Session::default();
     db.execute_one("create table t(i int primary key)").unwrap();

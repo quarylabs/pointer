@@ -88,7 +88,7 @@ impl Parser {
             let name = self.ident()?;
             self.require("as")?;
             if !matches!(self.peek(), Token::Word(w) if w.quote_style.is_none() &&
-                matches!(w.value.to_ascii_lowercase().as_str(), "select" | "values" | "insert" | "update" | "delete"))
+                matches!(w.value.to_ascii_lowercase().as_str(), "select" | "from" | "values" | "insert" | "update" | "delete"))
             {
                 return Err("expected query or data modification after AS".into());
             }

@@ -99,7 +99,9 @@ impl Parser {
             return self.statement().map(Action::Statement);
         };
         if self.peek() == &Token::LParen
-            && (self.keyword_at(1, "select") || self.keyword_at(1, "values"))
+            && (self.keyword_at(1, "select")
+                || self.keyword_at(1, "values")
+                || self.keyword_at(1, "from"))
         {
             self.tokens.next();
             let query = self.query(0)?;
