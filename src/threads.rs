@@ -1,11 +1,43 @@
 use super::{Expr, Result, Row, Value};
 use std::{sync::Mutex, thread};
 
-pub(super) fn check_name(name: &str) -> Result<()> {
-    if name.eq_ignore_ascii_case("threads") || name.eq_ignore_ascii_case("worker_threads") {
-        Ok(())
-    } else {
-        Err(format!("unsupported setting {name}"))
+#[derive(Clone, Copy)]
+pub(super) enum Setting {
+    Threads,
+    PreserveInsertionOrder,
+}
+
+impl Setting {
+    pub(super) fn parse(name: &str) -> Result<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "threads" | "worker_threads" => Ok(Self::Threads),
+            "preserve_insertion_order" => Ok(Self::PreserveInsertionOrder),
+            _ => Err(format!("unsupported setting {name}")),
+        }
+    }
+}
+
+pub(super) struct Snapshot {
+    pub threads: i32,
+    pub preserve_insertion_order: bool,
+}
+
+pub(super) fn boolean(value: Expr) -> Result<bool> {
+    let value = match value {
+        Expr::Column(None, name) => Value::Text(name),
+        expr => expr.eval(&[])?,
+    };
+    match value {
+        Value::Bool(b) => Ok(b),
+        Value::Int(n) => Ok(n != 0),
+        Value::Float(n) => Ok(n != 0.0),
+        Value::Real(n) => Ok(n != 0.0),
+        Value::Text(s) => match s.to_ascii_lowercase().as_str() {
+            "true" | "t" | "yes" | "y" | "on" | "1" => Ok(true),
+            "false" | "f" | "no" | "n" | "off" | "0" => Ok(false),
+            _ => Err("expected boolean for preserve_insertion_order".into()),
+        },
+        Value::Null => Err("preserve_insertion_order requires a boolean".into()),
     }
 }
 
@@ -18,6 +50,7 @@ pub(super) struct Threads {
 
 struct State {
     limit: i32,
+    preserve_insertion_order: bool,
     helpers: usize,
 }
 
@@ -29,6 +62,7 @@ impl Default for Threads {
             default,
             state: Mutex::new(State {
                 limit: default,
+                preserve_insertion_order: true,
                 helpers: 0,
             }),
         }
@@ -86,8 +120,16 @@ impl Threads {
         })
     }
 
-    pub(super) fn count(&self) -> i32 {
-        self.state.lock().unwrap().limit
+    pub(super) fn snapshot(&self, session_order: Option<bool>) -> Snapshot {
+        let state = self.state.lock().unwrap();
+        Snapshot {
+            threads: state.limit,
+            preserve_insertion_order: session_order.unwrap_or(state.preserve_insertion_order),
+        }
+    }
+
+    pub(super) fn set_order(&self, order: Option<bool>) {
+        self.state.lock().unwrap().preserve_insertion_order = order.unwrap_or(true);
     }
 
     pub(super) fn set(&self, value: Option<Expr>) -> Result<()> {

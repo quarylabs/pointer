@@ -5,7 +5,10 @@ pub(super) enum Command {
     Begin,
     Commit,
     Rollback,
-    Sql(Statement, Option<Arc<std::sync::OnceLock<i32>>>),
+    Sql(
+        Statement,
+        Option<Arc<std::sync::OnceLock<super::threads::Snapshot>>>,
+    ),
 }
 
 impl Parser {
@@ -17,7 +20,7 @@ impl Parser {
         } else if self.keyword("rollback") {
             Command::Rollback
         } else {
-            return Ok(Command::Sql(self.statement()?, self.current_threads.take()));
+            return Ok(Command::Sql(self.statement()?, self.settings.take()));
         };
         self.keyword("transaction");
         Ok(command)
@@ -71,6 +74,7 @@ impl Session {
         Self {
             committed: self.committed.clone(),
             transaction: None,
+            session_order: None,
         }
     }
 
@@ -104,24 +108,37 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(stmt, current_threads) => {
+            Command::Sql(stmt, settings) => {
                 // Batches parse up front, but settings are stable only within a statement.
-                if let Some(value) = current_threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                if let Some(value) = settings {
+                    value.get_or_init(|| {
+                        self.committed
+                            .lock()
+                            .unwrap()
+                            .threads
+                            .snapshot(self.session_order)
+                    });
                 }
                 let Some(tx) = &mut self.transaction else {
                     if matches!(stmt, Statement::Read(_)) && Arc::strong_count(&self.committed) > 1
                     {
                         // Keep a consistent view without locking out other connections during evaluation.
                         let mut snapshot = self.committed.lock().unwrap().clone();
-                        return snapshot.run(stmt);
+                        return snapshot.run(stmt, &mut self.session_order);
                     }
-                    return self.committed.lock().unwrap().run(stmt);
+                    return self
+                        .committed
+                        .lock()
+                        .unwrap()
+                        .run(stmt, &mut self.session_order);
                 };
                 if tx.aborted {
                     return Err("transaction is aborted".into());
                 }
-                return tx.working.run(stmt).inspect_err(|_| self.abort());
+                return tx
+                    .working
+                    .run(stmt, &mut self.session_order)
+                    .inspect_err(|_| self.abort());
             }
         }
         Ok(Output::default())

@@ -26,6 +26,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    session_order: Option<bool>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
 }
@@ -37,7 +38,7 @@ struct Catalog {
 }
 
 struct Parser {
-    current_threads: Option<Arc<OnceLock<i32>>>,
+    settings: Option<Arc<OnceLock<threads::Snapshot>>>,
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
@@ -88,9 +89,9 @@ impl Parser {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
             };
-            threads::check_name(&name)?;
+            let setting = threads::Setting::parse(&name)?;
             self.expect(Token::RParen)?;
-            Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            Expr::Setting(setting, self.settings.get_or_insert_default().clone())
         } else if self.keyword("abs") {
             self.expect(Token::LParen)?;
             let x = self.expr(0, depth + 1)?;
@@ -159,7 +160,7 @@ impl Parser {
     }
 }
 enum Expr {
-    Threads(Arc<OnceLock<i32>>),
+    Setting(threads::Setting, Arc<OnceLock<threads::Snapshot>>),
     Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
@@ -175,7 +176,7 @@ impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Slot(i) => *i == slot,
-            Self::Literal(_) | Self::Threads(_) => true,
+            Self::Literal(_) | Self::Setting(..) => true,
             Self::Column(..) => false,
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -215,7 +216,8 @@ impl Expr {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
-            Self::Threads(_) => Type::Int,
+            Self::Setting(threads::Setting::Threads, _) => Type::Int,
+            Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::IsNull(..) | Self::And(..) => Type::Bool,
             Self::Cast(_, t) => *t,
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
@@ -250,7 +252,15 @@ impl Expr {
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
-            Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
+            Self::Setting(setting, snapshot) => {
+                let snapshot = snapshot.get().expect("statement initialized");
+                Ok(match setting {
+                    threads::Setting::Threads => Value::Int(snapshot.threads),
+                    threads::Setting::PreserveInsertionOrder => {
+                        Value::Bool(snapshot.preserve_insertion_order)
+                    }
+                })
+            }
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
@@ -289,7 +299,7 @@ impl Session {
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
-            current_threads: None,
+            settings: None,
             tokens: tokens.into_iter(),
         };
         let mut results = vec![];

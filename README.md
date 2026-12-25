@@ -70,6 +70,15 @@ Read it with `current_setting('threads')` (INT in this pilot). RESET or SET
 to DEFAULT restores Rust's available parallelism at database creation, capped
 at 64. The pilot accepts integer counts from 1 to 64.
 
+`preserve_insertion_order` defaults to true. SET (or SET GLOBAL) and
+PRAGMA change the database default. SET SESSION overrides it for one
+connection. RESET SESSION or SET SESSION to DEFAULT removes the override;
+unqualified RESET restores the global default. Neither scope rolls back.
+`current_setting('preserve_insertion_order')` returns the effective BOOLEAN.
+When false, UNION ALL without ORDER BY can append the smaller result to the
+larger one, including for INSERT and CREATE TABLE AS. This may change which
+rows LIMIT selects. Use ORDER BY when order matters.
+
 Range generation and non-aggregate, ungrouped filtering and projection
 partition inputs of at least 32,768 rows into ordered slices. The connection
 processes one slice; all connections share up to `threads - 1` scoped helpers.

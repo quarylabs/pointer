@@ -1,0 +1,93 @@
+use pointer::{Session, Value};
+
+fn order(db: &mut Session) -> Value {
+    db.execute_one("select current_setting('PRESERVE_INSERTION_ORDER')")
+        .unwrap()
+        .rows[0][0]
+        .clone()
+}
+
+#[test]
+fn global_default_and_session_override_are_not_transactional() {
+    let mut db = Session::default();
+    let mut peer = db.connect();
+    assert_eq!(order(&mut db), Value::Bool(true));
+    peer.execute_one("begin").unwrap();
+    db.execute("begin; set preserve_insertion_order=false; rollback")
+        .unwrap();
+    assert_eq!(order(&mut peer), Value::Bool(false));
+    peer.execute("set session preserve_insertion_order to 'Yes'; rollback")
+        .unwrap();
+    assert_eq!(order(&mut peer), Value::Bool(true));
+    assert_eq!(order(&mut peer.connect()), Value::Bool(false));
+    peer.execute_one("reset session preserve_insertion_order")
+        .unwrap();
+    assert_eq!(order(&mut peer), Value::Bool(false));
+    assert_eq!(order(&mut Session::default()), Value::Bool(true));
+    db.execute_one("reset global preserve_insertion_order")
+        .unwrap();
+    assert_eq!(order(&mut peer), Value::Bool(true));
+    let outputs = db
+        .execute(
+            "set threads=2; pragma preserve_insertion_order=off;
+        select current_setting('threads'), current_setting('preserve_insertion_order');
+        set preserve_insertion_order=default",
+        )
+        .unwrap();
+    assert_eq!(outputs[2].rows, [[Value::Int(2), Value::Bool(false)]]);
+    assert_eq!(order(&mut db), Value::Bool(true));
+}
+
+#[test]
+fn validates_before_changing_the_setting() {
+    let mut db = Session::default();
+    db.execute_one("set global preserve_insertion_order=0")
+        .unwrap();
+    for sql in [
+        "set preserve_insertion_order=null",
+        "set preserve_insertion_order='maybe'",
+        "pragma preserve_insertion_order='2'",
+        "set local preserve_insertion_order=true",
+        "reset local preserve_insertion_order",
+        "set session threads=2",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+        assert_eq!(order(&mut db), Value::Bool(false));
+    }
+    db.execute_one("set session preserve_insertion_order=1")
+        .unwrap();
+    assert_eq!(order(&mut db), Value::Bool(true));
+    db.execute_one("set session preserve_insertion_order=default")
+        .unwrap();
+    assert_eq!(order(&mut db), Value::Bool(false));
+}
+
+#[test]
+fn unordered_union_can_grow_the_larger_branch_without_losing_duplicates() {
+    let mut db = Session::default();
+    let union = "select 3 as i union all values (1), (2), (1)";
+    let rows = |a: [i32; 4]| a.map(|n| [Value::Int(n)]);
+    assert_eq!(db.execute_one(union).unwrap().rows, rows([3, 1, 2, 1]));
+    db.execute(&format!(
+        "create table t(i int); set session preserve_insertion_order=false;
+        insert into t {union}"
+    ))
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        rows([1, 2, 1, 3])
+    );
+    assert_eq!(
+        db.execute_one(&format!("{union} order by i desc"))
+            .unwrap()
+            .rows,
+        rows([3, 2, 1, 1])
+    );
+    assert_eq!(
+        db.execute_one(&format!("{union} limit 1")).unwrap().rows,
+        [[Value::Int(1)]]
+    );
+    db.execute_one("reset session preserve_insertion_order")
+        .unwrap();
+    assert_eq!(db.execute_one(union).unwrap().rows, rows([3, 1, 2, 1]));
+}

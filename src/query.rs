@@ -44,6 +44,7 @@ pub(super) struct Table {
 
 pub(super) enum Statement {
     Threads(Option<Expr>),
+    PreserveInsertionOrder { session: bool, value: Option<Expr> },
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
     Insert(String, Option<Vec<String>>, Query),
@@ -52,6 +53,7 @@ pub(super) enum Statement {
 }
 #[derive(Default)]
 pub(super) struct Query {
+    settings: Option<Arc<std::sync::OnceLock<super::threads::Snapshot>>>,
     terms: Vec<Term>,
     order: Vec<SortKey>,
     limit: Option<usize>,
@@ -339,28 +341,40 @@ impl Parser {
             Ok(None)
         }
     }
-    pub(super) fn statement(&mut self) -> Result<Statement> {
-        if self.keyword("set") {
-            self.keyword("global");
-            super::threads::check_name(&self.ident()?)?;
-            if !self.keyword("to") {
+    fn setting(&mut self, reset: bool, pragma: bool) -> Result<Statement> {
+        use super::threads::Setting;
+        let session = !pragma && !self.keyword("global") && self.keyword("session");
+        let setting = Setting::parse(&self.ident()?)?;
+        let value = if reset {
+            None
+        } else {
+            if pragma || !self.keyword("to") {
                 self.expect(Token::Eq)?;
             }
-            let value = if self.keyword("default") {
+            if !pragma && self.keyword("default") {
                 None
             } else {
                 Some(self.expr(0, 0)?)
-            };
-            Ok(Statement::Threads(value))
-        } else if self.keyword("reset") {
-            self.keyword("global");
-            super::threads::check_name(&self.ident()?)?;
-            Ok(Statement::Threads(None))
-        } else if self.keyword("pragma") {
-            super::threads::check_name(&self.ident()?)?;
-            self.expect(Token::Eq)?;
-            Ok(Statement::Threads(Some(self.expr(0, 0)?)))
-        } else if self.keyword("create") {
+            }
+        };
+        match setting {
+            Setting::Threads if session => Err("threads is global only".into()),
+            Setting::Threads => Ok(Statement::Threads(value)),
+            Setting::PreserveInsertionOrder => {
+                Ok(Statement::PreserveInsertionOrder { session, value })
+            }
+        }
+    }
+
+    pub(super) fn statement(&mut self) -> Result<Statement> {
+        let reset = self.keyword("reset");
+        if reset || self.keyword("set") {
+            return self.setting(reset, false);
+        }
+        if self.keyword("pragma") {
+            return self.setting(false, true);
+        }
+        if self.keyword("create") {
             self.require("table")?;
             let name = self.ident()?;
             if self.keyword("as") {
@@ -552,6 +566,8 @@ impl Parser {
             .then(|| self.nonnegative_integer())
             .transpose()?;
         Ok(Query {
+            settings: (terms.len() > 1 && order.is_empty())
+                .then(|| self.settings.get_or_insert_default().clone()),
             terms,
             order,
             limit,
@@ -649,9 +665,21 @@ impl Parser {
 }
 
 impl Catalog {
-    pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
+    pub(super) fn run(
+        &mut self,
+        stmt: Statement,
+        session_order: &mut Option<bool>,
+    ) -> Result<Output> {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
+            Statement::PreserveInsertionOrder { session, value } => {
+                let order = value.map(super::threads::boolean).transpose()?;
+                if session {
+                    *session_order = order;
+                } else {
+                    self.threads.set_order(order);
+                }
+            }
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(name, q) => {
                 if self.tables.contains_key(&name) {
@@ -712,6 +740,11 @@ impl Catalog {
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let union = q.terms.len() > 1;
+        let unordered = q.settings.as_ref().is_some_and(|s| {
+            !s.get()
+                .expect("statement initialized")
+                .preserve_insertion_order
+        });
         for term in q.terms {
             let Table {
                 types: branch_types,
@@ -760,11 +793,12 @@ impl Catalog {
                 }
             }
             branches.push(data.names);
-            if result.rows.is_empty() {
-                result.rows = data.rows;
-            } else {
-                result.rows.extend(data.rows);
+            let mut rows = data.rows;
+            // An unordered UNION ALL can grow the larger buffer instead of moving its rows.
+            if result.rows.is_empty() || (unordered && rows.len() > result.rows.len()) {
+                std::mem::swap(&mut result.rows, &mut rows);
             }
+            result.rows.extend(rows);
         }
         if !q.order.is_empty() {
             let mut keys = vec![];
