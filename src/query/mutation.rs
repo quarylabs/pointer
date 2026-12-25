@@ -1,9 +1,11 @@
 use super::{Catalog, Expr, Output, Parser, Result, Table, Type, Value};
 
+mod index;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
 pub(crate) struct StoredTable {
+    indexes: std::collections::HashMap<String, index::Index>,
     schema: Arc<()>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
@@ -103,6 +105,7 @@ impl StoredTable {
         Self {
             table,
             defaults,
+            indexes: Default::default(),
             schema: Arc::new(()),
             versions: OnceLock::new(),
             next_id,
@@ -117,6 +120,9 @@ impl StoredTable {
 
     fn append(&mut self, rows: Vec<crate::Row>) {
         let end = self.next_id + rows.len() as u64;
+        for index in self.indexes.values_mut() {
+            index.extend(&rows, self.next_id..end);
+        }
         if let Some(versions) = self.versions.get_mut() {
             versions.extend((self.next_id..end).map(|id| (id, 0)));
         }
@@ -161,6 +167,7 @@ impl StoredTable {
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
         self.append(local.table.data.rows[first..].to_vec());
+        self.rebuild_indexes();
         Ok(())
     }
 
@@ -182,6 +189,7 @@ impl StoredTable {
         self.table.data.rows.retain(|_| keep());
         let mut keep = retain();
         self.versions.get_mut().unwrap().retain(|_| keep());
+        self.rebuild_indexes();
     }
 
     fn slot(&self, column: &str) -> Result<usize> {
@@ -235,6 +243,9 @@ impl StoredTable {
             return Ok((0..rows.len()).collect());
         };
         filter.bind(&self.bindings(name))?;
+        if let Some(indices) = self.lookup(filter) {
+            return Ok(indices);
+        }
         let mut indices = vec![];
         for (i, row) in rows.iter().enumerate() {
             if filter.matches_filter(row)? {
@@ -298,6 +309,12 @@ impl Catalog {
                         rows[index][*slot] = values.next().unwrap();
                     }
                 }
+                if updates
+                    .iter()
+                    .any(|(slot, _)| stored.indexes.values().any(|index| index.slot == *slot))
+                {
+                    stored.rebuild_indexes();
+                }
             }
             Mutation::RenameTable(_) | Mutation::DropTable { .. } => unreachable!(),
             Mutation::RenameColumn(old, new) => {
@@ -330,8 +347,16 @@ impl Catalog {
             }
             Mutation::DropColumn(column) => {
                 let i = stored.slot(&column)?;
+                if stored.indexes.values().any(|index| index.slot == i) {
+                    return Err("cannot drop indexed column".into());
+                }
                 if stored.table.types.len() == 1 {
                     return Err("cannot drop last column".into());
+                }
+                for index in stored.indexes.values_mut() {
+                    if index.slot > i {
+                        index.slot -= 1;
+                    }
                 }
                 stored.table.data.names.remove(i);
                 stored.table.types.remove(i);
@@ -346,6 +371,9 @@ impl Catalog {
             }
             Mutation::ChangeType(column, ty, using) => {
                 let i = stored.slot(&column)?;
+                if stored.indexes.values().any(|index| index.slot == i) {
+                    return Err("cannot change indexed column type".into());
+                }
                 stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name))?;

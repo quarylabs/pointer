@@ -53,6 +53,16 @@ uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE accepts IF EXISTS.
 
+`CREATE INDEX [IF NOT EXISTS] name ON table_name(column_name)` builds a
+nonunique in-memory hash index. Single-table equality filters against literals
+(including casts and negation) can use it in SELECT, UPDATE and DELETE.
+Other predicates still scan. Duplicate keys retain row order, NULLs are omitted
+and signed zeros share one key. Inserts extend the index; deletes, key updates
+and concurrent write merges rebuild postings from live rows. Index DDL follows
+table snapshots. Use `DROP INDEX [IF EXISTS] name` before dropping an indexed
+column or changing its type. Unique, expression and composite indexes are not
+supported.
+
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
 state. Statements autocommit individually unless enclosed in BEGIN and COMMIT
