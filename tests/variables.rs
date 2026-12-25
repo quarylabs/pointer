@@ -144,3 +144,16 @@ fn limits_accept_parentheses_and_either_operand_order() {
         assert_eq!(db.execute_one(&sql).unwrap().rows.len(), 2);
     }
 }
+
+#[test]
+fn limits_convert_numbers_before_checking_the_sign() {
+    let mut db = Session::default();
+    let out = db
+        .execute("set variable n=2::double; select 1 from range(4) limit $n")
+        .unwrap();
+    assert_eq!(out[1].rows.len(), 2);
+    assert!(
+        db.execute("set variable n=-2::double; select 1 limit $n")
+            .is_err()
+    );
+}

@@ -66,7 +66,7 @@ impl Limit {
     fn count(&self) -> Result<usize> {
         match self {
             Self::Literal(n) => Ok(*n),
-            Self::Expression(expr) => match expr.eval(&[])? {
+            Self::Expression(expr) => match expr.eval(&[])?.cast(Type::Int)? {
                 Value::Int(n) if n >= 0 => Ok(n as usize),
                 Value::Null => Ok(usize::MAX),
                 _ => Err("expected nonnegative integer limit".into()),
