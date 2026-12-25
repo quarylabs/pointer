@@ -10,6 +10,7 @@ use conditional::Case;
 mod numeric;
 use numeric::NumericFn;
 mod query;
+mod split;
 mod text;
 use text::TextFn;
 mod value;
@@ -108,7 +109,9 @@ impl Parser {
         if depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if let Some(list) = self.list_expr(depth)? {
+        let mut left = if let Some(split) = self.split_expr(depth)? {
+            split
+        } else if let Some(list) = self.list_expr(depth)? {
             list
         } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
@@ -307,6 +310,7 @@ impl Parser {
 }
 enum Expr {
     ListCall(ListFn, Vec<Expr>, Type),
+    Split(Box<split::Call>),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
@@ -329,6 +333,7 @@ enum Expr {
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
+            Self::Split(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Case(case) => case.depends_only_on(slot),
             Self::ListCall(_, args, _)
             | Self::Numeric(_, args, _)
@@ -350,6 +355,14 @@ impl Expr {
     }
     fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
         match self {
+            Self::Split(call) => {
+                for arg in &mut call.args {
+                    arg.bind(names, columns)?;
+                    if !matches!(arg.ty(columns), Type::Text | Type::Null) {
+                        return Err("expected string argument to split".into());
+                    }
+                }
+            }
             Self::Case(case) => case.bind(names, columns)?,
             Self::TypeOf(x, ty) => {
                 x.bind(names, columns)?;
@@ -527,6 +540,7 @@ impl Expr {
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
+            Self::Split(_) => Type::Text.list(),
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::Concat(_) => Type::Text,
@@ -582,6 +596,7 @@ impl Expr {
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::Split(call) => call.eval(row),
             Self::Case(case) => case.eval(row),
             Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?)),
             Self::ListCall(function, args, ty) => function.eval(args, *ty, row),

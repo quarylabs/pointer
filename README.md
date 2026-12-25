@@ -49,6 +49,14 @@ computed projections and individual LIST aggregates have a 32 MiB list
 payload budget. No fixed-size arrays, string-to-list parsing, lambda
 expressions or aggregate-local ordering.
 
+STRING_SPLIT (STR_SPLIT, STRING_TO_ARRAY, SPLIT) uses a literal delimiter.
+STRING_SPLIT_REGEX (STR_SPLIT_REGEX, REGEXP_SPLIT_TO_ARRAY) uses Rust regex
+syntax, not all RE2 semantics, with optional constant flags c/i, l, m/n/p or s.
+Both return VARCHAR[]. NULL input returns NULL; a NULL delimiter preserves
+the whole input as one field. An empty delimiter splits by Unicode scalar
+value, yielding no fields for empty input. REGEXP_SPLIT_TO_TABLE(text, pattern)
+in a SELECT item expands the regex result like UNNEST.
+
 Top-level SELECT items can UNNEST a LIST one level after WHERE. Each input
 row produces as many rows as its longest list, repeating scalar columns
 and padding shorter lists with NULL. Empty and NULL lists have length zero.
