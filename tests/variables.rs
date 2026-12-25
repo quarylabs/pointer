@@ -4,6 +4,25 @@ use pointer::{
 };
 
 #[test]
+fn wide_page_counts_before_insert_clauses() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int primary key)").unwrap();
+    for suffix in ["returning i", "on conflict do nothing"] {
+        db.execute_one(&format!(
+            "insert into t select 1 offset 2147483648 {suffix}"
+        ))
+        .unwrap();
+    }
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+    assert_eq!(
+        db.execute_one("insert into t select 1 limit 2147483648 returning i")
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+}
+
+#[test]
 fn page_counts_resolve_variables_before_sorting_and_slicing() {
     let mut db = Session::default();
     db.execute("create table t(i int); insert into t values (3),(1),(4),(2); set variable n=1")

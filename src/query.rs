@@ -801,12 +801,7 @@ impl Parser {
     }
     fn row_count(&mut self) -> Result<RowCount> {
         // Bare row counts can be wider than the engine's INT.
-        if matches!(self.peek(), Token::Number(n, false) if n.parse::<i64>().is_ok())
-            && (matches!(
-                self.tokens.as_slice().get(1),
-                None | Some(Token::RParen | Token::SemiColon)
-            ) || self.at_keyword(1, "offset")
-                || self.at_keyword(1, "limit"))
+        if matches!(self.peek(), Token::Number(n, false) if n.parse::<i64>().is_ok_and(|n| n > i64::from(i32::MAX)))
         {
             self.nonnegative_integer().map(RowCount::Literal)
         } else {
