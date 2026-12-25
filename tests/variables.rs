@@ -4,6 +4,21 @@ use pointer::{
 };
 
 #[test]
+fn variable_patterns_work_in_like_operators_and_functions() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "set variable pattern = 'a_%';
+             select 'ABC' ilike getvariable('pattern'), 'A_' like $pattern;
+             set variable pattern = 'a!_%';
+             select like_escape('abc', $pattern, '!'), ilike_escape('A_bc', $pattern, '!')",
+        )
+        .unwrap();
+    assert_eq!(out[1].rows, [[Bool(true), Bool(false)]]);
+    assert_eq!(out[3].rows, [[Bool(false), Bool(true)]]);
+}
+
+#[test]
 fn describe_preserves_float_variable_defaults() {
     let mut db = Session::default();
     db.execute("set variable n=0.1::float; create table t(x double default $n)")
