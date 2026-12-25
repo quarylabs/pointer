@@ -34,6 +34,7 @@ fn skipped_ctas_binds_without_execution_or_count_row() {
     for source in [
         "select i from t",
         "select * from t order by i limit 1",
+        "select i from t order by i limit 1 offset 1",
         "select a.name from (show tables) a join (show tables) b on cast(a.name as int)=1",
         "select a.column_name from (describe t) a join (describe t) b on cast(a.column_name as int)=1",
         "select cast('bad' as int)",
