@@ -515,6 +515,8 @@ fn main() -> io::Result<()> {
         let count = &mut counts[usize::from(path.extension().unwrap() == "test_slow")];
         count.1 += 1;
         let out = Command::new("timeout")
+            // Keep glibc's per-thread arena reservations from crowding out worker stacks.
+            .env("MALLOC_ARENA_MAX", "2")
             .args([
                 "-s",
                 "KILL",
