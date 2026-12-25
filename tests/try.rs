@@ -97,3 +97,18 @@ fn try_composes_with_parameters_window_keys_and_between() {
         Text("TRY(CAST('bad' AS INTEGER))".into())
     );
 }
+
+#[test]
+fn try_preserves_regex_binding_and_recovers_child_casts() {
+    let mut db = Session::default();
+    assert!(
+        db.execute_one("select try(regexp_matches('x', '('))")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select try(regexp_matches('bad'::int::varchar, 'x') or false)")
+            .unwrap()
+            .rows,
+        [vec![Null]]
+    );
+}
