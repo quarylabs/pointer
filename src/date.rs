@@ -98,7 +98,7 @@ impl Date {
     pub(crate) fn result_type(l: Type, op: &Token, r: Type) -> Result<Type> {
         use Type::*;
         match (l, op, r) {
-            (Date, Token::Minus, Date) => Ok(BigInt),
+            (Date | Null, Token::Minus, Date) => Ok(BigInt),
             (
                 Date,
                 Token::Plus | Token::Minus,

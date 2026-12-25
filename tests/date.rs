@@ -8,6 +8,10 @@ fn row(sql: &str) -> Vec<String> {
 
 #[test]
 fn calendar_round_trips_and_day_offsets() {
+    assert_eq!(
+        row("select null - date 'epoch', typeof(null - date 'epoch')"),
+        ["NULL", "BIGINT"]
+    );
     assert_eq!(row("select coalesce(null::date,'1970-1-1'), if(true,date 'epoch','invalid'),
         case when false then date 'epoch' else '2001-2-3' end, typeof(ifnull('epoch',date 'epoch'))"),
         ["1970-01-01","1970-01-01","2001-02-03","DATE"]);
