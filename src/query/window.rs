@@ -1,4 +1,4 @@
-use super::{Expr, Parser, Result, SortKey, Token, Value};
+use super::{Aggregate, Expr, Item, Parser, Result, SortKey, Token, Type, Value};
 use crate::Row;
 use std::cmp::Ordering;
 
@@ -33,11 +33,12 @@ impl Parser {
     }
 
     pub(crate) fn qualify_window(&mut self) -> Result<Option<usize>> {
-        // Disable capture inside OVER: ranking functions cannot be nested.
+        // Disable capture inside OVER: windows cannot be nested.
         let Some(mut windows) = self.qualify_windows.take() else {
             return Ok(None);
         };
-        let slot = self.ranking_window()?.map(|window| {
+        let function = self.window_function()?;
+        let slot = function.map(|f| self.over(f)).transpose()?.map(|window| {
             windows.push(window);
             windows.len() - 1
         });
@@ -50,12 +51,11 @@ impl Qualify {
     pub(super) fn bind(
         &mut self,
         names: &[(Option<String>, String)],
+        columns: &[Type],
         aliases: &mut [super::SelectAlias],
     ) -> Result<()> {
         for window in &mut self.windows {
-            for key in &mut window.keys {
-                key.column.bind(names)?;
-            }
+            window.bind(names, columns)?;
         }
         for (predicate, slots) in &mut self.predicates {
             predicate.bind_scope(names, aliases, self.windows.len())?;
@@ -73,10 +73,10 @@ impl Qualify {
         input: &[&Row],
         output: &mut Vec<Row>,
         exprs: &[Expr],
-        ranks: &[usize],
+        window_slots: &[usize],
         project: impl Fn(&[Value]) -> Result<Row>,
     ) -> Result<()> {
-        // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
+        // Predicate slots: unprojected windows, source columns, then SELECT aliases.
         let mut scope = Vec::new();
         let mut kept = 0;
         'rows: for (i, row) in input.iter().enumerate() {
@@ -87,7 +87,7 @@ impl Qualify {
             scope.extend_from_slice(&output[i]);
             for (predicate, slots) in &self.predicates {
                 for &slot in slots {
-                    if !ranks.contains(&slot) {
+                    if !window_slots.contains(&slot) {
                         scope[offset + slot] = exprs[slot].eval(row)?;
                     }
                 }
@@ -96,7 +96,7 @@ impl Qualify {
                 }
             }
             let mut values = project(row)?;
-            for &slot in ranks {
+            for &slot in window_slots {
                 values[slot] = output[i][slot].clone();
             }
             output[kept] = values;
@@ -107,31 +107,77 @@ impl Qualify {
     }
 }
 
-enum Function {
+enum Ranking {
     RowNumber,
     Rank,
     DenseRank,
 }
 
+enum Function {
+    Ranking(Ranking),
+    Aggregate(Aggregate),
+    Average(Expr),
+}
+
 pub(crate) struct Window {
     function: Function,
-    pub(super) keys: Vec<SortKey<Expr>>,
+    result_type: Type,
+    keys: Vec<SortKey<Expr>>,
     partition_len: usize,
 }
 
 impl Parser {
-    pub(super) fn ranking_window(&mut self) -> Result<Option<Window>> {
+    pub(super) fn aggregate_or_window(&mut self) -> Result<Option<Item>> {
+        let Some(function) = self.window_function()? else {
+            return Ok(None);
+        };
+        if !self.keyword("over") {
+            return match function {
+                Function::Aggregate(agg) if !matches!(agg, Aggregate::Max(_)) => {
+                    Ok(Some(Item::Aggregate(agg, self.alias()?)))
+                }
+                _ => Err("expected OVER".into()),
+            };
+        }
+        let window = self.window_spec(function)?;
+        Ok(Some(Item::Window(window, self.alias()?)))
+    }
+
+    fn window_function(&mut self) -> Result<Option<Function>> {
         let function = if self.function("row_number") {
-            Function::RowNumber
+            Function::Ranking(Ranking::RowNumber)
         } else if self.function("rank") {
-            Function::Rank
+            Function::Ranking(Ranking::Rank)
         } else if self.function("dense_rank") {
-            Function::DenseRank
+            Function::Ranking(Ranking::DenseRank)
+        } else if self.function("count") {
+            let arg = if self.eat(Token::Mul) || self.peek() == &Token::RParen {
+                None
+            } else {
+                Some(self.expr(0, 0)?)
+            };
+            Function::Aggregate(Aggregate::Count(arg))
+        } else if self.function("sum") {
+            Function::Aggregate(Aggregate::Sum(self.expr(0, 0)?))
+        } else if self.function("min") {
+            Function::Aggregate(Aggregate::Min(self.expr(0, 0)?))
+        } else if self.function("max") {
+            Function::Aggregate(Aggregate::Max(self.expr(0, 0)?))
+        } else if self.function("avg") {
+            Function::Average(self.expr(0, 0)?)
         } else {
             return Ok(None);
         };
         self.expect(Token::RParen)?;
+        Ok(Some(function))
+    }
+
+    fn over(&mut self, function: Function) -> Result<Window> {
         self.require("over")?;
+        self.window_spec(function)
+    }
+
+    fn window_spec(&mut self, function: Function) -> Result<Window> {
         self.expect(Token::LParen)?;
         let mut keys = vec![];
         if self.keyword("partition") {
@@ -148,6 +194,11 @@ impl Parser {
             }
         }
         let partition_len = keys.len();
+        if !matches!(function, Function::Ranking(_)) && self.peek() != &Token::RParen {
+            return Err(
+                "aggregate windows support only whole partitions without ORDER BY or frames".into(),
+            );
+        }
         if self.keyword("order") {
             self.require("by")?;
             loop {
@@ -159,15 +210,38 @@ impl Parser {
             }
         }
         self.expect(Token::RParen)?;
-        Ok(Some(Window {
+        Ok(Window {
+            result_type: Type::Null,
             function,
             keys,
             partition_len,
-        }))
+        })
     }
 }
 
 impl Window {
+    pub(super) fn bind(
+        &mut self,
+        names: &[(Option<String>, String)],
+        columns: &[Type],
+    ) -> Result<Type> {
+        for key in &mut self.keys {
+            key.column.bind(names)?;
+        }
+        self.result_type = match &mut self.function {
+            Function::Aggregate(agg) => agg.bind(names, columns)?,
+            Function::Average(x) => {
+                x.bind(names)?;
+                match x.ty(columns) {
+                    Type::Int | Type::Float | Type::Double | Type::Null => Type::Double,
+                    _ => return Err("expected number in AVG".into()),
+                }
+            }
+            _ => Type::Int,
+        };
+        Ok(self.result_type)
+    }
+
     pub(super) fn apply(self, rows: &[&Row], output: &mut [Row], slot: usize) -> Result<()> {
         // Evaluate keys once, after WHERE. Validate before infallible sorting.
         let mut keys = Vec::new();
@@ -193,28 +267,53 @@ impl Window {
         // Stable ties use input order for ROW_NUMBER, never for peer equality.
         let mut indices: Vec<_> = (0..rows.len()).collect();
         indices.sort_by(|&a, &b| compare(a, b, keys.len()));
-        let mut start = 0;
-        let mut rank = 1;
-        let mut dense = 1;
-        for (pos, &index) in indices.iter().enumerate() {
-            if pos > 0 {
-                let prev = indices[pos - 1];
-                if !compare(prev, index, self.partition_len).is_eq() {
-                    start = pos;
-                    rank = 1;
-                    dense = 1;
-                } else if !compare(prev, index, keys.len()).is_eq() {
-                    rank = pos - start + 1;
-                    dense += 1;
+        for partition in indices.chunk_by(|&a, &b| compare(a, b, self.partition_len).is_eq()) {
+            let value = match &self.function {
+                Function::Aggregate(agg) => {
+                    let mut state = agg.initial();
+                    for &i in partition {
+                        agg.update(&mut state, rows[i], self.result_type)?;
+                    }
+                    state
                 }
-            }
-            let number = match self.function {
-                Function::RowNumber => pos - start + 1,
-                Function::Rank => rank,
-                Function::DenseRank => dense,
+                Function::Average(x) => {
+                    let mut sum = 0.0;
+                    let mut count = 0;
+                    for &i in partition {
+                        let value = x.eval(rows[i])?;
+                        if value != Value::Null {
+                            sum += value.real()?;
+                            count += 1;
+                        }
+                    }
+                    if count == 0 {
+                        Value::Null
+                    } else {
+                        Value::Real(sum / f64::from(count))
+                    }
+                }
+                Function::Ranking(kind) => {
+                    let mut rank = 1;
+                    let mut dense = 1;
+                    for (pos, &index) in partition.iter().enumerate() {
+                        if pos > 0 && !compare(partition[pos - 1], index, keys.len()).is_eq() {
+                            rank = pos + 1;
+                            dense += 1;
+                        }
+                        let number = match kind {
+                            Ranking::RowNumber => pos + 1,
+                            Ranking::Rank => rank,
+                            Ranking::DenseRank => dense,
+                        };
+                        output[index][slot] =
+                            Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
+                    }
+                    continue;
+                }
             };
-            output[index][slot] =
-                Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
+            for &i in partition {
+                output[i][slot] = value.clone();
+            }
         }
         Ok(())
     }

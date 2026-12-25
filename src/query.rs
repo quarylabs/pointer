@@ -134,9 +134,41 @@ pub(super) enum Item {
 pub(super) enum Aggregate {
     Count(Option<Expr>),
     Min(Expr),
+    Max(Expr),
     Sum(Expr),
 }
 impl Aggregate {
+    fn initial(&self) -> Value {
+        if matches!(self, Self::Count(_)) {
+            Value::Int(0)
+        } else {
+            Value::Null
+        }
+    }
+
+    fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<Type> {
+        match self {
+            Self::Count(arg) => {
+                if let Some(x) = arg {
+                    x.bind(names)?;
+                }
+                Ok(Type::Int)
+            }
+            Self::Sum(x) => {
+                x.bind(names)?;
+                match x.ty(columns) {
+                    Type::Float | Type::Double => Ok(Type::Double),
+                    Type::Int | Type::Null => Ok(Type::Int),
+                    _ => Err("expected number in SUM".into()),
+                }
+            }
+            Self::Min(x) | Self::Max(x) => {
+                x.bind(names)?;
+                Ok(x.ty(columns))
+            }
+        }
+    }
+
     fn update(&self, state: &mut Value, row: &[Value], result_type: Type) -> Result<()> {
         match self {
             Self::Count(arg) => {
@@ -158,9 +190,15 @@ impl Aggregate {
                     };
                 }
             }
-            Self::Min(x) => {
+            Self::Min(x) | Self::Max(x) => {
+                let better = if matches!(self, Self::Min(_)) {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
                 let value = x.eval(row)?;
-                if value != Value::Null && (*state == Value::Null || value.compare(state)?.is_lt())
+                if value != Value::Null
+                    && (*state == Value::Null || value.compare(state)? == better)
                 {
                     *state = value;
                 }
@@ -466,24 +504,8 @@ impl Parser {
                 loop {
                     if self.eat(Token::Mul) {
                         items.push(Item::Star)
-                    } else if self.function("count") {
-                        let arg = if self.eat(Token::Mul) || self.peek() == &Token::RParen {
-                            None
-                        } else {
-                            Some(self.expr(0, 0)?)
-                        };
-                        self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Count(arg), self.alias()?))
-                    } else if self.function("sum") {
-                        let arg = self.expr(0, 0)?;
-                        self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Sum(arg), self.alias()?))
-                    } else if self.function("min") {
-                        let arg = self.expr(0, 0)?;
-                        self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Min(arg), self.alias()?))
-                    } else if let Some(window) = self.ranking_window()? {
-                        items.push(Item::Window(window, self.alias()?))
+                    } else if let Some(item) = self.aggregate_or_window()? {
+                        items.push(item)
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
@@ -937,41 +959,17 @@ impl Catalog {
             }
             match item {
                 Item::Window(mut window, alias) => {
-                    for key in &mut window.keys {
-                        key.column.bind(&names)?;
-                    }
+                    types.push(window.bind(&names, &columns)?);
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
-                    types.push(Type::Int);
                 }
                 Item::Aggregate(mut agg, alias) => {
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
-                    match &mut agg {
-                        Aggregate::Count(arg) => {
-                            if let Some(x) = arg {
-                                x.bind(&names)?;
-                            }
-                            exprs.push(Expr::Literal(Value::Int(0)));
-                            types.push(Type::Int);
-                        }
-                        Aggregate::Sum(x) => {
-                            x.bind(&names)?;
-                            exprs.push(Expr::Literal(Value::Null));
-                            types.push(match x.ty(&columns) {
-                                Type::Float | Type::Double => Type::Double,
-                                Type::Int | Type::Null => Type::Int,
-                                _ => return Err("expected number in SUM".into()),
-                            });
-                        }
-                        Aggregate::Min(x) => {
-                            x.bind(&names)?;
-                            exprs.push(Expr::Literal(Value::Null));
-                            types.push(x.ty(&columns));
-                        }
-                    }
+                    types.push(agg.bind(&names, &columns)?);
+                    exprs.push(Expr::Literal(agg.initial()));
                     aggregates.push((exprs.len() - 1, agg));
                 }
                 Item::Star => {
@@ -1007,13 +1005,13 @@ impl Catalog {
             if windows.is_empty() && q.windows.is_empty() {
                 return Err("QUALIFY requires a window function".into());
             }
-            q.bind(&names, &mut aliases)?;
+            q.bind(&names, &columns, &mut aliases)?;
             for (i, window) in q.windows.drain(..).enumerate() {
                 windows.push((exprs.len() + i, window));
             }
         }
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
-            return Err("ranking over grouped results requires a derived table".into());
+            return Err("windows over grouped results requires a derived table".into());
         }
         if let Some(slot) = group {
             if columns[slot] == Type::Mixed {
@@ -1042,9 +1040,9 @@ impl Catalog {
                 }
                 selected.push(row);
             }
-            let mut ranks = vec![];
+            let mut window_slots = vec![];
             if qualify.is_some() {
-                ranks.extend(windows.iter().map(|(i, _)| *i).filter(|i| *i < exprs.len()));
+                window_slots.extend(windows.iter().map(|(i, _)| *i).filter(|i| *i < exprs.len()));
                 out.rows
                     .resize_with(selected.len(), || vec![Value::Null; exprs.len() + hidden]);
             } else {
@@ -1057,7 +1055,7 @@ impl Catalog {
                 window.apply(&selected, &mut out.rows, slot)?;
             }
             if let Some(q) = qualify {
-                q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
+                q.filter(&selected, &mut out.rows, &exprs, &window_slots, project)?;
                 check_union_size(prior_rows, out.rows.len())?;
             }
             return Ok(Table { types, data: out });

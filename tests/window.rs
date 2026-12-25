@@ -187,3 +187,73 @@ fn reject_invalid_or_unsupported_forms_even_on_empty_input() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn aggregates_repeat_on_original_rows_and_ignore_null_arguments() {
+    check(
+        "select id, count(*) over (partition by k), count(v) over (partition by k),
+           sum(v) over (partition by k), min(v) over (partition by k),
+           max(v) over (partition by k), avg(v) over (partition by k), count() over ()
+           from (values (1,null,3),(2,1,null),(3,null,null),(4,1,null),(5,null,6)) t(id,k,v)",
+        &[
+            "1,3,2,9,3,6,4.5,5",
+            "2,2,0,NULL,NULL,NULL,NULL,5",
+            "3,3,2,9,3,6,4.5,5",
+            "4,2,0,NULL,NULL,NULL,NULL,5",
+            "5,3,2,9,3,6,4.5,5",
+        ],
+    );
+    check(
+        "select min(s) over (), max(s) over () from (values ('z'),('a')) t(s)",
+        &["a,z", "a,z"],
+    );
+}
+
+#[test]
+fn aggregates_see_filtered_rows_before_qualify_and_limit() {
+    check(
+        "select i, sum(i+1) over (partition by i%2, 1) as total,
+           row_number() over (partition by i%2 order by i desc) as rn
+           from range(8) t(i) where i < 5
+           qualify total > 5 and rn = 1 and count(*) over () = 5 order by i limit 1",
+        &["3,6,1"],
+    );
+    check(
+        "select i from range(5) t(i) qualify i > avg(i) over ()",
+        &["3", "4"],
+    );
+}
+
+#[test]
+fn empty_windows_do_not_create_an_aggregate_row() {
+    check(
+        "select count(*) over (), sum(i) over (), avg(i) over () from range(0) t(i)",
+        &[],
+    );
+    check("select count(*) over () from range(2) where false", &[]);
+    check(
+        "select count(*), sum(i), min(i) from range(0) t(i)",
+        &["0,NULL,NULL"],
+    );
+    check(
+        "select count(null) over (), sum(null) over (), avg(null) over ()",
+        &["0,NULL,NULL"],
+    );
+}
+
+#[test]
+fn reject_invalid_aggregate_windows_before_execution() {
+    for sql in [
+        "select sum(missing) over () from range(0)",
+        "select avg('bad') over () from range(0)",
+        "select 1 from range(0) qualify min(missing) over () = 1",
+        "select count(*) over (), sum(1)",
+        "select count(*) over (order by 1)",
+        "select sum(1) over (partition by 1 rows 1 preceding)",
+        "select min(1) over (range between unbounded preceding and current row)",
+        "select count(*) over (groups current row)",
+        "select sum(rank() over ()) over ()",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
