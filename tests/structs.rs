@@ -198,3 +198,59 @@ fn alias_order() {
         assert_eq!(result.rows[0].len(), 2);
     }
 }
+
+#[test]
+fn tuple_search_uses_logical_types_and_original_positions() {
+    assert_eq!(
+        row("select struct_contains((date '1970-01-02', 5), 1),
+            struct_position(('1', 1::bigint, 1::int), 1::tinyint),
+            struct_contains(row(1, true, 1.0), '1'),
+            struct_position((1.5, 2), 2),
+            struct_position(([1], 'a', [2, NULL]), [2::bigint, NULL]),
+            struct_contains(row(1, 2), true), struct_position(row('a'), 'b')"),
+        ["false", "2", "false", "2", "3", "true", "NULL"]
+    );
+}
+
+#[test]
+fn tuple_search_nulls_depend_on_operation_and_bound_type() {
+    assert_eq!(
+        row(
+            "select struct_position((NULL::date, NULL::int, NULL::int), NULL::bigint),
+            struct_contains(row(NULL::int), NULL::int),
+            struct_position(row(NULL::date), NULL::int),
+            struct_position(row(NULL), NULL), struct_contains(NULL, 1)"
+        ),
+        ["2", "NULL", "NULL", "1", "NULL"]
+    );
+    let result = Session::default()
+        .execute_one(
+            "select struct_contains(case when i=0 then NULL else row(i, i+1) end, i),
+                struct_position(row(3, i), i) from range(2) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Value::Null, Value::Int(2)],
+            vec![Value::Bool(true), Value::Int(2)]
+        ]
+    );
+}
+
+#[test]
+fn tuple_search_rejects_non_tuples_and_wrong_arity_at_bind_time() {
+    for expr in [
+        "struct_contains({a: 1}, 1)",
+        "struct_position(1, 1)",
+        "struct_position(row(1))",
+        "struct_contains(row(1), 1, 2)",
+    ] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select {expr} from range(0)"))
+                .is_err(),
+            "{expr}"
+        );
+    }
+}

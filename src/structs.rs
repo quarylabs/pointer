@@ -164,6 +164,100 @@ pub(super) enum StructFn {
     Subscript,
     Field(usize),
     Concat(Vec<usize>),
+    Search(Box<TupleSearch>),
+}
+
+#[derive(Clone)]
+pub(super) struct TupleSearch {
+    position: bool,
+    target: Type,
+    slots: Vec<usize>,
+}
+
+impl TupleSearch {
+    fn new(position: bool) -> Self {
+        Self {
+            position,
+            target: Type::Null,
+            slots: vec![],
+        }
+    }
+
+    fn common(field: &Type, target: &Type) -> Type {
+        match (field, target) {
+            (Type::Bool, t) | (t, Type::Bool) if t.integer() => t.clone(),
+            _ => field.clone().common(target.clone()),
+        }
+    }
+
+    fn bind(&mut self, args: &[Expr], columns: &[Type]) -> Result<Type> {
+        let [tuple, needle] = args else {
+            return Err("expected tuple and search value".into());
+        };
+        let schema = match tuple.ty(columns) {
+            Type::Null => return Ok(Type::Null),
+            Type::Struct(s) if !s.named => s,
+            _ => return Err("tuple search requires an unnamed struct".into()),
+        };
+        // Widen once across all compatible fields, then retain original tuple indices.
+        self.target = needle.ty(columns);
+        for (_, field) in &schema.fields {
+            let common = Self::common(field, &self.target);
+            if common != Type::Mixed {
+                self.target = common;
+            }
+        }
+        self.slots = schema
+            .fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, field))| {
+                (Self::common(field, &self.target) == self.target).then_some(i)
+            })
+            .collect();
+        Ok(if self.position { Type::Int } else { Type::Bool })
+    }
+
+    fn cast(&self, value: Value) -> Result<Value> {
+        if let Value::Bool(b) = value
+            && self.target.integer()
+        {
+            return Value::Int(i32::from(b)).cast_to(&self.target);
+        }
+        value.cast_to(&self.target)
+    }
+
+    fn eval(&self, args: &[Expr], row: &[Value]) -> Result<Value> {
+        let tuple = match args[0].eval(row)? {
+            Value::Null => return Ok(Value::Null),
+            Value::Struct(s) => s,
+            _ => return Err("expected tuple".into()),
+        };
+        let needle = self.cast(args[1].eval(row)?)?;
+        if !self.position && needle == Value::Null {
+            return Ok(Value::Null);
+        }
+        for &i in &self.slots {
+            let field = self.cast(tuple.values[i].clone())?;
+            let found = match (&field, &needle) {
+                (Value::Null, Value::Null) => true,
+                (Value::Null, _) | (_, Value::Null) => false,
+                _ => field.compare(&needle)?.is_eq(),
+            };
+            if found {
+                return Ok(if self.position {
+                    Value::Int((i + 1) as i32)
+                } else {
+                    Value::Bool(true)
+                });
+            }
+        }
+        Ok(if self.position {
+            Value::Null
+        } else {
+            Value::Bool(false)
+        })
+    }
 }
 
 impl Parser {
@@ -206,6 +300,10 @@ impl Parser {
             StructFn::ExtractAt
         } else if self.function("struct_concat") {
             StructFn::Concat(vec![])
+        } else if self.function("struct_contains") {
+            StructFn::Search(Box::new(TupleSearch::new(false)))
+        } else if self.function("struct_position") {
+            StructFn::Search(Box::new(TupleSearch::new(true)))
         } else {
             return Ok(None);
         };
@@ -281,6 +379,7 @@ impl Schema {
 impl StructFn {
     pub(super) fn bind(&mut self, args: &[Expr], columns: &[Type]) -> Result<Type> {
         match self {
+            Self::Search(search) => search.bind(args, columns),
             Self::Modify { replace, slots } => {
                 let (Type::Struct(base), Type::Struct(changes)) =
                     (args[0].ty(columns), args[1].ty(columns))
@@ -362,6 +461,9 @@ impl StructFn {
         }
     }
     pub(super) fn eval(&self, args: &[Expr], ty: &Type, row: &[Value]) -> Result<Value> {
+        if let Self::Search(search) = self {
+            return search.eval(args, row);
+        }
         if let Self::Field(index) = self {
             return match args[0].eval(row)? {
                 Value::Null => Ok(Value::Null),
