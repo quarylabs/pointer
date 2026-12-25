@@ -226,8 +226,9 @@ impl SortKey {
             };
         }
         // Compare mixed numeric keys at a single width without rounding stored values.
-        let integral = |v: &Value| v.ty().integer() || matches!(v, Value::BigNum(_));
-        let order = if ty == Type::Double && integral(a) && integral(b) {
+        let exact =
+            |v: &Value| v.ty().integer() || matches!(v, Value::BigNum(_) | Value::Decimal(_));
+        let order = if ty == Type::Double && exact(a) && exact(b) {
             a.real().unwrap().partial_cmp(&b.real().unwrap()).unwrap()
         } else {
             a.compare(b).expect("validated sort column")
@@ -1156,9 +1157,11 @@ impl Session {
                         .map(|row| &row[slot])
                         .filter(|v| **v != Value::Null)
                     {
-                        if matches!(value, Value::BigNum(_)) {
+                        if matches!(value, Value::BigNum(_) | Value::Decimal(_)) {
                             match types[slot] {
-                                Type::Mixed => return Err("incompatible BIGNUM sort types".into()),
+                                Type::Mixed => {
+                                    return Err("incompatible exact numeric sort types".into());
+                                }
                                 Type::Double => {
                                     value.real()?;
                                 }

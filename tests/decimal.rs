@@ -153,3 +153,16 @@ fn signed_unsigned_decimal_order() {
         assert_eq!(result.rows[2][0].to_string(), "9007199254740993.0");
     }
 }
+
+#[test]
+fn ordered_insert_uses_promoted_keys_without_rounding_stored_values() {
+    let mut session = Session::default();
+    session
+        .execute_one("create table t(x decimal(20,1))")
+        .unwrap();
+    session.execute_one("insert into t values (9007199254740993.0), (9007199254740992.0), (1e20) order by 1 limit 1").unwrap();
+    assert_eq!(
+        session.execute_one("select * from t").unwrap().rows[0][0].to_string(),
+        "9007199254740993.0"
+    );
+}
