@@ -242,6 +242,19 @@ mod append_tests {
     }
 
     #[test]
+    fn buffered_edits_report_affected_rows() {
+        for (sql, count) in [
+            ("update t set a=a", 2),
+            ("delete from t where a=3", 1),
+            ("delete from t where a=9", 0),
+        ] {
+            let result = start().execute_one(sql).unwrap();
+            assert_eq!(result.names, ["Count"]);
+            assert_eq!(result.rows, [vec![crate::Value::BigInt(count)]]);
+        }
+    }
+
+    #[test]
     fn staged_edits_validate_now_and_preserve_conflict_detection() {
         for sql in [
             "update t set a='bad' where a=3",

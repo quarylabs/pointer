@@ -23,6 +23,7 @@ enum GroupKey {
     Text(Box<str>),
     TextList(Box<[Option<String>]>),
     Number(u64),
+    BigInt(i64),
 }
 
 impl GroupKey {
@@ -33,6 +34,7 @@ impl GroupKey {
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::Int(n) => f64::from(*n),
+            Value::BigInt(n) => return Self::BigInt(*n),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
         };
@@ -916,9 +918,9 @@ impl Catalog {
         {
             match stmt {
                 Statement::Mutate(name, change) if batch.accepts(&name, &change) => {
-                    batch.stage(self, change)?;
+                    let output = batch.stage(self, change)?;
                     **slot = Some(batch);
-                    return Ok(Output::default());
+                    return Ok(output);
                 }
                 _ => batch.flush(self),
             }
