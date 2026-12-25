@@ -6,6 +6,22 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
+fn describe_preserves_prepared_metadata_list_types() {
+    let mut db = Session::default();
+    db.execute(
+        "prepare p as select ?;
+         create table metadata as
+         select parameter_types, result_types from duckdb_prepared_statements()",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("describe metadata").unwrap().rows,
+        ["parameter_types", "result_types"]
+            .map(|name| { vec![text(name), text("VARCHAR[]"), text("YES"), Null, Null, Null] })
+    );
+}
+
+#[test]
 fn visibility_follows_local_ddl_and_connection_snapshots() {
     let mut a = Session::default();
     let mut b = a.connect();

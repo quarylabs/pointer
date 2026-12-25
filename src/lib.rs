@@ -29,19 +29,21 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
-    prepared: HashMap<String, prepared::Template>,
+    prepared: HashMap<String, prepared::Entry>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
 }
 
 #[derive(Clone, Default)]
 struct Catalog {
+    schema_only: bool,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }
 
 #[derive(Default)]
 struct Parser {
+    prepared_snapshot: Option<prepared::Snapshot>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
@@ -299,10 +301,14 @@ impl Expr {
         Ok(())
     }
     fn ty(&self, columns: &[Type]) -> Type {
+        self.infer_type(columns, false)
+    }
+
+    fn infer_type(&self, columns: &[Type], schema_only: bool) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
-            Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Parameter(slot) => slot.get().map_or(Type::Mixed, |bound| bound.0),
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Like(..) => Type::Bool,
@@ -311,13 +317,23 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
-            Self::Neg(x) | Self::Abs(x) => x.ty(columns),
+            Self::Neg(x) | Self::Abs(x) => x.infer_type(columns, schema_only),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
                     Type::Bool
                 }
-                _ => match (l.ty(columns), r.ty(columns)) {
+                _ => match (
+                    l.infer_type(columns, schema_only),
+                    r.infer_type(columns, schema_only),
+                ) {
                     (Type::Float, Type::Float) => Type::Float,
+                    // Only two FLOAT operands preserve FLOAT. Metadata cannot
+                    // assume a mixed input or unbound argument excludes FLOAT.
+                    (Type::Mixed, Type::Mixed | Type::Float) | (Type::Float, Type::Mixed)
+                        if schema_only && *op == Token::Div =>
+                    {
+                        Type::Mixed
+                    }
                     _ if *op == Token::Div => Type::Double,
                     (Type::Int, Type::Int) => Type::Int,
                     (Type::Null, t) | (t, Type::Null) => t,

@@ -149,3 +149,412 @@ fn anonymous_positions_follow_the_highest_explicit_position() {
             .is_err()
     );
 }
+
+#[test]
+fn update_from_uses_metadata_source_qualifiers_without_executing_templates() {
+    let mut db = Session::default();
+    db.execute(
+        "create table dst(n varchar); insert into dst values ('initial');
+         prepare p as delete from dst;
+         update dst set n=duckdb_prepared_statements.name from duckdb_prepared_statements()",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select n from dst").unwrap().rows,
+        [vec![Text("p".into())]]
+    );
+    db.execute_one("update dst set n=m.name from pg_catalog.pg_prepared_statements m")
+        .unwrap();
+    assert!(
+        db.execute_one(
+            "update dst set n=pg_prepared_statements.name from pg_prepared_statements m"
+        )
+        .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select n from dst").unwrap().rows,
+        [vec![Text("p".into())]]
+    );
+}
+
+#[test]
+fn metadata_is_live_session_local_and_not_argument_text() {
+    let mut db = Session::default();
+    let mut other = db.connect();
+    let batch = db
+        .execute(
+            "select * from duckdb_prepared_statements();
+         prepare p as select $who, $WHO;
+         execute p(who := 'private');
+         select * from pg_catalog.pg_prepared_statements;
+         prepare p as select $2, ?, $1, ?2;
+         select statement, parameter_types from duckdb_prepared_statements();
+         deallocate p;
+         select * from pg_prepared_statements",
+        )
+        .unwrap();
+    assert_eq!(
+        batch[0].names,
+        ["name", "statement", "parameter_types", "result_types"]
+    );
+    assert!(batch[0].rows.is_empty());
+    assert_eq!(
+        batch[3].names,
+        [
+            "name",
+            "statement",
+            "prepare_time",
+            "parameter_types",
+            "result_types",
+            "from_sql",
+            "generic_plans",
+            "custom_plans"
+        ]
+    );
+    assert_eq!(
+        batch[3].rows,
+        [vec![
+            Text("p".into()),
+            Text("SELECT $who, $who".into()),
+            Null,
+            types(&["UNKNOWN"]),
+            Null,
+            Null,
+            Null,
+            Null
+        ]]
+    );
+    assert_eq!(
+        batch[5].rows,
+        [vec![
+            Text("SELECT $2, $3, $1, $2".into()),
+            types(&["UNKNOWN", "UNKNOWN", "UNKNOWN"])
+        ]]
+    );
+    assert!(batch[7].rows.is_empty());
+
+    db.execute_one("prepare own as select name from pg_prepared_statements")
+        .unwrap();
+    assert!(
+        other
+            .execute_one("select * from pg_prepared_statements")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    other.execute_one("prepare theirs as select 7").unwrap();
+    assert_eq!(
+        db.execute_one("execute own").unwrap().rows,
+        [vec![Text("own".into())]]
+    );
+    db.execute_one("prepare second as select 2").unwrap();
+    assert_eq!(db.execute_one("execute own").unwrap().rows.len(), 2);
+}
+
+#[test]
+fn metadata_binds_without_running_queries_or_mutations() {
+    let mut db = Session::default();
+    db.execute(
+        "create table log_entries(v varchar);
+        prepare add_row as insert into log_entries values ('a''b');
+        prepare clear_rows as delete from log_entries;
+        prepare change_rows as update log_entries set v = ?;
+        prepare constants as select 123, 'abc', 2::double;
+        prepare invalid_cast as select cast('oops' as integer);
+        prepare scan_rows as select * from log_entries",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select * from duckdb_prepared_statements() order by name")
+        .unwrap();
+    assert_eq!(out.rows.len(), 6);
+    assert_eq!(
+        out.rows[0][1],
+        Text("INSERT INTO log_entries (VALUES ('a''b'))".into())
+    );
+    for row in &out.rows[..3] {
+        assert_eq!(row[3], types(&["BIGINT"]));
+    }
+    assert_eq!(out.rows[1][2], types(&["UNKNOWN"]));
+    assert_eq!(out.rows[3][2], Null);
+    assert_eq!(out.rows[3][3], types(&["INTEGER", "VARCHAR", "DOUBLE"]));
+    assert_eq!(out.rows[4][3], types(&["INTEGER"]));
+    assert_eq!(out.rows[5][3], Null);
+    assert!(
+        db.execute_one("select * from log_entries")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    db.execute_one("execute add_row").unwrap();
+    assert!(db.execute_one("execute invalid_cast").is_err());
+    let both = db.execute_one("select f.name from duckdb_prepared_statements() f join pg_prepared_statements p on f.name=p.name where p.parameter_types is not null").unwrap();
+    assert_eq!(both.rows, [vec![Text("change_rows".into())]]);
+    assert_eq!(
+        db.execute_one("select * from log_entries").unwrap().rows,
+        [vec![Text("a'b".into())]]
+    );
+}
+fn types(names: &[&str]) -> pointer::Value {
+    TextList(names.iter().map(|s| Some(s.to_string())).collect())
+}
+
+#[test]
+fn returning_projections_do_not_report_changed_row_counts() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int);
+         prepare ins as insert into t values (1) returning *;
+         prepare upd as update t set i=2 returning i;
+         prepare del as delete from t returning *",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select name, result_types from duckdb_prepared_statements() order by name")
+            .unwrap()
+            .rows,
+        [
+            vec![Text("del".into()), Null],
+            vec![Text("ins".into()), types(&["INTEGER"])],
+            vec![Text("upd".into()), Null]
+        ]
+    );
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+    assert_eq!(db.execute_one("execute ins").unwrap().rows, [vec![Int(1)]]);
+}
+
+#[test]
+fn insert_returning_binds_the_transaction_schema_without_writing_or_evaluating() {
+    let mut db = Session::default();
+    db.execute(
+        "begin; create table t(i int, label varchar);
+         prepare p as insert into t values (?, 'ok') returning t.*, i+1 as next_i, i>0;
+         prepare bad as insert into t values (2, 'bad') returning cast(label as integer);
+         prepare unknown_result as insert into t values (3, 'x') returning ?;
+         prepare unresolved as insert into missing values (4) returning *",
+    )
+    .unwrap();
+    for source in [
+        "pg_catalog.pg_prepared_statements",
+        "duckdb_prepared_statements()",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!(
+                "select name, result_types from {source} order by name"
+            ))
+            .unwrap()
+            .rows,
+            [
+                vec![Text("bad".into()), types(&["INTEGER"])],
+                vec![
+                    Text("p".into()),
+                    types(&["INTEGER", "VARCHAR", "INTEGER", "BOOLEAN"])
+                ],
+                vec![Text("unknown_result".into()), Null],
+                vec![Text("unresolved".into()), Null],
+            ]
+        );
+    }
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+    assert_eq!(
+        db.execute_one("execute p(1)").unwrap().rows,
+        [vec![Int(1), Text("ok".into()), Int(2), Bool(true)]]
+    );
+    assert_eq!(
+        db.execute_one("select i from t").unwrap().rows,
+        [vec![Int(1)]]
+    );
+    assert!(db.execute_one("execute bad").is_err());
+}
+
+#[test]
+fn mixed_source_division_still_binds_after_filtering() {
+    let mut db = Session::default();
+    db.execute_one(
+        "create table quotients as select v / 2::float as q
+         from (values (1, 4), (2, 'bad')) t(k,v) where k=1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select q from quotients").unwrap().rows,
+        [vec![Real(2.)]]
+    );
+}
+
+#[test]
+fn metadata_does_not_promise_double_for_mixed_float_division() {
+    let mut db = Session::default();
+    db.execute_one(
+        "prepare p as select v / 2::float from (values (1, 4::float), (2, 'bad')) t(k,v) where k=1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [vec![Null]]
+    );
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Float(2.)]]);
+}
+
+#[test]
+fn integer_division_is_double_even_before_parameter_binding() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); prepare p as insert into t values (4) returning i / ?, ? / i",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [vec![types(&["DOUBLE", "DOUBLE"])]]
+    );
+    assert_eq!(
+        db.execute_one("execute p(2::float, 8)").unwrap().rows,
+        [vec![Real(2.), Real(2.)]]
+    );
+}
+
+#[test]
+fn returning_sees_a_staged_column_drop() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(a int, b int, c varchar); begin;
+                insert into t values (1,2,'old'); alter table t drop column b;
+                prepare p as insert into t values (3,'new') returning *, t.c",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [vec![types(&["INTEGER", "VARCHAR", "VARCHAR"])]]
+    );
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![Int(3), Text("new".into()), Text("new".into())]]
+    );
+}
+
+#[test]
+fn fixed_aggregate_types_survive_mixed_float_division() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select sum(v / 2::float), product(v / 2::float),
+        count(distinct v / 2::float) from (values (4::float), (6::double), ('bad')) t(v) where false").unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [vec![types(&["DOUBLE", "DOUBLE", "INTEGER"])]]
+    );
+}
+
+#[test]
+fn returning_division_depends_on_the_bound_parameter_type() {
+    let mut db = Session::default();
+    db.execute("create table t(f float); prepare p as insert into t values (4) returning f / ?")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [vec![Null]]
+    );
+    assert_eq!(
+        db.execute_one("execute p(2::float)").unwrap().rows,
+        [vec![Float(2.)]]
+    );
+    assert_eq!(
+        db.execute_one("execute p(2::double)").unwrap().rows,
+        [vec![Real(2.)]]
+    );
+}
+
+#[test]
+fn regex_lists_and_prepared_type_lists_share_a_type() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select regexp_extract_all('abc', '.')")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select result_types,
+                    result_types = regexp_extract_all('VARCHAR[]', '.+'),
+                    result_types < regexp_extract_all('b', '(a)?b', 1)
+             from duckdb_prepared_statements()",
+        )
+        .unwrap()
+        .rows,
+        [vec![types(&["VARCHAR[]"]), Bool(true), Bool(true)]]
+    );
+}
+
+#[test]
+fn qualified_view_remains_available_when_shadowed() {
+    let mut db = Session::default();
+    db.execute(
+        "create table pg_prepared_statements(i int);
+        prepare p as select * from (values (cast('bad' as integer))) v",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from pg_prepared_statements")
+            .unwrap()
+            .names,
+        ["i"]
+    );
+    assert_eq!(
+        db.execute_one("select result_types from pg_catalog.pg_prepared_statements")
+            .unwrap()
+            .rows,
+        [vec![types(&["INTEGER"])]]
+    );
+    assert!(db.execute_one("execute p").is_err());
+    db.execute_one(r#"prepare scan as select * from "pg_prepared_statements""#)
+        .unwrap();
+    assert_eq!(db.execute_one("execute scan").unwrap().names, ["i"]);
+    assert_eq!(
+        db.execute_one(
+            "select result_types from pg_catalog.pg_prepared_statements where name = 'scan'"
+        )
+        .unwrap()
+        .rows,
+        [vec![Null]]
+    );
+}
+
+#[test]
+fn rendered_literals_preserve_adjacent_apostrophes_and_fallback_quoting() {
+    let mut db = Session::default();
+    let nested = format!("{}'a''b'{}", "(".repeat(24), ")".repeat(24));
+    for source in ["'a''''b'", "'a\\''b'", &nested] {
+        db.execute_one(&format!("prepare p as select {source}"))
+            .unwrap();
+        let out = db
+            .execute_one("select statement from duckdb_prepared_statements()")
+            .unwrap();
+        let Text(sql) = &out.rows[0][0] else { panic!() };
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            db.execute_one("execute p").unwrap().rows
+        );
+    }
+}
+
+#[test]
+fn quoted_metadata_view_identifiers() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 1").unwrap();
+    for name in [
+        r#""pg_prepared_statements""#,
+        r#""PG_CATALOG"."pg_prepared_statements""#,
+        r#"pg_catalog."pg_prepared_statements""#,
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("select name from {name}"))
+                .unwrap()
+                .rows,
+            [vec![Text("p".into())]]
+        );
+    }
+}

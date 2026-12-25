@@ -160,6 +160,12 @@ impl Value {
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
         match (self, other) {
+            (Self::TextList(a), Self::TextList(b)) => {
+                fn nulls_last(s: &Option<String>) -> (bool, Option<&str>) {
+                    (s.is_none(), s.as_deref())
+                }
+                Ok(a.iter().map(nulls_last).cmp(b.iter().map(nulls_last)))
+            }
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {

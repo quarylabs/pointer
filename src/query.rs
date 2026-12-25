@@ -3,8 +3,7 @@ mod inspect;
 mod mutation;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
-use mutation::Mutation;
-pub(super) use mutation::{PendingAppend, StoredTable};
+pub(super) use mutation::{Mutation, PendingAppend, StoredTable};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 use window::Qualify;
@@ -340,9 +339,18 @@ struct Source {
     alias: Option<String>,
     columns: Vec<String>,
 }
+#[derive(Clone, Copy)]
+enum MetadataSource {
+    Function,
+    PgView,
+    QualifiedPgView,
+}
+
 impl Source {
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
+            Relation::Prepared(_, MetadataSource::Function) => Some("duckdb_prepared_statements"),
+            Relation::Prepared(_, _) => Some("pg_prepared_statements"),
             Relation::Table(name) => Some(name),
             Relation::Range(_) => Some("range"),
             Relation::Derived(_) => None,
@@ -350,6 +358,7 @@ impl Source {
     }
 }
 enum Relation {
+    Prepared(super::prepared::Snapshot, MetadataSource),
     Table(String),
     Derived(Query),
     Range(Vec<Expr>),
@@ -795,6 +804,12 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("duckdb_prepared_statements") {
+            self.expect(Token::RParen)?;
+            Relation::Prepared(
+                self.prepared_snapshot.get_or_insert_default().clone(),
+                MetadataSource::Function,
+            )
         } else if self.function("range") {
             let mut args = vec![self.expr(0, 0)?];
             while args.len() < 3 && self.eat(Token::Comma) {
@@ -808,7 +823,23 @@ impl Parser {
                 ..Query::default()
             })
         } else {
-            Relation::Table(self.ident()?)
+            let name = self.ident()?;
+            if name == "pg_prepared_statements" {
+                Relation::Prepared(
+                    self.prepared_snapshot.get_or_insert_default().clone(),
+                    MetadataSource::PgView,
+                )
+            } else if name == "pg_catalog" && self.eat(Token::Period) {
+                if self.ident()? != "pg_prepared_statements" {
+                    return Err("unknown pg_catalog view".into());
+                }
+                Relation::Prepared(
+                    self.prepared_snapshot.get_or_insert_default().clone(),
+                    MetadataSource::QualifiedPgView,
+                )
+            } else {
+                Relation::Table(name)
+            }
         };
         let alias = self.alias()?.map(|a| a.to_ascii_lowercase());
         let mut columns = vec![];
@@ -1051,14 +1082,20 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for row in rows {
+                    for mut row in rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        data.rows
-                            .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        if self.schema_only {
+                            for expr in &mut row {
+                                expr.bind(&[])?;
+                            }
+                        } else {
+                            data.rows
+                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        }
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                            *ty = ty.common(expr.infer_type(&[], self.schema_only));
                         }
                     }
                     Table { types, data }
@@ -1120,6 +1157,17 @@ impl Catalog {
     fn scan(&self, source: Source) -> Result<Input> {
         let qualifier = source.qualifier().map(str::to_owned);
         let mut data = match source.relation {
+            Relation::Prepared(snapshot, kind) => match kind {
+                MetadataSource::Function => prepared_table(snapshot, false),
+                // Unqualified lookup can rebind to a session-visible user table.
+                MetadataSource::PgView if self.schema_only => {
+                    return Err("unqualified view requires catalog binding".into());
+                }
+                MetadataSource::PgView if self.tables.contains_key("pg_prepared_statements") => {
+                    self.tables["pg_prepared_statements"].table.clone()
+                }
+                _ => prepared_table(snapshot, true),
+            },
             Relation::Table(n) => self
                 .tables
                 .get(&n)
@@ -1127,6 +1175,7 @@ impl Catalog {
                 .table
                 .clone(),
             Relation::Derived(q) => self.query(q)?,
+            Relation::Range(_) if self.schema_only => Table::range(vec![]),
             Relation::Range(args) => range(args, &self.threads)?,
         };
         if source.columns.len() > data.data.names.len() {
@@ -1230,7 +1279,15 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names)?;
-                    types.push(agg.result_type(agg.arg.ty(&columns))?);
+                    // Only extrema expose the input's FLOAT versus DOUBLE width.
+                    let preserves_width =
+                        matches!(agg.kind, AggregateKind::Min | AggregateKind::Max);
+                    types.push(
+                        agg.result_type(
+                            agg.arg
+                                .infer_type(&columns, self.schema_only && preserves_width),
+                        )?,
+                    );
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
                         Value::Int(0)
                     } else {
@@ -1263,10 +1320,13 @@ impl Catalog {
                                 }),
                         );
                     x.bind(&names)?;
-                    types.push(x.ty(&columns));
+                    types.push(x.infer_type(&columns, self.schema_only));
                     exprs.push(x);
                 }
             }
+        }
+        if self.schema_only {
+            return Ok(Table { types, data: out });
         }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::with_capacity(exprs.len());
@@ -1430,4 +1490,47 @@ fn check_union_size(prior: usize, additional: usize) -> Result<()> {
         return Err("UNION ALL row limit".into());
     }
     Ok(())
+}
+
+fn prepared_table(snapshot: super::prepared::Snapshot, pg: bool) -> Table {
+    let mut names = vec!["name", "statement", "parameter_types", "result_types"];
+    let mut types = vec![Type::Text, Type::Text, Type::TextList, Type::TextList];
+    let mut rows = snapshot.get().cloned().unwrap_or_default();
+    if pg {
+        names.insert(2, "prepare_time");
+        names.extend(["from_sql", "generic_plans", "custom_plans"]);
+        types.insert(2, Type::Int);
+        types.extend([Type::Int, Type::Int, Type::Int]);
+        for row in &mut rows {
+            row.insert(2, Value::Null);
+            row.extend([Value::Null, Value::Null, Value::Null]);
+        }
+    }
+    Table {
+        types,
+        data: Output {
+            names: names.into_iter().map(String::from).collect(),
+            rows,
+        },
+    }
+}
+
+impl Catalog {
+    pub(super) fn prepared_types(&self, query: Query) -> Option<Vec<String>> {
+        self.query(query)
+            .ok()?
+            .types
+            .into_iter()
+            .map(Type::prepared_name)
+            .collect()
+    }
+}
+
+impl Type {
+    fn prepared_name(self) -> Option<String> {
+        match self {
+            Type::Null => Some("INTEGER".into()),
+            _ => self.sql_name().ok(),
+        }
+    }
 }

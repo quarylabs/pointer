@@ -140,6 +140,17 @@ PREPARE validates syntax and stores tokens, not a cached query plan.
 EXECUTE binds scalar arguments as typed values and resolves tables and
 columns against the current transaction. Preparing the same name replaces it.
 
+Inspect the current connection with `SELECT * FROM duckdb_prepared_statements()`
+or `SELECT * FROM pg_catalog.pg_prepared_statements` (also unqualified).
+Both read a statement-local snapshot, never execute a template or expose
+EXECUTE arguments. Each distinct parameter contributes one UNKNOWN entry;
+no parameters gives NULL. Result types use the pilot's schema for independent
+queries and bind INSERT RETURNING against the target schema visible at PREPARE
+without inserting rows or evaluating expressions. Parameterized reads, mutable
+scans, unresolved projections and UPDATE/DELETE RETURNING report NULL; changed-row
+counts report BIGINT. SQL formatting uses sqlparser with a
+token fallback, not a byte-for-byte DuckDB pretty printer.
+
 Commits merge concurrent appends and changes to disjoint rows. Conflicting
 row or schema writes are checked optimistically at commit, not necessarily at
 the statement where DuckDB reports them. No savepoints or durability.
