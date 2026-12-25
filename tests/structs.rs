@@ -171,3 +171,16 @@ fn concat_tuples() {
 fn quoted_keys() {
     assert_eq!(row("select {'a''b': 1}::varchar"), [r"{'a\'b': 1}"]);
 }
+
+#[test]
+fn field_order() {
+    for key in [
+        "s['x']",
+        "struct_extract(s,'x')",
+        "struct_extract_at(s,1)",
+        "r[1]",
+    ] {
+        let result=Session::default().execute_one(&format!("select i from (values (2,{{x:2}},row(2)),(1,{{x:1}},row(1))) t(i,s,r) order by {key}")).unwrap();
+        assert_eq!(result.rows[0], [Value::Int(1)]);
+    }
+}

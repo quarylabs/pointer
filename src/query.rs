@@ -865,12 +865,20 @@ impl Parser {
                 } else if matches!(self.peek(), Token::Number(..)) {
                     SortColumn::Position(self.nonnegative_integer()?)
                 } else if self.peek() == &Token::LParen
-                    || self.tokens.as_slice().get(1) == Some(&Token::Period)
+                    || matches!(
+                        self.tokens.as_slice().get(1),
+                        Some(Token::Period | Token::LBracket | Token::LParen)
+                    )
                 {
                     let expr = self.expr(0, 0)?;
                     if !matches!(
                         expr,
-                        Expr::StructCall(super::StructFn::Extract, ..) | Expr::Column(Some(_), _)
+                        Expr::StructCall(
+                            super::StructFn::Extract
+                                | super::StructFn::ExtractAt
+                                | super::StructFn::Subscript,
+                            ..
+                        ) | Expr::Column(Some(_), _)
                     ) {
                         return Err("expected ORDER BY field".into());
                     }
