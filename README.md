@@ -41,7 +41,12 @@ or UPDATE/DELETE. No correlated or multi-column membership.
 Parenthesized SELECT and VALUES expressions require one column. Zero rows
 produce a typed NULL, one returns its value, and more than one raises an error
 after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.
-Both are eager and uncorrelated; EXISTS also evaluates the projection.
+Scalar subqueries and uncorrelated EXISTS are eager, including projections.
+EXISTS and NOT EXISTS also support outer columns in the WHERE and projection
+of a simple SELECT, including nested EXISTS. Inner columns shadow bare names;
+inner aliases hide the same outer alias. These probes scan a statement snapshot
+until the first true predicate, without evaluating the projection. No correlation
+inside FROM, inner JOIN conditions, grouped, aggregate, ordered or set queries.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left

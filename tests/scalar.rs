@@ -132,3 +132,133 @@ fn mixed_scalar_and_exists_inputs_are_coerced_before_sorting() {
         .unwrap();
     assert_eq!(result.rows, [vec![Int(1), Bool(true)]]);
 }
+
+#[test]
+fn exists_filters_unknown_comparisons() {
+    let mut db = Session::default();
+    db.execute("create table integers(i int); insert into integers values (1),(2),(3),(null);")
+        .unwrap();
+    let output = db
+        .execute_one(
+            "select i, exists(select i from integers where i1.i>2),
+ exists(select i from integers where i=i1.i),
+ not exists(select null from integers where i<i1.i)
+ from integers i1 order by i nulls first",
+        )
+        .unwrap();
+    assert_eq!(
+        output.rows,
+        [
+            vec![Null, Bool(false), Bool(false), Bool(true)],
+            vec![Int(1), Bool(false), Bool(true), Bool(true)],
+            vec![Int(2), Bool(false), Bool(true), Bool(false)],
+            vec![Int(3), Bool(true), Bool(true), Bool(false)],
+        ]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select i from integers i1 where not exists(select i from integers where i=i1.i)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Null]]
+    );
+}
+
+#[test]
+fn derived_table_scope_does_not_hide_outer_table() {
+    let mut db = Session::default();
+    db.execute("create table t0(c2 int);insert into t0 values (null),(1);")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select t0.c2 from t0 where not exists (
+ select 1 from (select t0.c2 as col0 from t0) as subquery
+ where t0.c2=subquery.col0)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Null]]
+    );
+}
+
+#[test]
+fn nested_scopes_shadow_columns_and_aliases_independently() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select exists(select 1 from (values (1)) a(i) where i=o.i),
+                exists(select o.i where i=2),
+                exists(select 1 from (values (1)) o(i) where o.i=1),
+                exists(select 1 from (values (2)) a(j)
+                       where exists(select 1 where j=o.i)),
+                exists(select 1 where i=2 limit 0)
+         from (values (1),(2)) o(i)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![
+                Bool(true),
+                Bool(false),
+                Bool(true),
+                Bool(false),
+                Bool(false)
+            ],
+            vec![Bool(false), Bool(true), Bool(true), Bool(true), Bool(false)],
+        ]
+    );
+    for sql in [
+        "select exists(select o.i from range(1) o(j)) from range(1) o(i)",
+        "select exists(select 1 from range(1) a(i), range(1) b(i) where i=o.i) from range(1) o(i)",
+        "select exists(select 1 where missing=1) from range(0)",
+        "select exists(select 1 where j=1) from (values (1,2)) o(i,j) group by i",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn correlated_predicates_use_the_statement_snapshot() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); insert into t values (1),(2),(3);
+        delete from t where exists(select 1 from t prev where prev.i=t.i-1);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(1)]]
+    );
+}
+
+#[test]
+fn exists_in_join_sees_each_candidate_before_null_padding() {
+    let rows = Session::default()
+        .execute_one(
+            "select l.a, r.b from (values (1), (2)) l(a)
+         full outer join (values (10), (20)) r(b)
+           on exists (select 1 where l.a = 1 and r.b = 10)
+         where exists (select 1 where l.a + r.b = 11)
+         order by all",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1), Int(10)]]);
+}
+
+#[test]
+fn exists_preserves_outer_duplicates_but_not_inner_multiplicity() {
+    let rows = Session::default()
+        .execute_one(
+            "select k, count(*) from (values (1,10),(1,11),(2,20),(null,40)) l(k,v)
+         where exists (select 1 from (values (1,1),(1,1),(1,2),(2,5),(null,7)) r(k,c)
+                       where r.k=l.k and r.c>l.v-10)
+         group by k order by all",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1), Int(2)]]);
+}

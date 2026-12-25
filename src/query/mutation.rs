@@ -220,12 +220,12 @@ impl StoredTable {
         Ok(())
     }
 
-    fn bindings(&self, name: &str) -> Vec<(Option<String>, String)> {
+    fn bindings(&self, name: &str) -> Vec<crate::Binding> {
         self.table
             .data
             .names
             .iter()
-            .map(|c| (Some(name.to_owned()), c.clone()))
+            .map(|c| crate::Binding::new(Some(name.to_owned()), c.clone()))
             .collect()
     }
 

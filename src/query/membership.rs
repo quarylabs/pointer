@@ -8,10 +8,10 @@ pub(crate) type Scalar = Arc<OnceLock<(Type, Value)>>;
 enum Target {
     Membership(Column),
     Scalar(Scalar),
-    Exists(Scalar),
+    Exists(Exists),
 }
 
-// Each enclosing query runs its uncorrelated inputs once, against its own snapshot.
+// Materialize sources once against the enclosing statement snapshot.
 pub(crate) struct Input {
     query: Query,
     target: Target,
@@ -19,13 +19,14 @@ pub(crate) struct Input {
 
 impl Input {
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
+        if let Target::Exists(cell) = self.target {
+            return cell
+                .set(Prepared::new(catalog, self.query)?)
+                .map_err(|_| "repeated EXISTS input".into());
+        }
         let table = catalog.query_input(self.query, true)?;
         let column = match self.target {
-            Target::Exists(cell) => {
-                return cell
-                    .set((Type::Bool, Value::Bool(!table.data.rows.is_empty())))
-                    .map_err(|_| "repeated EXISTS input".into());
-            }
+            Target::Exists(_) => unreachable!(),
             Target::Scalar(cell) => {
                 let [ty] = table.types.as_slice() else {
                     return Err("scalar subquery must return one column".into());
@@ -62,6 +63,7 @@ impl Input {
     }
 }
 
+#[derive(Clone)]
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
@@ -69,6 +71,7 @@ enum Candidates {
     Bound(HashSet<GroupKey>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Predicate {
     probe: Expr,
     candidates: Candidates,
@@ -91,12 +94,16 @@ impl Parser {
 
     pub(crate) fn scalar_input(&mut self, depth: u8, exists: bool) -> Result<Expr> {
         let query = self.nested_input(depth)?;
+        if exists {
+            let cell = Exists::default();
+            self.inputs.push(Input {
+                query,
+                target: Target::Exists(cell.clone()),
+            });
+            return Ok(Expr::Exists(cell));
+        }
         let cell = Scalar::default();
-        let target = if exists {
-            Target::Exists(cell.clone())
-        } else {
-            Target::Scalar(cell.clone())
-        };
+        let target = Target::Scalar(cell.clone());
         self.inputs.push(Input { query, target });
         Ok(Expr::Scalar(cell))
     }
@@ -178,21 +185,17 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
 }
 
 impl Predicate {
-    pub(crate) fn depends_only_on(&self, slot: usize) -> bool {
-        self.probe.depends_only_on(slot)
+    pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
+        self.probe.slots_match(allowed)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.depends_only_on(slot))
+                    xs.iter().all(|x| x.slots_match(allowed))
                 }
             }
     }
 
-    pub(crate) fn bind(
-        &mut self,
-        names: &[(Option<String>, String)],
-        columns: &[Type],
-    ) -> Result<()> {
+    pub(crate) fn bind(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<()> {
         self.probe.bind(names, columns)?;
         let mut ty = self.probe.ty(columns);
         match &mut self.candidates {
@@ -288,5 +291,163 @@ impl Predicate {
         } else {
             Ok(Value::Bool(matched != self.negated))
         }
+    }
+}
+
+pub(crate) type Exists = Arc<OnceLock<Prepared>>;
+
+pub(crate) enum Prepared {
+    Constant(bool),
+    Select {
+        names: Vec<crate::Binding>,
+        columns: Vec<Type>,
+        probe: Probe,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) struct Probe {
+    rows: Arc<Vec<crate::Row>>,
+    width: usize,
+    filter: Option<Expr>,
+    projection: Vec<Expr>,
+    limit_zero: bool,
+}
+
+impl Prepared {
+    fn new(catalog: &Catalog, mut query: Query) -> Result<Self> {
+        use super::{Item, Term};
+        // Keep the full executor for shapes where grouping or set operations
+        // can change cardinality, or ORDER BY needs output-name resolution.
+        let plain_select = match query.terms.as_slice() {
+            [
+                Term::Select {
+                    items, group: None, ..
+                },
+            ] => items
+                .iter()
+                .all(|item| matches!(item, Item::Expression(..) | Item::Star)),
+            _ => false,
+        };
+        if !plain_select || !query.order.is_empty() {
+            let table = catalog.query_input(query, true)?;
+            return Ok(Self::Constant(!table.data.rows.is_empty()));
+        }
+        for input in query.inputs {
+            input.materialize(catalog)?;
+        }
+        let Some(Term::Select {
+            items,
+            sources,
+            filter,
+            ..
+        }) = query.terms.pop()
+        else {
+            unreachable!()
+        };
+        let super::Input {
+            names,
+            columns,
+            rows,
+        } = catalog.scan_sources(sources, true)?;
+        let mut projection = vec![];
+        for item in items {
+            match item {
+                Item::Expression(expr, _) => projection.push(expr),
+                Item::Star if !names.is_empty() => (),
+                _ => return Err("star requires a source".into()),
+            }
+        }
+        let width = columns.len();
+        Ok(Self::Select {
+            names,
+            columns,
+            probe: Probe {
+                rows: Arc::new(rows),
+                width,
+                filter,
+                projection,
+                limit_zero: query.limit == Some(0),
+            },
+        })
+    }
+
+    pub(crate) fn bind(&self, outer: &[crate::Binding], types: &[Type]) -> Result<Expr> {
+        let (names, columns, probe) = match self {
+            Self::Constant(found) => return Ok(Expr::Literal(Value::Bool(*found))),
+            Self::Select {
+                names,
+                columns,
+                probe,
+            } => (names, columns, probe),
+        };
+        // Bare names and table aliases shadow independently. Keep every slot
+        // in row order even when its name is hidden by a nearer scope.
+        let mut scope = names.clone();
+        for mut b in outer.iter().cloned() {
+            if names.iter().any(|local| local.name == b.name && local.bare) {
+                b.bare = false;
+            }
+            if names.iter().any(|local| local.table == b.table) {
+                b.table = None;
+            }
+            scope.push(b);
+        }
+        let mut columns = columns.clone();
+        columns.extend_from_slice(types);
+        let mut probe = probe.clone();
+        for expr in probe.filter.iter_mut().chain(&mut probe.projection) {
+            expr.bind(&scope, &columns)?;
+        }
+        if probe.slots_match(&|_| false) {
+            return Ok(Expr::Literal(probe.materialize()?));
+        }
+        Ok(Expr::Probe(Box::new(probe)))
+    }
+}
+
+impl Probe {
+    pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
+        self.filter
+            .iter()
+            .chain(&self.projection)
+            .all(|x| x.slots_match(&|i| i < self.width || allowed(i - self.width)))
+    }
+
+    fn matches(&self, row: &[Value]) -> Result<bool> {
+        match &self.filter {
+            Some(filter) => filter.matches_filter(row),
+            None => Ok(true),
+        }
+    }
+
+    // Preserve eager projection errors for uncorrelated inputs.
+    fn materialize(&self) -> Result<Value> {
+        let mut found = false;
+        for row in self.rows.iter() {
+            if self.matches(row)? {
+                for expr in &self.projection {
+                    expr.eval(row)?;
+                }
+                found = true;
+            }
+        }
+        Ok(Value::Bool(found && !self.limit_zero))
+    }
+
+    pub(crate) fn eval(&self, outer: &[Value]) -> Result<Value> {
+        if self.limit_zero {
+            return Ok(Value::Bool(false));
+        }
+        let mut row = Vec::with_capacity(self.width + outer.len());
+        for inner in self.rows.iter() {
+            row.clear();
+            row.extend_from_slice(inner);
+            row.extend_from_slice(outer);
+            if self.matches(&row)? {
+                return Ok(Value::Bool(true));
+            }
+        }
+        Ok(Value::Bool(false))
     }
 }

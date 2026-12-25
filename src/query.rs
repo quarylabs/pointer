@@ -6,7 +6,7 @@ pub(super) use mutation::StoredTable;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 enum GroupKey {
     Null,
     Bool(bool),
@@ -176,7 +176,7 @@ enum Join {
 }
 
 struct Input {
-    names: Vec<(Option<String>, String)>,
+    names: Vec<crate::Binding>,
     columns: Vec<Type>,
     rows: Vec<super::Row>,
 }
@@ -863,6 +863,25 @@ impl Catalog {
             data: result,
         })
     }
+    fn scan_sources(&self, sources: Vec<FromItem>, membership: bool) -> Result<Input> {
+        let mut input: Option<Input> = None;
+        for source in sources {
+            let mut chain = self.scan(source.first, membership)?;
+            for (kind, right, on) in source.joins {
+                chain.join(kind, self.scan(right, membership)?, on)?;
+            }
+            if let Some(left) = &mut input {
+                left.join(Join::Cross, chain, None)?;
+            } else {
+                input = Some(chain);
+            }
+        }
+        Ok(input.unwrap_or_else(|| Input {
+            names: vec![],
+            columns: vec![],
+            rows: vec![vec![]],
+        }))
+    }
     fn scan(&self, source: Source, membership: bool) -> Result<Input> {
         let (mut data, qualifier) = match source.relation {
             Relation::Table(n) => (
@@ -895,7 +914,7 @@ impl Catalog {
                 .data
                 .names
                 .into_iter()
-                .map(|n| (qualifier.clone(), n))
+                .map(|n| crate::Binding::new(qualifier.clone(), n))
                 .collect(),
             columns: data.types,
             rows: data.data.rows,
@@ -911,27 +930,11 @@ impl Catalog {
         membership: bool,
     ) -> Result<Table> {
         let mut types = vec![];
-        let mut input: Option<Input> = None;
-        for source in sources {
-            let mut chain = self.scan(source.first, membership)?;
-            for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right, membership)?, on)?;
-            }
-            if let Some(left) = &mut input {
-                left.join(Join::Cross, chain, None)?;
-            } else {
-                input = Some(chain);
-            }
-        }
         let Input {
             names,
             columns,
             rows,
-        } = input.unwrap_or_else(|| Input {
-            names: vec![],
-            columns: vec![],
-            rows: vec![vec![]],
-        });
+        } = self.scan_sources(sources, membership)?;
         if let Some(x) = &mut filter {
             x.bind(&names, &columns)?
         }
@@ -981,8 +984,8 @@ impl Catalog {
                     if names.is_empty() {
                         return Err("star requires a source".into());
                     }
-                    for (i, (_, n)) in names.iter().enumerate() {
-                        out.names.push(n.clone());
+                    for (i, binding) in names.iter().enumerate() {
+                        out.names.push(binding.name.clone());
                         exprs.push(Expr::Slot(i));
                         types.push(columns[i]);
                     }
@@ -1009,7 +1012,7 @@ impl Catalog {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.depends_only_on(slot)) {
+            if !exprs.iter().all(|x| x.slots_match(&|i| i == slot)) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {
