@@ -82,6 +82,16 @@ impl Projection {
         Ok(Self { exprs, result })
     }
 
+    fn set_count(&mut self, affected: usize) -> Result<()> {
+        if !self.exprs.is_empty() {
+            return Ok(());
+        }
+        let count = i64::try_from(affected).map_err(|_| "affected row count out of range")?;
+        self.result.names.push("Count".into());
+        self.result.rows.push(vec![Value::BigInt(count)]);
+        Ok(())
+    }
+
     fn push(&mut self, row: &[Value]) -> Result<()> {
         self.result.rows.push(
             self.exprs
@@ -362,6 +372,7 @@ impl StoredTable {
                 projection.push(row)?;
             }
         }
+        projection.set_count(data.rows.len())?;
         self.append(data.rows);
         Ok(projection.result)
     }
@@ -380,7 +391,8 @@ impl StoredTable {
         source: &[crate::Row],
         filter: Option<&Expr>,
         updates: &[(usize, Expr)],
-    ) -> Result<(Vec<usize>, Vec<Value>)> {
+    ) -> Result<(Vec<usize>, Vec<Value>, usize)> {
+        let mut matched = 0;
         let rows = &self.table.data.rows;
         let mut indices = vec![];
         let mut values = vec![];
@@ -399,7 +411,8 @@ impl StoredTable {
                 {
                     continue;
                 }
-                // Evaluate every match but keep one complete post-image (last match wins).
+                // DuckDB counts every join match, even though we publish one post-image.
+                matched += 1;
                 values.truncate(start);
                 for (slot, expr) in updates {
                     let value = expr.eval(&row)?.cast(self.table.types[*slot])?;
@@ -415,7 +428,7 @@ impl StoredTable {
                 indices.push(index);
             }
         }
-        Ok((indices, values))
+        Ok((indices, values, matched))
     }
     fn matching_rows(&self, name: &str, mut filter: Option<Expr>) -> Result<Vec<usize>> {
         let rows = &self.table.data.rows;
@@ -467,6 +480,7 @@ impl Catalog {
             Mutation::Delete(filter, returning) => {
                 let mut projection = Projection::bind(stored, &name, returning)?;
                 let indices = stored.matching_rows(&name, filter)?;
+                projection.set_count(indices.len())?;
                 if !projection.exprs.is_empty() {
                     for &i in &indices {
                         projection.push(&stored.table.data.rows[i])?;
@@ -497,7 +511,7 @@ impl Catalog {
                     expr.bind(&bindings)?;
                     updates.push((slot, expr));
                 }
-                let (indices, mut values) = if let Some(input) = source {
+                let (indices, mut values, matched) = if let Some(input) = source {
                     if let Some(expr) = &mut filter {
                         expr.bind(&bindings)?;
                     }
@@ -511,8 +525,10 @@ impl Catalog {
                             values.push(expr.eval(row)?.cast(stored.table.types[*slot])?);
                         }
                     }
-                    (indices, values)
+                    let matched = indices.len();
+                    (indices, values, matched)
                 };
+                projection.set_count(matched)?;
                 if indices.is_empty() {
                     return Ok(projection.result);
                 }
