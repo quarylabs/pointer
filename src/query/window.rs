@@ -2,6 +2,111 @@ use super::{Expr, Parser, Result, SortKey, Token, Value};
 use crate::Row;
 use std::cmp::Ordering;
 
+pub(crate) struct Qualify {
+    predicates: Vec<(Expr, Vec<usize>)>,
+    pub(super) windows: Vec<Window>,
+}
+
+impl Parser {
+    pub(super) fn qualify(&mut self) -> Result<Option<Box<Qualify>>> {
+        if !self.keyword("qualify") {
+            return Ok(None);
+        }
+        self.qualify_windows = Some(Vec::new());
+        let predicate = self.expr(0, 0)?;
+        let windows = self.qualify_windows.take().unwrap();
+        // Keep alias evaluation behind the same short-circuit as matches_filter.
+        fn split(expr: Expr, predicates: &mut Vec<(Expr, Vec<usize>)>) {
+            if let Expr::And(left, right) = expr {
+                split(*left, predicates);
+                split(*right, predicates);
+            } else {
+                predicates.push((expr, vec![]));
+            }
+        }
+        let mut predicates = vec![];
+        split(predicate, &mut predicates);
+        Ok(Some(Box::new(Qualify {
+            predicates,
+            windows,
+        })))
+    }
+
+    pub(crate) fn qualify_window(&mut self) -> Result<Option<usize>> {
+        // Disable capture inside OVER: ranking functions cannot be nested.
+        let Some(mut windows) = self.qualify_windows.take() else {
+            return Ok(None);
+        };
+        let slot = self.ranking_window()?.map(|window| {
+            windows.push(window);
+            windows.len() - 1
+        });
+        self.qualify_windows = Some(windows);
+        Ok(slot)
+    }
+}
+
+impl Qualify {
+    pub(super) fn bind(
+        &mut self,
+        names: &[(Option<String>, String)],
+        aliases: &mut [super::SelectAlias],
+    ) -> Result<()> {
+        for window in &mut self.windows {
+            for key in &mut window.keys {
+                key.column.bind(names)?;
+            }
+        }
+        for (predicate, slots) in &mut self.predicates {
+            predicate.bind_scope(names, aliases, self.windows.len())?;
+            for alias in aliases.iter_mut() {
+                if std::mem::take(&mut alias.used) {
+                    slots.push(alias.slot);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn filter(
+        self,
+        input: &[&Row],
+        output: &mut Vec<Row>,
+        exprs: &[Expr],
+        ranks: &[usize],
+        project: impl Fn(&[Value]) -> Result<Row>,
+    ) -> Result<()> {
+        // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
+        let mut scope = Vec::new();
+        let mut kept = 0;
+        'rows: for (i, row) in input.iter().enumerate() {
+            scope.clear();
+            scope.extend(output[i].drain(exprs.len()..));
+            scope.extend_from_slice(row);
+            let offset = scope.len();
+            scope.extend_from_slice(&output[i]);
+            for (predicate, slots) in &self.predicates {
+                for &slot in slots {
+                    if !ranks.contains(&slot) {
+                        scope[offset + slot] = exprs[slot].eval(row)?;
+                    }
+                }
+                if !predicate.matches_filter(&scope)? {
+                    continue 'rows;
+                }
+            }
+            let mut values = project(row)?;
+            for &slot in ranks {
+                values[slot] = output[i][slot].clone();
+            }
+            output[kept] = values;
+            kept += 1;
+        }
+        output.truncate(kept);
+        Ok(())
+    }
+}
+
 enum Function {
     RowNumber,
     Rank,
