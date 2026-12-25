@@ -1,0 +1,203 @@
+use super::{Expr, Result, Token, Type, Value};
+
+pub(super) fn arithmetic(name: &str) -> Option<Token> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "add" => Token::Plus,
+        "subtract" => Token::Minus,
+        "multiply" => Token::Mul,
+        "divide" => Token::DuckIntDiv,
+        "mod" => Token::Mod,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NumericFn {
+    BitCount,
+    Factorial,
+    Binom,
+    Gcd,
+    Lcm,
+    Sign,
+    Floor,
+    Ceil,
+    Trunc,
+    Even,
+    Pow,
+    Sqrt,
+    Cbrt,
+    Exp,
+    Sin,
+    Cos,
+    Tan,
+    Atan,
+    Atan2,
+    Positive,
+}
+
+impl NumericFn {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "bit_count" => Self::BitCount,
+            "factorial" => Self::Factorial,
+            "binom" => Self::Binom,
+            "gcd" | "greatest_common_divisor" => Self::Gcd,
+            "lcm" | "least_common_multiple" => Self::Lcm,
+            "sign" => Self::Sign,
+            "floor" => Self::Floor,
+            "ceil" | "ceiling" => Self::Ceil,
+            "trunc" => Self::Trunc,
+            "even" => Self::Even,
+            "pow" | "power" => Self::Pow,
+            "sqrt" => Self::Sqrt,
+            "cbrt" => Self::Cbrt,
+            "exp" => Self::Exp,
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "tan" => Self::Tan,
+            "atan" => Self::Atan,
+            "atan2" => Self::Atan2,
+            _ => return None,
+        })
+    }
+
+    pub fn binary(self) -> bool {
+        matches!(
+            self,
+            Self::Binom | Self::Gcd | Self::Lcm | Self::Pow | Self::Atan2
+        )
+    }
+
+    pub fn bind(self, args: &[Expr], columns: &[Type]) -> Result<Type> {
+        let mut ty = Type::Null;
+        for arg in args {
+            let t = arg.ty(columns);
+            if t == Type::Null {
+                continue;
+            }
+            let valid = match self {
+                Self::Binom | Self::Factorial => t.integer() && t <= Type::Int,
+                Self::BitCount | Self::Gcd | Self::Lcm => t.integer(),
+                _ => t.integer() || matches!(t, Type::Float | Type::Double),
+            };
+            if !valid {
+                return Err(format!("invalid argument to {self:?}"));
+            }
+            ty = ty.common(t);
+        }
+        Ok(match self {
+            Self::BitCount if ty == Type::HugeInt => Type::SmallInt,
+            Self::BitCount | Self::Sign => Type::TinyInt,
+            Self::Gcd | Self::Lcm => ty.max(Type::BigInt),
+            Self::Binom | Self::Factorial => Type::HugeInt,
+            Self::Floor | Self::Ceil | Self::Trunc | Self::Positive => ty,
+            _ => Type::Double,
+        })
+    }
+
+    pub fn eval(self, args: &[Expr], ty: Type, row: &[Value]) -> Result<Value> {
+        let x = args[0].eval(row)?;
+        if x == Value::Null {
+            return Ok(Value::Null);
+        }
+        let y = if self.binary() {
+            let y = args[1].eval(row)?;
+            if y == Value::Null {
+                return Ok(Value::Null);
+            }
+            y
+        } else {
+            Value::Null
+        };
+        let integer = |v: &Value| v.integer().ok_or("expected integer");
+        Ok(match self {
+            Self::Positive => x.cast(ty)?,
+            Self::BitCount => {
+                let bits = match x {
+                    Value::TinyInt(n) => n.count_ones(),
+                    Value::SmallInt(n) => n.count_ones(),
+                    Value::Int(n) => n.count_ones(),
+                    Value::BigInt(n) => n.count_ones(),
+                    Value::HugeInt(n) => n.count_ones(),
+                    _ => return Err("expected integer".into()),
+                };
+                Value::Int(bits as i32).cast(ty)?
+            }
+            Self::Factorial => {
+                let n = integer(&x)?;
+                if n < 0 {
+                    return Err("factorial of a negative number is undefined".into());
+                }
+                Value::HugeInt(
+                    (2..=n)
+                        .try_fold(1i128, i128::checked_mul)
+                        .ok_or("factorial out of range")?,
+                )
+            }
+            Self::Binom => Value::HugeInt(binom(integer(&x)?, integer(&y)?)?),
+            Self::Gcd | Self::Lcm => {
+                let (a, b) = (integer(&x)?.unsigned_abs(), integer(&y)?.unsigned_abs());
+                let d = gcd(a, b);
+                let result = if matches!(self, Self::Lcm) && d != 0 {
+                    (a / d).checked_mul(b).ok_or("lcm value is out of range")?
+                } else {
+                    d
+                };
+                Value::HugeInt(i128::try_from(result).map_err(|_| "integer overflow")?).cast(ty)?
+            }
+            Self::Sign => {
+                let n = x.real()?;
+                Value::TinyInt(if n == 0.0 {
+                    0
+                } else if n > 0.0 {
+                    1
+                } else {
+                    -1
+                })
+            }
+            Self::Floor | Self::Ceil | Self::Trunc if ty.integer() => x.cast(ty)?,
+            Self::Floor => Value::Real(x.real()?.floor()).cast(ty)?,
+            Self::Ceil => Value::Real(x.real()?.ceil()).cast(ty)?,
+            Self::Trunc => Value::Real(x.real()?.trunc()).cast(ty)?,
+            Self::Even => {
+                let n = x.real()?;
+                Value::Real(((n.abs().ceil() / 2.).ceil() * 2.).copysign(n))
+            }
+            Self::Pow => Value::Real(x.real()?.powf(y.real()?)),
+            Self::Sqrt => Value::Real(x.real()?.sqrt()),
+            Self::Cbrt => Value::Real(x.real()?.cbrt()),
+            Self::Exp => Value::Real(x.real()?.exp()),
+            Self::Sin => Value::Real(x.real()?.sin()),
+            Self::Cos => Value::Real(x.real()?.cos()),
+            Self::Tan => Value::Real(x.real()?.tan()),
+            Self::Atan => Value::Real(x.real()?.atan()),
+            Self::Atan2 => Value::Real(x.real()?.atan2(y.real()?)),
+        })
+    }
+}
+
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn binom(n: i128, k: i128) -> Result<i128> {
+    if n < 0 || k < 0 {
+        return Err("binom with negative input is undefined".into());
+    }
+    if k > n {
+        return Ok(0);
+    }
+    let mut result = 1i128;
+    for i in 1..=k.min(n - k) {
+        // Cancel the denominator first so a representable coefficient never overflows.
+        let numerator = n - i + 1;
+        let d = gcd(numerator as u128, i as u128) as i128;
+        result = (result / (i / d))
+            .checked_mul(numerator / d)
+            .ok_or("Value out of range")?;
+    }
+    Ok(result)
+}

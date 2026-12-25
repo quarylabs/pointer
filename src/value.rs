@@ -16,6 +16,21 @@ pub(crate) enum Type {
     Text,
 }
 impl Type {
+    pub fn sql_name(self) -> Result<&'static str> {
+        Ok(match self {
+            Self::Null => r#""NULL""#,
+            Self::Mixed => return Err("no common type".into()),
+            Self::Bool => "BOOLEAN",
+            Self::TinyInt => "TINYINT",
+            Self::SmallInt => "SMALLINT",
+            Self::Int => "INTEGER",
+            Self::BigInt => "BIGINT",
+            Self::HugeInt => "HUGEINT",
+            Self::Float => "FLOAT",
+            Self::Double => "DOUBLE",
+            Self::Text => "VARCHAR",
+        })
+    }
     pub fn integer(self) -> bool {
         matches!(
             self,
@@ -45,7 +60,7 @@ impl Type {
             "hugeint" | "int128" => Ok(Self::HugeInt),
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
-            "double" => Ok(Self::Double),
+            "double" | "float8" => Ok(Self::Double),
             "varchar" | "text" | "string" => Ok(Self::Text),
             _ => Err(format!("unsupported type {s}")),
         }

@@ -25,7 +25,9 @@ VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries suppo
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
-positions, or ALL for every output column in order, with ASC/DESC and
+positions, or ALL for every output column in order. Single, ungrouped
+nonaggregate SELECTs can also sort by input names not projected; output
+names take precedence. Keys accept ASC/DESC and
 NULLS FIRST/LAST (default last). Use `SET default_null_order='nulls_first'`
 or `RESET default_null_order` to change the session default. The alias
 `null_order`, SET SESSION, PRAGMA assignments and direction-dependent modes
@@ -65,6 +67,14 @@ CHARACTER_LENGTH) counts those same values; BIT_LENGTH counts UTF-8 bits.
 UPPER/UCASE and LOWER/LCASE use Rust Unicode mappings, which can differ from
 DuckDB for special cases. REPEAT, growing REPLACE and `||` limit results to
 16 MiB. Only text overloads are supported.
+
+Numeric calls include BIT_COUNT (signed storage width), GCD, LCM,
+FACTORIAL (also postfix !), BINOM, SIGN, FLOOR, CEIL/CEILING, unary TRUNC,
+EVEN, POW/POWER (also ^), SQRT, CBRT, EXP, SIN, COS, TAN, ATAN and ATAN2.
+FACTORIAL and BINOM accept up to INTEGER and check HUGEINT overflow.
+ADD, SUBTRACT, MULTIPLY, DIVIDE and MOD use the existing operators
+(+, -, *, // and % respectively). TYPEOF reports the inferred SQL type
+without evaluating its argument. No DECIMAL or configurable IEEE mode.
 
 Integer literals start at INT and widen as needed. In integer arithmetic a
 literal that fits a TINYINT or SMALLINT operand adopts its width, unlike
