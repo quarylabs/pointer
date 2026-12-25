@@ -3,20 +3,60 @@ use std::sync::{Arc, OnceLock};
 
 type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
 
+pub(crate) type Scalar = Arc<OnceLock<(Type, Value)>>;
+
+enum Target {
+    Membership(Column),
+    Scalar(Scalar),
+    Exists(Scalar),
+}
+
 // Each enclosing query runs its uncorrelated inputs once, against its own snapshot.
 pub(crate) struct Input {
     query: Query,
-    column: Column,
+    target: Target,
 }
 
 impl Input {
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
         let table = catalog.query_input(self.query, true)?;
+        let column = match self.target {
+            Target::Exists(cell) => {
+                return cell
+                    .set((Type::Bool, Value::Bool(!table.data.rows.is_empty())))
+                    .map_err(|_| "repeated EXISTS input".into());
+            }
+            Target::Scalar(cell) => {
+                let [ty] = table.types.as_slice() else {
+                    return Err("scalar subquery must return one column".into());
+                };
+                if table.data.rows.len() > 1 {
+                    return Err(
+                        "More than one row returned by a subquery used as an expression".into(),
+                    );
+                }
+                if *ty == Type::Mixed {
+                    return Err("scalar subquery requires a common type".into());
+                }
+                let value = table
+                    .data
+                    .rows
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .unwrap_or(Value::Null);
+                let ty = *ty;
+                return cell
+                    .set((ty, coerce(value, ty)?))
+                    .map_err(|_| "repeated scalar input".into());
+            }
+            Target::Membership(column) => column,
+        };
         let [ty] = table.types.as_slice() else {
             return Err("IN query must return one column".into());
         };
         let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
-        self.column
+        column
             .set((*ty, data))
             .map_err(|_| "repeated IN input".into())
     }
@@ -37,6 +77,30 @@ pub(crate) struct Predicate {
 }
 
 impl Parser {
+    pub(crate) fn starts_query(&self, offset: usize) -> bool {
+        self.at_keyword(offset, "select") || self.at_keyword(offset, "values")
+    }
+
+    fn nested_input(&mut self, depth: u8) -> Result<Query> {
+        self.outer_depth += depth + 1;
+        let query = self.query(self.query_depth + 1)?;
+        self.outer_depth -= depth + 1;
+        self.expect(Token::RParen)?;
+        Ok(query)
+    }
+
+    pub(crate) fn scalar_input(&mut self, depth: u8, exists: bool) -> Result<Expr> {
+        let query = self.nested_input(depth)?;
+        let cell = Scalar::default();
+        let target = if exists {
+            Target::Exists(cell.clone())
+        } else {
+            Target::Scalar(cell.clone())
+        };
+        self.inputs.push(Input { query, target });
+        Ok(Expr::Scalar(cell))
+    }
+
     pub(crate) fn membership(&mut self, probe: Expr, depth: u8) -> Result<Expr> {
         let negated = self.keyword("not");
         self.require("in")?;
@@ -44,16 +108,12 @@ impl Parser {
         if !list {
             self.expect(Token::LParen)?;
         }
-        let candidates = if !list && (self.at_keyword(0, "select") || self.at_keyword(0, "values"))
-        {
-            self.outer_depth += depth + 1;
-            let query = self.query(self.query_depth + 1)?;
-            self.outer_depth -= depth + 1;
-            self.expect(Token::RParen)?;
+        let candidates = if !list && self.starts_query(0) {
+            let query = self.nested_input(depth)?;
             let column = Column::default();
             self.inputs.push(Input {
                 query,
-                column: column.clone(),
+                target: Target::Membership(column.clone()),
             });
             Candidates::Query(column)
         } else {

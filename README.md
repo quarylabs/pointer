@@ -38,6 +38,10 @@ in the candidates. Otherwise a NULL makes the result unknown, except that
 bracketed lists ignore NULL elements and an empty subquery never matches,
 even for a NULL probe. Subqueries are materialized once per enclosing query
 or UPDATE/DELETE. No correlated or multi-column membership.
+Parenthesized SELECT and VALUES expressions require one column. Zero rows
+produce a typed NULL, one returns its value, and more than one raises an error
+after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.
+Both are eager and uncorrelated; EXISTS also evaluates the projection.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
