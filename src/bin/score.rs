@@ -249,6 +249,26 @@ fn record(
     }
 }
 
+fn require(name: &str) -> Result<(), String> {
+    let present = match name.to_ascii_lowercase().as_str() {
+        "64bit" => cfg!(target_pointer_width = "64"),
+        "linux" => cfg!(target_os = "linux"),
+        "windows" => cfg!(windows),
+        "notwindows" => !cfg!(windows),
+        "notmingw" => !cfg!(all(windows, target_env = "gnu")),
+        "notmusl" => !cfg!(target_env = "musl"),
+        // run owns one shared in-memory database for the entire file. There is
+        // neither forced disk storage nor a between-query reload to disable.
+        "skip_reload" | "noforcestorage" | "no_force_storage" => return Ok(()),
+        _ => return Err(format!("unsupported requirement: {name}")),
+    };
+    if present {
+        Ok(())
+    } else {
+        Err(format!("unmet requirement: {name}"))
+    }
+}
+
 fn run(input: &str) -> (usize, usize, String) {
     let lines: Vec<_> = input.lines().collect();
     let mut records = vec![];
@@ -258,7 +278,7 @@ fn run(input: &str) -> (usize, usize, String) {
             // A comment can terminate a single-line directive without a blank line.
             if matches!(
                 block[0].split_ascii_whitespace().next(),
-                Some("loop" | "foreach" | "endloop")
+                Some("loop" | "foreach" | "endloop" | "require")
             ) && block.get(1).is_some_and(|s| s.starts_with('#'))
             {
                 records.push(&block[..1]);
@@ -274,18 +294,20 @@ fn run(input: &str) -> (usize, usize, String) {
         return (0, 0, "empty".into());
     }
     let mut loops: Vec<Loop> = vec![];
+    let mut last_sql = None;
     let mut i = 0;
     while i < records.len() {
         let lines = records[i];
         let header: Vec<_> = lines[0].split_ascii_whitespace().collect();
         let single_line = lines.len() == 1;
         let result = match header.as_slice() {
+            ["require", name] if single_line => require(name),
             ["loop" | "foreach", ..] if single_line => {
                 Loop::new(i, &header).map(|frame| loops.push(frame))
             }
             ["endloop"] if single_line => match loops.pop() {
                 None => Err("unmatched endloop".into()),
-                Some(frame) if i == frame.start + 1 => Err("empty loop body".into()),
+                Some(frame) if last_sql <= Some(frame.start) => Err("empty loop body".into()),
                 Some(mut frame) => {
                     if let Some(value) = frame.remaining.next() {
                         frame.value = value;
@@ -295,7 +317,7 @@ fn run(input: &str) -> (usize, usize, String) {
                     Ok(())
                 }
             },
-            _ => record(&mut db, &header, lines, &loops),
+            _ => record(&mut db, &header, lines, &loops).map(|()| last_sql = Some(i)),
         };
         if let Err(e) = result {
             let mut status = format!("record {}: ", i + 1);
@@ -313,6 +335,9 @@ fn run(input: &str) -> (usize, usize, String) {
             records.len(),
             format!("record {}: missing endloop", frame.start + 1),
         );
+    }
+    if last_sql.is_none() {
+        return (records.len(), records.len(), "no SQL records".into());
     }
     (records.len(), records.len(), "PASS".into())
 }
@@ -498,6 +523,53 @@ select n from t
         }
         assert_ne!(run(&format!("loop i 0 1\n\n{query}")).2, "PASS");
         assert_ne!(run(&format!("{query}\n\nendloop")).2, "PASS");
+    }
+
+    #[test]
+    fn requirements_preserve_the_session_and_check_all_sql() {
+        let input = "require noforcestorage\n\nstatement ok\ncreate table t(i int)\n\n\
+                     require skip_reload\n# keep the table\nstatement ok\ninsert into t values (7)\n\n\
+                     require no_force_storage\n\nquery I\nselect i from t\n----\n7";
+        assert_eq!(run(input), (6, 6, "PASS".into()));
+        assert!(
+            run(&input.replace("----\n7", "----\n8"))
+                .2
+                .contains("record 6: row 1")
+        );
+    }
+
+    #[test]
+    fn checks_the_worker_target() {
+        for (name, present) in [
+            ("64bit", size_of::<usize>() == 8),
+            ("linux", env::consts::OS == "linux"),
+            ("windows", env::consts::OS == "windows"),
+            ("NOTWINDOWS", env::consts::OS != "windows"),
+        ] {
+            let input = format!("require {name}\n\nquery I\nselect 1\n----\n1");
+            let (passed, _, status) = run(&input);
+            assert_eq!(status == "PASS", present, "{name}");
+            assert_eq!(passed, if present { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn requirements_cannot_replace_sql_or_hide_other_directives() {
+        let query = "query I\nselect 1\n----\n1";
+        assert_ne!(run("require skip_reload").2, "PASS");
+        for bad in [
+            "require",
+            "require skip_reload extra",
+            "require skip_reload\nstatement ok\ninvalid",
+            "require skip_reload\n# comment\nskipif duckdb",
+            "require parquet",
+            "require vector_size 2048",
+            "require ram 16gb",
+            "require skip_reload\n\nrestart",
+            "loop i 0 1\n\nrequire skip_reload\n\nendloop",
+        ] {
+            assert_ne!(run(&format!("{query}\n\n{bad}")).2, "PASS", "{bad}");
+        }
     }
 
     #[test]

@@ -88,7 +88,7 @@ Each file runs in a separate Rust worker (256 MiB address space, 2 CPU seconds,
 3 wall seconds). Only the harness uses process isolation. TSV reports the path,
 passed record prefix, blank-line-delimited block count excluding comment-only
 blocks, and PASS or the first failure. A comment can also delimit a single-line
-loop directive. Counts are physical blocks, not expanded
+loop or require directive. Counts are physical blocks, not expanded
 iterations: a failure inside a loop reports the failing block and current
 bindings, not the number of SQL commands executed. Read/worker errors are nonpasses
 with unknown totals. CI compares whole-file passes against a fresh base run,
@@ -107,7 +107,12 @@ Bindings replace `{name}` or `${name}` in SQL only. Foreach supports literal
 tokens, comma-separated tuples and the pinned signed, unsigned, integral,
 numeric and alltypes collections. Empty loops, exclusions, dynamic collections,
 parallel loops and control flow like `continue` are nonpasses.
-Other directives including skips, requirements, labels, hashes and unsupported
+Single-line `require` checks use the worker target for `64bit`, `linux`,
+`windows`, `notwindows`, `notmingw` and `notmusl`. One in-memory session per
+file satisfies `skip_reload`, `noforcestorage` and `no_force_storage`.
+Unmet or unknown requirements fail rather than skip. A file or loop body
+with only requirements cannot pass.
+Other directives including skips, labels, hashes and unsupported
 expectations are nonpasses. Comparison uses exact text, NULL, boolean forms,
 integer parsing and DuckDB's floating tolerance. This conservative subset can
 reject valid upstream results; it does not implement the full SQLLogicTest runner.
@@ -122,6 +127,8 @@ See LICENSE.duckdb for upstream attribution.
 | Explicit joins and ORDER BY ALL | 25/6173 | 0/905 | 25/7078 |
 | Table changes and row mutations | 35/6173 | 0/905 | 35/7078 |
 | Row reuse and bounded top-N sorting | 36/6173 | 0/905 | 36/7078 |
+| Including sequential loops and platform requirements | 37/6173 | 0/905 | 37/7078 |
+| Named connections and transactions | 51/6173 | 2/905 | 53/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
