@@ -307,7 +307,8 @@ impl Expr {
                 *self = catalog.scalar(std::mem::take(q))?;
             }
             Self::TypeOf(x) => {
-                x.bind_scope(names, columns, catalog, aliases, offset)?;
+                // Type-only references must not schedule QUALIFY alias evaluation.
+                x.bind_scope(names, columns, catalog, &mut aliases.to_vec(), offset)?;
                 *self = Self::Literal(Value::Text(x.ty(columns).sql_name()?));
             }
             Self::OctetLength(x) => {

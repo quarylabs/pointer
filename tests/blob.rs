@@ -2,6 +2,18 @@ use Value::{Blob, Int, Null, Text};
 use pointer::{Session, Value};
 
 #[test]
+fn typeof_does_not_evaluate_a_discarded_qualify_alias() {
+    let rows = Session::default()
+        .execute_one(
+            "select cast(v as int) as n from (values (1,'1'),(2,'bad')) t(i,v)
+         qualify typeof(n) = 'INTEGER' and row_number() over (order by i) = 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1)]]);
+}
+
+#[test]
 fn byte_length_binds_returning_columns_and_qualify_aliases() {
     let mut db = Session::default();
     db.execute_one("create table t (b bytea)").unwrap();

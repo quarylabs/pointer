@@ -10,6 +10,7 @@ use std::sync::Arc;
 use window::Qualify;
 pub(super) use window::Window;
 
+#[derive(Clone)]
 pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
