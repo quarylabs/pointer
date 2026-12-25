@@ -46,7 +46,7 @@ impl Type {
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
             "double" => Ok(Self::Double),
-            "varchar" | "text" => Ok(Self::Text),
+            "varchar" | "text" | "string" => Ok(Self::Text),
             _ => Err(format!("unsupported type {s}")),
         }
     }

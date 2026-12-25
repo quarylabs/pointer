@@ -55,6 +55,17 @@ Integer and boolean sums accumulate in checked HUGEINT, floating sums in DOUBLE.
 SUM, MIN and MAX return NULL for empty or all-NULL inputs. COUNT(DISTINCT expr)
 counts unique non-NULL keys separately in each group. CONCAT accepts one or
 more scalar arguments, skips NULLs and returns text (empty for all NULLs).
+
+For VARCHAR (also STRING), `||` propagates NULL, as do the text functions.
+PREFIX (STARTS_WITH or `^@`), SUFFIX (ENDS_WITH) and CONTAINS match case
+sensitively. INSTR and STRPOS take the string before the needle;
+POSITION(needle IN string) reverses those arguments. Positions count Unicode
+scalar values from one, or return zero for no match. LENGTH (LEN, CHAR_LENGTH,
+CHARACTER_LENGTH) counts those same values; BIT_LENGTH counts UTF-8 bits.
+UPPER/UCASE and LOWER/LCASE use Rust Unicode mappings, which can differ from
+DuckDB for special cases. REPEAT, growing REPLACE and `||` limit results to
+16 MiB. Only text overloads are supported.
+
 Integer literals start at INT and widen as needed. In integer arithmetic a
 literal that fits a TINYINT or SMALLINT operand adopts its width, unlike
 an explicit INT cast. CASE, COALESCE and VALUES also distinguish fitting
