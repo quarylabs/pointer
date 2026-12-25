@@ -46,6 +46,10 @@ inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
 columns default to INT.
 
+CREATE OR REPLACE TABLE accepts either a typed definition or AS SELECT.
+The query can read the old table. Only a fully validated replacement
+overwrites its schema, defaults and rows, subject to transaction rollback.
+
 ALTER TABLE can rename tables or columns, add or drop columns, change a
 column type (optionally USING an expression), and set or drop constant
 defaults. Added columns backfill existing rows. INSERT with a column list

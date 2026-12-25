@@ -44,8 +44,8 @@ pub(super) struct Table {
 
 pub(super) enum Statement {
     Threads(Option<Expr>),
-    Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
-    CreateAs(String, Query),
+    Create(String, bool, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
+    CreateAs(String, bool, Query),
     Insert(String, Option<Vec<String>>, Query),
     Mutate(String, Mutation),
     Read(Query),
@@ -361,10 +361,14 @@ impl Parser {
             self.expect(Token::Eq)?;
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
+            let replace = self.keyword("or");
+            if replace {
+                self.require("replace")?;
+            }
             self.require("table")?;
             let name = self.ident()?;
             if self.keyword("as") {
-                return Ok(Statement::CreateAs(name, self.query(0)?));
+                return Ok(Statement::CreateAs(name, replace, self.query(0)?));
             }
             self.expect(Token::LParen)?;
             let mut names = vec![];
@@ -383,7 +387,7 @@ impl Parser {
                 }
             }
             self.expect(Token::RParen)?;
-            Ok(Statement::Create(name, names, types, defaults))
+            Ok(Statement::Create(name, replace, names, types, defaults))
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
@@ -653,8 +657,8 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(name, q) => {
-                if self.tables.contains_key(&name) {
+            Statement::CreateAs(name, replace, q) => {
+                if !replace && self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
                 let mut table = self.query(q)?;
@@ -676,8 +680,8 @@ impl Catalog {
                 self.tables
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
-            Statement::Create(name, names, types, defaults) => {
-                if self.tables.contains_key(&name) {
+            Statement::Create(name, replace, names, types, defaults) => {
+                if !replace && self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
                 let defaults = defaults
