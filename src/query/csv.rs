@@ -1,0 +1,291 @@
+use super::{Catalog, HashSet, Output, Parser, Result, Table, Token, Type, Value};
+
+#[derive(Clone, Default)]
+pub(super) struct Scan {
+    path: String,
+    header: Option<bool>,
+    delimiter: Option<char>,
+    skip: usize,
+    all_varchar: bool,
+    quoted_nulls: bool,
+    null: String,
+    columns: Vec<(String, Type)>,
+}
+
+impl Parser {
+    pub(super) fn csv_shorthand(&self) -> bool {
+        matches!(self.tokens.as_slice(), [Token::Word(from), Token::Word(name), Token::LParen, ..]
+            if from.quote_style.is_none() && from.value.eq_ignore_ascii_case("from")
+            && name.quote_style.is_none() && (name.value.eq_ignore_ascii_case("read_csv")
+                || name.value.eq_ignore_ascii_case("read_csv_auto")))
+    }
+
+    fn csv_string(&mut self) -> Result<String> {
+        match self.tokens.next() {
+            Some(Token::SingleQuotedString(s)) => Ok(s),
+            _ => Err("expected CSV string literal".into()),
+        }
+    }
+
+    fn csv_bool(&mut self) -> Result<bool> {
+        if self.keyword("true") || self.eat(Token::Number("1".into(), false)) {
+            Ok(true)
+        } else if self.keyword("false") || self.eat(Token::Number("0".into(), false)) {
+            Ok(false)
+        } else {
+            Err("expected CSV boolean".into())
+        }
+    }
+
+    pub(super) fn csv_scan(&mut self) -> Result<Scan> {
+        let mut scan = Scan {
+            path: self.csv_string()?,
+            quoted_nulls: true,
+            ..Scan::default()
+        };
+        let mut seen = HashSet::new();
+        let mut detect = true;
+        while self.eat(Token::Comma) {
+            let mut key = self.ident()?;
+            if matches!(key.as_str(), "sep" | "delimiter") {
+                key = "delim".into();
+            }
+            if !seen.insert(key.clone()) {
+                return Err("duplicate CSV option".into());
+            }
+            self.expect(Token::Eq)?;
+            match key.as_str() {
+                "header" => scan.header = Some(self.csv_bool()?),
+                "auto_detect" => detect = self.csv_bool()?,
+                "all_varchar" => scan.all_varchar = self.csv_bool()?,
+                "allow_quoted_nulls" => scan.quoted_nulls = self.csv_bool()?,
+                "nullstr" => scan.null = self.csv_string()?,
+                "skip" => scan.skip = self.nonnegative_integer()?,
+                "delim" => {
+                    let delim = self.csv_string()?;
+                    scan.delimiter = Some(match delim.as_str() {
+                        "\\t" => '\t',
+                        s if s.chars().count() == 1 && !s.contains(['"', '\r', '\n', '\0']) => {
+                            s.chars().next().unwrap()
+                        }
+                        _ => return Err("expected one CSV delimiter".into()),
+                    });
+                }
+                "columns" => {
+                    self.expect(Token::LBrace)?;
+                    let mut names = HashSet::new();
+                    loop {
+                        let name = self.csv_string()?.to_ascii_lowercase();
+                        if name.is_empty() || !names.insert(name.clone()) {
+                            return Err("invalid CSV column name".into());
+                        }
+                        self.expect(Token::Colon)?;
+                        let ty = Type::parse(&self.csv_string()?)?;
+                        scan.columns.push((name, ty));
+                        if !self.eat(Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(Token::RBrace)?;
+                }
+                _ => return Err(format!("unsupported CSV option {key}")),
+            }
+        }
+        self.expect(Token::RParen)?;
+        if !detect {
+            if scan.columns.is_empty() {
+                return Err("CSV columns required without detection".into());
+            }
+            scan.header.get_or_insert(false);
+            scan.delimiter.get_or_insert(',');
+        }
+        if scan.all_varchar && !scan.columns.is_empty() {
+            return Err("cannot combine columns and all_varchar".into());
+        }
+        Ok(scan)
+    }
+}
+
+type Record = Vec<Option<String>>;
+
+impl Scan {
+    fn records(&self, input: &str, delim: char) -> Result<Vec<Record>> {
+        let mut chars = input.chars().peekable();
+        let mut records: Vec<Record> = Vec::new();
+        let mut fields = 0;
+        while chars.peek().is_some() {
+            let blank = matches!(chars.peek(), Some('\r' | '\n'));
+            let mut row = vec![];
+            loop {
+                fields += 1;
+                if fields > 200_000 || row.len() >= 2048 {
+                    return Err("CSV field limit".into());
+                }
+                let mut value = String::new();
+                if delim != ' ' {
+                    while chars.next_if_eq(&' ').is_some() {
+                        value.push(' ');
+                    }
+                }
+                let quoted = chars.next_if_eq(&'"').is_some();
+                if quoted {
+                    value.clear();
+                    loop {
+                        match chars.next() {
+                            Some('"') if chars.next_if_eq(&'"').is_none() => break,
+                            Some(c) => value.push(c),
+                            None => return Err("unterminated CSV quote".into()),
+                        }
+                    }
+                    if delim != ' ' {
+                        while chars.next_if_eq(&' ').is_some() {}
+                    }
+                } else {
+                    while let Some(c) = chars.next_if(|&c| c != delim && !matches!(c, '\n' | '\r'))
+                    {
+                        value.push(c);
+                    }
+                }
+                let null = value == self.null && (!quoted || self.quoted_nulls);
+                row.push((!null).then_some(value));
+                match chars.next() {
+                    Some(c) if c == delim => continue,
+                    Some('\r') => {
+                        chars.next_if_eq(&'\n');
+                    }
+                    Some('\n') | None => {}
+                    _ => return Err("invalid character after CSV quote".into()),
+                }
+                break;
+            }
+            if !blank || records.first().is_some_and(|r| r.len() == 1) {
+                if records
+                    .first()
+                    .is_some_and(|first| first.len() != row.len())
+                {
+                    return Err("inconsistent CSV width".into());
+                }
+                records.push(row);
+            }
+        }
+        Ok(records)
+    }
+
+    pub(super) fn read(&self, catalog: &Catalog) -> Result<Table> {
+        let reader = catalog.csv.as_ref().ok_or("CSV fixtures disabled")?;
+        let input = reader(&self.path)?;
+        let input = input.strip_prefix('\u{feff}').unwrap_or(&input);
+        if input.contains('\0') {
+            return Err("invalid CSV text".into());
+        }
+        let mut input = input;
+        for _ in 0..self.skip {
+            let (line, rest) = input.split_once(['\r', '\n']).ok_or("CSV skip past end")?;
+            input = if input.as_bytes()[line.len()] == b'\r' {
+                rest.strip_prefix('\n').unwrap_or(rest)
+            } else {
+                rest
+            };
+        }
+        let delim = self.delimiter.unwrap_or_else(|| detect_delimiter(input));
+        let records = self.records(input, delim)?;
+        let first = records.first().ok_or("empty CSV fixture")?;
+        let width = first.len();
+        let header = self
+            .header
+            .unwrap_or_else(|| first.iter().flatten().all(|s| infer(s) == Type::Text));
+        let (names, types): (Vec<_>, Vec<_>) = if !self.columns.is_empty() {
+            if width != self.columns.len() {
+                return Err("wrong CSV column count".into());
+            }
+            self.columns.iter().cloned().unzip()
+        } else {
+            let mut seen = std::collections::HashMap::new();
+            let mut names = vec![];
+            let digits = (width - 1).to_string().len();
+            for (i, field) in first.iter().enumerate() {
+                let name = field
+                    .as_deref()
+                    .filter(|s| header && !s.trim().is_empty())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| format!("column{i:0digits$}"));
+                let mut unique = name.clone();
+                while seen.contains_key(&unique) {
+                    let suffix = seen.get_mut(&name).unwrap();
+                    *suffix += 1;
+                    unique = format!("{name}_{suffix}");
+                }
+                seen.insert(unique.clone(), 0);
+                names.push(unique);
+            }
+            let mut types = vec![Type::Null; width];
+            if !self.all_varchar {
+                for row in &records[usize::from(header)..] {
+                    for (ty, cell) in types.iter_mut().zip(row) {
+                        if let Some(s) = cell {
+                            *ty = ty.common(infer(s));
+                        }
+                    }
+                }
+            }
+            for ty in &mut types {
+                if matches!(ty, Type::Null | Type::Mixed) {
+                    *ty = Type::Text;
+                }
+            }
+            (names, types)
+        };
+        let mut rows = vec![];
+        for record in records.into_iter().skip(usize::from(header)) {
+            let mut row = vec![];
+            for (cell, ty) in record.into_iter().zip(&types) {
+                row.push(match cell {
+                    None => Value::Null,
+                    Some(s) if *ty == Type::Bool && s.trim().eq_ignore_ascii_case("true") => {
+                        Value::Bool(true)
+                    }
+                    Some(s) if *ty == Type::Bool && s.trim().eq_ignore_ascii_case("false") => {
+                        Value::Bool(false)
+                    }
+                    Some(s) => Value::Text(s).cast(*ty).map_err(|_| "invalid CSV value")?,
+                });
+            }
+            rows.push(row);
+        }
+        Ok(Table {
+            types,
+            data: Output { names, rows },
+        })
+    }
+}
+
+fn infer(s: &str) -> Type {
+    let s = s.trim();
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") {
+        Type::Bool
+    } else if s.starts_with('+')
+        || (digits.starts_with('0') && digits.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+    {
+        Type::Text
+    } else if s.parse::<i32>().is_ok() {
+        Type::Int
+    } else if s.contains(['.', 'E', 'e']) && s.parse::<f64>().is_ok() {
+        Type::Double
+    } else {
+        Type::Text
+    }
+}
+
+fn detect_delimiter(input: &str) -> char {
+    let mut quoted = false;
+    for c in input.trim_start_matches(['\r', '\n']).chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '\r' | '\n' if !quoted => break,
+            ',' | ';' | '|' | '\t' if !quoted => return c,
+            _ => {}
+        }
+    }
+    ','
+}

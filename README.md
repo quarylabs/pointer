@@ -92,9 +92,27 @@ On Linux with stable Rust (edition 2024, 1.88+), GNU timeout and util-linux prli
 cargo test --locked
 rev=0a7e8df597f639b8e9d582962b9ae329a76e38e9
 curl -fsSL "https://codeload.github.com/duckdb/duckdb/tar.gz/$rev" |
-  tar xz "duckdb-$rev/test/sql"
-cargo run --locked --bin score -- "duckdb-$rev/test/sql" > score.tsv
+  tar xz "duckdb-$rev/test/sql" "duckdb-$rev/data/csv"
+cargo run --locked --bin score -- "duckdb-$rev/test/sql" --fixture-root "duckdb-$rev/data/csv" > score.tsv
 ```
+
+Only the scorer with an explicit fixture root enables local CSV reads (Linux
+5.6+ with openat2). Point it at the trusted pin's data/csv directory. The
+CLI and default sessions have no file reader. Only single quoted literal
+paths starting with `{DATA_DIR}/csv/` or `data/csv/` and ending in `.csv`
+are supported. No URLs, globs, traversal, links, mount crossings, or writes.
+Inputs must be regular UTF-8 files up to 4 MiB, 200,000 fields and 2,048
+columns. Invalid input and unsupported options are errors, not skipped rows.
+
+`SELECT * FROM read_csv('data/csv/people.csv')`, `read_csv_auto` and their
+`FROM` shorthand use the same native reader. It handles double quotes,
+doubled escapes, embedded newlines, and the options `header`, `delim`
+(`sep`, `delimiter`), `skip` (physical lines), `nullstr`, `allow_quoted_nulls`,
+`all_varchar`, `columns={'id':'int','name':'varchar'}` and `auto_detect`.
+Detection is approximate: first unquoted comma, semicolon, pipe or tab
+on the first nonempty line, an all-text/null first row as header, then
+whole-column INT, DOUBLE, BOOLEAN or VARCHAR inference. Wider integers
+and dates remain text. Use explicit options for ambiguous inputs.
 
 The scorer inventories every .test and .test_slow recursively and checks the
 two totals. Use the pinned tree, not just any directory with matching counts.
