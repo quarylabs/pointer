@@ -5,6 +5,17 @@ fn csv(text: &'static str) -> Session {
 }
 
 #[test]
+fn matching_varchar_names_override_castability() {
+    let sql = "from read_csv('test', columns={'name':'varchar'})";
+    for input in ["Name\nAlice", "Alice"] {
+        assert_eq!(
+            csv(input).execute_one(sql).unwrap().rows,
+            vec![vec![Text("Alice".into())]]
+        );
+    }
+}
+
+#[test]
 fn typed_first_row_is_not_a_header() {
     for text in ["001\n002", "id\n001\n002"] {
         let result = csv(text)

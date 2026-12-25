@@ -202,6 +202,13 @@ impl Scan {
         let first = records.first().ok_or("empty CSV fixture")?;
         let width = first.len();
         let header = self.header.unwrap_or_else(|| {
+            if first.iter().zip(&self.columns).all(|(cell, (name, _))| {
+                cell.as_ref()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(name))
+            }) && width == self.columns.len()
+            {
+                return true;
+            }
             first.iter().flatten().all(|s| infer(s) == Type::Text)
                 && (self.columns.is_empty()
                     || first.iter().zip(&self.columns).any(|(cell, (_, ty))| {
