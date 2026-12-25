@@ -160,8 +160,8 @@ pub(super) struct Query {
     order: Vec<SortKey>,
     limit: Option<usize>,
 }
-struct SortKey {
-    column: SortColumn,
+struct SortKey<C = SortColumn> {
+    column: C,
     descending: bool,
     nulls_first: Option<bool>,
 }
@@ -223,7 +223,8 @@ impl SortKey {
         };
         Ok(index..index + 1)
     }
-
+}
+impl<C> SortKey<C> {
     fn compare(&self, a: &Value, b: &Value, ty: Type, nulls_first: bool) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
@@ -272,11 +273,73 @@ pub(super) enum Aggregate {
     Min(Expr),
     Max(Expr),
     Sum(Expr),
-    List(Expr, super::list::Budget),
+    List(Expr, super::list::Budget, Option<Box<ListOrder>>),
 }
 pub(super) struct Distinct {
     ty: Type,
     seen: HashSet<(usize, GroupKey)>,
+}
+
+pub(super) struct ListOrder {
+    keys: Vec<SortKey<(Expr, Type)>>,
+    groups: Vec<Vec<(super::Row, Value)>>,
+}
+
+impl ListOrder {
+    fn push(
+        &mut self,
+        group: usize,
+        row: &[Value],
+        value: Value,
+        budget: &mut super::list::Budget,
+    ) -> Result<()> {
+        let mut keys = Vec::with_capacity(self.keys.len());
+        for key in &self.keys {
+            let (expr, ty) = &key.column;
+            let v = expr.eval(row)?.cast(*ty)?;
+            budget.charge(&v)?;
+            keys.push(v);
+        }
+        if self.groups.len() <= group {
+            self.groups.resize_with(group + 1, Vec::new);
+        }
+        let entries = &mut self.groups[group];
+        entries
+            .try_reserve(1)
+            .map_err(|_| "not enough memory for LIST")?;
+        entries.push((keys, value));
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        rows: &mut [super::Row],
+        slot: usize,
+        ty: Type,
+        nulls: NullOrder,
+    ) -> Result<()> {
+        for (row, mut entries) in rows.iter_mut().zip(self.groups) {
+            if entries.is_empty() {
+                continue;
+            }
+            entries.sort_by(|(a, _), (b, _)| {
+                self.keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| {
+                        let first = key
+                            .nulls_first
+                            .unwrap_or_else(|| nulls.first(key.descending));
+                        key.compare(&a[i], &b[i], key.column.1, first)
+                    })
+                    .find(|cmp| !cmp.is_eq())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let values = entries.into_iter().map(|(_, value)| value).collect();
+            row[slot] = super::List::build(ty, values)?;
+        }
+        Ok(())
+    }
 }
 
 impl Aggregate {
@@ -349,9 +412,12 @@ impl Aggregate {
 
     fn update(&mut self, state: &mut Value, ty: Type, row: &[Value], group: usize) -> Result<()> {
         match self {
-            Self::List(x, budget) => {
+            Self::List(x, budget, order) => {
                 let value = x.eval(row)?.cast(ty.child()?)?;
                 budget.charge(&value)?;
+                if let Some(order) = order {
+                    return order.push(group, row, value, budget);
+                }
                 if *state == Value::Null {
                     *state = super::List::build(ty, vec![])?;
                 }
@@ -784,9 +850,26 @@ impl Parser {
                         items.push(Item::Aggregate(count, self.alias()?))
                     } else if self.function("list") || self.function("array_agg") {
                         let arg = self.expr(0, 0)?;
+                        let order = if self.keyword("order") {
+                            self.require("by")?;
+                            let mut keys = vec![];
+                            loop {
+                                let key = self.expr(0, 0)?;
+                                keys.push(self.sort_key((key, Type::Null))?);
+                                if !self.eat(Token::Comma) {
+                                    break;
+                                }
+                            }
+                            Some(Box::new(ListOrder {
+                                keys,
+                                groups: vec![],
+                            }))
+                        } else {
+                            None
+                        };
                         self.expect(Token::RParen)?;
                         items.push(Item::Aggregate(
-                            Aggregate::List(arg, Default::default()),
+                            Aggregate::List(arg, Default::default(), order),
                             self.alias()?,
                         ))
                     } else if self.function("sum") {
@@ -859,21 +942,8 @@ impl Parser {
                 } else {
                     SortColumn::Name(self.ident()?)
                 };
-                let descending = !self.keyword("asc") && self.keyword("desc");
-                let nulls_first = if !self.keyword("nulls") {
-                    None
-                } else if self.keyword("first") {
-                    Some(true)
-                } else {
-                    self.require("last")?;
-                    Some(false)
-                };
                 let all = matches!(column, SortColumn::All);
-                order.push(SortKey {
-                    column,
-                    descending,
-                    nulls_first,
-                });
+                order.push(self.sort_key(column)?);
                 if all || !self.eat(Token::Comma) {
                     break;
                 }
@@ -887,6 +957,22 @@ impl Parser {
             terms,
             order,
             limit,
+        })
+    }
+    fn sort_key<C>(&mut self, column: C) -> Result<SortKey<C>> {
+        let descending = !self.keyword("asc") && self.keyword("desc");
+        let nulls_first = if !self.keyword("nulls") {
+            None
+        } else if self.keyword("first") {
+            Some(true)
+        } else {
+            self.require("last")?;
+            Some(false)
+        };
+        Ok(SortKey {
+            column,
+            descending,
+            nulls_first,
         })
     }
     fn nonnegative_integer(&mut self) -> Result<usize> {
@@ -1408,7 +1494,17 @@ impl Session {
                             exprs.push(Expr::Literal(Value::BigInt(0)));
                             types.push(Type::BigInt);
                         }
-                        Aggregate::List(x, _) => {
+                        Aggregate::List(x, _, order) => {
+                            if let Some(order) = order {
+                                for key in &mut order.keys {
+                                    let (expr, ty) = &mut key.column;
+                                    expr.bind(&names, &columns)?;
+                                    *ty = expr.ty(&columns);
+                                    if *ty == Type::Mixed {
+                                        return Err("invalid LIST order key type".into());
+                                    }
+                                }
+                            }
                             x.bind(&names, &columns)?;
                             let ty = x.ty(&columns).list();
                             if ty == Type::Mixed {
@@ -1581,6 +1677,10 @@ impl Session {
             Cow::Owned(input) => input.into_iter().try_for_each(|row| consume(&row))?,
         }
         for (i, agg) in aggregates {
+            if let Aggregate::List(_, _, Some(order)) = agg {
+                order.finish(&mut out.rows, i, types[i], self.default_null_order)?;
+                continue;
+            }
             if matches!(agg, Aggregate::Sum(_)) && matches!(types[i], Type::Decimal(..)) {
                 for row in &out.rows {
                     if let Value::Decimal(d) = &row[i]

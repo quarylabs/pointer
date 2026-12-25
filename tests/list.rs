@@ -221,3 +221,64 @@ fn filtered_columns_share_stored_list_payloads() {
     };
     assert!(std::sync::Arc::ptr_eq(a, b));
 }
+
+#[test]
+fn ordered_lists_are_stable_and_independent_per_group() {
+    let result = Session::default()
+        .execute_one(
+            "select g, list(v order by k desc nulls first, id) as sorted,
+         array_agg(v order by k), list(v), count(*)
+         from (values (1, 2, 'a', 2), (2, 1, 'b', 1), (1, null, 'c', 0),
+                      (1, 2, null, 1), (2, 3, 'd', 2), (1, 2, 'e', 1)) t(g,k,v,id)
+         group by g order by g desc",
+        )
+        .unwrap();
+    let rows: Vec<Vec<_>> = result
+        .rows
+        .iter()
+        .map(|r| r.iter().map(ToString::to_string).collect())
+        .collect();
+    assert_eq!(rows[0], ["2", "[d, b]", "[b, d]", "[b, d]", "2"]);
+    assert_eq!(
+        rows[1],
+        [
+            "1",
+            "[c, NULL, e, a]",
+            "[a, NULL, e, c]",
+            "[a, c, NULL, e]",
+            "4"
+        ]
+    );
+}
+
+#[test]
+fn ordered_lists_bind_input_expressions_even_when_empty() {
+    assert_eq!(
+        row("select list(i order by i) from range(0) t(i)"),
+        ["NULL"]
+    );
+    assert!(
+        Session::default()
+            .execute_one("select list(i order by missing) from range(0) t(i)")
+            .is_err()
+    );
+    assert_eq!(
+        row("select array_agg([i] order by 0 - i) from range(3) t(i) where i > 0"),
+        ["[[2], [1]]"]
+    );
+}
+
+#[test]
+fn ordered_lists_use_session_null_order_unless_overridden() {
+    let mut db = Session::default();
+    db.execute_one("set default_null_order = 'NULLS_FIRST'")
+        .unwrap();
+    let result = db
+        .execute_one(
+            "select list(i order by i desc), list(i order by i desc nulls last)
+        from (values (1), (null), (2)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(result.rows[0][0].to_string(), "[NULL, 2, 1]");
+    assert_eq!(result.rows[0][1].to_string(), "[2, 1, NULL]");
+}

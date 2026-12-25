@@ -43,11 +43,14 @@ both endpoints (`a[2:4]`, `a[:-:-1]`). LENGTH, ARRAY_LENGTH, LIST_EXTRACT,
 LIST_SLICE, LIST_CONTAINS, LIST_POSITION, LIST_APPEND, LIST_PREPEND,
 LIST_REVERSE, FLATTEN and LIST_CONCAT are supported. CONCAT skips NULL
 lists while `||` propagates them. LIST and ARRAY_AGG collect rows in input
-order, including NULLs, and return NULL on empty input. Lists compare
+order, including NULLs, and return NULL on empty input. An optional local
+ORDER BY (e.g. `LIST(v ORDER BY k DESC NULLS FIRST, id)`) sorts each
+group independently, preserving input order for ties. Sort keys count
+toward the same payload budget as the values. Lists compare
 lexicographically with NULL children last. Nesting is limited to 64 levels;
 computed projections and individual LIST aggregates have a 32 MiB list
-payload budget. No fixed-size arrays, string-to-list parsing, UNNEST,
-lambda expressions or aggregate-local ordering.
+payload budget. No fixed-size arrays, string-to-list parsing, UNNEST or
+lambda expressions.
 
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
