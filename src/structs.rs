@@ -262,7 +262,7 @@ impl Parser {
     }
 }
 impl Schema {
-    fn checked(named: bool, fields: Vec<(Option<String>, Type)>) -> Result<Type> {
+    pub(super) fn checked(named: bool, fields: Vec<(Option<String>, Type)>) -> Result<Type> {
         let mut seen = std::collections::HashSet::new();
         for (key, _) in &fields {
             if let Some(name) = key

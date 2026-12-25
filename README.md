@@ -129,6 +129,10 @@ It accepts DATE literals and casts, including BC years, epoch and infinities.
 Adding or subtracting INTEGER days checks the finite range; subtracting dates
 returns BIGINT days. MAKE_DATE, LAST_DAY, ISFINITE, ISINF, EXTRACT and
 constant-unit DATE_PART support calendar queries, including ISO weeks.
+DATE_PART(['year', 'month', 'day'], d) returns an ordered STRUCT. A NULL
+input returns NULL; infinite inputs yield NULL fields. DAYNAME and MONTHNAME
+use English names. STRFTIME(value, constant_format) supports calendar fields
+%Y %m %d %j %A %B, weeks %G %V %U %W, clock fields %H %M %S and %%.
 DATE_DIFF counts year, quarter and month boundaries, whole weeks, or fixed
 units from days through microseconds. A text cast can include a local clock
 (HH:MM[:SS[.fraction]]). TIMESTAMP (alias DATETIME) stores signed microseconds

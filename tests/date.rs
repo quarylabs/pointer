@@ -1,5 +1,79 @@
 use pointer::Session;
 
+#[test]
+fn ordered_calendar_fields() {
+    assert_eq!(row("select datepart(['Day','month','year'],date '2000-02-29'),
+        date_part(['year','month','day'],d) <> {'year':year(d),'month':month(d),'day':dayofmonth(d)},
+        date_part(['year','epoch'],d).year, typeof(date_part(['epoch','julian'],d)),
+        date_part(['epoch','julian'],d)
+        from (values (date 'epoch')) t(d)"),
+        ["{'Day': 29, 'month': 2, 'year': 2000}", "false","1970","STRUCT(epoch DOUBLE, julian DOUBLE)", "{'epoch': 0.0, 'julian': 2440588.0}"]);
+    assert_eq!(
+        row(
+            "select date_part(['year'],null::date),date_part(['year','week'],date '-infinity'),
+        datepart(['hour','minute'],timestamp '2024-12-31 03:17:00'),
+        date_part(['isoyear','week','yearweek'],date '5877642-06-25 (BC)')"
+        ),
+        [
+            "NULL",
+            "{'year': NULL, 'week': NULL}",
+            "{'hour': 3, 'minute': 17}",
+            "{'isoyear': -5877641, 'week': 26, 'yearweek': -587764126}"
+        ]
+    );
+    for list in ["[]", "['year','YEAR']", "[NULL]", "['bad']", "[year(d)]"] {
+        assert!(
+            Session::default()
+                .execute_one(&format!(
+                    "select date_part({list},d) from (values (date 'epoch')) t(d)"
+                ))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn week_formats_and_names() {
+    assert_eq!(
+        row(
+            "select strftime('%Y',date '-infinity'),strftime(date 'epoch',NULL),strftime('%A',date 'epoch')"
+        ),
+        ["-infinity", "NULL", "Thursday"]
+    );
+    assert_eq!(
+        row("select dayname(date 'epoch'), monthname(date '2000-02-29'),
+        strftime(date '2024-12-30','%Y %G %V %U %W %j %%'),
+        strftime(date '0000-01-01','%Y %G %V'),
+        strftime(timestamp '12345-06-01 10:20:30','%G-%m-%d %H:%M:%S'),
+        strftime(date '5877642-06-25 (BC)','%U %W %V')"),
+        [
+            "Thursday",
+            "February",
+            "2024 2025 01 52 53 365 %",
+            "0000 -1 52",
+            "12345-06-01 10:20:30",
+            "25 25 26"
+        ]
+    );
+    assert!(
+        Session::default()
+            .execute_one("select strftime(NULL::date,'%?')")
+            .is_err()
+    );
+}
+
+#[test]
+fn iso_date_input_still_validates_fields() {
+    assert_eq!(row("select date '2021-02-3 '"), ["2021-02-03"]);
+    assert_eq!(
+        row(
+            "select try_cast('1900-02-29' as date), try_cast('2000-0x-29' as date),
+        date '-012-01-01', date '2000-02-29'::varchar::date"
+        ),
+        ["NULL", "NULL", "0013-01-01 (BC)", "2000-02-29"]
+    );
+}
+
 fn row(sql: &str) -> Vec<String> {
     let out = Session::default().execute_one(sql).unwrap();
     assert_eq!(out.rows.len(), 1);
