@@ -658,7 +658,114 @@ impl Parser {
     }
 }
 
+const MAX_TOP_N: usize = 64;
+
+fn page_indices(
+    len: usize,
+    offset: usize,
+    limit: usize,
+    compare: impl Fn(&usize, &usize) -> std::cmp::Ordering,
+) -> Vec<usize> {
+    if offset >= len || limit == 0 {
+        return vec![];
+    }
+    let end = offset.saturating_add(limit).min(len);
+    if end <= MAX_TOP_N {
+        let mut best: Vec<_> = (0..end).collect();
+        best.sort_unstable_by(&compare);
+        for i in end..len {
+            if compare(&i, &best[end - 1]).is_lt() {
+                let pos = if compare(&i, &best[0]).is_lt() {
+                    0
+                } else {
+                    best.partition_point(|j| compare(j, &i).is_lt())
+                };
+                best.copy_within(pos..end - 1, pos + 1);
+                best[pos] = i;
+            }
+        }
+        best.drain(..offset);
+        return best;
+    }
+
+    // Deep pages need only two partition boundaries, not a fully sorted prefix.
+    let mut indices: Vec<_> = (0..len).collect();
+    if end < len {
+        indices.select_nth_unstable_by(end, &compare);
+    }
+    indices[..end].select_nth_unstable_by(offset, &compare);
+    let page = &mut indices[offset..end];
+    page.sort_unstable_by(compare);
+    page.to_vec()
+}
+
 impl Catalog {
+    // Page a simple column projection by row index, cloning only the winners.
+    fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
+        let [
+            Term::Select {
+                items,
+                sources,
+                filter: None,
+                group: None,
+            },
+        ] = q.terms.as_slice()
+        else {
+            return None;
+        };
+        let [from] = sources.as_slice() else {
+            return None;
+        };
+        let Relation::Table(name) = &from.first.relation else {
+            return None;
+        };
+        if !from.joins.is_empty() || !from.first.columns.is_empty() {
+            return None;
+        }
+        let table = &self.tables.get(name)?.table;
+        let rows = &table.data.rows;
+        if rows.len() > MAX_PRODUCT_ROWS {
+            return None;
+        }
+        let mut names = vec![];
+        let mut slots = vec![];
+        for item in items {
+            let Item::Expression(Expr::Column(None, column), None) = item else {
+                return None;
+            };
+            let slot = table.data.names.iter().position(|n| n == column)?;
+            if table.types[slot] == Type::Mixed {
+                return None;
+            }
+            names.push(column.clone());
+            slots.push(slot);
+        }
+        let mut keys = vec![];
+        for key in &q.order {
+            for i in key.resolve(std::slice::from_ref(&names)).ok()? {
+                keys.push((slots[i], key));
+            }
+        }
+        let page = page_indices(rows.len(), offset, limit, |&a, &b| {
+            for &(i, key) in &keys {
+                let ord = key.compare(&rows[a][i], &rows[b][i]);
+                if !ord.is_eq() {
+                    return ord;
+                }
+            }
+            // Preserve input order across unstable partitions, including boundary ties.
+            a.cmp(&b)
+        });
+        let types = slots.iter().map(|&i| table.types[i]).collect();
+        let rows = page
+            .iter()
+            .map(|&i| slots.iter().map(|&j| rows[i][j].clone()).collect())
+            .collect();
+        Some(Table {
+            types,
+            data: Output { names, rows },
+        })
+    }
     pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
@@ -718,6 +825,12 @@ impl Catalog {
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
+        if let Some(n @ 1..=MAX_TOP_N) = q.limit
+            && !q.order.is_empty()
+            && let Some(page) = self.projected_page(&q, q.offset, n)
+        {
+            return Ok(page);
+        }
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
@@ -808,7 +921,7 @@ impl Catalog {
             };
             match prefix {
                 Some(0) => {}
-                Some(k) if k <= 64 && k < result.rows.len() => {
+                Some(k) if k <= MAX_TOP_N && k < result.rows.len() => {
                     // Keep a stable, sorted prefix; ties follow earlier rows.
                     let (best, rest) = result.rows.split_at_mut(k);
                     best.sort_by(&compare);

@@ -514,6 +514,39 @@ fn float_operations_keep_single_precision() {
 }
 
 #[test]
+fn ordered_column_pages_match_full_sort_across_ties() {
+    let mut db = Session::default();
+    db.execute(
+        "create table pages(k int, id int, unused int);
+        insert into pages select i%4, i, 0 from range(128) t(i);
+        insert into pages values (null,128,0),(null,129,0)",
+    )
+    .unwrap();
+    for order in ["k nulls first", "2 desc", "k desc, id desc", "all"] {
+        let sql = format!("select id, k from pages order by {order}");
+        let full = db.execute_one(&sql).unwrap();
+        for skip in [0, 1, 31, 64, 125, 129, 130, 131] {
+            let out = db
+                .execute_one(&format!("{sql} limit 5 offset {skip}"))
+                .unwrap();
+            assert_eq!(out.names, full.names);
+            assert_eq!(out.rows, full.rows[skip.min(130)..(skip + 5).min(130)]);
+        }
+    }
+    assert!(
+        db.execute_one("select id from pages order by 2 limit 1 offset 1")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select id from pages order by id limit 1 offset 9223372036854775807")
+            .unwrap()
+            .rows
+            .len(),
+        0
+    );
+}
+
+#[test]
 fn limited_sort_matches_stable_full_sort() {
     let mut db = Session::default();
     for order in ["a desc nulls first", "a, b desc", "a desc, b"] {
