@@ -1,5 +1,5 @@
 use super::constraint::{Constraint, Definition};
-use super::{Catalog, Expr, Output, Parser, Result, Table, Type, Value};
+use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
 
 use std::sync::{Arc, OnceLock};
 
@@ -17,6 +17,82 @@ pub(crate) struct StoredTable {
     pub(super) default_sql: Vec<Option<String>>,
 }
 
+pub(crate) enum Returning {
+    Star(Option<String>),
+    Expression(Expr, Option<String>),
+}
+
+impl Parser {
+    pub(super) fn returning(&mut self) -> Result<Vec<Returning>> {
+        let mut items = vec![];
+        if self.keyword("returning") {
+            loop {
+                items.push(if self.eat(Token::Mul) {
+                    Returning::Star(None)
+                } else if matches!(
+                    self.tokens.as_slice(),
+                    [Token::Word(_), Token::Period, Token::Mul, ..]
+                ) {
+                    let name = self.ident()?;
+                    self.tokens.next();
+                    self.tokens.next();
+                    Returning::Star(Some(name))
+                } else {
+                    Returning::Expression(self.expr(0, 0)?, self.alias()?)
+                });
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        Ok(items)
+    }
+}
+
+struct Projection {
+    exprs: Vec<Expr>,
+    result: Output,
+}
+
+impl Projection {
+    fn bind(table: &StoredTable, name: &str, items: Vec<Returning>) -> Result<Self> {
+        let mut result = Output::default();
+        let mut exprs = vec![];
+        let mut bindings = None;
+        for item in items {
+            match item {
+                Returning::Star(qualifier) => {
+                    if qualifier.as_deref().is_some_and(|q| q != name) {
+                        return Err("unknown table in RETURNING".into());
+                    }
+                    result.names.extend_from_slice(&table.column_names);
+                    exprs.extend((0..table.table.types.len()).map(Expr::Slot));
+                }
+                Returning::Expression(mut expr, alias) => {
+                    result.names.push(alias.unwrap_or_else(|| match &expr {
+                        Expr::Column(_, n) => n.clone(),
+                        _ => format!("expr{}", exprs.len()),
+                    }));
+                    expr.bind(bindings.get_or_insert_with(|| table.bindings(name)))?;
+                    exprs.push(expr);
+                }
+            }
+        }
+
+        Ok(Self { exprs, result })
+    }
+
+    fn push(&mut self, row: &[Value]) -> Result<()> {
+        self.result.rows.push(
+            self.exprs
+                .iter()
+                .map(|expr| expr.eval(row))
+                .collect::<Result<_>>()?,
+        );
+        Ok(())
+    }
+}
+
 pub(crate) enum Mutation {
     AddPrimary(Definition),
     Update {
@@ -24,8 +100,9 @@ pub(crate) enum Mutation {
         alias: Option<String>,
         sources: Vec<super::FromItem>,
         filter: Option<Expr>,
+        returning: Vec<Returning>,
     },
-    Delete(Option<Expr>),
+    Delete(Option<Expr>, Vec<Returning>),
     DropTable {
         if_exists: bool,
     },
@@ -249,10 +326,12 @@ impl StoredTable {
 
     pub(super) fn prepare_insert(
         &self,
+        name: &str,
         columns: Option<Vec<String>>,
         mut data: Output,
         skip_conflicts: bool,
-    ) -> Result<Vec<crate::Row>> {
+        returning: Vec<Returning>,
+    ) -> Result<(Vec<crate::Row>, Output)> {
         if let Some(columns) = columns {
             if columns.len() != data.names.len() {
                 return Err("wrong insert width".into());
@@ -286,7 +365,13 @@ impl StoredTable {
                 key.check(self.table.data.rows.iter().chain(&data.rows))?;
             }
         }
-        Ok(data.rows)
+        let mut projection = Projection::bind(self, name, returning)?;
+        if !projection.exprs.is_empty() {
+            for row in &data.rows {
+                projection.push(row)?;
+            }
+        }
+        Ok((data.rows, projection.result))
     }
 
     fn bindings(&self, name: &str) -> Vec<(Option<String>, String)> {
@@ -362,7 +447,7 @@ impl StoredTable {
 
     fn prepare_edit(&self, name: &str, change: Mutation, tail: &[crate::Row]) -> Result<Edit> {
         Ok(match change {
-            Mutation::Delete(filter) => Edit::Delete(self.matching_rows(name, filter, tail)?),
+            Mutation::Delete(filter, _) => Edit::Delete(self.matching_rows(name, filter, tail)?),
             Mutation::Update {
                 assignments,
                 alias,
@@ -474,8 +559,11 @@ impl PendingAppend {
         self.name == name
             && self.edit.is_none()
             && match change {
-                Mutation::Update { sources, .. } => sources.is_empty(),
-                Mutation::Delete(_) | Mutation::DropColumn(_) => true,
+                Mutation::Update {
+                    sources, returning, ..
+                } => sources.is_empty() && returning.is_empty(),
+                Mutation::Delete(_, returning) => returning.is_empty(),
+                Mutation::DropColumn(_) => true,
                 _ => false,
             }
     }
@@ -495,13 +583,13 @@ impl PendingAppend {
 }
 
 impl Catalog {
-    pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<()> {
+    pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
                 return Err(missing());
             }
-            return Ok(());
+            return Ok(Output::default());
         }
         if let Mutation::RenameTable(display_name) = change {
             let new = display_name.to_ascii_lowercase();
@@ -513,7 +601,7 @@ impl Catalog {
             stored.display_name = display_name;
             stored.schema = Arc::new(());
             self.tables.insert(new, table);
-            return Ok(());
+            return Ok(Output::default());
         }
         // Finish scanning before borrowing the target for writes, including self joins.
         let source = match &mut change {
@@ -523,26 +611,28 @@ impl Catalog {
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
-        let ddl = !matches!(change, Mutation::Delete(_) | Mutation::Update { .. });
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
-            Mutation::Delete(_) | Mutation::Update { .. } | Mutation::DropColumn(_)
-                if stored.constraints.is_empty() && source.is_none() =>
-            {
-                let edit = stored.prepare_edit(&name, change, &[])?;
-                stored.apply_edit(edit);
-                return Ok(());
-            }
-            Mutation::Delete(filter) => {
-                stored.delete(stored.matching_rows(&name, filter, &[])?);
+            Mutation::Delete(filter, returning) => {
+                let mut projection = Projection::bind(stored, &name, returning)?;
+                let indices = stored.matching_rows(&name, filter, &[])?;
+                if !projection.exprs.is_empty() {
+                    for &i in &indices {
+                        projection.push(&stored.table.data.rows[i])?;
+                    }
+                }
+                stored.delete(indices);
+                return Ok(projection.result);
             }
             Mutation::Update {
                 assignments,
                 alias,
                 mut filter,
+                returning,
                 ..
             } => {
                 let target = alias.as_deref().unwrap_or(&name);
+                let mut projection = Projection::bind(stored, target, returning)?;
                 let mut bindings = stored.bindings(target);
                 if let Some(input) = &source {
                     bindings.extend(input.names.iter().cloned());
@@ -573,7 +663,7 @@ impl Catalog {
                     (indices, values)
                 };
                 if indices.is_empty() {
-                    return Ok(());
+                    return Ok(projection.result);
                 }
                 stored.versions();
                 let rows = &mut stored.table.data.rows;
@@ -596,9 +686,18 @@ impl Catalog {
                         return Err(err);
                     }
                 }
+                if !projection.exprs.is_empty() {
+                    for &index in &indices {
+                        if let Err(err) = projection.push(&rows[index]) {
+                            swap(rows, &mut values);
+                            return Err(err);
+                        }
+                    }
+                }
                 for index in indices {
                     stored.versions.get_mut().unwrap()[index].1 += 1;
                 }
+                return Ok(projection.result);
             }
             Mutation::RenameTable(_) | Mutation::DropTable { .. } => unreachable!(),
             Mutation::RenameColumn(old, display_name) => {
@@ -620,7 +719,7 @@ impl Catalog {
                 let column = display_name.to_ascii_lowercase();
                 if stored.table.data.names.contains(&column) {
                     if if_missing {
-                        return Ok(());
+                        return Ok(Output::default());
                     }
                     return Err(format!("duplicate column {column}"));
                 }
@@ -682,9 +781,7 @@ impl Catalog {
                 stored.table.types[i] = ty;
             }
         }
-        if ddl {
-            stored.schema = Arc::new(());
-        }
-        Ok(())
+        stored.schema = Arc::new(());
+        Ok(Output::default())
     }
 }

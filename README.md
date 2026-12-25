@@ -31,23 +31,54 @@ A nonnegative integer LIMIT applies after sorting the combined result.
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
-one million rows. WHERE supports three-valued AND.
+one million rows. Expressions support three-valued AND and OR, with AND
+binding more tightly than OR.
+Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
+and optional ESCAPE. Patterns match the entire value: `_` consumes one
+Unicode scalar, `%` any sequence. ESCAPE takes one byte or an empty string
+to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
+String filters support NOT, regexp_matches (search) and regexp_full_match.
+regexp_extract returns one capture (default 0, constant index 0–9);
+regexp_extract_all returns a VARCHAR list, with NULL for unmatched groups.
+regexp_replace supports backslash-number captures and replaces the first
+match by default. regexp_escape quotes literal text. Patterns may be columns.
+Literal flags: i/c (case), l (literal), s or m/n/p (dot matches or excludes
+newlines), g (global replacement), k (keep input on failed single extraction).
+The Rust regex crate implements a subset of DuckDB's RE2 behavior; syntax,
+limits and diagnostics can differ. No byte-mode \C, named struct extraction,
+or general list operations.
+
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
-COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
-of the group key or constants when grouped. Range values, counts and integer
-sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
+COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
+project alongside expressions of the group key or constants when grouped.
+Each single-expression aggregate accepts DISTINCT independently, per group
+or across the filtered input without GROUP BY. NULL inputs are ignored;
+with no non-NULL inputs COUNT returns zero and the others return NULL.
+Range values, counts and integer sums use checked INT, not DuckDB's wider
+result types. Floating sums and all products use DOUBLE.
 
 Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
 runs after WHERE and before outer ordering and LIMIT. NULL keys group together
 and sort last by default in either direction. ROW_NUMBER breaks ties in input
 order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
-in this pilot. Use a derived table to rank grouped results or filter ranks.
-Named windows, frames and QUALIFY are not supported.
+in this pilot. Use a derived table to rank grouped results. Named windows
+and frames are not supported.
+
+QUALIFY filters ranked rows before outer ordering and LIMIT. It can reference
+input columns, explicit SELECT aliases and inline rankings not in the output.
+Input names take precedence over bare aliases; use alias.name to disambiguate.
+At least one ranking function must appear in this SELECT or its QUALIFY.
+
+```sql
+SELECT i FROM range(10) t(i)
+QUALIFY row_number() OVER (PARTITION BY i % 2 ORDER BY i DESC) = 1
+ORDER BY i;
+```
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
@@ -71,6 +102,11 @@ for a self join. SET and WHERE see the original target and source rows.
 The target/source product is limited to one million pairs. For duplicate
 matches, all assignments are evaluated but only the last matching source
 row supplies values. Do not rely on a particular order in DuckDB.
+
+INSERT, UPDATE and DELETE accept RETURNING with
+scalar expressions, aliases and wildcards. Results use cast, default-filled
+inserted rows, final updated rows or the original deleted rows. A failed
+projection leaves the whole statement unapplied.
 
 CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
 and column NOT NULL. Any NULL component is invalid for primary keys and

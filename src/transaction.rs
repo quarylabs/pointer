@@ -218,6 +218,30 @@ mod append_tests {
     }
 
     #[test]
+    fn returning_projects_pending_rows_and_flushes_before_edits() {
+        let mut db = start();
+        assert_eq!(
+            db.execute_one("update t set b=5 where a=3 returning b")
+                .unwrap()
+                .rows,
+            [vec![Int(5)]]
+        );
+        db.execute("rollback; begin").unwrap();
+        assert_eq!(
+            db.execute_one("insert into t values (6,7) returning a")
+                .unwrap()
+                .rows,
+            [vec![Int(6)]]
+        );
+        assert_eq!(
+            db.execute_one("delete from t where a=6 returning b")
+                .unwrap()
+                .rows,
+            [vec![Int(7)]]
+        );
+    }
+
+    #[test]
     fn staged_edits_validate_now_and_preserve_conflict_detection() {
         for sql in [
             "update t set a='bad' where a=3",
