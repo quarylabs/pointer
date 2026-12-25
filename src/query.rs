@@ -1,10 +1,13 @@
 mod constraint;
+mod inspect;
 mod mutation;
+mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
+use window::Window;
 
 #[derive(Hash, PartialEq, Eq)]
 enum GroupKey {
@@ -53,7 +56,7 @@ pub(super) enum Statement {
         Vec<constraint::Definition>,
     ),
     CreateAs(String, Query),
-    Insert(String, Option<Vec<String>>, Query),
+    Insert(String, Option<Vec<String>>, Query, bool),
     Mutate(String, Mutation),
     Read(Query),
 }
@@ -63,8 +66,8 @@ pub(super) struct Query {
     order: Vec<SortKey>,
     limit: Option<usize>,
 }
-struct SortKey {
-    column: SortColumn,
+struct SortKey<C = SortColumn> {
+    column: C,
     descending: bool,
     nulls_first: bool,
 }
@@ -94,7 +97,8 @@ impl SortKey {
         };
         Ok(index..index + 1)
     }
-
+}
+impl<C> SortKey<C> {
     fn compare(&self, a: &Value, b: &Value) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
@@ -113,6 +117,8 @@ impl SortKey {
     }
 }
 pub(super) enum Term {
+    ShowTables,
+    Describe(String),
     Values(Vec<Vec<Expr>>),
     Select {
         items: Vec<Item>,
@@ -122,6 +128,7 @@ pub(super) enum Term {
     },
 }
 pub(super) enum Item {
+    Window(Window, Option<String>),
     Star,
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
@@ -254,6 +261,15 @@ struct Source {
     alias: Option<String>,
     columns: Vec<String>,
 }
+impl Source {
+    fn qualifier(&self) -> Option<&str> {
+        self.alias.as_deref().or(match &self.relation {
+            Relation::Table(name) => Some(name),
+            Relation::Range(_) => Some("range"),
+            Relation::Derived(_) => None,
+        })
+    }
+}
 enum Relation {
     Table(String),
     Derived(Query),
@@ -332,8 +348,11 @@ impl Parser {
         }
     }
     pub(super) fn ident(&mut self) -> Result<String> {
+        Ok(self.declared_name()?.to_ascii_lowercase())
+    }
+    fn declared_name(&mut self) -> Result<String> {
         match self.tokens.next() {
-            Some(Token::Word(w)) => Ok(w.value.to_ascii_lowercase()),
+            Some(Token::Word(w)) => Ok(w.value),
             _ => Err("expected identifier".into()),
         }
     }
@@ -341,7 +360,7 @@ impl Parser {
         if self.keyword("as")
             || matches!(self.peek(),Token::Word(w) if w.quote_style.is_some() || w.keyword==sqlparser::keywords::Keyword::NoKeyword)
         {
-            Ok(Some(self.ident()?))
+            Ok(Some(self.declared_name()?))
         } else {
             Ok(None)
         }
@@ -369,7 +388,7 @@ impl Parser {
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
             self.require("table")?;
-            let name = self.ident()?;
+            let name = self.declared_name()?;
             if self.keyword("as") {
                 return Ok(Statement::CreateAs(name, self.query(0)?));
             }
@@ -382,12 +401,14 @@ impl Parser {
                 if let Some(key) = self.table_key()? {
                     constraints.push(key);
                 } else {
-                    let col = self.ident()?;
-                    if names.contains(&col) {
+                    let col = self.declared_name()?;
+                    if names.iter().any(|n: &String| n.eq_ignore_ascii_case(&col)) {
                         return Err(format!("duplicate column {col}"));
                     }
                     types.push(self.ty()?);
-                    defaults.push(self.column_constraints(&col, &mut constraints)?);
+                    defaults.push(
+                        self.column_constraints(&col.to_ascii_lowercase(), &mut constraints)?,
+                    );
                     names.push(col);
                 }
                 if !self.eat(Token::Comma) {
@@ -409,9 +430,17 @@ impl Parser {
             } else {
                 None
             };
-            Ok(Statement::Insert(name, columns, self.query(0)?))
+            let query = self.query(0)?;
+            let skip_conflicts = self.keyword("on");
+            if skip_conflicts {
+                self.require("conflict")?;
+                self.require("do")?;
+                self.require("nothing")?;
+            }
+            Ok(Statement::Insert(name, columns, query, skip_conflicts))
         } else if self.keyword("update") {
             let name = self.ident()?;
+            let alias = self.alias()?;
             self.require("set")?;
             let mut assignments = vec![];
             loop {
@@ -422,9 +451,29 @@ impl Parser {
                     break;
                 }
             }
+            let sources = self.parse_from_clause(0)?;
+            if !sources.is_empty() {
+                let mut names = HashSet::from([alias.as_deref().unwrap_or(&name)]);
+                for item in &sources {
+                    for source in
+                        std::iter::once(&item.first).chain(item.joins.iter().map(|(_, s, _)| s))
+                    {
+                        if let Some(q) = source.qualifier()
+                            && !names.insert(q)
+                        {
+                            return Err(format!("duplicate table alias {q}"));
+                        }
+                    }
+                }
+            }
             Ok(Statement::Mutate(
                 name,
-                Mutation::Update(assignments, self.filter()?),
+                Mutation::Update {
+                    assignments,
+                    alias,
+                    sources,
+                    filter: self.filter()?,
+                },
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
@@ -456,6 +505,12 @@ impl Parser {
         if depth > 24 {
             return Err("query depth limit".into());
         }
+        if self.keyword("show") || self.keyword("describe") || self.keyword("desc") {
+            return Ok(Query {
+                terms: vec![self.inspection()?],
+                ..Query::default()
+            });
+        }
         let mut terms = vec![];
         loop {
             if self.keyword("values") {
@@ -482,6 +537,8 @@ impl Parser {
                         let arg = self.expr(0, 0)?;
                         self.expect(Token::RParen)?;
                         items.push(Item::Aggregate(Aggregate::Min(arg), self.alias()?))
+                    } else if let Some(window) = self.ranking_window()? {
+                        items.push(Item::Window(window, self.alias()?))
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
@@ -489,27 +546,7 @@ impl Parser {
                         break;
                     }
                 }
-                let mut sources = vec![];
-                if self.keyword("from") {
-                    loop {
-                        let first = self.source(depth)?;
-                        let mut joins = vec![];
-                        while let Some(kind) = self.join_kind()? {
-                            let right = self.source(depth)?;
-                            let on = if kind == Join::Cross {
-                                None
-                            } else {
-                                self.require("on")?;
-                                Some(self.expr(0, 0)?)
-                            };
-                            joins.push((kind, right, on));
-                        }
-                        sources.push(FromItem { first, joins });
-                        if !self.eat(Token::Comma) {
-                            break;
-                        }
-                    }
-                }
+                let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
                 let group = if self.keyword("group") {
                     self.require("by")?;
@@ -540,20 +577,8 @@ impl Parser {
                 } else {
                     SortColumn::Name(self.ident()?)
                 };
-                let descending = !self.keyword("asc") && self.keyword("desc");
-                let nulls_first = self.keyword("nulls")
-                    && if self.keyword("first") {
-                        true
-                    } else {
-                        self.require("last")?;
-                        false
-                    };
                 let all = matches!(column, SortColumn::All);
-                order.push(SortKey {
-                    column,
-                    descending,
-                    nulls_first,
-                });
+                order.push(self.sort_key(column)?);
                 if all || !self.eat(Token::Comma) {
                     break;
                 }
@@ -567,6 +592,21 @@ impl Parser {
             terms,
             order,
             limit,
+        })
+    }
+    fn sort_key<C>(&mut self, column: C) -> Result<SortKey<C>> {
+        let descending = !self.keyword("asc") && self.keyword("desc");
+        let nulls_first = self.keyword("nulls")
+            && if self.keyword("first") {
+                true
+            } else {
+                self.require("last")?;
+                false
+            };
+        Ok(SortKey {
+            column,
+            descending,
+            nulls_first,
         })
     }
     fn nonnegative_integer(&mut self) -> Result<usize> {
@@ -621,6 +661,30 @@ impl Parser {
         }
         Ok(None)
     }
+    fn parse_from_clause(&mut self, depth: u8) -> Result<Vec<FromItem>> {
+        let mut sources = vec![];
+        if self.keyword("from") {
+            loop {
+                let first = self.source(depth)?;
+                let mut joins = vec![];
+                while let Some(kind) = self.join_kind()? {
+                    let right = self.source(depth)?;
+                    let on = if kind == Join::Cross {
+                        None
+                    } else {
+                        self.require("on")?;
+                        Some(self.expr(0, 0)?)
+                    };
+                    joins.push((kind, right, on));
+                }
+                sources.push(FromItem { first, joins });
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        Ok(sources)
+    }
     fn source(&mut self, depth: u8) -> Result<Source> {
         let relation = if self.eat(Token::LParen) {
             let q = self.query(depth + 1)?;
@@ -641,7 +705,7 @@ impl Parser {
         } else {
             Relation::Table(self.ident()?)
         };
-        let alias = self.alias()?;
+        let alias = self.alias()?.map(|a| a.to_ascii_lowercase());
         let mut columns = vec![];
         if alias.is_some() && self.eat(Token::LParen) {
             loop {
@@ -758,10 +822,12 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(name, q) => {
+            Statement::CreateAs(display_name, q) => {
+                let name = display_name.to_ascii_lowercase();
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
+                let aliases = q.declared_aliases(self);
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
@@ -776,12 +842,20 @@ impl Catalog {
                         _ => {}
                     }
                 }
+                for name in &mut table.data.names {
+                    if let Some(alias) = aliases.get(name) {
+                        name.clone_from(alias);
+                    }
+                }
                 Table::cast_rows(&table.types, &mut table.data.rows)?;
-                let defaults = vec![Value::Null; table.types.len()];
-                self.tables
-                    .insert(name, Arc::new(StoredTable::new(table, defaults)));
+                let defaults = vec![(Value::Null, None); table.types.len()];
+                self.tables.insert(
+                    name,
+                    Arc::new(StoredTable::new(display_name, table, defaults)),
+                );
             }
-            Statement::Create(name, names, types, defaults, constraints) => {
+            Statement::Create(display_name, names, types, defaults, constraints) => {
+                let name = display_name.to_ascii_lowercase();
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
@@ -797,20 +871,20 @@ impl Catalog {
                         rows: vec![],
                     },
                 };
-                let mut stored = StoredTable::new(table, defaults);
+                let mut stored = StoredTable::new(display_name, table, defaults);
                 for def in constraints {
                     stored.add_constraint(def)?;
                 }
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
-            Statement::Insert(name, columns, q) => {
+            Statement::Insert(name, columns, q, skip_conflicts) => {
                 let data = self.query(q)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                let rows = table.prepare_insert(columns, data)?;
+                let rows = table.prepare_insert(columns, data, skip_conflicts)?;
                 if rows.is_empty() {
                     return Ok(Output::default());
                 }
@@ -860,6 +934,8 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
+                Term::ShowTables => self.show_tables(),
+                Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     let mut types = vec![Type::Null; width];
@@ -933,20 +1009,16 @@ impl Catalog {
         })
     }
     fn scan(&self, source: Source) -> Result<Input> {
-        let (mut data, qualifier) = match source.relation {
-            Relation::Table(n) => (
-                self.tables
-                    .get(&n)
-                    .ok_or_else(|| format!("unknown table {n}"))?
-                    .table
-                    .clone(),
-                source.alias.or(Some(n)),
-            ),
-            Relation::Derived(q) => (self.query(q)?, source.alias),
-            Relation::Range(args) => (
-                range(args, &self.threads)?,
-                source.alias.or_else(|| Some("range".into())),
-            ),
+        let qualifier = source.qualifier().map(str::to_owned);
+        let mut data = match source.relation {
+            Relation::Table(n) => self
+                .tables
+                .get(&n)
+                .ok_or_else(|| format!("unknown table {n}"))?
+                .table
+                .clone(),
+            Relation::Derived(q) => self.query(q)?,
+            Relation::Range(args) => range(args, &self.threads)?,
         };
         if source.columns.len() > data.data.names.len() {
             return Err("too many column aliases".into());
@@ -970,15 +1042,7 @@ impl Catalog {
             rows: data.data.rows,
         })
     }
-    fn select(
-        &self,
-        items: Vec<Item>,
-        sources: Vec<FromItem>,
-        mut filter: Option<Expr>,
-        group: Option<Expr>,
-        prior_rows: usize,
-    ) -> Result<Table> {
-        let mut types = vec![];
+    fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input> {
         let mut input: Option<Input> = None;
         for source in sources {
             let mut chain = self.scan(source.first)?;
@@ -991,15 +1055,26 @@ impl Catalog {
                 input = Some(chain);
             }
         }
+        Ok(input.unwrap_or_else(|| Input {
+            names: vec![],
+            columns: vec![],
+            rows: vec![vec![]],
+        }))
+    }
+    fn select(
+        &self,
+        items: Vec<Item>,
+        sources: Vec<FromItem>,
+        mut filter: Option<Expr>,
+        group: Option<Expr>,
+        prior_rows: usize,
+    ) -> Result<Table> {
+        let mut types = vec![];
         let Input {
             names,
             columns,
             rows,
-        } = input.unwrap_or_else(|| Input {
-            names: vec![],
-            columns: vec![],
-            rows: vec![vec![]],
-        });
+        } = self.scan_sources(sources)?;
         if let Some(x) = &mut filter {
             x.bind(&names)?
         }
@@ -1015,11 +1090,25 @@ impl Catalog {
         let mut out = Output::default();
         let mut exprs = vec![];
         let mut aggregates = vec![];
+        let mut windows = vec![];
         for item in items {
             match item {
-                Item::Aggregate(mut agg, alias) => {
+                Item::Window(mut window, alias) => {
+                    for key in &mut window.keys {
+                        key.column.bind(&names)?;
+                    }
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
+                    windows.push((exprs.len(), window));
+                    exprs.push(Expr::Literal(Value::Null));
+                    types.push(Type::Int);
+                }
+                Item::Aggregate(mut agg, alias) => {
+                    out.names.push(
+                        alias
+                            .map(|a| a.to_ascii_lowercase())
+                            .unwrap_or_else(|| format!("expr{}", exprs.len())),
+                    );
                     match &mut agg {
                         Aggregate::Count(arg) => {
                             if let Some(x) = arg {
@@ -1056,10 +1145,15 @@ impl Catalog {
                     }
                 }
                 Item::Expression(mut x, alias) => {
-                    out.names.push(alias.unwrap_or_else(|| match &x {
-                        Expr::Column(_, n) => n.clone(),
-                        _ => format!("expr{}", exprs.len()),
-                    }));
+                    out.names
+                        .push(
+                            alias
+                                .map(|a| a.to_ascii_lowercase())
+                                .unwrap_or_else(|| match &x {
+                                    Expr::Column(_, n) => n.clone(),
+                                    _ => format!("expr{}", exprs.len()),
+                                }),
+                        );
                     x.bind(&names)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
@@ -1073,6 +1167,9 @@ impl Catalog {
             }
             Ok(values)
         };
+        if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
+            return Err("ranking over grouped results requires a derived table".into());
+        }
         if let Some(slot) = group {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
@@ -1089,6 +1186,25 @@ impl Catalog {
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() {
             check_union_size(prior_rows, rows.len())?;
+        }
+        if !windows.is_empty() {
+            let mut selected = Vec::new();
+            for row in rows.iter() {
+                if let Some(x) = &filter
+                    && !x.matches_filter(row)?
+                {
+                    continue;
+                }
+                selected.push(row);
+            }
+            check_union_size(prior_rows, selected.len())?;
+            for row in &selected {
+                out.rows.push(project(row)?);
+            }
+            for (slot, window) in windows {
+                window.apply(&selected, &mut out.rows, slot)?;
+            }
+            return Ok(Table { types, data: out });
         }
         // Identity projections can reuse the scan, unless grouping must widen the key.
         if filter.is_none()
