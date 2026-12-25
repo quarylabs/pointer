@@ -6,7 +6,11 @@ pub(super) enum Command {
     Begin,
     Commit,
     Rollback,
-    Sql(Statement, Option<Arc<std::sync::OnceLock<i32>>>),
+    Sql(
+        Statement,
+        Option<Arc<std::sync::OnceLock<i32>>>,
+        Option<super::prepared::Snapshot>,
+    ),
 }
 
 impl Parser {
@@ -28,7 +32,11 @@ impl Parser {
     }
 
     pub(super) fn sql_command(&mut self) -> Result<Command> {
-        Ok(Command::Sql(self.statement()?, self.current_threads.take()))
+        Ok(Command::Sql(
+            self.statement()?,
+            self.current_threads.take(),
+            self.prepared_snapshot.take(),
+        ))
     }
 }
 
@@ -119,7 +127,8 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(stmt, current_threads) => {
+            Command::Sql(stmt, current_threads, snapshot) => {
+                self.fill_prepared_snapshot(snapshot);
                 // Batches parse up front, but settings are stable only within a statement.
                 if let Some(value) = current_threads {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());

@@ -8,12 +8,13 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
+    occurrences: Vec<String>,
     highest_position: usize,
     slots: HashMap<String, Slot>,
 }
 
 pub(super) enum Action {
-    Prepare(String, Template),
+    Prepare(String, Entry),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -22,7 +23,7 @@ pub(super) enum Action {
     Deallocate(String),
 }
 
-pub(super) struct Template(Vec<Token>);
+struct Template(Vec<Token>);
 
 impl Parameters {
     fn named(&self) -> bool {
@@ -73,6 +74,7 @@ impl Parser {
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
+        params.occurrences.push(name.clone());
         Ok(Expr::Parameter(
             params.slots.entry(name).or_default().clone(),
         ))
@@ -94,8 +96,11 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
-            return Ok(Some(Action::Prepare(name, template)));
+            let (command, params) = template.instantiate()?;
+            return Ok(Some(Action::Prepare(
+                name,
+                Entry::new(template, command, params),
+            )));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -133,18 +138,18 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template) => {
-                self.prepared.insert(name, template);
+            Action::Prepare(name, entry) => {
+                self.prepared.insert(name, entry);
             }
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
             Action::Execute(name, args, threads) => {
-                let template = self
+                let entry = self
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate()?;
+                let (command, mut params) = entry.template.instantiate()?;
                 if args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
@@ -169,4 +174,107 @@ impl Session {
         }
         Ok(Output::default())
     }
+}
+
+pub(super) type Snapshot = Arc<OnceLock<Vec<super::Row>>>;
+
+pub(super) struct Entry {
+    template: Template,
+    statement: String,
+    parameter_types: Value,
+    result_types: Value,
+}
+
+impl Entry {
+    fn new(template: Template, command: Command, params: Parameters) -> Self {
+        let count = params.slots.len();
+        let statement = render(&template.0, params.occurrences);
+        let result_types = Self::result_types(command, count).map_or(Value::Null, Value::TextList);
+        Entry {
+            template,
+            statement,
+            result_types,
+            parameter_types: if count == 0 {
+                Value::Null
+            } else {
+                Value::TextList(vec!["UNKNOWN".into(); count])
+            },
+        }
+    }
+
+    fn result_types(command: Command, count: usize) -> Option<Vec<String>> {
+        use super::query::Statement;
+        let Command::Sql(stmt, ..) = command else {
+            return None;
+        };
+        match stmt {
+            Statement::Insert(..) | Statement::Mutate(..) => Some(vec!["BIGINT".into()]),
+            Statement::Read(query) if count == 0 => {
+                // A scan of mutable database state must rebind on EXECUTE.
+                // Bind against an empty catalog: no stored rows or external readers.
+                let schema = super::Catalog {
+                    schema_only: true,
+                    ..Default::default()
+                };
+                schema.prepared_types(query)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Session {
+    pub(super) fn fill_prepared_snapshot(&self, snapshot: Option<Snapshot>) {
+        if let Some(snapshot) = snapshot {
+            snapshot.get_or_init(|| {
+                self.prepared
+                    .iter()
+                    .map(|(name, entry)| {
+                        vec![
+                            Value::Text(name.clone()),
+                            Value::Text(entry.statement.clone()),
+                            entry.parameter_types.clone(),
+                            entry.result_types.clone(),
+                        ]
+                    })
+                    .collect()
+            });
+        }
+    }
+}
+
+// Render the validated template, not argument values. Parameter occurrences
+// use the same numbering as the parser, including repeated and anonymous slots.
+fn render(tokens: &[Token], occurrences: Vec<String>) -> String {
+    use sqlparser::{ast::Statement, dialect::DuckDbDialect, parser::Parser};
+    let mut tokens = tokens.to_vec();
+    let placeholders = tokens
+        .iter_mut()
+        .filter(|t| matches!(t, Token::Placeholder(_)));
+    for (token, name) in placeholders.zip(occurrences) {
+        *token = Token::Placeholder(format!("${name}"));
+    }
+    let mut parser = Parser::new(&DuckDbDialect {})
+        .with_recursion_limit(16)
+        .with_tokens(tokens.clone());
+    let Some(statement) = parser
+        .parse_statements()
+        .ok()
+        .and_then(|mut statements| statements.pop())
+    else {
+        // Keep pilot-only syntax inspectable even when the formatter cannot parse it.
+        return tokens
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+    };
+    let sql = statement.to_string();
+    if let Statement::Insert(insert) = &statement
+        && let Some(source) = &insert.source
+        && let Some(prefix) = sql.strip_suffix(&source.to_string())
+    {
+        return format!("{prefix}({source})");
+    }
+    sql
 }

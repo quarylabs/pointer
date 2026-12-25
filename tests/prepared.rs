@@ -149,3 +149,148 @@ fn anonymous_positions_follow_the_highest_explicit_position() {
             .is_err()
     );
 }
+
+#[test]
+fn metadata_is_live_session_local_and_not_argument_text() {
+    let mut db = Session::default();
+    let mut other = db.connect();
+    let batch = db
+        .execute(
+            "select * from duckdb_prepared_statements();
+         prepare p as select $who, $WHO;
+         execute p(who := 'private');
+         select * from pg_catalog.pg_prepared_statements;
+         prepare p as select $2, ?, $1, ?2;
+         select statement, parameter_types from duckdb_prepared_statements();
+         deallocate p;
+         select * from pg_prepared_statements",
+        )
+        .unwrap();
+    assert_eq!(
+        batch[0].names,
+        ["name", "statement", "parameter_types", "result_types"]
+    );
+    assert!(batch[0].rows.is_empty());
+    assert_eq!(
+        batch[3].names,
+        [
+            "name",
+            "statement",
+            "prepare_time",
+            "parameter_types",
+            "result_types",
+            "from_sql",
+            "generic_plans",
+            "custom_plans"
+        ]
+    );
+    assert_eq!(
+        batch[3].rows,
+        [vec![
+            Text("p".into()),
+            Text("SELECT $who, $who".into()),
+            Null,
+            types(&["UNKNOWN"]),
+            Null,
+            Null,
+            Null,
+            Null
+        ]]
+    );
+    assert_eq!(
+        batch[5].rows,
+        [vec![
+            Text("SELECT $2, $3, $1, $2".into()),
+            types(&["UNKNOWN", "UNKNOWN", "UNKNOWN"])
+        ]]
+    );
+    assert!(batch[7].rows.is_empty());
+
+    db.execute_one("prepare own as select name from pg_prepared_statements")
+        .unwrap();
+    assert!(
+        other
+            .execute_one("select * from pg_prepared_statements")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    other.execute_one("prepare theirs as select 7").unwrap();
+    assert_eq!(
+        db.execute_one("execute own").unwrap().rows,
+        [vec![Text("own".into())]]
+    );
+    db.execute_one("prepare second as select 2").unwrap();
+    assert_eq!(db.execute_one("execute own").unwrap().rows.len(), 2);
+}
+
+#[test]
+fn metadata_binds_without_running_queries_or_mutations() {
+    let mut db = Session::default();
+    db.execute(
+        "create table log_entries(v varchar);
+        prepare add_row as insert into log_entries values ('a''b');
+        prepare clear_rows as delete from log_entries;
+        prepare change_rows as update log_entries set v = ?;
+        prepare constants as select 123, 'abc', 2::double;
+        prepare invalid_cast as select cast('oops' as integer);
+        prepare scan_rows as select * from log_entries",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select * from duckdb_prepared_statements() order by name")
+        .unwrap();
+    assert_eq!(out.rows.len(), 6);
+    assert_eq!(
+        out.rows[0][1],
+        Text("INSERT INTO log_entries (VALUES ('a''b'))".into())
+    );
+    for row in &out.rows[..3] {
+        assert_eq!(row[3], types(&["BIGINT"]));
+    }
+    assert_eq!(out.rows[1][2], types(&["UNKNOWN"]));
+    assert_eq!(out.rows[3][2], Null);
+    assert_eq!(out.rows[3][3], types(&["INTEGER", "VARCHAR", "DOUBLE"]));
+    assert_eq!(out.rows[4][3], types(&["INTEGER"]));
+    assert_eq!(out.rows[5][3], Null);
+    assert!(
+        db.execute_one("select * from log_entries")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    db.execute_one("execute add_row").unwrap();
+    assert!(db.execute_one("execute invalid_cast").is_err());
+    let both = db.execute_one("select f.name from duckdb_prepared_statements() f join pg_prepared_statements p on f.name=p.name where p.parameter_types is not null").unwrap();
+    assert_eq!(both.rows, [vec![Text("change_rows".into())]]);
+    assert_eq!(
+        db.execute_one("select * from log_entries").unwrap().rows,
+        [vec![Text("a'b".into())]]
+    );
+}
+fn types(names: &[&str]) -> pointer::Value {
+    TextList(names.iter().map(|s| s.to_string()).collect())
+}
+
+#[test]
+fn qualified_view_remains_available_when_shadowed() {
+    let mut db = Session::default();
+    db.execute(
+        "create table pg_prepared_statements(i int);
+        prepare p as select * from (values (cast('bad' as integer))) v",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from pg_prepared_statements")
+            .unwrap()
+            .names,
+        ["i"]
+    );
+    assert_eq!(
+        db.execute_one("select result_types from pg_catalog.pg_prepared_statements")
+            .unwrap()
+            .rows,
+        [vec![types(&["INTEGER"])]]
+    );
+    assert!(db.execute_one("execute p").is_err());
+}

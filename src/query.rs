@@ -10,6 +10,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Text(String),
+    TextList(Vec<String>),
     Number(u64),
 }
 
@@ -18,6 +19,7 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
+            Value::TextList(items) => return Self::TextList(items.clone()),
             Value::Text(s) => return Self::Text(s.clone()),
             Value::Int(n) => f64::from(*n),
             Value::Float(n) => f64::from(*n),
@@ -247,7 +249,15 @@ struct Source {
     alias: Option<String>,
     columns: Vec<String>,
 }
+#[derive(Clone, Copy)]
+enum MetadataSource {
+    Function,
+    PgView,
+    QualifiedPgView,
+}
+
 enum Relation {
+    Prepared(super::prepared::Snapshot, MetadataSource),
     Table(String),
     Derived(Query),
     Range(Vec<Expr>),
@@ -614,6 +624,26 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("duckdb_prepared_statements") {
+            self.expect(Token::RParen)?;
+            Relation::Prepared(
+                self.prepared_snapshot.get_or_insert_default().clone(),
+                MetadataSource::Function,
+            )
+        } else if self.keyword("pg_prepared_statements") {
+            Relation::Prepared(
+                self.prepared_snapshot.get_or_insert_default().clone(),
+                MetadataSource::PgView,
+            )
+        } else if matches!(self.tokens.as_slice().get(1), Some(Token::Period))
+            && self.keyword("pg_catalog")
+        {
+            self.expect(Token::Period)?;
+            self.require("pg_prepared_statements")?;
+            Relation::Prepared(
+                self.prepared_snapshot.get_or_insert_default().clone(),
+                MetadataSource::QualifiedPgView,
+            )
         } else if self.function("range") {
             let mut args = vec![self.expr(0, 0)?];
             while args.len() < 3 && self.eat(Token::Comma) {
@@ -724,12 +754,18 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for row in rows {
+                    for mut row in rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        data.rows
-                            .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        if self.schema_only {
+                            for expr in &mut row {
+                                expr.bind(&[])?;
+                            }
+                        } else {
+                            data.rows
+                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        }
                         for (ty, expr) in types.iter_mut().zip(row) {
                             *ty = ty.common(expr.ty(&[]));
                         }
@@ -822,6 +858,24 @@ impl Catalog {
     }
     fn scan(&self, source: Source) -> Result<Input> {
         let (mut data, qualifier) = match source.relation {
+            Relation::Prepared(snapshot, kind) => {
+                let (name, table) = match kind {
+                    MetadataSource::Function => (
+                        "duckdb_prepared_statements",
+                        prepared_table(snapshot, false),
+                    ),
+                    MetadataSource::PgView
+                        if self.tables.contains_key("pg_prepared_statements") =>
+                    {
+                        (
+                            "pg_prepared_statements",
+                            self.tables["pg_prepared_statements"].table.clone(),
+                        )
+                    }
+                    _ => ("pg_prepared_statements", prepared_table(snapshot, true)),
+                };
+                (table, source.alias.or_else(|| Some(name.into())))
+            }
             Relation::Table(n) => (
                 self.tables
                     .get(&n)
@@ -832,7 +886,11 @@ impl Catalog {
             ),
             Relation::Derived(q) => (self.query(q)?, source.alias),
             Relation::Range(args) => (
-                range(args, &self.threads)?,
+                if self.schema_only {
+                    Table::range(vec![])
+                } else {
+                    range(args, &self.threads)?
+                },
                 source.alias.or_else(|| Some("range".into())),
             ),
         };
@@ -954,6 +1012,9 @@ impl Catalog {
                 }
             }
         }
+        if self.schema_only {
+            return Ok(Table { types, data: out });
+        }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::with_capacity(exprs.len());
             for expr in &exprs {
@@ -1061,4 +1122,51 @@ fn check_union_size(prior: usize, additional: usize) -> Result<()> {
         return Err("UNION ALL row limit".into());
     }
     Ok(())
+}
+
+fn prepared_table(snapshot: super::prepared::Snapshot, pg: bool) -> Table {
+    let mut names = vec!["name", "statement", "parameter_types", "result_types"];
+    let mut types = vec![Type::Text, Type::Text, Type::TextList, Type::TextList];
+    let mut rows = snapshot.get().cloned().unwrap_or_default();
+    if pg {
+        names.insert(2, "prepare_time");
+        names.extend(["from_sql", "generic_plans", "custom_plans"]);
+        types.insert(2, Type::Int);
+        types.extend([Type::Int, Type::Int, Type::Int]);
+        for row in &mut rows {
+            row.insert(2, Value::Null);
+            row.extend([Value::Null, Value::Null, Value::Null]);
+        }
+    }
+    Table {
+        types,
+        data: Output {
+            names: names.into_iter().map(String::from).collect(),
+            rows,
+        },
+    }
+}
+
+impl Catalog {
+    pub(super) fn prepared_types(&self, query: Query) -> Option<Vec<String>> {
+        self.query(query)
+            .ok()?
+            .types
+            .into_iter()
+            .map(|ty| {
+                Some(
+                    match ty {
+                        Type::Int | Type::Null => "INTEGER",
+                        Type::Bool => "BOOLEAN",
+                        Type::Float => "FLOAT",
+                        Type::Double => "DOUBLE",
+                        Type::Text => "VARCHAR",
+                        Type::TextList => "VARCHAR[]",
+                        Type::Mixed => return None,
+                    }
+                    .into(),
+                )
+            })
+            .collect()
+    }
 }

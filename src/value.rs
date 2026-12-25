@@ -9,6 +9,7 @@ pub(crate) enum Type {
     Float,
     Double,
     Text,
+    TextList,
 }
 impl Type {
     pub fn common(self, other: Self) -> Self {
@@ -40,6 +41,7 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
+    TextList(Vec<String>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -49,6 +51,7 @@ impl fmt::Display for Value {
             Self::Int(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
+            Self::TextList(items) => write!(f, "[{}]", items.join(", ")),
             Self::Text(s) => write!(f, "{s}"),
         }
     }
@@ -62,6 +65,7 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
+            Self::TextList(_) => Type::TextList,
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {
@@ -131,6 +135,7 @@ impl Value {
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
         match (self, other) {
+            (Self::TextList(a), Self::TextList(b)) => Ok(a.cmp(b)),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {

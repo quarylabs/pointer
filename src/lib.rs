@@ -27,19 +27,21 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
-    prepared: HashMap<String, prepared::Template>,
+    prepared: HashMap<String, prepared::Entry>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
 }
 
 #[derive(Clone, Default)]
 struct Catalog {
+    schema_only: bool,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }
 
 #[derive(Default)]
 struct Parser {
+    prepared_snapshot: Option<prepared::Snapshot>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
