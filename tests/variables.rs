@@ -4,6 +4,19 @@ use pointer::{
 };
 
 #[test]
+fn describe_preserves_float_variable_defaults() {
+    let mut db = Session::default();
+    db.execute("set variable n=0.1::float; create table t(x double default $n)")
+        .unwrap();
+    let desc = db.execute_one("describe t").unwrap();
+    assert_eq!(desc.rows[0][4], Text("CAST(0.1 AS FLOAT)".into()));
+    let result = db
+        .execute_one("select cast(0.1 as float)::double = $n::double")
+        .unwrap();
+    assert_eq!(result.rows, [[Bool(true)]]);
+}
+
+#[test]
 fn batch_resolves_each_statement_once_in_order() {
     let mut db = Session::default();
     let out = db

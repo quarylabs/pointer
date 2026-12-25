@@ -176,7 +176,11 @@ impl Expr {
                 )
             }
             Self::Parameter(slot) => {
-                Self::Literal(slot.get().ok_or("unbound parameter")?.1.clone()).default_sql()?
+                let (_, value) = slot.get().ok_or("unbound parameter")?;
+                match value {
+                    Value::Float(_) => format!("CAST({value} AS FLOAT)"),
+                    _ => Self::Literal(value.clone()).default_sql()?,
+                }
             }
             Self::Column(..) | Self::Slot(_) => return Err("invalid column default".into()),
         })
