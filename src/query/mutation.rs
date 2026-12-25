@@ -1,4 +1,4 @@
-use super::{Catalog, Expr, Output, Parser, Result, Table, Type, Value};
+use super::{Catalog, Expr, Output, Parser, Query, Result, Table, Term, Type, Value};
 
 use std::sync::{Arc, OnceLock};
 
@@ -206,6 +206,35 @@ impl StoredTable {
             slots.push(slot);
         }
         Ok(Some(slots))
+    }
+
+    pub(super) fn bind_insert_values(
+        &self,
+        query: &mut Query,
+        slots: Option<&[usize]>,
+    ) -> Result<()> {
+        let [Term::Values(rows)] = query.terms.as_mut_slice() else {
+            return Ok(());
+        };
+        let width = slots.map_or(self.table.types.len(), <[usize]>::len);
+        for row in rows {
+            if row.len() != width {
+                return Err("wrong insert width".into());
+            }
+            for (i, cell) in row.iter_mut().enumerate() {
+                let slot = slots.map_or(i, |indices| indices[i]);
+                let expr = cell
+                    .take()
+                    .unwrap_or_else(|| Expr::Literal(self.defaults[slot].clone()));
+                // Direct VALUES sorts in the target type before LIMIT selects rows.
+                *cell = Some(if query.order.is_empty() {
+                    expr
+                } else {
+                    Expr::Cast(Box::new(expr), self.table.types[slot])
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn insert(&mut self, slots: Option<Vec<usize>>, mut data: Output) -> Result<()> {

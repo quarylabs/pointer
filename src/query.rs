@@ -705,21 +705,14 @@ impl Catalog {
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
-            Statement::Insert(name, columns, q) => {
+            Statement::Insert(name, columns, mut q) => {
                 let target = self
                     .tables
                     .get(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
                 let slots = target.insert_slots(columns)?;
-                let types = &target.table.types;
-                let targets: Vec<_> = match &slots {
-                    Some(indices) => indices
-                        .iter()
-                        .map(|&i| (&types[i], &target.defaults[i]))
-                        .collect(),
-                    None => types.iter().zip(&target.defaults).collect(),
-                };
-                let data = self.query_with_targets(q, Some(&targets))?.data;
+                target.bind_insert_values(&mut q, slots.as_deref())?;
+                let data = self.query(q)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -730,10 +723,6 @@ impl Catalog {
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
-        self.query_with_targets(q, None)
-    }
-
-    fn query_with_targets(&self, q: Query, targets: Option<&[(&Type, &Value)]>) -> Result<Table> {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
@@ -755,26 +744,10 @@ impl Catalog {
                             return Err("inconsistent VALUES width".into());
                         }
                         let mut values = Vec::with_capacity(width);
-                        for (i, expr) in row.into_iter().enumerate() {
-                            let target = targets.filter(|_| !union).and_then(|t| t.get(i));
-                            let (value, ty) = if let Some(expr) = expr {
-                                (expr.eval(&[])?, expr.ty(&[]))
-                            } else {
-                                let &(ty, value) =
-                                    target.ok_or("DEFAULT requires a matching INSERT column")?;
-                                (value.clone(), *ty)
-                            };
-                            // ORDER BY and LIMIT see the destination type for every
-                            // direct VALUES cell, including NULL and DEFAULT.
-                            if !q.order.is_empty()
-                                && let Some(&(target, _)) = target
-                            {
-                                values.push(value.cast(*target)?);
-                                types[i] = *target;
-                            } else {
-                                values.push(value);
-                                types[i] = types[i].common(ty);
-                            }
+                        for (ty, expr) in types.iter_mut().zip(row) {
+                            let expr = expr.ok_or("DEFAULT requires direct INSERT VALUES")?;
+                            values.push(expr.eval(&[])?);
+                            *ty = ty.common(expr.ty(&[]));
                         }
                         data.rows.push(values);
                     }
