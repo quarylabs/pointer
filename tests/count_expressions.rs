@@ -76,6 +76,7 @@ fn invalid_count_projections_fail() {
         "select count(*) + x from range(0) t(i), range(1) s(x) group by i",
         "select count(missing) + 1 from range(0)",
         "select count(count(*)) + 1",
+        "select getvariable(count(*))",
         "select count(distinct *) + 1",
         "select count(*) + 'word'",
         "select count(*) + 2147483647",

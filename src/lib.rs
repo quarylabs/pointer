@@ -105,10 +105,12 @@ impl Parser {
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(7, depth + 1)?))
         } else if self.function("getvariable") {
-            // Resolve names before rows exist, never against QUALIFY window slots.
+            // Variable names resolve before aggregate or window slots exist.
+            let projection = self.projection.take();
             let windows = self.qualify_windows.take();
             let name = self.expr(0, depth + 1)?;
             self.qualify_windows = windows;
+            self.projection = projection;
             self.expect(Token::RParen)?;
             self.lookup(name, false)
         } else if let Some(expr) = self.like_function(depth)? {
