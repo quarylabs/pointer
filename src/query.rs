@@ -1000,7 +1000,7 @@ impl Catalog {
                         && !x.matches_filter(row)?
                     {
                         // A projection always has at least one column.
-                        row.clear();
+                        *row = Vec::new();
                     } else {
                         *row = project(row)?;
                     }
