@@ -189,7 +189,9 @@ impl Entry {
     fn new(template: Template, command: Command, params: Parameters) -> Self {
         let count = params.slots.len();
         let statement = render(&template.0, params.occurrences);
-        let result_types = Self::result_types(command, count).map_or(Value::Null, Value::TextList);
+        let result_types = Self::result_types(command, count).map_or(Value::Null, |types| {
+            Value::TextList(types.into_boxed_slice())
+        });
         Entry {
             template,
             statement,
@@ -197,7 +199,7 @@ impl Entry {
             parameter_types: if count == 0 {
                 Value::Null
             } else {
-                Value::TextList(vec!["UNKNOWN".into(); count])
+                Value::TextList(vec!["UNKNOWN".into(); count].into_boxed_slice())
             },
         }
     }

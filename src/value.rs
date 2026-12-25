@@ -41,7 +41,7 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
-    TextList(Vec<String>),
+    TextList(Box<[String]>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {

@@ -10,7 +10,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Text(String),
-    TextList(Vec<String>),
+    TextList(Box<[String]>),
     Number(u64),
 }
 
