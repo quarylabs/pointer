@@ -83,13 +83,17 @@ impl Parser {
             Some(Token::Word(w)) => Type::parse(&w.value),
             _ => return Err("expected type".into()),
         }?;
-        while self
-            .tokens
-            .as_slice()
-            .starts_with(&[Token::LBracket, Token::RBracket])
-        {
-            self.tokens.next();
-            self.tokens.next();
+        loop {
+            if self
+                .tokens
+                .as_slice()
+                .starts_with(&[Token::LBracket, Token::RBracket])
+            {
+                self.tokens.next();
+                self.tokens.next();
+            } else if !self.keyword("array") {
+                break;
+            }
             ty = ty.list();
             if ty == Type::Mixed {
                 return Err("list depth limit".into());

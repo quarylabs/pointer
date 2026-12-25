@@ -1,4 +1,5 @@
 mod mutation;
+mod unnest;
 use super::{Expr, Output, Parser, Result, Session, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
@@ -263,6 +264,7 @@ pub(super) enum Term {
 }
 pub(super) enum Item {
     Star,
+    Unnest(Expr, Option<String>),
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
 }
@@ -536,6 +538,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     Range(Vec<Expr>),
+    Unnest(Box<Expr>),
 }
 
 fn range(args: Vec<Expr>) -> Result<Table> {
@@ -766,6 +769,10 @@ impl Parser {
                 loop {
                     if self.eat(Token::Mul) {
                         items.push(Item::Star)
+                    } else if self.function("unnest") {
+                        let arg = self.expr(0, 0)?;
+                        self.expect(Token::RParen)?;
+                        items.push(Item::Unnest(arg, self.alias()?))
                     } else if self.function("count") {
                         let count = if self.keyword("distinct") {
                             Aggregate::CountDistinct(
@@ -946,6 +953,10 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("unnest") {
+            let arg = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            Relation::Unnest(Box::new(arg))
         } else if self.function("range") {
             let mut args = vec![self.expr(0, 0)?];
             while args.len() < 3 && self.eat(Token::Comma) {
@@ -1296,6 +1307,15 @@ impl Session {
     fn scan(&self, source: Source) -> Result<Input<'_>> {
         let mut stored_rows = None;
         let (table, qualifier) = match source.relation {
+            Relation::Unnest(arg) => {
+                let mut input = Input {
+                    names: vec![],
+                    columns: vec![],
+                    rows: Cow::Owned(vec![vec![]]),
+                };
+                input.unnest(*arg, source.alias, source.columns)?;
+                return Ok(input);
+            }
             Relation::Table(n) => (
                 {
                     let stored = &self
@@ -1351,8 +1371,21 @@ impl Session {
         let mut types = vec![];
         let mut input: Option<Input> = None;
         for source in sources {
+            if source.joins.is_empty()
+                && let Some(left) = &mut input
+                && let Relation::Unnest(arg) = source.first.relation
+            {
+                left.unnest(*arg, source.first.alias, source.first.columns)?;
+                continue;
+            }
             let mut chain = self.scan(source.first)?;
             for (kind, right, on) in source.joins {
+                if kind == Join::Cross
+                    && let Relation::Unnest(arg) = right.relation
+                {
+                    chain.unnest(*arg, right.alias, right.columns)?;
+                    continue;
+                }
                 chain.join(kind, self.scan(right)?, on)?;
             }
             if let Some(left) = &mut input {
@@ -1384,6 +1417,7 @@ impl Session {
         };
         let mut out = Output::default();
         let mut exprs = vec![];
+        let mut unnests = vec![];
         let mut aggregates = vec![];
         for item in items {
             match item {
@@ -1448,6 +1482,14 @@ impl Session {
                         types.push(columns[i]);
                     }
                 }
+                Item::Unnest(mut x, alias) => {
+                    x.bind(&names, &columns)?;
+                    types.push(unnest::element_type(x.ty(&columns))?);
+                    out.names
+                        .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
+                    unnests.push(exprs.len());
+                    exprs.push(x);
+                }
                 Item::Expression(mut x, alias) => {
                     out.names.push(alias.unwrap_or_else(|| match &x {
                         Expr::Column(_, n) => n.clone(),
@@ -1472,6 +1514,13 @@ impl Session {
                     exprs.push(expr);
                 }
             }
+        }
+        if !unnests.is_empty() {
+            if group.is_some() || !aggregates.is_empty() {
+                return Err("grouped UNNEST is not supported".into());
+            }
+            out.rows = unnest::expand(&rows, filter.as_ref(), &exprs, &unnests)?;
+            return Ok(Table { types, data: out });
         }
         let mut budget = super::list::Budget::default();
         let mut project = |row: &[Value]| -> Result<super::Row> {
