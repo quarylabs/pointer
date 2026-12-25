@@ -222,7 +222,8 @@ impl SortKey {
             };
         }
         // Compare mixed numeric keys at a single width without rounding stored values.
-        let order = if ty == Type::Double && a.ty().integer() && b.ty().integer() {
+        let integral = |v: &Value| v.ty().integer() || matches!(v, Value::BigNum(_));
+        let order = if ty == Type::Double && integral(a) && integral(b) {
             a.real().unwrap().partial_cmp(&b.real().unwrap()).unwrap()
         } else {
             a.compare(b).expect("validated sort column")
@@ -1092,9 +1093,7 @@ impl Session {
             for (i, &ty) in types.iter().enumerate() {
                 if (ty.integer() && ty != Type::TinyInt)
                     || ty == Type::BigNum
-                    || ((!insert_target || !q.order.is_empty())
-                        && ty == Type::Double
-                        && wide_columns.contains(&i))
+                    || (!insert_target && ty == Type::Double && wide_columns.contains(&i))
                 {
                     for row in &mut result.rows {
                         if row[i].ty() != ty {
@@ -1120,6 +1119,9 @@ impl Session {
                         .map(|row| &row[slot])
                         .filter(|v| **v != Value::Null)
                     {
+                        if types[slot] == Type::Double && matches!(value, Value::BigNum(_)) {
+                            value.real()?;
+                        }
                         value.compare(sample.get_or_insert(value))?;
                     }
                     keys.push((slot, key, first));

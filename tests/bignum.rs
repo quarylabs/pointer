@@ -110,6 +110,27 @@ fn integer_comparisons_and_arithmetic_do_not_round_through_double() {
 }
 
 #[test]
+fn ordered_inserts_do_not_round_the_stored_value() {
+    let mut db = Session::default();
+    db.execute("create table t(x uhugeint); insert into t values (340282366920938463463374607431768211455),(1) order by 1;
+        create table b(x bignum); insert into b values (340282366920938463463374607431768211457),(1::double) order by 1").unwrap();
+    assert_eq!(
+        db.execute_one("select max(x) from t").unwrap().rows,
+        [vec![UHugeInt(u128::MAX)]]
+    );
+    assert_eq!(
+        db.execute_one("select max(x) from b").unwrap().rows[0][0].to_string(),
+        "340282366920938463463374607431768211457"
+    );
+    assert!(
+        db.execute_one(
+            "insert into b values (1), (repeat('9',400)::bignum), (2::double) order by 1"
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn mixed_inserts_keep_exact_keys_and_sum_across_128_bits() {
     let mut db = Session::default();
     db.execute(
