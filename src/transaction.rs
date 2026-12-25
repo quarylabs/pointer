@@ -5,6 +5,7 @@ use std::sync::Arc;
 pub(super) enum Command {
     Prepared(super::prepared::Action),
     Begin,
+    Checkpoint,
     Commit,
     Rollback,
     Sql(Action, Option<Arc<std::sync::OnceLock<i32>>>, Vec<Lookup>),
@@ -12,6 +13,9 @@ pub(super) enum Command {
 
 impl Parser {
     pub(super) fn command(&mut self) -> Result<Command> {
+        if self.keyword("checkpoint") {
+            return Ok(Command::Checkpoint);
+        }
         if let Some(action) = self.prepared_action()? {
             return Ok(Command::Prepared(action));
         }
@@ -84,7 +88,7 @@ impl Session {
     pub fn connect(&self) -> Self {
         Self {
             committed: self.committed.clone(),
-            temporary: None,
+            temporary_owner: false,
             transaction: None,
             variables: Default::default(),
             prepared: Default::default(),
@@ -103,6 +107,13 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::Checkpoint => {
+                if self.transaction.is_some() {
+                    self.abort();
+                    return Err("cannot checkpoint inside a transaction".into());
+                }
+                self.flush_checkpoint()?;
+            }
             Command::Prepared(action) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());

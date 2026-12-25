@@ -30,7 +30,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
-    temporary: Option<std::fs::File>,
+    temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
@@ -39,6 +39,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,

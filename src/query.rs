@@ -371,6 +371,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
+            Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
         })
     }
@@ -378,6 +379,7 @@ impl Source {
 enum Relation {
     Table(String),
     Derived(Query),
+    DatabaseSize,
     Range(RangeKind, Vec<Expr>),
 }
 
@@ -925,6 +927,9 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("pragma_database_size") {
+            self.expect(Token::RParen)?;
+            Relation::DatabaseSize
         } else if let Some(kind) = [RangeKind::Range, RangeKind::GenerateSeries]
             .into_iter()
             .find(|kind| self.function(kind.name()))
@@ -1434,6 +1439,7 @@ impl Catalog {
                     .table,
             ),
             Relation::Derived(q) => Cow::Owned(self.query(q)?),
+            Relation::DatabaseSize => Cow::Owned(self.database_size()?),
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[])?;
