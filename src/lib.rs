@@ -266,11 +266,64 @@ impl Expr {
             },
         }
     }
+    // A comparison or formatting operation needs only the integer, not a
+    // materialized Value for every intermediate expression. Only BIGINT
+    // arithmetic can use this width; narrower results must check their own
+    // bounds. Leave errors and NULLs to the normal typed evaluator.
+    fn bigint(&self, row: &[Value]) -> Option<i64> {
+        match self {
+            Self::Slot(i) => match row[*i] {
+                Value::BigInt(n) => Some(n),
+                _ => None,
+            },
+            Self::Literal(Value::BigInt(n)) => Some(*n),
+            Self::Binary(left, op, right) => {
+                let a = left.bigint(row)?;
+                let b = right.integer_operand(row)?;
+                match op {
+                    Token::Plus => a.checked_add(b),
+                    Token::Minus => a.checked_sub(b),
+                    Token::Mul => a.checked_mul(b),
+                    Token::Mod if b != 0 => Some(a.wrapping_rem(b)),
+                    Token::DuckIntDiv => a.checked_div(b),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn integer_operand(&self, row: &[Value]) -> Option<i64> {
+        match self {
+            Self::Literal(Value::Int(n)) => Some(i64::from(*n)),
+            Self::Slot(i) => match row[*i] {
+                Value::Int(n) => Some(i64::from(n)),
+                Value::BigInt(n) => Some(n),
+                _ => None,
+            },
+            _ => self.bigint(row),
+        }
+    }
+
     fn matches_filter(&self, row: &[Value], allow_numeric: bool) -> Result<bool> {
         if let Self::And(l, r) = self {
             return Ok(
                 l.matches_filter(row, allow_numeric)? && r.matches_filter(row, allow_numeric)?
             );
+        }
+        if let Self::Binary(left, op, right) = self
+            && let Some(a) = left.integer_operand(row)
+            && let Some(b) = right.integer_operand(row)
+        {
+            match op {
+                Token::Eq => return Ok(a == b),
+                Token::Neq => return Ok(a != b),
+                Token::Lt => return Ok(a < b),
+                Token::LtEq => return Ok(a <= b),
+                Token::Gt => return Ok(a > b),
+                Token::GtEq => return Ok(a >= b),
+                _ => {}
+            }
         }
         match self.eval(row)? {
             Value::Bool(b) => Ok(b),
@@ -289,7 +342,13 @@ impl Expr {
                     let value = match arg {
                         Self::Literal(v) => v,
                         Self::Slot(i) => &row[*i],
-                        _ => &arg.eval(row)?,
+                        _ => {
+                            if let Some(n) = arg.bigint(row) {
+                                write!(text, "{n}").unwrap();
+                                continue;
+                            }
+                            &arg.eval(row)?
+                        }
                     };
                     match value {
                         Value::Null => {}

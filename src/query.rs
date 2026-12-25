@@ -100,11 +100,18 @@ fn group_identity<'a>(
         }
     }
     if ordered || ty == Type::Text {
-        if unique.len() == rows.len() {
-            return Ok(rows.into_owned());
-        }
         return Ok(match rows {
-            Cow::Borrowed(input) => unique.into_iter().map(|i| input[i].clone()).collect(),
+            Cow::Borrowed(input) => {
+                let mut output = Vec::with_capacity(unique.len());
+                for index in unique {
+                    output.push(match input[index].as_slice() {
+                        [value] => vec![value.clone()],
+                        _ => input[index].clone(),
+                    });
+                }
+                output
+            }
+            Cow::Owned(input) if unique.len() == input.len() => input,
             Cow::Owned(mut input) => {
                 let mut indices = unique.into_iter().peekable();
                 let mut i = 0;
