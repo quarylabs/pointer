@@ -14,7 +14,8 @@ use window::Window;
 enum GroupKey {
     Null,
     Bool(bool),
-    Text(String),
+    Text(Box<str>),
+    TextList(Box<[Option<String>]>),
     Number(u64),
 }
 
@@ -23,7 +24,8 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
-            Value::Text(s) => return Self::Text(s.clone()),
+            Value::Text(s) => return Self::Text(s.as_str().into()),
+            Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::Int(n) => f64::from(*n),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
@@ -57,7 +59,7 @@ pub(super) enum Statement {
         Vec<constraint::Definition>,
     ),
     CreateAs(String, Query),
-    Insert(String, Option<Vec<String>>, Query),
+    Insert(String, Option<Vec<String>>, Query, bool),
     Mutate(String, Mutation),
     Read(Query),
 }
@@ -134,37 +136,97 @@ pub(super) enum Item {
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
 }
-pub(super) enum Aggregate {
-    Count(Option<Expr>),
-    Min(Expr),
-    Sum(Expr),
+#[derive(Clone, Copy, PartialEq)]
+enum AggregateKind {
+    Count,
+    Min,
+    Max,
+    Sum,
+    Product,
 }
+
+pub(super) struct Aggregate {
+    kind: AggregateKind,
+    arg: Expr,
+    distinct: bool,
+}
+
+#[derive(Default)]
+struct Distinct {
+    small: Vec<u64>,
+    seen: HashSet<(usize, GroupKey)>,
+}
+
+impl Distinct {
+    fn insert(&mut self, group: usize, value: &Value) -> Result<bool> {
+        let key = GroupKey::new(value);
+        // A single word per group avoids hashing small integral keys. Use
+        // the normalized key so 1 and 1.0 always take the same path.
+        if let GroupKey::Number(bits) = key {
+            let n = f64::from_bits(bits);
+            let index = n as u32;
+            if n == f64::from(index) && index < u64::BITS {
+                if self.small.len() <= group {
+                    self.small
+                        .try_reserve(group + 1 - self.small.len())
+                        .map_err(|_| "not enough memory for DISTINCT")?;
+                    self.small.resize(group + 1, 0);
+                }
+                let word = &mut self.small[group];
+                let bit = 1u64 << index;
+                let fresh = *word & bit == 0;
+                *word |= bit;
+                return Ok(fresh);
+            }
+        }
+        self.seen
+            .try_reserve(1)
+            .map_err(|_| "not enough memory for DISTINCT")?;
+        Ok(self.seen.insert((group, key)))
+    }
+}
+
 impl Aggregate {
-    fn update(&self, state: &mut Value, row: &[Value], result_type: Type) -> Result<()> {
-        match self {
-            Self::Count(arg) => {
-                if let Some(x) = arg
-                    && x.eval(row)? == Value::Null
-                {
-                    return Ok(());
-                }
-                *state = state.clone().binary(&Token::Plus, Value::Int(1))?;
-            }
-            Self::Sum(x) => {
-                let value = x.eval(row)?;
-                if value != Value::Null {
-                    let value = value.cast(result_type)?;
-                    *state = if *state == Value::Null {
-                        value
+    fn result_type(&self, input: Type) -> Result<Type> {
+        use AggregateKind::*;
+        if self.distinct && input == Type::Mixed {
+            return Err("unsupported mixed DISTINCT types".into());
+        }
+        match self.kind {
+            Count => Ok(Type::Int),
+            Min | Max => Ok(input),
+            Sum | Product => match input {
+                Type::Int | Type::Null if self.kind == Sum => Ok(Type::Int),
+                Type::Int | Type::Null | Type::Float | Type::Double => Ok(Type::Double),
+                _ => Err("expected number in SUM or PRODUCT".into()),
+            },
+        }
+    }
+
+    fn update(&self, state: &mut Value, value: Value, result_type: Type) -> Result<()> {
+        use AggregateKind::*;
+        match self.kind {
+            Count => *state = state.clone().binary(&Token::Plus, Value::Int(1))?,
+            Sum | Product => {
+                let value = value.cast(result_type)?;
+                *state = if *state == Value::Null {
+                    value
+                } else {
+                    let op = if self.kind == Sum {
+                        Token::Plus
                     } else {
-                        state.clone().binary(&Token::Plus, value)?
+                        Token::Mul
                     };
-                }
+                    state.clone().binary(&op, value)?
+                };
             }
-            Self::Min(x) => {
-                let value = x.eval(row)?;
-                if value != Value::Null && (*state == Value::Null || value.compare(state)?.is_lt())
-                {
+            Min | Max => {
+                let better = if self.kind == Min {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+                if *state == Value::Null || value.compare(state)? == better {
                     *state = value;
                 }
             }
@@ -172,6 +234,7 @@ impl Aggregate {
         Ok(())
     }
 }
+
 pub(super) struct FromItem {
     first: Source,
     joins: Vec<(Join, Source, Option<Expr>)>,
@@ -262,6 +325,15 @@ struct Source {
     alias: Option<String>,
     columns: Vec<String>,
 }
+impl Source {
+    fn qualifier(&self) -> Option<&str> {
+        self.alias.as_deref().or(match &self.relation {
+            Relation::Table(name) => Some(name),
+            Relation::Range(_) => Some("range"),
+            Relation::Derived(_) => None,
+        })
+    }
+}
 enum Relation {
     Table(String),
     Derived(Query),
@@ -327,6 +399,38 @@ impl Table {
 }
 
 impl Parser {
+    fn aggregate(&mut self) -> Result<Option<Aggregate>> {
+        use AggregateKind::*;
+        let kind = if self.function("count") {
+            Count
+        } else if self.function("min") {
+            Min
+        } else if self.function("max") {
+            Max
+        } else if self.function("sum") {
+            Sum
+        } else if self.function("product") {
+            Product
+        } else {
+            return Ok(None);
+        };
+        let distinct = self.keyword("distinct");
+        let arg = if kind == Count
+            && !distinct
+            && (self.eat(Token::Mul) || self.peek() == &Token::RParen)
+        {
+            Expr::Literal(Value::Int(1))
+        } else {
+            self.expr(0, 0)?
+        };
+        self.expect(Token::RParen)?;
+        Ok(Some(Aggregate {
+            kind,
+            arg,
+            distinct,
+        }))
+    }
+
     pub(super) fn function(&mut self, name: &str) -> bool {
         matches!(self.tokens.as_slice().get(1), Some(Token::LParen))
             && self.keyword(name)
@@ -422,9 +526,17 @@ impl Parser {
             } else {
                 None
             };
-            Ok(Statement::Insert(name, columns, self.query(0)?))
+            let query = self.query(0)?;
+            let skip_conflicts = self.keyword("on");
+            if skip_conflicts {
+                self.require("conflict")?;
+                self.require("do")?;
+                self.require("nothing")?;
+            }
+            Ok(Statement::Insert(name, columns, query, skip_conflicts))
         } else if self.keyword("update") {
             let name = self.ident()?;
+            let alias = self.alias()?;
             self.require("set")?;
             let mut assignments = vec![];
             loop {
@@ -435,9 +547,29 @@ impl Parser {
                     break;
                 }
             }
+            let sources = self.parse_from_clause(0)?;
+            if !sources.is_empty() {
+                let mut names = HashSet::from([alias.as_deref().unwrap_or(&name)]);
+                for item in &sources {
+                    for source in
+                        std::iter::once(&item.first).chain(item.joins.iter().map(|(_, s, _)| s))
+                    {
+                        if let Some(q) = source.qualifier()
+                            && !names.insert(q)
+                        {
+                            return Err(format!("duplicate table alias {q}"));
+                        }
+                    }
+                }
+            }
             Ok(Statement::Mutate(
                 name,
-                Mutation::Update(assignments, self.filter()?),
+                Mutation::Update {
+                    assignments,
+                    alias,
+                    sources,
+                    filter: self.filter()?,
+                },
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
@@ -485,22 +617,8 @@ impl Parser {
                 loop {
                     if self.eat(Token::Mul) {
                         items.push(Item::Star)
-                    } else if self.function("count") {
-                        let arg = if self.eat(Token::Mul) || self.peek() == &Token::RParen {
-                            None
-                        } else {
-                            Some(self.expr(0, 0)?)
-                        };
-                        self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Count(arg), self.alias()?))
-                    } else if self.function("sum") {
-                        let arg = self.expr(0, 0)?;
-                        self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Sum(arg), self.alias()?))
-                    } else if self.function("min") {
-                        let arg = self.expr(0, 0)?;
-                        self.expect(Token::RParen)?;
-                        items.push(Item::Aggregate(Aggregate::Min(arg), self.alias()?))
+                    } else if let Some(agg) = self.aggregate()? {
+                        items.push(Item::Aggregate(agg, self.alias()?))
                     } else if let Some(window) = self.ranking_window()? {
                         items.push(Item::Window(window, self.alias()?))
                     } else {
@@ -510,27 +628,7 @@ impl Parser {
                         break;
                     }
                 }
-                let mut sources = vec![];
-                if self.keyword("from") {
-                    loop {
-                        let first = self.source(depth)?;
-                        let mut joins = vec![];
-                        while let Some(kind) = self.join_kind()? {
-                            let right = self.source(depth)?;
-                            let on = if kind == Join::Cross {
-                                None
-                            } else {
-                                self.require("on")?;
-                                Some(self.expr(0, 0)?)
-                            };
-                            joins.push((kind, right, on));
-                        }
-                        sources.push(FromItem { first, joins });
-                        if !self.eat(Token::Comma) {
-                            break;
-                        }
-                    }
-                }
+                let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
                 let group = if self.keyword("group") {
                     self.require("by")?;
@@ -644,6 +742,30 @@ impl Parser {
             }
         }
         Ok(None)
+    }
+    fn parse_from_clause(&mut self, depth: u8) -> Result<Vec<FromItem>> {
+        let mut sources = vec![];
+        if self.keyword("from") {
+            loop {
+                let first = self.source(depth)?;
+                let mut joins = vec![];
+                while let Some(kind) = self.join_kind()? {
+                    let right = self.source(depth)?;
+                    let on = if kind == Join::Cross {
+                        None
+                    } else {
+                        self.require("on")?;
+                        Some(self.expr(0, 0)?)
+                    };
+                    joins.push((kind, right, on));
+                }
+                sources.push(FromItem { first, joins });
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        Ok(sources)
     }
     fn source(&mut self, depth: u8) -> Result<Source> {
         let relation = if self.eat(Token::LParen) {
@@ -822,13 +944,13 @@ impl Catalog {
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
-            Statement::Insert(name, columns, q) => {
+            Statement::Insert(name, columns, q, skip_conflicts) => {
                 let data = self.query(q)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data)?;
+                Arc::make_mut(table).insert(columns, data, skip_conflicts)?;
             }
         }
         Ok(Output::default())
@@ -942,20 +1064,16 @@ impl Catalog {
         })
     }
     fn scan(&self, source: Source) -> Result<Input> {
-        let (mut data, qualifier) = match source.relation {
-            Relation::Table(n) => (
-                self.tables
-                    .get(&n)
-                    .ok_or_else(|| format!("unknown table {n}"))?
-                    .table
-                    .clone(),
-                source.alias.or(Some(n)),
-            ),
-            Relation::Derived(q) => (self.query(q)?, source.alias),
-            Relation::Range(args) => (
-                range(args, &self.threads)?,
-                source.alias.or_else(|| Some("range".into())),
-            ),
+        let qualifier = source.qualifier().map(str::to_owned);
+        let mut data = match source.relation {
+            Relation::Table(n) => self
+                .tables
+                .get(&n)
+                .ok_or_else(|| format!("unknown table {n}"))?
+                .table
+                .clone(),
+            Relation::Derived(q) => self.query(q)?,
+            Relation::Range(args) => range(args, &self.threads)?,
         };
         if source.columns.len() > data.data.names.len() {
             return Err("too many column aliases".into());
@@ -979,15 +1097,7 @@ impl Catalog {
             rows: data.data.rows,
         })
     }
-    fn select(
-        &self,
-        items: Vec<Item>,
-        sources: Vec<FromItem>,
-        mut filter: Option<Expr>,
-        group: Option<Expr>,
-        prior_rows: usize,
-    ) -> Result<Table> {
-        let mut types = vec![];
+    fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input> {
         let mut input: Option<Input> = None;
         for source in sources {
             let mut chain = self.scan(source.first)?;
@@ -1000,15 +1110,26 @@ impl Catalog {
                 input = Some(chain);
             }
         }
+        Ok(input.unwrap_or_else(|| Input {
+            names: vec![],
+            columns: vec![],
+            rows: vec![vec![]],
+        }))
+    }
+    fn select(
+        &self,
+        items: Vec<Item>,
+        sources: Vec<FromItem>,
+        mut filter: Option<Expr>,
+        group: Option<Expr>,
+        prior_rows: usize,
+    ) -> Result<Table> {
+        let mut types = vec![];
         let Input {
             names,
             columns,
             rows,
-        } = input.unwrap_or_else(|| Input {
-            names: vec![],
-            columns: vec![],
-            rows: vec![vec![]],
-        });
+        } = self.scan_sources(sources)?;
         if let Some(x) = &mut filter {
             x.bind(&names)?
         }
@@ -1043,30 +1164,18 @@ impl Catalog {
                             .map(|a| a.to_ascii_lowercase())
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
-                    match &mut agg {
-                        Aggregate::Count(arg) => {
-                            if let Some(x) = arg {
-                                x.bind(&names)?;
-                            }
-                            exprs.push(Expr::Literal(Value::Int(0)));
-                            types.push(Type::Int);
-                        }
-                        Aggregate::Sum(x) => {
-                            x.bind(&names)?;
-                            exprs.push(Expr::Literal(Value::Null));
-                            types.push(match x.ty(&columns) {
-                                Type::Float | Type::Double => Type::Double,
-                                Type::Int | Type::Null => Type::Int,
-                                _ => return Err("expected number in SUM".into()),
-                            });
-                        }
-                        Aggregate::Min(x) => {
-                            x.bind(&names)?;
-                            exprs.push(Expr::Literal(Value::Null));
-                            types.push(x.ty(&columns));
-                        }
-                    }
-                    aggregates.push((exprs.len() - 1, agg));
+                    agg.arg.bind(&names)?;
+                    types.push(agg.result_type(agg.arg.ty(&columns))?);
+                    exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
+                        Value::Int(0)
+                    } else {
+                        Value::Null
+                    }));
+                    // Extrema are duplicate-insensitive, so don't retain their inputs.
+                    let seen = (agg.distinct
+                        && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))
+                    .then(Distinct::default);
+                    aggregates.push((exprs.len() - 1, agg, seen));
                 }
                 Item::Star => {
                     if names.is_empty() {
@@ -1152,6 +1261,9 @@ impl Catalog {
             out.rows = rows;
             if let Some(slot) = group {
                 let mut seen = HashSet::new();
+                // Avoid holding both old and new key tables at peak worker memory.
+                seen.try_reserve(out.rows.len())
+                    .map_err(|_| "GROUP BY allocation failed")?;
                 out.rows
                     .retain(|row| seen.insert(GroupKey::new(&row[slot])));
             }
@@ -1201,16 +1313,25 @@ impl Catalog {
             } else {
                 0
             };
-            for (i, agg) in &aggregates {
-                agg.update(&mut out.rows[index][*i], &row, types[*i])?;
+            for (i, agg, seen) in &mut aggregates {
+                let value = agg.arg.eval(&row)?;
+                if value == Value::Null {
+                    continue;
+                }
+                if let Some(seen) = seen
+                    && !seen.insert(index, &value)?
+                {
+                    continue;
+                }
+                agg.update(&mut out.rows[index][*i], value, types[*i])?;
             }
         }
-        if group.is_some() {
-            for (i, _) in aggregates {
-                if types[i] == Type::Double {
-                    for row in &mut out.rows {
-                        row[i] = row[i].clone().cast(Type::Double)?;
-                    }
+        for (i, agg, _) in aggregates {
+            if types[i] == Type::Double
+                && (group.is_some() || agg.distinct || agg.kind == AggregateKind::Max)
+            {
+                for row in &mut out.rows {
+                    row[i] = row[i].clone().cast(Type::Double)?;
                 }
             }
         }
