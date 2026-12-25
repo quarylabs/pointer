@@ -27,8 +27,8 @@ enum Page {
     Values,
 }
 
-// Bound scratch space independently of row count. Wide rows and mixed
-// pages retain the typed encoding, including all NULL and float bits.
+// A tag outside the i32 domain keeps every integer distinct from NULL.
+const NULL_WORD: i64 = i64::MIN;
 const PAGE_CELLS: usize = 16_384;
 
 fn page_rows(width: usize) -> usize {
@@ -39,21 +39,31 @@ fn write_rows(writer: &mut impl Write, rows: &[Row], width: usize) -> Result<(),
     let mut words = Vec::new();
     for page in rows.chunks(page_rows(width)) {
         words.clear();
+        let mut all_null = true;
         if (1..=PAGE_CELLS).contains(&width) {
             'pack: for row in page {
                 for value in row {
-                    let Value::Int(n) = value else { break 'pack };
+                    let n = match value {
+                        Value::Int(n) => {
+                            all_null = false;
+                            i64::from(*n)
+                        }
+                        Value::Null => NULL_WORD,
+                        _ => break 'pack,
+                    };
                     words.push(n.to_le_bytes());
                 }
             }
         }
         if !words.is_empty() && words.len() == page.len() * width {
+            if all_null {
+                rmp_serde::encode::write(writer, &Page::Nulls).map_err(storage_error)?;
+                continue;
+            }
             rmp_serde::encode::write(writer, &Page::Integers).map_err(storage_error)?;
             writer
                 .write_all(words.as_flattened())
                 .map_err(storage_error)?;
-        } else if page.iter().flatten().all(|v| matches!(v, Value::Null)) {
-            rmp_serde::encode::write(writer, &Page::Nulls).map_err(storage_error)?;
         } else {
             rmp_serde::encode::write(writer, &Page::Values).map_err(storage_error)?;
             rmp_serde::encode::write(writer, page).map_err(storage_error)?;
@@ -73,14 +83,17 @@ fn read_rows(reader: &mut impl Read, count: usize, width: usize) -> Result<Vec<R
                 if !(1..=PAGE_CELLS).contains(&width) {
                     return Err("invalid integer page width".into());
                 }
-                words.resize(n * width, [0; 4]);
+                words.resize(n * width, [0; 8]);
                 reader
                     .read_exact(words.as_flattened_mut())
                     .map_err(storage_error)?;
                 for row in words.chunks_exact(width) {
                     let mut values = Vec::with_capacity(width);
                     for &word in row {
-                        values.push(Value::Int(i32::from_le_bytes(word)));
+                        values.push(match i64::from_le_bytes(word) {
+                            NULL_WORD => Value::Null,
+                            n => Value::Int(i32::try_from(n).map_err(storage_error)?),
+                        });
                     }
                     rows.push(values);
                 }
@@ -202,6 +215,11 @@ mod tests {
         let mut rows = vec![vec![Value::Int(i32::MIN), Value::Int(0), Value::Int(i32::MAX)]; n];
         rows.resize(2 * n, vec![Value::Null; 3]);
         rows.push(vec![Value::Int(-1), Value::Null, Value::Int(42)]);
+        rows.resize(
+            3 * n,
+            vec![Value::Null, Value::Int(i32::MIN), Value::Int(i32::MAX)],
+        );
+        rows.push(vec![Value::Null, Value::Int(1), Value::Bool(true)]);
         let mut bytes = vec![];
         write_rows(&mut bytes, &rows, 3).unwrap();
         assert_eq!(
