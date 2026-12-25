@@ -129,21 +129,22 @@ pub(super) fn result_type<'a>(
 }
 
 impl Case {
-    pub(super) fn bind(
+    pub(super) fn bind_with_rows(
         &mut self,
         names: &[(Option<String>, String)],
         columns: &[Type],
+        rows: Option<&[crate::Row]>,
     ) -> Result<()> {
         if let Some(x) = &mut self.operand {
-            x.bind(names, columns)?;
+            x.bind_with_rows(names, columns, rows)?;
         }
         for arm in &mut self.arms {
             for (_, test) in &mut arm.tests {
-                test.bind(names, columns)?;
+                test.bind_with_rows(names, columns, rows)?;
             }
-            arm.result.bind(names, columns)?;
+            arm.result.bind_with_rows(names, columns, rows)?;
         }
-        self.fallback.bind(names, columns)?;
+        self.fallback.bind_with_rows(names, columns, rows)?;
         let results = self.arms.iter().map(|a| &a.result);
         // Nested field order starts with ELSE. Preserve scalar promotion order.
         self.ty = if self.fallback.ty(columns).depth() > 0 {

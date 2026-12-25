@@ -58,6 +58,14 @@ fields with NULL; tuple casts match by position. LISTs and STRUCTs can nest
 within the same depth and computed payload limits. No dynamic field keys,
 string-to-struct parsing, star expansion of structs or UNNEST.
 
+In SELECT projections, `stats(column)` returns a STRUCT with scalar bounds,
+`has_null`, `has_no_null` and, for columns with non-NULL values, `approx_unique`.
+STRUCT inputs have recursive `child_stats` instead of bounds. For example,
+`SELECT stats({x: i}).child_stats.x.max FROM t LIMIT 1` reads the maximum i.
+The pilot scans the current input once per call before WHERE and LIMIT, not
+cached optimizer estimates. Distinct counts are exact and use memory proportional
+to distinct values. LISTs and volatile expressions are unsupported.
+
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
 `CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are

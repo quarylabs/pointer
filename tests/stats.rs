@@ -1,0 +1,102 @@
+use pointer::Session;
+
+fn row(session: &mut Session, sql: &str) -> Vec<String> {
+    let out = session.execute_one(sql).unwrap();
+    assert_eq!(out.rows.len(), 1);
+    out.rows[0].iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn stats_follow_defaults_and_writes() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); insert into t values (1),(2);
+                alter table t add column if not exists u varchar default 'seed'",
+    )
+    .unwrap();
+    let query = "select s.min,s.max,s.has_null,s.has_no_null,s.approx_unique
+                 from (select stats(u) s from t limit 1)";
+    assert_eq!(row(&mut db, query), ["seed", "seed", "false", "true", "1"]);
+    db.execute("insert into t values (3,'apple'),(4,'zoo'),(5,NULL),(6,'apple')")
+        .unwrap();
+    assert_eq!(row(&mut db, query), ["apple", "zoo", "true", "true", "3"]);
+    db.execute("update t set u = 'seed' where i=4; delete from t where i=5")
+        .unwrap();
+    assert_eq!(row(&mut db, query), ["apple", "seed", "false", "true", "2"]);
+}
+
+#[test]
+fn nested_children_include_parent_nulls() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(s struct(a struct(b int), c int));
+        insert into t values ({a:{b:7},c:null}), (null), ({a:{b:-2},c:null})",
+    )
+    .unwrap();
+    assert_eq!(
+        row(
+            &mut db,
+            "select s.has_null,s.child_stats.a.child_stats.b.min,
+        s.child_stats.a.child_stats.b.has_null,s.child_stats.c.has_no_null
+        from (select stats(s) s from t limit 1)"
+        ),
+        ["true", "-2", "true", "false"]
+    );
+    assert_eq!(
+        row(
+            &mut db,
+            "select stats(s['a'].b).max, stats({x:s.c}).child_stats.x.has_null
+        from t limit 1"
+        ),
+        ["7", "true"]
+    );
+    assert_eq!(
+        row(
+            &mut db,
+            "select stats(null::row(i int)).has_null,
+        stats({i:3,j:4}).child_stats.j.min"
+        ),
+        ["true", "4"]
+    );
+}
+
+#[test]
+fn stats_are_projection_constants_not_aggregates() {
+    let mut db = Session::default();
+    db.execute("create table t(i int)").unwrap();
+    assert!(
+        db.execute_one("select stats(i) from t")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    db.execute("insert into t values (1),(5),(null)").unwrap();
+    assert_eq!(
+        db.execute_one("select stats(i) from t").unwrap().rows.len(),
+        3
+    );
+    assert_eq!(
+        row(
+            &mut db,
+            "select stats(i+2).max,stats(i).has_null from t where i=1"
+        ),
+        ["7", "true"]
+    );
+    assert_eq!(
+        row(
+            &mut db,
+            "select s.min, s.max_string_length, s.has_unicode from
+        (select stats('ü') s)"
+        ),
+        [r"\xC3\xBC", "2", "true"]
+    );
+    for bad in [
+        "select stats()",
+        "select stats(1,2)",
+        "select stats(missing)",
+        "select stats(1).no_such_field",
+        "select stats(stats(1))",
+    ] {
+        assert!(db.execute_one(bad).is_err(), "{bad}");
+    }
+}

@@ -1,4 +1,5 @@
 mod mutation;
+pub(super) mod stats;
 use super::{Expr, Output, Parser, Result, Session, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
@@ -1484,7 +1485,7 @@ impl Session {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    x.bind(&names, &columns)?;
+                    x.bind_with_rows(&names, &columns, Some(&rows))?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }

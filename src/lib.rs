@@ -397,22 +397,39 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
+        self.bind_with_rows(names, columns, None)
+    }
+
+    fn bind_with_rows(
+        &mut self,
+        names: &[(Option<String>, String)],
+        columns: &[Type],
+        rows: Option<&[Row]>,
+    ) -> Result<()> {
         match self {
-            Self::Case(case) => case.bind(names, columns)?,
+            Self::Case(case) => case.bind_with_rows(names, columns, rows)?,
             Self::TypeOf(x, ty) => {
-                x.bind(names, columns)?;
+                x.bind_with_rows(names, columns, rows)?;
                 *ty = x.ty(columns);
                 ty.sql_name()?;
             }
             Self::Calendar(function, args) => {
                 for arg in args {
-                    arg.bind(names, columns)?;
+                    arg.bind_with_rows(names, columns, rows)?;
                     function.check(arg.ty(columns))?;
                 }
             }
+            Self::StructCall(StructFn::Stats, args, _) => {
+                let [arg] = args.as_mut_slice() else {
+                    return Err("STATS expects one argument".into());
+                };
+                let rows = rows.ok_or("STATS requires a SELECT projection")?;
+                arg.bind(names, columns)?;
+                *self = Self::Literal(query::stats::summarize(arg, columns, rows)?);
+            }
             Self::StructCall(function, args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind(names, columns)?;
+                    arg.bind_with_rows(names, columns, rows)?;
                 }
                 if matches!(function, StructFn::Subscript)
                     && !matches!(args[0].ty(columns), Type::Struct(_))
@@ -425,19 +442,19 @@ impl Expr {
             }
             Self::ListCall(function, args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind(names, columns)?;
+                    arg.bind_with_rows(names, columns, rows)?;
                 }
                 *ty = function.bind(args, columns)?;
             }
             Self::Numeric(function, args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind(names, columns)?;
+                    arg.bind_with_rows(names, columns, rows)?;
                 }
                 *ty = function.bind(args, columns)?;
             }
             Self::TextCall(function, args) => {
                 for arg in args.iter_mut() {
-                    arg.bind(names, columns)?;
+                    arg.bind_with_rows(names, columns, rows)?;
                 }
                 if args.iter().any(|x| matches!(x.ty(columns), Type::List(..))) {
                     let op = match function {
@@ -461,7 +478,7 @@ impl Expr {
             }
             Self::Concat(args) => {
                 for arg in args.iter_mut() {
-                    arg.bind(names, columns)?;
+                    arg.bind_with_rows(names, columns, rows)?;
                 }
                 if args.iter().any(|x| matches!(x.ty(columns), Type::List(..))) {
                     let ty = ListFn::Concat.bind(args, columns)?;
@@ -470,7 +487,7 @@ impl Expr {
             }
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind(names, columns)?;
+                    arg.bind_with_rows(names, columns, rows)?;
                 }
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
@@ -488,7 +505,7 @@ impl Expr {
                         ],
                         Type::Null,
                     );
-                    return self.bind(names, columns);
+                    return self.bind_with_rows(names, columns, rows);
                 }
                 let mut slots = names
                     .iter()
@@ -504,11 +521,11 @@ impl Expr {
                 *self = Self::Slot(slot);
             }
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
-                x.bind(names, columns)?
+                x.bind_with_rows(names, columns, rows)?
             }
             Self::Binary(l, op, r) => {
-                l.bind(names, columns)?;
-                r.bind(names, columns)?;
+                l.bind_with_rows(names, columns, rows)?;
+                r.bind_with_rows(names, columns, rows)?;
                 let (a, b) = (l.ty(columns), r.ty(columns));
                 if matches!(a, Type::List(..) | Type::Struct(_))
                     || matches!(b, Type::List(..) | Type::Struct(_))
@@ -585,8 +602,8 @@ impl Expr {
                 }
             }
             Self::And(l, r) | Self::NullIf(l, r) => {
-                l.bind(names, columns)?;
-                r.bind(names, columns)?;
+                l.bind_with_rows(names, columns, rows)?;
+                r.bind_with_rows(names, columns, rows)?;
             }
             _ => {}
         }
