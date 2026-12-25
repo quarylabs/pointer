@@ -53,6 +53,10 @@ fn truth_tests_including_unknown() {
         )
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(true); 5]]);
+    let out = db
+        .execute_one("select 'ON' is true, 'Off' is false, 'off' is not true")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true); 3]]);
     assert!(db.execute_one("select 'maybe' is not true").is_err());
 }
 

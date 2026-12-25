@@ -78,8 +78,8 @@ impl Value {
             Self::Null => return Ok(None),
             Self::Bool(value) => *value,
             Self::Text(s) => match s.to_ascii_lowercase().as_str() {
-                "true" | "t" | "yes" | "y" | "1" => true,
-                "false" | "f" | "no" | "n" | "0" => false,
+                "true" | "t" | "yes" | "y" | "on" | "1" => true,
+                "false" | "f" | "no" | "n" | "off" | "0" => false,
                 _ => return Err("invalid boolean cast".into()),
             },
             _ => self.real()? != 0.0,
