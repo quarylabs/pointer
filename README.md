@@ -41,6 +41,14 @@ COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
 of the group key or constants when grouped. Range values, counts and integer
 sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
 
+Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
+inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
+runs after WHERE and before outer ordering and LIMIT. NULL keys group together
+and sort last by default in either direction. ROW_NUMBER breaks ties in input
+order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
+in this pilot. Use a derived table to rank grouped results or filter ranks.
+Named windows, frames and QUALIFY are not supported.
+
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
@@ -53,12 +61,29 @@ uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE accepts IF EXISTS.
 
+CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
+and column NOT NULL. Any NULL component is invalid for primary keys and
+exempts a row from a UNIQUE check. ALTER TABLE ADD PRIMARY KEY checks existing
+data. Key columns can be renamed but not dropped or retyped. Constraint names
+are accepted but not stored. Writes check the final rows using temporary hash
+sets, not persistent indexes; repeated single-row inserts can be quadratic.
+Concurrent writes that would create duplicate keys fail at commit.
+
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
 state. Statements autocommit individually unless enclosed in BEGIN and COMMIT
 or ROLLBACK (each optionally followed by TRANSACTION). BEGIN snapshots the
 catalog and rows. Writes copy affected tables on demand. Parse and execution
 errors abort the transaction; COMMIT then rolls back, as does disconnecting.
+
+Prepared statements are private to each connection. For example:
+`PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.
+SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:
+`?` in occurrence order, one-based `$1` or `?1`, or named `$x` with
+`EXECUTE p(x := 42)`. Do not mix named and positional parameters.
+PREPARE validates syntax and stores tokens, not a cached query plan.
+EXECUTE binds scalar arguments as typed values and resolves tables and
+columns against the current transaction. Preparing the same name replaces it.
 
 Commits merge concurrent appends and changes to disjoint rows. Conflicting
 row or schema writes are checked optimistically at commit, not necessarily at
@@ -70,7 +95,8 @@ Session variables are local to the connection and survive rollback. For example,
 NULL from `getvariable`; a missing named `$x` parameter is an error. The
 `$x := expr` shorthand is also supported. Assignments evaluate once and
 can take a parenthesized single-column SELECT or VALUES query (zero rows
-means NULL; multiple rows fail). No PREPARE or positional parameters.
+means NULL; multiple rows fail). Named prepared parameters default
+to the session variable unless supplied explicitly. Positional parameters do not.
 
 `SET threads = 4`, `SET GLOBAL worker_threads TO '4'` and `PRAGMA threads=4`
 set a database-wide limit shared by connections, independent of rollback.
@@ -164,6 +190,7 @@ See LICENSE.duckdb for upstream attribution.
 | Named connections and transactions | 51/6173 | 2/905 | 53/7078 |
 | Concurrent loops | 52/6173 | 2/905 | 54/7078 |
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
+| Primary keys and uniqueness | 59/6173 | 2/905 | 61/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and

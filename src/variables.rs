@@ -27,10 +27,10 @@ impl Parser {
             required,
             value: value.clone(),
         });
-        Expr::Variable(value)
+        Expr::Parameter(value)
     }
 
-    pub(super) fn parameter(&mut self) -> Option<String> {
+    fn parameter(&mut self) -> Option<String> {
         let Token::Placeholder(token) = self.peek() else {
             return None;
         };
@@ -111,11 +111,7 @@ impl Parser {
 }
 
 impl Session {
-    pub(super) fn execute_action(
-        &mut self,
-        action: Action,
-        lookups: Vec<Lookup>,
-    ) -> Result<Output> {
+    pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
         for lookup in lookups {
             let value = match lookup.name.eval(&[])? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
@@ -130,6 +126,15 @@ impl Session {
             };
             lookup.value.get_or_init(|| value);
         }
+        Ok(())
+    }
+
+    pub(super) fn execute_action(
+        &mut self,
+        action: Action,
+        lookups: Vec<Lookup>,
+    ) -> Result<Output> {
+        self.resolve_variables(lookups)?;
         match action {
             Action::Statement(stmt) => return Ok(self.run_statement(stmt)?.data),
             Action::Reset(name) => {

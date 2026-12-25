@@ -157,3 +157,19 @@ fn limits_convert_numbers_before_checking_the_sign() {
             .is_err()
     );
 }
+
+#[test]
+fn named_parameters_default_to_session_values_at_execution() {
+    let mut db = Session::default();
+    let out = db.execute("set variable n=2; set variable m=7;
+        prepare p as select $n, $m, getvariable('n');
+        execute p; execute p(n := getvariable('m')); set variable m=9; execute p(m := $n); execute p").unwrap();
+    assert_eq!(out[3].rows, [[Int(2), Int(7), Int(2)]]);
+    assert_eq!(out[4].rows, [[Int(7), Int(7), Int(2)]]);
+    assert_eq!(out[6].rows, [[Int(2), Int(2), Int(2)]]);
+    assert_eq!(out[7].rows, [[Int(2), Int(9), Int(2)]]);
+    db.execute(r#"reset variable n; set variable "1"=5; prepare q as select $1"#)
+        .unwrap();
+    assert!(db.execute_one("execute p").is_err());
+    assert!(db.execute_one("execute q").is_err());
+}
