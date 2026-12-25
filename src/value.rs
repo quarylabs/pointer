@@ -96,11 +96,7 @@ impl Value {
             return Ok(Self::Text(self.to_string()));
         }
         if let (Type::BigInt, Self::Text(s)) = (t, &self) {
-            return s
-                .trim()
-                .parse()
-                .map(Self::BigInt)
-                .map_err(|_| "invalid BIGINT".into());
+            return parse_bigint(s.trim()).map(Self::BigInt);
         }
         let n = match &self {
             Self::Text(s) => s
@@ -239,4 +235,43 @@ impl Value {
             _ => unreachable!(),
         }))
     }
+}
+
+// Round decimal text half away from zero, without losing digits through f64.
+fn parse_bigint(text: &str) -> Result<i64> {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().map_err(|_| "invalid numeric cast")?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = whole.bytes().chain(fraction.bytes());
+    if mantissa.is_empty() || mantissa == "." || !digits.clone().all(|d| d.is_ascii_digit()) {
+        return Err("invalid numeric cast".into());
+    }
+    let point = whole.len() as i64 + i64::from(exponent);
+    if point < 0 {
+        return Ok(0);
+    }
+    let mut value = 0i128;
+    for digit in digits.by_ref().take(point as usize) {
+        value = value * 10 + i128::from(digit - b'0');
+        if value > -(i64::MIN as i128) {
+            return Err("integer out of range".into());
+        }
+    }
+    let padding = point - (whole.len() + fraction.len()) as i64;
+    if padding > 0 && value != 0 {
+        if padding > 18 {
+            return Err("integer out of range".into());
+        }
+        value *= 10i128.pow(padding as u32);
+    }
+    if digits.next().is_some_and(|d| d >= b'5') {
+        value += 1;
+    }
+    if text.starts_with('-') {
+        value = -value;
+    }
+    value.try_into().map_err(|_| "integer out of range".into())
 }

@@ -37,6 +37,22 @@ fn ids_survive_filter_sort_mutations_and_rename() {
 }
 
 #[test]
+fn inferred_bigint_rounds_decimal_text_without_losing_large_digits() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); create table ids as select rowid as id from t;
+                insert into ids values ('2.5'), ('-25e-1'), ('9007199254740993.5'), ('-9223372036854775807.5')").unwrap();
+    assert_eq!(
+        db.execute_one("select id from ids").unwrap().rows,
+        [
+            vec![BigInt(3)],
+            vec![BigInt(-3)],
+            vec![BigInt(9007199254740994)],
+            vec![BigInt(i64::MIN)]
+        ]
+    );
+}
+
+#[test]
 fn inferred_bigint_columns_preserve_integer_text_exactly() {
     let mut db = Session::default();
     db.execute(
