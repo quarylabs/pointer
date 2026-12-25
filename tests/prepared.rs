@@ -296,7 +296,25 @@ fn metadata_binds_without_running_queries_or_mutations() {
     );
 }
 fn types(names: &[&str]) -> pointer::Value {
-    TextList(names.iter().map(|s| s.to_string()).collect())
+    TextList(names.iter().map(|s| Some(s.to_string())).collect())
+}
+
+#[test]
+fn regex_lists_and_prepared_type_lists_share_a_type() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select regexp_extract_all('abc', '.')")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select result_types,
+                    result_types = regexp_extract_all('VARCHAR[]', '.+'),
+                    result_types < regexp_extract_all('b', '(a)?b', 1)
+             from duckdb_prepared_statements()",
+        )
+        .unwrap()
+        .rows,
+        [vec![types(&["VARCHAR[]"]), Bool(true), Bool(true)]]
+    );
 }
 
 #[test]
