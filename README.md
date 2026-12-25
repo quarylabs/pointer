@@ -12,7 +12,7 @@ SELECT label, price * 2 AS total FROM items WHERE price > 1;
 SQL
 ```
 
-Expected rows: tea with 3.0 and cake with 9.0. The library exposes
+Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The library exposes
 `Session::execute` (batch) and `Session::execute_one` (one statement).
 
 ## Scope
@@ -26,9 +26,12 @@ comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
-A nonnegative integer LIMIT applies after sorting the combined result.
+After sorting the combined result, OFFSET skips rows and LIMIT caps the
+remaining rows. Both accept nonnegative integers, alone or in either order.
 
 range(end), range(start, end) and range(start, end, step) exclude the end.
+The generate_series table function takes the same integer arguments but includes
+the end when reached exactly. NULL bounds or steps produce no rows.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
@@ -106,7 +109,11 @@ row supplies values. Do not rely on a particular order in DuckDB.
 INSERT, UPDATE and DELETE accept RETURNING with
 scalar expressions, aliases and wildcards. Results use cast, default-filled
 inserted rows, final updated rows or the original deleted rows. A failed
-projection leaves the whole statement unapplied.
+projection leaves the whole statement unapplied. Without RETURNING, each
+mutation returns one BIGINT named `Count`, including zero for no matches.
+UPDATE counts matches even when values do not change. UPDATE FROM counts
+every matching pair, including repeated matches for one target. BIGINT is an
+output value here, not a new SQL column type.
 
 CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
 and column NOT NULL. Any NULL component is invalid for primary keys and
