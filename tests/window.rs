@@ -289,3 +289,52 @@ fn qualify_shares_large_text_extrema_until_filtering() {
         &["3,a", "4,c"],
     );
 }
+
+#[test]
+fn ordered_aggregates_include_peers_and_restore_input_slots() {
+    check(
+        "select id, sum(v) over (partition by p order by k),
+           max(v) over (partition by p order by k),
+           sum(v) over (partition by p order by k, id desc)
+         from (values (1,null,2,3),(2,1,2,5),(3,null,1,null),
+                      (4,null,2,7),(5,1,1,2),(6,null,3,-1)) t(id,p,k,v)",
+        &[
+            "1,10,7,10",
+            "2,7,5,7",
+            "3,NULL,NULL,NULL",
+            "4,10,7,7",
+            "5,2,2,2",
+            "6,9,7,9",
+        ],
+    );
+}
+
+#[test]
+fn null_order_changes_the_frame_not_peer_equality() {
+    check(
+        "select sum(v) over (order by k desc),
+                sum(v) over (order by k desc nulls first),
+                max(v) over (order by k nulls last)
+         from (values (null,4),(1,1),(null,8),(2,2)) t(k,v)",
+        &["15,12,8", "15,15,1", "15,12,8", "2,14,2"],
+    );
+}
+
+#[test]
+fn qualify_sees_complete_peer_groups_after_where() {
+    check(
+        "select id, max(s) over (order by k) as best
+         from (values (1,2,'b'),(2,1,'a'),(3,2,'c'),(4,3,'a'),(5,1,'z')) t(id,k,s)
+         where id < 5 qualify best = 'c' and sum(id) over (order by k) = 6
+           and max(s) over (order by k) = best order by id desc",
+        &["3,c", "1,c"],
+    );
+    check("select sum(1) over (order by i) from range(0) t(i)", &[]);
+    for sql in [
+        "select sum(1) over (order by 1 rows unbounded preceding)",
+        "select max(1) over (order by 1 range current row)",
+        "select sum(1) over (order by missing) from range(0)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}

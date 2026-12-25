@@ -53,8 +53,10 @@ COUNT(*), COUNT(), COUNT(expr), SUM, MIN, MAX and AVG can use OVER () or
 OVER (PARTITION BY ...). Each filtered row gets its whole partition's result.
 COUNT(*) and COUNT() count rows; the other forms ignore NULL inputs. With
 no non-NULL inputs COUNT(expr) returns zero and the others return NULL.
-An empty input produces no window rows. AVG uses DOUBLE. Aggregate windows
-reject ORDER BY and explicit frames rather than computing a running result.
+An empty input produces no window rows. AVG uses DOUBLE. SUM and MAX also
+accept ORDER BY inside OVER: each row includes all earlier keys and all rows
+with equal ordering keys in its partition (default RANGE). Explicit frames
+remain unsupported.
 
 QUALIFY filters window results before outer ordering and LIMIT. It can reference
 input columns, explicit SELECT aliases and inline windows not in the output.

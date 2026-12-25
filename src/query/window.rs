@@ -2,10 +2,10 @@ use super::{Aggregate, Expr, Item, Parser, Result, SortKey, Token, Type, Value};
 use crate::Row;
 use std::cmp::Ordering;
 
-// Keep one owned extremum per partition until QUALIFY decides which rows survive.
+// Keep shared extrema until QUALIFY decides which rows survive.
 pub(super) struct PartitionValues {
     slot: usize,
-    partition_of: Vec<usize>,
+    value_of: Vec<usize>,
     values: Vec<Value>,
 }
 
@@ -99,7 +99,7 @@ impl Qualify {
                 } else {
                     column.slot - exprs.len()
                 };
-                scope[target] = column.values[column.partition_of[i]].clone();
+                scope[target] = column.values[column.value_of[i]].clone();
             }
             for (predicate, slots) in &self.predicates {
                 for &slot in slots {
@@ -210,12 +210,13 @@ impl Parser {
             }
         }
         let partition_len = keys.len();
-        if !matches!(function, Function::Ranking(_)) && self.peek() != &Token::RParen {
-            return Err(
-                "aggregate windows support only whole partitions without ORDER BY or frames".into(),
-            );
-        }
         if self.keyword("order") {
+            if !matches!(
+                function,
+                Function::Ranking(_) | Function::Aggregate(Aggregate::Sum(..) | Aggregate::Max(_))
+            ) {
+                return Err("ORDER BY is only supported for ranking, SUM and MAX windows".into());
+            }
             self.require("by")?;
             loop {
                 let expr = self.expr(0, 0)?;
@@ -294,24 +295,38 @@ impl Window {
             .map(|columns| {
                 columns.push(PartitionValues {
                     slot,
-                    partition_of: vec![0; rows.len()],
+                    value_of: vec![0; rows.len()],
                     values: Vec::new(),
                 });
                 columns.last_mut().unwrap()
             });
         for partition in indices.chunk_by(|&a, &b| compare(a, b, self.partition_len).is_eq()) {
-            let value = match &self.function {
+            match &self.function {
                 Function::Aggregate(agg) => {
                     let mut state = agg.initial();
-                    for &i in partition {
-                        agg.update(&mut state, rows[i], self.result_type)?;
-                    }
-                    if matches!(agg, Aggregate::Min(_) | Aggregate::Max(_))
-                        && self.result_type == Type::Double
-                    {
-                        state.cast(Type::Double)?
-                    } else {
-                        state
+                    // Default RANGE includes the entire current peer group.
+                    // Without ORDER BY the whole partition is one group.
+                    for peers in partition.chunk_by(|&a, &b| compare(a, b, keys.len()).is_eq()) {
+                        for &i in peers {
+                            agg.update(&mut state, rows[i], self.result_type)?;
+                        }
+                        if let Some(column) = &mut shared {
+                            if column.values.last() != Some(&state) {
+                                column.values.push(state.clone());
+                            }
+                            for &i in peers {
+                                column.value_of[i] = column.values.len() - 1;
+                            }
+                        } else {
+                            if matches!(agg, Aggregate::Min(..) | Aggregate::Max(_))
+                                && self.result_type == Type::Double
+                            {
+                                state = state.cast(Type::Double)?;
+                            }
+                            for &i in peers {
+                                output[i][slot] = state.clone();
+                            }
+                        }
                     }
                 }
                 Function::Average(x) => {
@@ -324,10 +339,13 @@ impl Window {
                             count += 1;
                         }
                     }
-                    if count == 0 {
+                    let value = if count == 0 {
                         Value::Null
                     } else {
                         Value::Real(sum / f64::from(count))
+                    };
+                    for &i in partition {
+                        output[i][slot] = value.clone();
                     }
                 }
                 Function::Ranking(kind) => {
@@ -346,17 +364,6 @@ impl Window {
                         output[index][slot] =
                             Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
                     }
-                    continue;
-                }
-            };
-            if let Some(column) = &mut shared {
-                for &i in partition {
-                    column.partition_of[i] = column.values.len();
-                }
-                column.values.push(value);
-            } else {
-                for &i in partition {
-                    output[i][slot] = value.clone();
                 }
             }
         }
