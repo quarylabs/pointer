@@ -417,6 +417,27 @@ fn integer_division_is_double_even_before_parameter_binding() {
 }
 
 #[test]
+fn returning_sees_a_staged_column_drop() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(a int, b int, c varchar); begin;
+                insert into t values (1,2,'old'); alter table t drop column b;
+                prepare p as insert into t values (3,'new') returning *, t.c",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [vec![types(&["INTEGER", "VARCHAR", "VARCHAR"])]]
+    );
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![Int(3), Text("new".into()), Text("new".into())]]
+    );
+}
+
+#[test]
 fn returning_division_depends_on_the_bound_parameter_type() {
     let mut db = Session::default();
     db.execute("create table t(f float); prepare p as insert into t values (4) returning f / ?")

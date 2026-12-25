@@ -55,18 +55,36 @@ struct Projection {
 }
 
 impl StoredTable {
-    pub(crate) fn returning_types(&self, name: &str, items: Vec<Returning>) -> Option<Vec<String>> {
-        Projection::bind(self, name, items)
+    pub(crate) fn returning_types(
+        &self,
+        name: &str,
+        items: Vec<Returning>,
+        dropped: Option<usize>,
+    ) -> Option<Vec<String>> {
+        let mut types = self.table.types.clone();
+        let projection = if let Some(i) = dropped {
+            let mut columns = self.column_names.clone();
+            columns.remove(i);
+            types.remove(i);
+            Projection::bind_columns(&columns, name, items)
+        } else {
+            Projection::bind(self, name, items)
+        };
+        projection
             .ok()?
             .exprs
             .iter()
-            .map(|expr| expr.infer_type(&self.table.types, true).prepared_name())
+            .map(|expr| expr.infer_type(&types, true).prepared_name())
             .collect()
     }
 }
 
 impl Projection {
     fn bind(table: &StoredTable, name: &str, items: Vec<Returning>) -> Result<Self> {
+        Self::bind_columns(&table.column_names, name, items)
+    }
+
+    fn bind_columns(columns: &[String], name: &str, items: Vec<Returning>) -> Result<Self> {
         let mut result = Output::default();
         let mut exprs = vec![];
         let mut bindings = None;
@@ -76,15 +94,20 @@ impl Projection {
                     if qualifier.as_deref().is_some_and(|q| q != name) {
                         return Err("unknown table in RETURNING".into());
                     }
-                    result.names.extend_from_slice(&table.column_names);
-                    exprs.extend((0..table.table.types.len()).map(Expr::Slot));
+                    result.names.extend_from_slice(columns);
+                    exprs.extend((0..columns.len()).map(Expr::Slot));
                 }
                 Returning::Expression(mut expr, alias) => {
                     result.names.push(alias.unwrap_or_else(|| match &expr {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    expr.bind(bindings.get_or_insert_with(|| table.bindings(name)))?;
+                    expr.bind(bindings.get_or_insert_with(|| {
+                        columns
+                            .iter()
+                            .map(|c| (Some(name.to_owned()), c.to_ascii_lowercase()))
+                            .collect::<Vec<_>>()
+                    }))?;
                     exprs.push(expr);
                 }
             }
@@ -571,6 +594,13 @@ pub(crate) struct PendingAppend {
 }
 
 impl PendingAppend {
+    pub(crate) fn dropped_column(&self, target: &str) -> Option<usize> {
+        match self.edit {
+            Some(Edit::DropColumn(i)) if self.name == target => Some(i),
+            _ => None,
+        }
+    }
+
     pub(super) fn new(name: String, rows: Vec<crate::Row>) -> Self {
         Self {
             name,

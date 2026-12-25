@@ -235,9 +235,10 @@ impl Entry {
                 _,
                 Mutation::Update { returning, .. } | Mutation::Delete(_, returning),
             ) if returning.is_empty() => Some(vec!["BIGINT".into()]),
-            Statement::Insert(name, .., returning) => session
-                .prepared_target(&name)?
-                .returning_types(&name, returning),
+            Statement::Insert(name, .., returning) => {
+                let (table, dropped) = session.prepared_target(&name)?;
+                table.returning_types(&name, returning, dropped)
+            }
             Statement::Read(query) if count == 0 => {
                 // A scan of mutable database state must rebind on EXECUTE.
                 // Bind against an empty catalog: no stored rows or external readers.
