@@ -37,6 +37,10 @@ Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
+levenshtein(a, b) and its alias editdist3 count single Unicode scalar insertions,
+deletions and substitutions between VARCHAR values. NULL propagates. The pilot
+returns a checked INT rather than DuckDB's BIGINT.
+
 String filters support NOT, regexp_matches (search) and regexp_full_match.
 regexp_extract returns one capture (default 0, constant index 0–9);
 regexp_extract_all returns a VARCHAR list, with NULL for unmatched groups.
