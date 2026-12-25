@@ -1,10 +1,11 @@
-mod compensated;
 mod mutation;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
+
+mod compensated;
 
 #[derive(Hash, PartialEq, Eq)]
 enum GroupKey {
