@@ -670,16 +670,17 @@ impl Catalog {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(name, q, if_missing) => {
+                let mut result = Output {
+                    names: vec!["Count".into()],
+                    rows: vec![],
+                };
                 if self.tables.contains_key(&name) {
                     if if_missing {
                         // DuckDB binds a skipped CTAS but does not execute its source.
                         let mut scope = self.clone();
                         scope.schema_only = true;
                         scope.query(q)?;
-                        return Ok(Output {
-                            names: vec!["Count".into()],
-                            rows: vec![],
-                        });
+                        return Ok(result);
                     }
                     return Err(format!("table {name} already exists"));
                 }
@@ -698,7 +699,9 @@ impl Catalog {
                     }
                 }
                 Table::cast_rows(&table.types, &mut table.data.rows)?;
-                let result = mutation::affected_rows(table.data.rows.len())?;
+                let count = i64::try_from(table.data.rows.len())
+                    .map_err(|_| "created row count out of range")?;
+                result.rows.push(vec![Value::BigInt(count)]);
                 let defaults = vec![Value::Null; table.types.len()];
                 self.tables
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
