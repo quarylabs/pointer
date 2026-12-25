@@ -124,7 +124,8 @@ are accepted. Storage is a private anonymous temporary file.
 `restart` requires such a load. It disconnects named sessions, discards open
 transactions, writes committed tables (names, types, defaults and rows), then
 rebuilds a new catalog from the file and restores the thread limit. Clean
-completion also flushes before disposal. This is a private MessagePack snapshot,
+completion also flushes before disposal. This is a private paged snapshot
+(MessagePack metadata and typed values, packed INT and all-NULL pages),
 not a DuckDB file, WAL or crash recovery. No existing files, modes, storage
 versions or lifecycle operations inside parallel workers are supported.
 Neither directive counts as a SQL check.

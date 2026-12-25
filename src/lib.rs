@@ -18,7 +18,7 @@ pub use value::Value;
 type Result<T> = std::result::Result<T, String>;
 pub type Row = Vec<Value>;
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct Output {
     pub names: Vec<String>,
     pub rows: Vec<Row>,

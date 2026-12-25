@@ -37,7 +37,7 @@ impl GroupKey {
 
 const MAX_PRODUCT_ROWS: usize = 1_000_000;
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default)]
 pub(super) struct Table {
     types: Vec<Type>,
     data: Output,
