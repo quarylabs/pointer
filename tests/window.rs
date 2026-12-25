@@ -243,3 +243,13 @@ fn update_from_uses_only_qualified_source_rows() {
         [vec![Int(1), Int(9)], vec![Int(2), Int(7)]]
     );
 }
+
+#[test]
+fn qualify_disjunction_binds_regex_alias_after_hidden_rank() {
+    check(
+        "select s as label from (values ('a'), ('b'), ('c')) t(s)
+         qualify row_number() over (order by s) = 1 or regexp_matches(label, '^c')
+         order by label",
+        &["a", "c"],
+    );
+}
