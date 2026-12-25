@@ -48,6 +48,7 @@ fn negation_aliases_precedence_and_nulls() {
         "'A' NOT LIKE 'a' AND 'A' NOT ILIKE 'b'",
         "NOT 'a' LIKE 'b' AND 'a' ILIKE 'A'",
         "2 NOT BETWEEN 3 AND 4 AND 'x' NOT LIKE 'y'",
+        "'a' LIKE 'b' OR regexp_matches('abc', '^a') AND 'abc' ILIKE 'A%'",
         "true = 'a' LIKE 'a'",
         "NULL NOT ILIKE '%' IS NULL",
     ] {

@@ -1,6 +1,7 @@
 mod like;
 mod prepared;
 mod query;
+mod regexp;
 mod threads;
 mod transaction;
 mod value;
@@ -95,6 +96,8 @@ impl Parser {
             Expr::Neg(Box::new(self.expr(7, depth + 1)?))
         } else if let Some(expr) = self.like_function(depth)? {
             expr
+        } else if let Some(call) = self.regexp(depth)? {
+            call
         } else if self.function("current_setting") {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
@@ -142,6 +145,8 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if min <= 1 && self.keyword("or") {
+                left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 4
@@ -202,17 +207,20 @@ enum Expr {
 
     Literal(Value),
     Neg(Box<Expr>),
+    Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
     Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Like(_, args) => args.iter().all(|arg| arg.depends_only_on(slot)),
+            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
@@ -220,13 +228,19 @@ impl Expr {
                 x.depends_only_on(slot)
             }
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::Binary(l, _, r) | Self::And(l, r) => {
+            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
             }
         }
     }
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
         match self {
+            Self::Regex(call) => {
+                call.bind_pattern()?;
+                for arg in &mut call.args {
+                    arg.bind(names)?;
+                }
+            }
             Self::Column(qualifier, name) => {
                 let mut slots = names
                     .iter()
@@ -254,7 +268,7 @@ impl Expr {
                     x.bind(names)?;
                 }
             }
-            Self::Binary(l, _, r) | Self::And(l, r) => {
+            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
                 l.bind(names)?;
                 r.bind(names)?;
             }
@@ -270,8 +284,11 @@ impl Expr {
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Like(..) => Type::Bool,
-            Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) => Type::Bool,
+            Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
+                Type::Bool
+            }
             Self::Cast(_, t) => *t,
+            Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -289,6 +306,9 @@ impl Expr {
         }
     }
     fn matches_filter(&self, row: &[Value]) -> Result<bool> {
+        if let Self::Or(l, r) = self {
+            return Ok(l.matches_filter(row)? || r.matches_filter(row)?);
+        }
         if let Self::And(l, r) = self {
             return Ok(l.matches_filter(row)? && r.matches_filter(row)?);
         }
@@ -308,6 +328,7 @@ impl Expr {
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
+            Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
@@ -322,6 +343,15 @@ impl Expr {
                 Value::Null => Ok(Value::Null),
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 _ => Err("expected boolean NOT operand".into()),
+            },
+            Self::Or(l, r) => match (l.eval(row)?, r.eval(row)?) {
+                (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a || b)),
+                (Value::Null, Value::Bool(true)) | (Value::Bool(true), Value::Null) => {
+                    Ok(Value::Bool(true))
+                }
+                (Value::Null, Value::Null | Value::Bool(false))
+                | (Value::Bool(false), Value::Null) => Ok(Value::Null),
+                _ => Err("expected boolean OR operands".into()),
             },
             Self::And(l, r) => and(l.eval(row)?, r.eval(row)?),
         }
