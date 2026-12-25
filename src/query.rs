@@ -1,8 +1,8 @@
 mod mutation;
-mod scan;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
+mod scan;
 pub use scan::STANDARD_VECTOR_SIZE;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -988,7 +988,7 @@ impl Catalog {
         if filter.is_none() && group.is_none() && aggregates.is_empty() {
             check_union_size(prior_rows, rows.len())?;
         }
-        // Identity projections can reuse owned inputs unless grouping must widen the key.
+        // Identity projections can reuse the scan, unless grouping must widen the key.
         if filter.is_none()
             && exprs.len() == columns.len()
             && exprs
