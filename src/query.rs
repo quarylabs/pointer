@@ -205,15 +205,17 @@ impl Input {
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
+        let left_hidden = self.hidden.len();
+        self.hidden
+            .extend(right.hidden.into_iter().map(|i| left_width + i));
         if let Some(expr) = &mut on {
-            expr.bind(&self.names)?;
+            expr.bind_input(&self.names, &self.hidden)?;
         }
         let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
             self.names.truncate(left_width);
+            self.hidden.truncate(left_hidden);
         } else {
-            self.hidden
-                .extend(right.hidden.into_iter().map(|i| left_width + i));
             self.columns.extend(right.columns);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
@@ -958,10 +960,10 @@ impl Catalog {
             rows: vec![vec![]],
         });
         if let Some(x) = &mut filter {
-            x.bind(&names)?
+            x.bind_input(&names, &hidden)?
         }
         let group = if let Some(mut key) = group {
-            key.bind(&names)?;
+            key.bind_input(&names, &hidden)?;
             let Expr::Slot(slot) = key else {
                 return Err("expected GROUP BY column".into());
             };
@@ -980,13 +982,13 @@ impl Catalog {
                     match &mut agg {
                         Aggregate::Count(arg) => {
                             if let Some(x) = arg {
-                                x.bind(&names)?;
+                                x.bind_input(&names, &hidden)?;
                             }
                             exprs.push(Expr::Literal(Value::Int(0)));
                             types.push(Type::Int);
                         }
                         Aggregate::Sum(x) => {
-                            x.bind(&names)?;
+                            x.bind_input(&names, &hidden)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(match x.ty(&columns) {
                                 Type::Float | Type::Double => Type::Double,
@@ -996,7 +998,7 @@ impl Catalog {
                             });
                         }
                         Aggregate::Min(x) => {
-                            x.bind(&names)?;
+                            x.bind_input(&names, &hidden)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(x.ty(&columns));
                         }
@@ -1021,7 +1023,7 @@ impl Catalog {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    x.bind(&names)?;
+                    x.bind_input(&names, &hidden)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -1035,7 +1037,7 @@ impl Catalog {
                 _ => continue,
             };
             let mut expr = Expr::Column(qualifier, "rowid".into());
-            expr.bind(&names)?;
+            expr.bind_input(&names, &hidden)?;
             key.column = SortColumn::Hidden(exprs.len());
             types.push(expr.ty(&columns));
             exprs.push(expr);

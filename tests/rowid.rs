@@ -154,3 +154,18 @@ fn concurrent_update_does_not_close_private_rowid_gaps() {
         [vec![BigInt(0)], vec![BigInt(2)], vec![BigInt(3)]]
     );
 }
+
+#[test]
+fn bare_name_prefers_declared_column_over_another_tables_hidden_id() {
+    let mut db = Session::default();
+    db.execute(
+        "create table a(i int); insert into a values (42);
+                create table b(rowid int); insert into b values (42)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select rowid, a.rowid from a join b on a.i=rowid")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(42), BigInt(0)]]);
+    assert!(db.execute_one("select rowid from b x, b y").is_err());
+}
