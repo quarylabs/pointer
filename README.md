@@ -88,6 +88,11 @@ defaults. Added columns backfill existing rows. INSERT with a column list
 uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE accepts IF EXISTS.
+UPDATE ... FROM uses the same sources and joins as SELECT. Alias the source
+for a self join. SET and WHERE see the original target and source rows.
+The target/source product is limited to one million pairs. For duplicate
+matches, all assignments are evaluated but only the last matching source
+row supplies values. Do not rely on a particular order in DuckDB.
 
 CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
 and column NOT NULL. Any NULL component is invalid for primary keys and
@@ -96,6 +101,10 @@ data. Key columns can be renamed but not dropped or retyped. Constraint names
 are accepted but not stored. Writes check the final rows using temporary hash
 sets, not persistent indexes; repeated single-row inserts can be quadratic.
 Concurrent writes that would create duplicate keys fail at commit.
+INSERT ... ON CONFLICT DO NOTHING skips rows conflicting with stored keys or
+earlier accepted rows in input order. It requires a PRIMARY KEY or UNIQUE
+constraint. Cast and NOT NULL failures still reject the whole statement.
+Explicit conflict targets and DO UPDATE are not supported.
 
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
@@ -212,7 +221,8 @@ See LICENSE.duckdb for upstream attribution.
 | Primary keys and uniqueness | 59/6173 | 2/905 | 61/7078 |
 | Prepared statements and ranking windows | 62/6173 | 2/905 | 64/7078 |
 | Catalog inspection and BETWEEN | 66/6173 | 2/905 | 68/7078 |
-| Common table expressions | 69/6173 | 2/905 | 71/7078 |
+| ON CONFLICT and UPDATE FROM | 68/6173 | 2/905 | 70/7078 |
+| Common table expressions | 71/6173 | 2/905 | 73/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and

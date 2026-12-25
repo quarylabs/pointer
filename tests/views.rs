@@ -401,3 +401,33 @@ fn case_only_view_rename_changes_display_name_not_lookup() {
         [vec![Int(1)]]
     );
 }
+
+#[test]
+fn views_supply_snapshot_rows_but_cannot_be_conflict_or_update_targets() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int primary key, v int);
+        insert into t values (1,10),(2,20),(3,30);
+        create view src as select * from t;
+        update t set v=src.v from src where t.id=src.id+1;
+        insert into t select id+1,v from src on conflict do nothing",
+    )
+    .unwrap();
+    for sql in [
+        "insert into src values (1,0) on conflict do nothing",
+        "update src set v=t.v from t where src.id=t.id",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("select * from src order by id")
+            .unwrap()
+            .rows,
+        [
+            vec![Int(1), Int(10)],
+            vec![Int(2), Int(10)],
+            vec![Int(3), Int(20)],
+            vec![Int(4), Int(20)]
+        ]
+    );
+}

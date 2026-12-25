@@ -1,6 +1,19 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn update_from_derived_cte_keeps_the_stored_target() {
+    let mut db = Session::default();
+    db.execute("create table t(v int); insert into t values (1)")
+        .unwrap();
+    db.execute_one("update t set v=s.x from (with t(x) as (values (42)) select * from t) s")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select v from t").unwrap().rows,
+        [vec![Int(42)]]
+    );
+}
+
+#[test]
 fn inspections_see_stored_tables_not_cte_bindings() {
     let mut db = Session::default();
     let shown = db

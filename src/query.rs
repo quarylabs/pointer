@@ -62,7 +62,7 @@ pub(super) enum Statement {
         Vec<constraint::Definition>,
     ),
     CreateAs(String, Query),
-    Insert(String, Option<Vec<String>>, Query),
+    Insert(String, Option<Vec<String>>, Query, bool),
     Mutate(String, Mutation),
     Read(Query),
 }
@@ -275,6 +275,15 @@ struct Source {
     alias: Option<String>,
     columns: Vec<String>,
 }
+impl Source {
+    fn qualifier(&self) -> Option<&str> {
+        self.alias.as_deref().or(match &self.relation {
+            Relation::Table(name, _) => Some(name),
+            Relation::Range(_) => Some("range"),
+            Relation::Derived(_) => None,
+        })
+    }
+}
 #[derive(Clone)]
 enum Relation {
     Table(String, u8),
@@ -444,9 +453,17 @@ impl Parser {
             } else {
                 None
             };
-            Ok(Statement::Insert(name, columns, self.query(0)?))
+            let query = self.query(0)?;
+            let skip_conflicts = self.keyword("on");
+            if skip_conflicts {
+                self.require("conflict")?;
+                self.require("do")?;
+                self.require("nothing")?;
+            }
+            Ok(Statement::Insert(name, columns, query, skip_conflicts))
         } else if self.keyword("update") {
             let name = self.ident()?;
+            let alias = self.alias()?;
             self.require("set")?;
             let mut assignments = vec![];
             loop {
@@ -457,9 +474,29 @@ impl Parser {
                     break;
                 }
             }
+            let sources = self.parse_from_clause(0)?;
+            if !sources.is_empty() {
+                let mut names = HashSet::from([alias.as_deref().unwrap_or(&name)]);
+                for item in &sources {
+                    for source in
+                        std::iter::once(&item.first).chain(item.joins.iter().map(|(_, s, _)| s))
+                    {
+                        if let Some(q) = source.qualifier()
+                            && !names.insert(q)
+                        {
+                            return Err(format!("duplicate table alias {q}"));
+                        }
+                    }
+                }
+            }
             Ok(Statement::Mutate(
                 name,
-                Mutation::Update(assignments, self.filter()?),
+                Mutation::Update {
+                    assignments,
+                    alias,
+                    sources,
+                    filter: self.filter()?,
+                },
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
@@ -545,27 +582,7 @@ impl Parser {
                         break;
                     }
                 }
-                let mut sources = vec![];
-                if self.keyword("from") {
-                    loop {
-                        let first = self.source(depth)?;
-                        let mut joins = vec![];
-                        while let Some(kind) = self.join_kind()? {
-                            let right = self.source(depth)?;
-                            let on = if kind == Join::Cross {
-                                None
-                            } else {
-                                self.require("on")?;
-                                Some(self.expr(0, 0)?)
-                            };
-                            joins.push((kind, right, on));
-                        }
-                        sources.push(FromItem { first, joins });
-                        if !self.eat(Token::Comma) {
-                            break;
-                        }
-                    }
-                }
+                let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
                 let group = if self.keyword("group") {
                     self.require("by")?;
@@ -680,6 +697,30 @@ impl Parser {
             }
         }
         Ok(None)
+    }
+    fn parse_from_clause(&mut self, depth: u8) -> Result<Vec<FromItem>> {
+        let mut sources = vec![];
+        if self.keyword("from") {
+            loop {
+                let first = self.source(depth)?;
+                let mut joins = vec![];
+                while let Some(kind) = self.join_kind()? {
+                    let right = self.source(depth)?;
+                    let on = if kind == Join::Cross {
+                        None
+                    } else {
+                        self.require("on")?;
+                        Some(self.expr(0, 0)?)
+                    };
+                    joins.push((kind, right, on));
+                }
+                sources.push(FromItem { first, joins });
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        Ok(sources)
     }
     fn source(&mut self, depth: u8) -> Result<Source> {
         let relation = if self.eat(Token::LParen) {
@@ -880,7 +921,7 @@ impl Catalog {
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
-            Statement::Insert(name, columns, q) => {
+            Statement::Insert(name, columns, q, skip_conflicts) => {
                 if self.views.contains_key(&name) {
                     return Err("Catalog Error: cannot insert into a view".into());
                 }
@@ -889,7 +930,7 @@ impl Catalog {
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data)?;
+                Arc::make_mut(table).insert(columns, data, skip_conflicts)?;
             }
         }
         Ok(Output::default())
@@ -1019,9 +1060,10 @@ impl Catalog {
         })
     }
     fn scan(&self, source: Source, catalog: &Catalog) -> Result<Input> {
-        let (mut data, qualifier) = match source.relation {
+        let qualifier = source.qualifier().map(str::to_owned);
+        let mut data = match source.relation {
             Relation::Table(n, depth) => {
-                let table = if let Some(stored) = self
+                if let Some(stored) = self
                     .ctes
                     .get(&n)
                     .map(Arc::as_ref)
@@ -1042,11 +1084,10 @@ impl Catalog {
                     self.expand_view(&n, view, depth + 1)?
                 } else {
                     return Err(format!("unknown table {n}"));
-                };
-                (table, source.alias.or(Some(n)))
+                }
             }
-            Relation::Derived(q) => (self.scoped_query(q, catalog)?, source.alias),
-            Relation::Range(args) => (
+            Relation::Derived(q) => self.scoped_query(q, catalog)?,
+            Relation::Range(args) => {
                 if self.schema_only {
                     for mut arg in args {
                         arg.bind(&[])?;
@@ -1054,9 +1095,8 @@ impl Catalog {
                     Table::range(vec![])
                 } else {
                     range(args, &self.threads)?
-                },
-                source.alias.or_else(|| Some("range".into())),
-            ),
+                }
+            }
         };
         if source.columns.len() > data.data.names.len() {
             return Err("too many column aliases".into());
@@ -1080,16 +1120,7 @@ impl Catalog {
             rows: data.data.rows,
         })
     }
-    fn select(
-        &self,
-        items: Vec<Item>,
-        sources: Vec<FromItem>,
-        mut filter: Option<Expr>,
-        group: Option<Expr>,
-        prior_rows: usize,
-        catalog: &Catalog,
-    ) -> Result<Table> {
-        let mut types = vec![];
+    fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input> {
         let mut input: Option<Input> = None;
         for source in sources {
             let mut chain = self.scan(source.first, catalog)?;
@@ -1102,15 +1133,27 @@ impl Catalog {
                 input = Some(chain);
             }
         }
+        Ok(input.unwrap_or_else(|| Input {
+            names: vec![],
+            columns: vec![],
+            rows: vec![vec![]],
+        }))
+    }
+    fn select(
+        &self,
+        items: Vec<Item>,
+        sources: Vec<FromItem>,
+        mut filter: Option<Expr>,
+        group: Option<Expr>,
+        prior_rows: usize,
+        catalog: &Catalog,
+    ) -> Result<Table> {
+        let mut types = vec![];
         let Input {
             names,
             columns,
             rows,
-        } = input.unwrap_or_else(|| Input {
-            names: vec![],
-            columns: vec![],
-            rows: vec![vec![]],
-        });
+        } = self.scan_sources(sources, catalog)?;
         if let Some(x) = &mut filter {
             x.bind(&names)?
         }
