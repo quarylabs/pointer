@@ -1488,10 +1488,16 @@ impl Catalog {
             .ok()?
             .types
             .into_iter()
-            .map(|ty| match ty {
-                Type::Null => Some("INTEGER".into()),
-                _ => ty.sql_name().ok(),
-            })
+            .map(Type::prepared_name)
             .collect()
+    }
+}
+
+impl Type {
+    fn prepared_name(self) -> Option<String> {
+        match self {
+            Type::Null => Some("INTEGER".into()),
+            _ => self.sql_name().ok(),
+        }
     }
 }

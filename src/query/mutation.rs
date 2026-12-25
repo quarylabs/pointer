@@ -54,6 +54,17 @@ struct Projection {
     result: Output,
 }
 
+impl StoredTable {
+    pub(crate) fn returning_types(&self, name: &str, items: Vec<Returning>) -> Option<Vec<String>> {
+        Projection::bind(self, name, items)
+            .ok()?
+            .exprs
+            .iter()
+            .map(|expr| expr.ty(&self.table.types).prepared_name())
+            .collect()
+    }
+}
+
 impl Projection {
     fn bind(table: &StoredTable, name: &str, items: Vec<Returning>) -> Result<Self> {
         let mut result = Output::default();

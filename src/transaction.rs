@@ -82,6 +82,14 @@ impl Transaction {
 }
 
 impl Session {
+    pub(super) fn prepared_target(&self, name: &str) -> Option<Arc<super::query::StoredTable>> {
+        if let Some(tx) = &self.transaction {
+            tx.working.tables.get(name).cloned()
+        } else {
+            self.committed.lock().unwrap().tables.get(name).cloned()
+        }
+    }
+
     /// Open an independent connection to the same in-memory database.
     pub fn connect(&self) -> Self {
         Self {

@@ -14,7 +14,7 @@ pub(super) struct Parameters {
 }
 
 pub(super) enum Action {
-    Prepare(String, Entry),
+    Prepare(String, Box<Pending>),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -24,6 +24,12 @@ pub(super) enum Action {
 }
 
 struct Template(Vec<Token>);
+
+pub(super) struct Pending {
+    template: Template,
+    statement: super::query::Statement,
+    params: Parameters,
+}
 
 impl Parameters {
     fn named(&self) -> bool {
@@ -96,10 +102,16 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            let (command, params) = template.instantiate()?;
+            let (Command::Sql(statement, ..), params) = template.instantiate()? else {
+                unreachable!("templates only contain SQL statements");
+            };
             return Ok(Some(Action::Prepare(
                 name,
-                Entry::new(template, command, params),
+                Box::new(Pending {
+                    template,
+                    statement,
+                    params,
+                }),
             )));
         }
         if self.keyword("deallocate") {
@@ -138,7 +150,9 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, entry) => {
+            Action::Prepare(name, pending) => {
+                // A preceding statement in this batch may have created the target.
+                let entry = Entry::new(*pending, self);
                 self.prepared.insert(name, entry);
             }
             Action::Deallocate(name) => {
@@ -186,10 +200,15 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    fn new(template: Template, command: Command, params: Parameters) -> Self {
+    fn new(pending: Pending, session: &Session) -> Self {
+        let Pending {
+            template,
+            statement: stmt,
+            params,
+        } = pending;
         let count = params.slots.len();
         let statement = render(&template.0, params.occurrences);
-        let result_types = Self::result_types(command, count).map_or(Value::Null, |types| {
+        let result_types = Self::result_types(stmt, count, session).map_or(Value::Null, |types| {
             Value::TextList(types.into_iter().map(Some).collect())
         });
         Entry {
@@ -204,17 +223,21 @@ impl Entry {
         }
     }
 
-    fn result_types(command: Command, count: usize) -> Option<Vec<String>> {
+    fn result_types(
+        stmt: super::query::Statement,
+        count: usize,
+        session: &Session,
+    ) -> Option<Vec<String>> {
         use super::query::{Mutation, Statement};
-        let Command::Sql(stmt, ..) = command else {
-            return None;
-        };
         match stmt {
             Statement::Insert(.., returning)
             | Statement::Mutate(
                 _,
                 Mutation::Update { returning, .. } | Mutation::Delete(_, returning),
             ) if returning.is_empty() => Some(vec!["BIGINT".into()]),
+            Statement::Insert(name, .., returning) => session
+                .prepared_target(&name)?
+                .returning_types(&name, returning),
             Statement::Read(query) if count == 0 => {
                 // A scan of mutable database state must rebind on EXECUTE.
                 // Bind against an empty catalog: no stored rows or external readers.

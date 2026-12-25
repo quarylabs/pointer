@@ -310,13 +310,61 @@ fn returning_projections_do_not_report_changed_row_counts() {
     )
     .unwrap();
     assert_eq!(
-        db.execute_one("select result_types from duckdb_prepared_statements()")
+        db.execute_one("select name, result_types from duckdb_prepared_statements() order by name")
             .unwrap()
             .rows,
-        vec![vec![Null]; 3]
+        [
+            vec![Text("del".into()), Null],
+            vec![Text("ins".into()), types(&["INTEGER"])],
+            vec![Text("upd".into()), Null]
+        ]
     );
     assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
     assert_eq!(db.execute_one("execute ins").unwrap().rows, [vec![Int(1)]]);
+}
+
+#[test]
+fn insert_returning_binds_the_transaction_schema_without_writing_or_evaluating() {
+    let mut db = Session::default();
+    db.execute(
+        "begin; create table t(i int, label varchar);
+         prepare p as insert into t values (?, 'ok') returning t.*, i+1 as next_i, i>0;
+         prepare bad as insert into t values (2, 'bad') returning cast(label as integer);
+         prepare unknown_result as insert into t values (3, 'x') returning ?;
+         prepare unresolved as insert into missing values (4) returning *",
+    )
+    .unwrap();
+    for source in [
+        "pg_catalog.pg_prepared_statements",
+        "duckdb_prepared_statements()",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!(
+                "select name, result_types from {source} order by name"
+            ))
+            .unwrap()
+            .rows,
+            [
+                vec![Text("bad".into()), types(&["INTEGER"])],
+                vec![
+                    Text("p".into()),
+                    types(&["INTEGER", "VARCHAR", "INTEGER", "BOOLEAN"])
+                ],
+                vec![Text("unknown_result".into()), Null],
+                vec![Text("unresolved".into()), Null],
+            ]
+        );
+    }
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+    assert_eq!(
+        db.execute_one("execute p(1)").unwrap().rows,
+        [vec![Int(1), Text("ok".into()), Int(2), Bool(true)]]
+    );
+    assert_eq!(
+        db.execute_one("select i from t").unwrap().rows,
+        [vec![Int(1)]]
+    );
+    assert!(db.execute_one("execute bad").is_err());
 }
 
 #[test]

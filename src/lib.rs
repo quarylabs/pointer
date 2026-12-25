@@ -304,7 +304,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
-            Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Parameter(slot) => slot.get().map_or(Type::Mixed, |bound| bound.0),
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Like(..) => Type::Bool,

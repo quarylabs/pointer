@@ -141,8 +141,10 @@ or `SELECT * FROM pg_catalog.pg_prepared_statements` (also unqualified).
 Both read a statement-local snapshot, never execute a template or expose
 EXECUTE arguments. Each distinct parameter contributes one UNKNOWN entry;
 no parameters gives NULL. Result types use the pilot's schema for independent
-queries, NULL for parameterized reads, reads requiring catalog rebinding or
-RETURNING projections, and BIGINT for changed-row counts. SQL formatting uses sqlparser with a
+queries and bind INSERT RETURNING against the target schema visible at PREPARE
+without inserting rows or evaluating expressions. Parameterized reads, mutable
+scans, unresolved projections and UPDATE/DELETE RETURNING report NULL; changed-row
+counts report BIGINT. SQL formatting uses sqlparser with a
 token fallback, not a byte-for-byte DuckDB pretty printer.
 
 Commits merge concurrent appends and changes to disjoint rows. Conflicting
