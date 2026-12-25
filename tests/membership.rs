@@ -163,3 +163,11 @@ fn empty_lists_never_match_even_null() {
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(false), Bool(true)]]);
 }
+
+#[test]
+fn boolean_and_integer_values_share_a_membership_key() {
+    let out = Session::default().execute_one(
+        "select 1 in (values (true), (2)), 0 not in (values (2), (false)), 3 in (values (false), (2), (null))"
+    ).unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(false), Null]]);
+}

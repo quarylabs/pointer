@@ -15,7 +15,19 @@ impl Input {
         let [ty] = table.types.as_slice() else {
             return Err("IN query must return one column".into());
         };
-        let data = table.data.rows.into_iter().flatten().collect();
+        let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
+        // VALUES can retain heterogeneous physical rows even when BOOLEAN
+        // and INTEGER have a common comparison type.
+        let ty = if *ty == Type::Mixed
+            && data.iter().any(|v| matches!(v, Value::Int(_)))
+            && data
+                .iter()
+                .all(|v| matches!(v, Value::Null | Value::Bool(_) | Value::Int(_)))
+        {
+            &Type::Int
+        } else {
+            ty
+        };
         self.column
             .set((*ty, data))
             .map_err(|_| "repeated IN input".into())
