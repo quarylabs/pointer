@@ -1,0 +1,207 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn ids_survive_filter_sort_mutations_and_rename() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select range as i from range(4);
+        delete from t where t.rowid=1;
+        update t set i=rowid+10 where rowid=2;
+        alter table t rename to u;
+        insert into u values (7)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select a.ROWID, * from u a where i>0 order by i")
+        .unwrap();
+    assert_eq!(out.names, ["rowid", "i"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![BigInt(3), Int(3)],
+            vec![BigInt(4), Int(7)],
+            vec![BigInt(2), Int(12)]
+        ]
+    );
+    let sorted = db
+        .execute_one("select * from u order by rowid desc limit 2")
+        .unwrap();
+    assert_eq!(sorted.names, ["i"]);
+    assert_eq!(sorted.rows, [vec![Int(7)], vec![Int(3)]]);
+    assert_eq!(
+        db.execute_one("select sum(rowid), min(rowid) from u")
+            .unwrap()
+            .rows,
+        [vec![BigInt(9), BigInt(0)]]
+    );
+}
+
+#[test]
+fn inferred_bigint_rounds_decimal_text_without_losing_large_digits() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); create table ids as select rowid as id from t;
+                insert into ids values ('2.5'), ('-25e-1'), ('9007199254740993.5'), ('-9223372036854775807.5')").unwrap();
+    assert_eq!(
+        db.execute_one("select id from ids").unwrap().rows,
+        [
+            vec![BigInt(3)],
+            vec![BigInt(-3)],
+            vec![BigInt(9007199254740994)],
+            vec![BigInt(i64::MIN)]
+        ]
+    );
+}
+
+#[test]
+fn inferred_bigint_columns_preserve_integer_text_exactly() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); create table ids as select rowid as id from t;
+                insert into ids values ('9007199254740993'), ('9223372036854775807')",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("insert into ids values ('-9223372036854775809')")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select id from ids order by id")
+            .unwrap()
+            .rows,
+        [vec![BigInt(9007199254740993)], vec![BigInt(i64::MAX)]]
+    );
+}
+
+#[test]
+fn rowid_expressions_keep_signed_64_bit_precision() {
+    let mut db = Session::default();
+    db.execute("create table t as select range as i from range(2)")
+        .unwrap();
+    let out = db
+        .execute_one(
+            "select rowid + 2147483647, 2147483647 * (rowid + 2147483647)
+         from t where rowid = 1",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![BigInt(2147483648), BigInt(2147483647 * 2147483648)]]
+    );
+}
+
+#[test]
+fn only_base_tables_supply_a_read_only_hidden_column() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (7)")
+        .unwrap();
+    for sql in [
+        "update t set rowid=1",
+        "insert into t(rowid) values (3)",
+        "select rowid from range(2)",
+        "select rowid from (select * from t) s",
+        "select rowid from t a, t b",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    db.execute(
+        "alter table t add rowid int; update t set rowid=99;
+        insert into t(rowid,i) values (42,8)",
+    )
+    .unwrap();
+    let out = db.execute_one("select * from t order by rowid").unwrap();
+    assert_eq!(out.names, ["i", "rowid"]);
+    assert_eq!(out.rows, [vec![Int(8), Int(42)], vec![Int(7), Int(99)]]);
+    db.execute_one("alter table t drop rowid").unwrap();
+    assert_eq!(
+        db.execute_one("select rowid from t").unwrap().rows,
+        [vec![BigInt(0)], vec![BigInt(1)]]
+    );
+}
+
+#[test]
+fn outer_join_pads_hidden_slots_without_expanding_them() {
+    let mut db = Session::default();
+    db.execute("create table t as select range as i from range(2)")
+        .unwrap();
+    let out = db
+        .execute_one(
+            "select *, a.rowid, b.rowid from t a
+         left join t b on a.rowid=b.rowid+1 order by a.rowid",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(0), Null, BigInt(0), Null],
+            vec![Int(1), Int(0), BigInt(1), BigInt(0)]
+        ]
+    );
+}
+
+#[test]
+fn snapshots_keep_old_ids_and_merge_disjoint_appends() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (10),(20)")
+        .unwrap();
+    let mut old = db.connect();
+    old.execute_one("begin").unwrap();
+    db.execute("delete from t where rowid=0; insert into t values (30)")
+        .unwrap();
+    old.execute("update t set i=21 where rowid=1; insert into t values (40)")
+        .unwrap();
+    let sql = "select rowid, i from t order by rowid";
+    assert_eq!(
+        old.execute_one(sql).unwrap().rows,
+        [
+            vec![BigInt(0), Int(10)],
+            vec![BigInt(1), Int(21)],
+            vec![BigInt(2), Int(40)]
+        ]
+    );
+    assert_eq!(
+        db.execute_one(sql).unwrap().rows,
+        [vec![BigInt(1), Int(20)], vec![BigInt(2), Int(30)]]
+    );
+    old.execute_one("commit").unwrap();
+    assert_eq!(
+        db.execute_one(sql).unwrap().rows,
+        [
+            vec![BigInt(1), Int(21)],
+            vec![BigInt(2), Int(30)],
+            vec![BigInt(3), Int(40)]
+        ]
+    );
+}
+
+#[test]
+fn concurrent_update_does_not_close_private_rowid_gaps() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (0)")
+        .unwrap();
+    let mut other = db.connect();
+    db.execute("begin; insert into t values (1),(2); delete from t where rowid=1")
+        .unwrap();
+    other.execute_one("update t set i=10 where i=0").unwrap();
+    db.execute("commit; insert into t values (3)").unwrap();
+    assert_eq!(
+        db.execute_one("select rowid from t order by rowid")
+            .unwrap()
+            .rows,
+        [vec![BigInt(0)], vec![BigInt(2)], vec![BigInt(3)]]
+    );
+}
+
+#[test]
+fn bare_name_prefers_declared_column_over_another_tables_hidden_id() {
+    let mut db = Session::default();
+    db.execute(
+        "create table a(i int); insert into a values (42);
+                create table b(rowid int); insert into b values (42)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select rowid, a.rowid from a join b on a.i=rowid")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(42), BigInt(0)]]);
+    assert!(db.execute_one("select rowid from b x, b y").is_err());
+}

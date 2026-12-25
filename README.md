@@ -53,6 +53,13 @@ uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE accepts IF EXISTS.
 
+Base tables expose a read-only `rowid` (signed 64-bit, starting at zero).
+It is excluded from `*` and insert widths. A declared `rowid` shadows it.
+Filtering, sorting, ordinary updates and deletes never renumber surviving rows.
+IDs are table-local and snapshot-relative: concurrent transactions may see
+the same provisional ID for their own appends; commit resolves collisions.
+Derived queries only expose IDs they explicitly project.
+
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
 state. Statements autocommit individually unless enclosed in BEGIN and COMMIT

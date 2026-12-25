@@ -115,6 +115,22 @@ impl StoredTable {
             .get_or_init(|| (0..self.next_id).map(|id| (id, 0)).collect())
     }
 
+    pub(super) fn rowid(&self, index: usize) -> Result<Value> {
+        let id = self
+            .versions
+            .get()
+            .map_or(index as u64, |rows| rows[index].0);
+        Ok(Value::BigInt(id.try_into().map_err(|_| "rowid overflow")?))
+    }
+
+    fn input_row(&self, index: usize, with_id: bool) -> Result<std::borrow::Cow<'_, [Value]>> {
+        let mut row = std::borrow::Cow::Borrowed(self.table.data.rows[index].as_slice());
+        if with_id {
+            row.to_mut().push(self.rowid(index)?);
+        }
+        Ok(row)
+    }
+
     fn append(&mut self, rows: Vec<crate::Row>) {
         let end = self.next_id + rows.len() as u64;
         if let Some(versions) = self.versions.get_mut() {
@@ -160,7 +176,18 @@ impl StoredTable {
         self.delete(deleted);
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
-        self.append(local.table.data.rows[first..].to_vec());
+        // Keep private gaps unless a newer allocation forces IDs forward.
+        self.versions();
+        for &(id, revision) in &local.versions()[first..] {
+            let id = id.max(self.next_id);
+            self.versions.get_mut().unwrap().push((id, revision));
+            self.next_id = id + 1;
+        }
+        self.next_id = self.next_id.max(local.next_id);
+        self.table
+            .data
+            .rows
+            .extend_from_slice(&local.table.data.rows[first..]);
         Ok(())
     }
 
@@ -229,15 +256,32 @@ impl StoredTable {
             .collect()
     }
 
+    fn bind_inputs<'a>(
+        &self,
+        name: &str,
+        expressions: impl Iterator<Item = &'a mut Expr>,
+    ) -> Result<bool> {
+        let mut bindings = self.bindings(name);
+        let mut with_id = false;
+        for expr in expressions {
+            if !with_id && expr.references_rowid() && !bindings.iter().any(|(_, n)| n == "rowid") {
+                bindings.push((Some(name.to_owned()), "rowid".into()));
+                with_id = true;
+            }
+            expr.bind(&bindings)?;
+        }
+        Ok(with_id)
+    }
+
     fn matching_rows(&self, name: &str, mut filter: Option<Expr>) -> Result<Vec<usize>> {
         let rows = &self.table.data.rows;
         let Some(filter) = &mut filter else {
             return Ok((0..rows.len()).collect());
         };
-        filter.bind(&self.bindings(name))?;
+        let with_id = self.bind_inputs(name, std::iter::once(&mut *filter))?;
         let mut indices = vec![];
-        for (i, row) in rows.iter().enumerate() {
-            if filter.matches_filter(row)? {
+        for i in 0..rows.len() {
+            if filter.matches_filter(&self.input_row(i, with_id)?)? {
                 indices.push(i);
             }
         }
@@ -269,28 +313,29 @@ impl Catalog {
                 stored.delete(stored.matching_rows(&name, filter)?);
             }
             Mutation::Update(assignments, filter) => {
-                let bindings = stored.bindings(&name);
                 let mut updates = vec![];
-                for (col, mut expr) in assignments {
+                for (col, expr) in assignments {
                     let slot = stored.slot(&col)?;
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}"));
                     }
-                    expr.bind(&bindings)?;
                     updates.push((slot, expr));
                 }
+                let with_id =
+                    stored.bind_inputs(&name, updates.iter_mut().map(|(_, expr)| expr))?;
                 let indices = stored.matching_rows(&name, filter)?;
                 if !indices.is_empty() {
                     stored.versions();
                 }
-                let rows = &mut stored.table.data.rows;
                 // All expressions see the original row, even when swapping columns.
                 let mut values = vec![];
                 for &index in &indices {
+                    let row = stored.input_row(index, with_id)?;
                     for (slot, expr) in &updates {
-                        values.push(expr.eval(&rows[index])?.cast(stored.table.types[*slot])?);
+                        values.push(expr.eval(&row)?.cast(stored.table.types[*slot])?);
                     }
                 }
+                let rows = &mut stored.table.data.rows;
                 let mut values = values.into_iter();
                 for index in indices {
                     stored.versions.get_mut().unwrap()[index].1 += 1;

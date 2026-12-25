@@ -172,6 +172,16 @@ enum Expr {
     And(Box<Expr>, Box<Expr>),
 }
 impl Expr {
+    fn references_rowid(&self) -> bool {
+        match self {
+            Self::Column(_, name) => name == "rowid",
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+                x.references_rowid()
+            }
+            Self::Binary(l, _, r) | Self::And(l, r) => l.references_rowid() || r.references_rowid(),
+            Self::Literal(_) | Self::Slot(_) | Self::Threads(_) => false,
+        }
+    }
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Slot(i) => *i == slot,
@@ -186,11 +196,21 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
+        self.bind_input(names, &[])
+    }
+    fn bind_input(&mut self, names: &[(Option<String>, String)], hidden: &[usize]) -> Result<()> {
         match self {
             Self::Column(qualifier, name) => {
+                let shadowed = qualifier.is_none()
+                    && name == "rowid"
+                    && names
+                        .iter()
+                        .enumerate()
+                        .any(|(i, (_, n))| n == name && !hidden.contains(&i));
                 let mut slots = names
                     .iter()
                     .enumerate()
+                    .filter(|(i, _)| !shadowed || !hidden.contains(i))
                     .filter(|(_, (q, n))| n == name && (qualifier.is_none() || q == qualifier));
                 let slot = slots
                     .next()
@@ -201,10 +221,12 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+                x.bind_input(names, hidden)?
+            }
             Self::Binary(l, _, r) | Self::And(l, r) => {
-                l.bind(names)?;
-                r.bind(names)?;
+                l.bind_input(names, hidden)?;
+                r.bind_input(names, hidden)?;
             }
             _ => {}
         }
@@ -226,7 +248,7 @@ impl Expr {
                 _ => match (l.ty(columns), r.ty(columns)) {
                     (Type::Float, Type::Float) => Type::Float,
                     _ if *op == Token::Div => Type::Double,
-                    (Type::Int, Type::Int) => Type::Int,
+                    (a @ (Type::Int | Type::BigInt), b @ (Type::Int | Type::BigInt)) => a.common(b),
                     (Type::Null, t) | (t, Type::Null) => t,
                     (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
                     _ => Type::Double,
