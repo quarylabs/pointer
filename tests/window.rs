@@ -338,3 +338,13 @@ fn qualify_sees_complete_peer_groups_after_where() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn mixed_extrema_preserve_signed_zero_across_partitions() {
+    check(
+        "select p, max(v) over (partition by p order by p) as m
+         from (values (1,0.0),(2,0.0 * -1),(3,'x')) t(p,v)
+         where p < 3 qualify 1 / m < 0",
+        &["2,-0.0"],
+    );
+}

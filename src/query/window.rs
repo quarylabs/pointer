@@ -311,7 +311,9 @@ impl Window {
                             agg.update(&mut state, rows[i], self.result_type)?;
                         }
                         if let Some(column) = &mut shared {
-                            if column.values.last() != Some(&state) {
+                            if peers.first() == partition.first()
+                                || column.values.last() != Some(&state)
+                            {
                                 column.values.push(state.clone());
                             }
                             for &i in peers {
