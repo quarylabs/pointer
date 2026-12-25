@@ -132,3 +132,35 @@ fn failed_statement_aborts_transaction_and_rollback_releases_keys() {
         [vec![Value::Int(1)]]
     );
 }
+
+#[test]
+fn detailed_errors_distinguish_update_conflicts_and_keep_the_original_rows() {
+    use pointer::{Conflict, Error, KeyKind, Violation};
+
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int primary key, v int unique);
+                insert into t values (1,10),(2,20),(3,30)",
+    )
+    .unwrap();
+    let before = db.execute_one("select * from t").unwrap().rows;
+    for (sql, expected_kind, expected_conflict) in [
+        (
+            "update t set id=2 where id=1",
+            KeyKind::Primary,
+            Conflict::Existing,
+        ),
+        (
+            "update t set v=42 where id>1",
+            KeyKind::Unique,
+            Conflict::Batch,
+        ),
+    ] {
+        let err = db.execute_one_detailed(sql).unwrap_err();
+        let Error::Constraint(Violation::Duplicate { kind, conflict, .. }) = err else {
+            panic!("unexpected error: {err}");
+        };
+        assert_eq!((kind, conflict), (expected_kind, expected_conflict));
+        assert_eq!(before, db.execute_one("select * from t").unwrap().rows);
+    }
+}

@@ -85,7 +85,7 @@ impl SortKey {
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
                         if n == name && slot.replace(i).is_some_and(|old| old != i) {
-                            return Err(format!("ambiguous ORDER BY column {name}"));
+                            return Err(format!("ambiguous ORDER BY column {name}").into());
                         }
                     }
                 }
@@ -328,7 +328,7 @@ impl Parser {
         if self.keyword(k) {
             Ok(())
         } else {
-            Err(format!("expected {k}"))
+            Err(format!("expected {k}").into())
         }
     }
     pub(super) fn ident(&mut self) -> Result<String> {
@@ -384,7 +384,7 @@ impl Parser {
                 } else {
                     let col = self.ident()?;
                     if names.contains(&col) {
-                        return Err(format!("duplicate column {col}"));
+                        return Err(format!("duplicate column {col}").into());
                     }
                     types.push(self.ty()?);
                     defaults.push(self.column_constraints(&col, &mut constraints)?);
@@ -667,13 +667,13 @@ impl Catalog {
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(name, q) => {
                 if self.tables.contains_key(&name) {
-                    return Err(format!("table {name} already exists"));
+                    return Err(format!("table {name} already exists").into());
                 }
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
                     if !seen.insert(col) {
-                        return Err(format!("duplicate column {col}"));
+                        return Err(format!("duplicate column {col}").into());
                     }
                 }
                 for ty in &mut table.types {
@@ -690,7 +690,7 @@ impl Catalog {
             }
             Statement::Create(name, names, types, defaults, constraints) => {
                 if self.tables.contains_key(&name) {
-                    return Err(format!("table {name} already exists"));
+                    return Err(format!("table {name} already exists").into());
                 }
                 let defaults = defaults
                     .into_iter()
@@ -706,7 +706,7 @@ impl Catalog {
                 };
                 let mut stored = StoredTable::new(table, defaults);
                 for def in constraints {
-                    stored.add_constraint(def)?;
+                    stored.add_constraint(&name, def)?;
                 }
                 self.tables.insert(name, Arc::new(stored));
             }
@@ -717,7 +717,7 @@ impl Catalog {
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data)?;
+                Arc::make_mut(table).insert(&name, columns, data)?;
             }
         }
         Ok(Output::default())

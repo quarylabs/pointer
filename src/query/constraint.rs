@@ -1,5 +1,6 @@
-use super::{Expr, GroupKey, HashSet, Parser, Result, Token, Value};
-use crate::Row;
+use super::{Expr, GroupKey, Parser, Result, Token, Value};
+use crate::{Conflict, Error, KeyKind, Row, Violation};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -99,7 +100,7 @@ impl Definition {
                 .position(|n| n == &name)
                 .ok_or_else(|| format!("unknown column {name}"))?;
             if columns.contains(&slot) {
-                return Err(format!("duplicate key column {name}"));
+                return Err(format!("duplicate key column {name}").into());
             }
             columns.push(slot);
         }
@@ -108,6 +109,13 @@ impl Definition {
             columns,
         })
     }
+}
+
+pub(super) enum Check<'a> {
+    Insert(usize),
+    Update(&'a [usize]),
+    Build,
+    Commit,
 }
 
 impl Constraint {
@@ -135,14 +143,32 @@ impl Constraint {
         true
     }
 
-    pub(super) fn check<'a>(&self, rows: impl Iterator<Item = &'a Row>) -> Result<()> {
-        let mut seen = HashSet::new();
-        for row in rows {
-            if self.columns.iter().any(|&i| matches!(row[i], Value::Null)) {
+    pub(super) fn check<'a>(
+        &self,
+        table: &str,
+        names: &[String],
+        rows: impl Iterator<Item = &'a Row>,
+        check: Check<'_>,
+    ) -> Result<()> {
+        // Every primary key needs an entry; avoid rehashing large appends.
+        let mut seen = HashMap::with_capacity(if self.primary() {
+            rows.size_hint().0
+        } else {
+            0
+        });
+        for (index, row) in rows.enumerate() {
+            if let Some(&slot) = self
+                .columns
+                .iter()
+                .find(|&&i| matches!(row[i], Value::Null))
+            {
                 if self.kind == Kind::Unique {
                     continue;
                 }
-                return Err("Constraint Error: NOT NULL constraint failed".into());
+                return Err(Error::Constraint(Violation::NotNull {
+                    table: table.to_owned(),
+                    column: names[slot].clone(),
+                }));
             }
             if self.kind == Kind::NotNull {
                 continue;
@@ -152,13 +178,35 @@ impl Constraint {
                 .iter()
                 .map(|&i| GroupKey::new(&row[i]))
                 .collect();
-            if !seen.insert(key) {
-                return Err(if self.primary() {
-                    "Constraint Error: Duplicate key violates primary key constraint"
-                } else {
-                    "Constraint Error: Duplicate key violates unique constraint"
-                }
-                .into());
+            if let Some(previous) = seen.insert(key, index) {
+                // Duplicates within a single write fail while building the new keys,
+                // unlike a lookup that collides with an existing row.
+                let conflict = match check {
+                    Check::Insert(existing) if previous >= existing => Conflict::Batch,
+                    Check::Update(indices)
+                        if indices.binary_search(&previous).is_ok()
+                            && indices.binary_search(&index).is_ok() =>
+                    {
+                        Conflict::Batch
+                    }
+                    Check::Insert(_) | Check::Update(_) => Conflict::Existing,
+                    Check::Commit => Conflict::Commit,
+                    Check::Build => Conflict::Build,
+                };
+                let key = self
+                    .columns
+                    .iter()
+                    .map(|&i| (names[i].clone(), row[i].to_string()))
+                    .collect();
+                return Err(Error::Constraint(Violation::Duplicate {
+                    kind: if self.primary() {
+                        KeyKind::Primary
+                    } else {
+                        KeyKind::Unique
+                    },
+                    key,
+                    conflict,
+                }));
             }
         }
         Ok(())

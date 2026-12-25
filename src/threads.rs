@@ -5,7 +5,7 @@ pub(super) fn check_name(name: &str) -> Result<()> {
     if name.eq_ignore_ascii_case("threads") || name.eq_ignore_ascii_case("worker_threads") {
         Ok(())
     } else {
-        Err(format!("unsupported setting {name}"))
+        Err(format!("unsupported setting {name}").into())
     }
 }
 
@@ -107,7 +107,7 @@ impl Threads {
             return Err("Syntax Error: Must have at least 1 thread!".into());
         }
         if n > MAX_THREADS {
-            return Err(format!("thread limit is {MAX_THREADS}"));
+            return Err(format!("thread limit is {MAX_THREADS}").into());
         }
         self.state.lock().unwrap().limit = n;
         Ok(())

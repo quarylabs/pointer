@@ -14,6 +14,8 @@ SQL
 
 Expected rows: tea with 3.0 and cake with 9.0. The library exposes
 `Session::execute` (batch) and `Session::execute_one` (one statement).
+`Session::execute_one_detailed` preserves typed execution errors, including
+the key kind, conflicting fields and check site, or the failing NOT NULL column.
 
 ## Scope
 
@@ -118,8 +120,13 @@ fails on regressions and uploads TSVs.
 
 Only nonempty, fully checked files pass. Supported records: statement ok, single
 queries with I/R/T width markers and tab-separated rows (nosort/none or rowsort/sort),
-and statement error with an exact supported runtime message (integer overflow
-or invalid numeric cast). Parse errors never satisfy expected errors.
+and statement error with one supported diagnostic. Numeric errors require
+exact text (integer overflow or invalid numeric cast). For PRIMARY KEY,
+UNIQUE and NOT NULL, the scorer checks the actual violation against a literal
+diagnostic or specific fields, such as the qualified NOT NULL column or the
+duplicate key in declared column order. A limited `<REGEX>:` form allows
+a class and specific detail separated by `.*`, not general regular expressions.
+Missing expectations, class-only patterns and parse errors never pass.
 A third statement token selects a named connection. A third query token
 selects a named connection unless it is a sort style (valuesort remains
 unsupported). Named and default connections share one database per file.
@@ -163,6 +170,7 @@ See LICENSE.duckdb for upstream attribution.
 | Concurrent loops | 52/6173 | 2/905 | 54/7078 |
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
 | Primary keys and uniqueness | 59/6173 | 2/905 | 61/7078 |
+| Typed constraint diagnostics | 68/6173 | 2/905 | 70/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and

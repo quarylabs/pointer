@@ -50,7 +50,7 @@ impl Transaction {
                     next.tables.remove(name);
                 }
             } else if let Some(table) = local {
-                Arc::make_mut(current).merge(base, table)?;
+                Arc::make_mut(current).merge(name, base, table)?;
             } else {
                 return Err("transaction conflict: table changed".into());
             }
