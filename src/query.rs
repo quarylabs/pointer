@@ -1065,15 +1065,18 @@ impl Catalog {
             {
                 aliases.push(SelectAlias {
                     slot: exprs.len(),
-                    name: alias.clone(),
+                    name: alias.to_ascii_lowercase(),
                     used: false,
                 });
             }
             match item {
                 Item::Window(mut window, alias) => {
                     types.push(window.bind(&names, &columns)?);
-                    out.names
-                        .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
+                    out.names.push(
+                        alias
+                            .map(|a| a.to_ascii_lowercase())
+                            .unwrap_or_else(|| format!("expr{}", exprs.len())),
+                    );
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
                 }

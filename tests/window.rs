@@ -324,3 +324,19 @@ fn qualify_not_between_binds_alias_and_source_after_hidden_rank() {
         &["3,4", "4,5"],
     );
 }
+
+#[test]
+fn window_aliases_bind_case_insensitively_and_keep_catalog_spelling() {
+    check(
+        "select total from (select sum(i) over () as Total from range(3) t(i)
+           qualify Total between 2 and 4) s limit 1",
+        &["3"],
+    );
+    let mut db = Session::default();
+    db.execute_one("create table w as select count(*) over () as RowCount")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("describe w").unwrap().rows[0][0].to_string(),
+        "RowCount"
+    );
+}
