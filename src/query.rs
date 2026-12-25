@@ -9,8 +9,8 @@ use std::sync::Arc;
 enum GroupKey {
     Null,
     Bool(bool),
-    Text(String),
-    TextList(Vec<Option<String>>),
+    Text(Box<str>),
+    TextList(Box<[Option<String>]>),
     Number(u64),
 }
 
@@ -19,8 +19,8 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
-            Value::Text(s) => return Self::Text(s.clone()),
-            Value::TextList(v) => return Self::TextList(v.clone()),
+            Value::Text(s) => return Self::Text(s.as_str().into()),
+            Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::Int(n) => f64::from(*n),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
