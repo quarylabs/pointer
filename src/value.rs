@@ -1,5 +1,28 @@
 use super::{Result, Token};
 use std::fmt;
+
+pub(crate) type ScalarResult<T> = std::result::Result<T, ScalarError>;
+
+pub(crate) enum ScalarError {
+    Recoverable(&'static str),
+    Other(String),
+}
+
+impl From<String> for ScalarError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<ScalarError> for String {
+    fn from(error: ScalarError) -> Self {
+        match error {
+            ScalarError::Recoverable(message) => message.into(),
+            ScalarError::Other(message) => message,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Type {
     Null,
@@ -81,7 +104,7 @@ impl Value {
             _ => Err("expected number".into()),
         }
     }
-    pub(crate) fn cast(self, t: Type) -> Result<Self> {
+    pub(crate) fn cast(self, t: Type) -> ScalarResult<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
         }
@@ -89,10 +112,12 @@ impl Value {
             return Ok(Self::Text(self.to_string()));
         }
         let n = match &self {
-            Self::Text(s) => s
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| "invalid numeric cast")?,
+            Self::Text(s) => s.trim().parse::<f64>().map_err(|_| match t {
+                Type::Int | Type::Float | Type::Double => {
+                    ScalarError::Recoverable("invalid numeric cast")
+                }
+                _ => ScalarError::Other("invalid numeric cast".into()),
+            })?,
             _ => self.real()?,
         };
         let rounded = if matches!(self, Self::Text(_)) {
@@ -105,14 +130,15 @@ impl Value {
                 Ok(Self::Int(rounded as i32))
             }
             Type::Float if n.is_finite() && !(n as f32).is_finite() => {
-                Err("float out of range".into())
+                Err(ScalarError::Recoverable("float out of range"))
             }
             Type::Float => Ok(Self::Float(n as f32)),
             Type::Double => Ok(Self::Real(n)),
-            _ => Err("integer out of range".into()),
+            Type::Int => Err(ScalarError::Recoverable("integer out of range")),
+            _ => Err(ScalarError::Other("integer out of range".into())),
         }
     }
-    pub(crate) fn unary(self, abs: bool) -> Result<Self> {
+    pub(crate) fn unary(self, abs: bool) -> ScalarResult<Self> {
         match self {
             Self::Null => Ok(self),
             Self::Float(n) => Ok(Self::Float(if abs { n.abs() } else { -n })),
@@ -122,7 +148,7 @@ impl Value {
                 n.checked_neg()
             }
             .map(Self::Int)
-            .ok_or("integer overflow".into()),
+            .ok_or(ScalarError::Recoverable("integer overflow")),
             _ => {
                 let n = self.real()?;
                 Ok(Self::Real(if abs { n.abs() } else { -n }))
@@ -141,7 +167,7 @@ impl Value {
             }
         }
     }
-    pub(crate) fn binary(self, op: &Token, r: Self) -> Result<Self> {
+    pub(crate) fn binary(self, op: &Token, r: Self) -> ScalarResult<Self> {
         use Token::*;
         if self == Self::Null || r == Self::Null {
             return Ok(Self::Null);
@@ -167,12 +193,12 @@ impl Value {
                 Mul => a.checked_mul(*b),
                 Mod if *b == 0 => return Ok(Self::Null),
                 Mod => Some(a.wrapping_rem(*b)),
-                DuckIntDiv if *b == 0 => return Err("Division by zero".into()),
+                DuckIntDiv if *b == 0 => return Err(ScalarError::Recoverable("Division by zero")),
                 DuckIntDiv => a.checked_div(*b),
                 _ => unreachable!(),
             }
             .map(Self::Int)
-            .ok_or("integer overflow".into());
+            .ok_or(ScalarError::Recoverable("integer overflow"));
         }
         if let (Self::Float(a), Self::Float(b)) = (&self, &r) {
             return Ok(Self::Float(match op {
@@ -181,7 +207,7 @@ impl Value {
                 Mul => a * b,
                 Mod if *b == 0. => return Ok(Self::Null),
                 Mod => a % b,
-                DuckIntDiv if *b == 0. => return Err("Division by zero".into()),
+                DuckIntDiv if *b == 0. => return Err(ScalarError::Recoverable("Division by zero")),
                 Div | DuckIntDiv => a / b,
                 _ => unreachable!(),
             }));
@@ -194,7 +220,7 @@ impl Value {
             Mod if b == 0. => return Ok(Self::Null),
             Mod => a % b,
             Div => a / b,
-            DuckIntDiv if b == 0. => return Err("Division by zero".into()),
+            DuckIntDiv if b == 0. => return Err(ScalarError::Recoverable("Division by zero")),
             DuckIntDiv => a / b,
             _ => unreachable!(),
         }))

@@ -352,7 +352,7 @@ impl Catalog {
                 let rows = &mut stored.table.data.rows;
                 let values = rows
                     .iter()
-                    .map(|row| expr.eval(row)?.cast(ty))
+                    .map(|row| Ok(expr.eval(row)?.cast(ty)?))
                     .collect::<Result<Vec<_>>>()?;
                 for (row, value) in rows.iter_mut().zip(values) {
                     row[i] = value;
