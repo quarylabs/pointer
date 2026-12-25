@@ -46,6 +46,34 @@ fn ordered_primary_keys_check_the_entire_append() {
 }
 
 #[test]
+fn overlapping_ordered_keys_keep_original_chunk_and_local_row_indices() {
+    use pointer::{Conflict, Error, Violation};
+
+    for (last, expected, value) in [
+        (2047, Conflict::Existing, "2047"),
+        (2048, Conflict::Batch, "2046"),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i int primary key);
+             insert into t values (2046),({last});
+             begin; update t set i=i where i=2046"
+        ))
+        .unwrap();
+        let err = db
+            .execute_one_detailed("insert into t select * from range(2049)")
+            .unwrap_err();
+        let Error::Constraint(Violation::Duplicate { conflict, key, .. }) = err else {
+            panic!("{err}")
+        };
+        assert_eq!(conflict, expected);
+        assert_eq!(key[0].1, value);
+        db.execute_one("rollback").unwrap();
+        assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 2);
+    }
+}
+
+#[test]
 fn late_primary_key_collision_preserves_transaction_visibility() {
     use pointer::{Conflict, Error, Violation};
 

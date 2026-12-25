@@ -152,6 +152,20 @@ pub(super) enum Check<'a> {
     Commit,
 }
 
+fn ordered_ints(rows: &[Row], slot: usize) -> bool {
+    let mut previous = i64::MIN;
+    for row in rows {
+        let Value::Int(n) = row[slot] else {
+            return false;
+        };
+        if i64::from(n) <= previous {
+            return false;
+        }
+        previous = i64::from(n);
+    }
+    true
+}
+
 impl Constraint {
     pub(super) fn includes(&self, slot: usize) -> bool {
         self.columns.contains(&slot)
@@ -175,6 +189,43 @@ impl Constraint {
             }
         }
         true
+    }
+
+    pub(super) fn check_insert(
+        &self,
+        table: &str,
+        names: &[String],
+        stored: &[Row],
+        input: &[Row],
+        check: Check<'_>,
+    ) -> Result<()> {
+        if self.primary()
+            && let &[slot] = self.columns.as_slice()
+            && ordered_ints(input, slot)
+            && ordered_ints(stored, slot)
+        {
+            let Some(first) = stored.first() else {
+                return Ok(());
+            };
+            // Only the overlapping interval can collide. Keep the original
+            // input offsets for chunk ordering and stored indices for local keys.
+            let key = |row: &Row| match row[slot] {
+                Value::Int(n) => n,
+                _ => unreachable!(),
+            };
+            let low = key(first);
+            let high = key(stored.last().unwrap());
+            let begin = input.partition_point(|row| key(row) < low);
+            let end = input.partition_point(|row| key(row) <= high);
+            let overlap = input[begin..end]
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (stored.len() + begin + i, row));
+            return self.check_keys(table, names, overlap, check, |row, _| {
+                stored.binary_search_by_key(&key(row), key).ok()
+            });
+        }
+        self.check(table, names, stored.iter().chain(input), check)
     }
 
     pub(super) fn check<'a>(
