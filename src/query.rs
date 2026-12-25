@@ -850,7 +850,21 @@ impl Session {
                     .clone(),
                 source.alias.or(Some(n)),
             ),
-            Relation::Derived(q) => (self.query(q)?, source.alias),
+            Relation::Derived(q) => {
+                let mut table = self.query(q)?;
+                // A derived column has a known type here, unlike VALUES being
+                // inserted directly into a destination with its own types.
+                for (i, ty) in table.types.iter().enumerate() {
+                    if *ty == Type::Double {
+                        for row in &mut table.data.rows {
+                            if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
+                                row[i] = row[i].clone().cast(Type::Double)?;
+                            }
+                        }
+                    }
+                }
+                (table, source.alias)
+            }
             Relation::Range(args) => (range(args)?, source.alias.or_else(|| Some("range".into()))),
         };
         if source.columns.len() > data.data.names.len() {

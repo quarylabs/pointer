@@ -213,3 +213,17 @@ fn decimal_text_rounds_without_binary_floating_point() {
         assert!(db.execute_one(&format!("select '{s}'::bigint")).is_err());
     }
 }
+
+#[test]
+fn derived_double_filters_use_the_group_key_width() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select x,count(*) from (values (9007199254740993),(9007199254740992.0),
+         (9007199254740993::hugeint)) t(x) where x=9007199254740992 group by x"
+        )
+        .unwrap()
+        .rows,
+        [vec![Real(9007199254740992.), BigInt(3)]]
+    );
+}
