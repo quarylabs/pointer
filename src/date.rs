@@ -717,12 +717,11 @@ impl Parser {
                         other => other,
                     }
                 }
-                let first = text_literal(first);
                 if trunc {
                     self.expect(Token::RParen)?;
                     return Ok(Some(Expr::Calendar(Trunc(None), vec![second, first])));
                 }
-                let (pattern, date) = match (first, text_literal(second)) {
+                let (pattern, date) = match (text_literal(first), text_literal(second)) {
                     (date, Expr::Literal(Value::Text(pattern)))
                     | (Expr::Literal(Value::Text(pattern)), date) => (Some(pattern), date),
                     (date, Expr::Literal(Value::Null)) | (Expr::Literal(Value::Null), date) => {
@@ -895,22 +894,19 @@ impl Calendar {
         let Self::Trunc(unit) = self else {
             return Ok(());
         };
-        fn null_literal(expr: &Expr) -> bool {
-            match expr {
-                Expr::Literal(Value::Null) => true,
-                Expr::Cast(inner, ..) => null_literal(inner),
-                _ => false,
+        // Fold successful constants before resolving the unit. A failed cast
+        // stays lazy, since another argument may be NULL.
+        for arg in args.iter_mut() {
+            if !matches!(arg, Expr::Literal(_))
+                && arg.depends_only_on(usize::MAX)
+                && let Ok(value) = arg.eval(&[])
+            {
+                *arg = Expr::Literal(value);
             }
         }
-        // DuckDB folds constant NULLs before resolving the part.
-        if args.iter().any(null_literal) {
-            // Keep both expressions visible to GROUP BY validation.
-            for arg in args {
-                if null_literal(arg) {
-                    *arg = Expr::Literal(Value::Null);
-                }
-            }
-        } else if let Some(Expr::Literal(Value::Text(name))) = args.get(1) {
+        if !matches!(args[0], Expr::Literal(Value::Null))
+            && let Some(Expr::Literal(Value::Text(name))) = args.get(1)
+        {
             *unit = Some(Part::trunc_unit(name)?.ok_or(Part::UNSUPPORTED_TRUNC)?);
             args.pop();
         }

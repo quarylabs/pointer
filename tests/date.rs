@@ -82,6 +82,8 @@ fn truncation_errors() {
     }
     for sql in [
         "select date_trunc('era',date 'epoch')",
+        "select date_trunc(lower('ERA'), date 'infinity')",
+        "select date_trunc(lower('BAD'), date 'epoch') where false",
         "select date_trunc(p,date 'epoch') from (values ('era')) v(p)",
         "select date_trunc(p,date 'infinity') from (values ('bad')) v(p)",
         "select date_trunc(1,date 'epoch')",
