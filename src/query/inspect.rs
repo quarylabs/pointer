@@ -165,11 +165,11 @@ impl Type {
     fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Bool => "BOOLEAN",
-            Self::Int => "INTEGER",
+            Self::Null | Self::Int => "INTEGER",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
-            Self::Null | Self::Mixed => return Err("invalid stored type".into()),
+            Self::Mixed => return Err("unsupported mixed column types".into()),
         }
         .into())
     }

@@ -368,3 +368,21 @@ fn describe_view_does_not_bind_a_shadowing_cte() {
             .is_err()
     );
 }
+
+#[test]
+fn describe_view_defaults_untyped_null_to_integer() {
+    let mut db = Session::default();
+    db.execute(
+        "create view v as select null as n, 'a' as s;
+        create view mixed as values (1), ('a')",
+    )
+    .unwrap();
+    let rows = db.execute_one("describe v").unwrap().rows;
+    assert_eq!(rows[0][1], pointer::Value::Text("INTEGER".into()));
+    assert_eq!(rows[1][1], pointer::Value::Text("VARCHAR".into()));
+    assert!(
+        db.execute_one("describe mixed")
+            .unwrap_err()
+            .contains("unsupported mixed")
+    );
+}
