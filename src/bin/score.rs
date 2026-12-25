@@ -35,6 +35,25 @@ fn literal(text: &str) -> bool {
 }
 
 fn verified_error(error: &Error, expected: &str) -> bool {
+    if matches!(error, Error::NoMatchingFunction | Error::InvalidCodepoint) {
+        let message = error.to_string();
+        let Some(pattern) = expected.strip_prefix("<REGEX>:") else {
+            return expected == message;
+        };
+        let Some(prefix) = pattern
+            .strip_prefix('^')
+            .or_else(|| pattern.strip_prefix(".*"))
+            .and_then(|s| s.strip_suffix(".*"))
+        else {
+            return false;
+        };
+        return prefix
+            .split_once(": ")
+            .is_some_and(|(_, detail)| literal(detail) && detail.split_whitespace().count() >= 2)
+            && message
+                .strip_prefix(prefix)
+                .is_some_and(|s| s.is_empty() || s.starts_with(' '));
+    }
     let Some((class, detail)) = error.numeric_diagnostic() else {
         return false;
     };
@@ -199,7 +218,7 @@ fn record(db: &mut Session, lines: &[&str]) -> Result<(), String> {
         ),
         ["statement", "ok"] if expected.is_none() => db.execute_one(&sql).map(|_| ()),
         ["statement", "error"] => {
-            // Only accept explicitly checked execution errors, never parse/feature failures.
+            // Only accept explicitly checked errors, never parse/feature failures.
             let err = db
                 .execute_one_detailed(&sql)
                 .err()
@@ -323,6 +342,24 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn string_diagnostics_require_a_typed_error_and_literal_prefix() {
+        let expected = "<REGEX>:^Binder Error: No function matches.*";
+        assert!(verified_error(&Error::NoMatchingFunction, expected));
+        assert!(!verified_error(
+            &Error::Other(Error::NoMatchingFunction.to_string()),
+            expected
+        ));
+        assert!(!verified_error(&Error::InvalidCodepoint, expected));
+        for pattern in [
+            "",
+            "<REGEX>:.*Binder Error: .*",
+            "<REGEX>:^Binder Error: No fu.*",
+            "<REGEX>:^Binder Error: No .*matches.*",
+        ] {
+            assert!(!verified_error(&Error::NoMatchingFunction, pattern));
+        }
+    }
     #[test]
     fn exact_decimal_and_flat_row_checks() {
         assert_eq!(run("query II\nselect 1.20,2.00\n----\n1.2\n2").2, "PASS");

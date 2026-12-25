@@ -181,18 +181,11 @@ impl Parser {
             self.expect(Token::RParen)?;
             Expr::TextCall(TextFn::Instr, vec![haystack, needle])
         } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
-            && w.quote_style.is_none()
             && let Some(function) = TextFn::parse(&w.value)
         {
             self.tokens.next();
             self.tokens.next();
-            let mut args = vec![self.expr(0, depth + 1)?];
-            for _ in 1..function.arity() {
-                self.expect(Token::Comma)?;
-                args.push(self.expr(0, depth + 1)?);
-            }
-            self.expect(Token::RParen)?;
-            Expr::TextCall(function, args)
+            self.text_call(function, depth + 1)?
         } else if self.function("concat") {
             let mut args = vec![self.expr(0, depth + 1)?];
             while self.eat(Token::Comma) {
@@ -374,6 +367,7 @@ impl Expr {
                 for arg in args.iter_mut() {
                     arg.bind(names, columns)?;
                 }
+                function.check_arity(args.len())?;
                 if args.iter().any(|x| matches!(x.ty(columns), Type::List(..))) {
                     let op = match function {
                         TextFn::Contains => ListFn::Contains,
