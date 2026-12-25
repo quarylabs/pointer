@@ -21,7 +21,7 @@ pub(super) fn verified(error: &Violation, expected: &str) -> bool {
                 conflict: Conflict::Commit,
                 ..
             }
-        ) && phrase == "Failed to commit.*duplicate key"
+        ) && matches!(phrase, "Failed to commit.*duplicate key" | "duplicate key")
         {
             return true;
         }
@@ -60,7 +60,13 @@ pub(super) fn verified(error: &Violation, expected: &str) -> bool {
         Violation::Duplicate {
             conflict: Conflict::Batch | Conflict::Commit,
             ..
-        } => phrase == "PRIMARY KEY or UNIQUE constraint violation",
+        } => {
+            let duplicate = "PRIMARY KEY or UNIQUE constraint violation: duplicate key";
+            phrase == "PRIMARY KEY or UNIQUE constraint violation"
+                || phrase == duplicate
+                || (phrase.strip_prefix("Failed to commit: ") == Some(duplicate)
+                    && detail.starts_with("Failed to commit: "))
+        }
     }
 }
 
@@ -112,6 +118,14 @@ insert into t values (1,2,'violates primary key constraint')";
     fn check_site_matters() {
         let batch = "insert into t values (3,4,null),(3,4,null)";
         assert!(passes(batch, "PRIMARY KEY or UNIQUE constraint violation"));
+        assert!(passes(
+            batch,
+            "PRIMARY KEY or UNIQUE constraint violation: duplicate key"
+        ));
+        assert!(!passes(
+            batch,
+            "Failed to commit: PRIMARY KEY or UNIQUE constraint violation: duplicate key"
+        ));
         assert!(!passes(batch, "violates primary key constraint"));
         assert!(!passes(batch, "contains duplicates on indexed column"));
         assert!(passes(
@@ -170,6 +184,10 @@ select i from u
 ----
 1";
         assert_eq!(run(input).2, "PASS");
+        assert_eq!(
+            run(&input.replace("Failed to commit.*duplicate key", "duplicate key")).2,
+            "PASS"
+        );
         for wrong in [
             input.replace("TransactionContext Error", "Constraint Error"),
             input.replace("Failed to commit.*duplicate key", "Failed to commit"),
