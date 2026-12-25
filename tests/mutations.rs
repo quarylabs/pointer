@@ -216,3 +216,21 @@ fn defaults_do_not_publish_partial_writes_on_cast_errors() {
         );
     }
 }
+
+#[test]
+fn default_and_explicit_values_sort_in_the_target_type() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(v varchar default 10, i int default '10');
+         insert into t(v) values (default),(2) order by 1 limit 1;
+         insert into t(i) values (default),('2') order by 1 limit 1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by i").unwrap().rows,
+        [
+            vec![Text("10".into()), Int(2)],
+            vec![Text("10".into()), Int(10)]
+        ]
+    );
+}

@@ -750,6 +750,7 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
+                    let mut default_columns = vec![false; width];
                     for row in rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
@@ -764,6 +765,7 @@ impl Catalog {
                                 let targets = targets
                                     .filter(|_| !union)
                                     .ok_or("DEFAULT requires direct INSERT VALUES")?;
+                                default_columns[i] = true;
                                 let &(ty, value) = targets.get(i).ok_or("wrong insert width")?;
                                 types[i] = types[i].common(*ty);
                                 value.clone().cast(*ty)?
@@ -771,6 +773,20 @@ impl Catalog {
                             values.push(value);
                         }
                         data.rows.push(values);
+                    }
+                    // Compare defaults and explicit values in the same destination type
+                    // before ORDER BY can select a subset of the rows.
+                    if !q.order.is_empty()
+                        && let Some(targets) = targets.filter(|_| !union)
+                    {
+                        for (i, &(ty, _)) in targets.iter().take(width).enumerate() {
+                            if default_columns[i] {
+                                types[i] = *ty;
+                                for row in &mut data.rows {
+                                    row[i] = row[i].clone().cast(*ty)?;
+                                }
+                            }
+                        }
                     }
                     Table { types, data }
                 }
