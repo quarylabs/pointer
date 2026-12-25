@@ -1,6 +1,18 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn comparisons_bind_before_is_then_and_then_or() {
+    let out = Session::default()
+        .execute_one(
+            "select null is not true or false and 1 is distinct from 1,
+                false or true and false is not distinct from 2 > 3,
+                false or null is true",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(true), Bool(false)]]);
+}
+
+#[test]
 fn describe_preserves_truth_and_distinct_defaults() {
     let mut db = Session::default();
     db.execute_one(
