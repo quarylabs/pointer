@@ -215,6 +215,11 @@ flow like `continue` are nonpasses.
 Single-line `require` checks use the worker target for `64bit`, `linux`,
 `windows`, `notwindows`, `notmingw` and `notmusl`. One in-memory database per
 file satisfies `skip_reload`, `noforcestorage` and `no_force_storage`.
+Native table scans select up to 2,048 input rows per vector and gather
+projected columns across selected lanes. The last vector can be short;
+computed expressions still use scalar evaluation and results are materialized.
+`require vector_size N` checks this input capacity is at least N;
+`require exact_vector_size N` checks equality, not the number of rows returned.
 Unmet or unknown requirements fail rather than skip. A file or loop body
 with only requirements cannot pass.
 Other directives including skips, labels, hashes and unsupported

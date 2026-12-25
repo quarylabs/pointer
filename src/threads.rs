@@ -64,7 +64,10 @@ impl Threads {
         if reservation.helpers == 0 {
             return work(0, rows);
         }
-        let size = rows.len().div_ceil(reservation.helpers + 1);
+        let size = rows
+            .len()
+            .div_ceil(reservation.helpers + 1)
+            .next_multiple_of(crate::STANDARD_VECTOR_SIZE);
         let (first, rest) = rows.split_at_mut(size);
         let work = &work;
         thread::scope(|scope| {

@@ -1,6 +1,7 @@
 mod like;
 mod prepared;
 mod query;
+pub use query::STANDARD_VECTOR_SIZE;
 mod regexp;
 mod threads;
 mod transaction;

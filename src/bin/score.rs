@@ -262,6 +262,27 @@ fn record(
     }
 }
 
+fn require_vector(name: &str, size: &str) -> Result<(), String> {
+    let requested = size
+        .parse::<i32>()
+        .ok()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| format!("invalid vector size: {size}"))?;
+    let capacity = pointer::STANDARD_VECTOR_SIZE;
+    let present = match name {
+        "vector_size" => capacity >= requested,
+        "exact_vector_size" => capacity == requested,
+        _ => return Err(format!("unsupported requirement: {name}")),
+    };
+    if present {
+        Ok(())
+    } else {
+        Err(format!(
+            "unmet requirement: {name} {size} (capacity {capacity})"
+        ))
+    }
+}
+
 fn require(name: &str) -> Result<(), String> {
     let present = match name.to_ascii_lowercase().as_str() {
         "64bit" => cfg!(target_pointer_width = "64"),
@@ -339,6 +360,11 @@ fn execute<'a>(
         let single_line = lines.len() == 1;
         let result = match header.as_slice() {
             ["require", name] if single_line => require(name),
+            [
+                "require",
+                name @ ("vector_size" | "exact_vector_size"),
+                size,
+            ] if single_line => require_vector(name, size),
             ["concurrentloop", ..] if db.parallel => Err("nested concurrentloop".into()),
             ["concurrentloop", ..] if single_line => {
                 let frame = Loop::new(i, &header).map_err(|e| failure(i, &bindings, &e))?;
@@ -790,6 +816,34 @@ select n from t
     }
 
     #[test]
+    fn vector_requirements_check_capacity_and_continue_checking_sql() {
+        let query = "query I\nselect 1\n----\n1";
+        for requirement in [
+            "vector_size 512",
+            "vector_size 2048",
+            "exact_vector_size 2048",
+        ] {
+            let directive = format!("require {requirement}");
+            assert_eq!(run(&format!("{directive}\n\n{query}")).2, "PASS");
+            assert_ne!(run(&directive).2, "PASS");
+            assert_ne!(run(&format!("{directive}\n\n{query}0")).2, "PASS");
+        }
+        for bad in [
+            "vector_size",
+            "vector_size -1",
+            "vector_size 2048x",
+            "vector_size 2049",
+            "vector_size 2048 extra",
+            "vector_size 2048\ninvalid",
+            "exact_vector_size 2047",
+            "exact_vector_size 2049",
+            "exact_vector_size 4294969344",
+        ] {
+            assert_ne!(run(&format!("require {bad}\n\n{query}")).2, "PASS", "{bad}");
+        }
+    }
+
+    #[test]
     fn requirements_cannot_replace_sql_or_hide_other_directives() {
         let query = "query I\nselect 1\n----\n1";
         assert_ne!(run("require skip_reload").2, "PASS");
@@ -799,7 +853,7 @@ select n from t
             "require skip_reload\nstatement ok\ninvalid",
             "require skip_reload\n# comment\nskipif duckdb",
             "require parquet",
-            "require vector_size 2048",
+            "require vector_size 2049",
             "require ram 16gb",
             "require skip_reload\n\nrestart",
             "loop i 0 1\n\nrequire skip_reload\n\nendloop",
