@@ -1,0 +1,170 @@
+use Value::Null;
+use pointer::{Session, Value};
+
+fn text(s: &str) -> Value {
+    Value::Text(s.into())
+}
+
+#[test]
+fn visibility_follows_local_ddl_and_connection_snapshots() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    let empty = a.execute_one("show tables").unwrap();
+    assert_eq!(empty.names, ["name"]);
+    assert!(empty.rows.is_empty());
+    a.execute(
+        "create table z(i int); begin; alter table z rename to Beta;
+               create table alpha(i int); alter table Beta add Flag bool",
+    )
+    .unwrap();
+    b.execute_one("begin").unwrap();
+    assert_eq!(
+        a.execute_one("SHOW TABLES").unwrap().rows,
+        [vec![text("Beta")], vec![text("alpha")]]
+    );
+    assert_eq!(a.execute_one("describe beta").unwrap().rows.len(), 2);
+    a.execute_one("commit").unwrap();
+    assert_eq!(
+        b.execute_one("show tables").unwrap().rows,
+        [vec![text("z")]]
+    );
+    assert_eq!(b.execute_one("describe z").unwrap().rows.len(), 1);
+    b.execute("commit; begin; drop table alpha; alter table beta drop column flag")
+        .unwrap();
+    assert_eq!(
+        b.execute_one("show tables").unwrap().rows,
+        [vec![text("Beta")]]
+    );
+    b.execute_one("rollback").unwrap();
+    assert_eq!(b.execute_one("describe tables").unwrap().rows.len(), 2);
+    assert_eq!(b.execute_one("desc beta").unwrap().rows.len(), 2);
+}
+
+#[test]
+fn describes_declared_columns_without_reading_rows() {
+    let mut db = Session::default();
+    db.execute_one(r#"create table "Odd.Name" ("Id" int, b integer, s text unique default 'it''s', f real not null, d double default null, primary key("id",b))"#).unwrap();
+    let out = db.execute_one(r#"describe main."odd.name""#).unwrap();
+    assert_eq!(
+        out.names,
+        [
+            "column_name",
+            "column_type",
+            "null",
+            "key",
+            "default",
+            "extra"
+        ]
+    );
+    assert_eq!(
+        out.rows,
+        [
+            vec![
+                text("Id"),
+                text("INTEGER"),
+                text("NO"),
+                text("PRI"),
+                Null,
+                Null
+            ],
+            vec![
+                text("b"),
+                text("INTEGER"),
+                text("NO"),
+                text("PRI"),
+                Null,
+                Null
+            ],
+            vec![
+                text("s"),
+                text("VARCHAR"),
+                text("YES"),
+                text("UNI"),
+                text("'it''s'"),
+                Null
+            ],
+            vec![text("f"), text("FLOAT"), text("NO"), Null, Null, Null],
+            vec![
+                text("d"),
+                text("DOUBLE"),
+                text("YES"),
+                Null,
+                text("NULL"),
+                Null
+            ],
+        ]
+    );
+}
+
+#[test]
+fn alterations_keep_metadata_aligned_and_queryable() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(a int, b int default 2, c int);
+                alter table t drop a; alter table t rename b to Cost;
+                alter table t alter cost type double;
+                alter table t alter cost set default 1+2;
+                alter table t add Enabled boolean;
+                alter table t add primary key(c)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("show t").unwrap().rows,
+        [
+            vec![
+                text("Cost"),
+                text("DOUBLE"),
+                text("YES"),
+                Null,
+                text("(1 + 2)"),
+                Null
+            ],
+            vec![
+                text("c"),
+                text("INTEGER"),
+                text("NO"),
+                text("PRI"),
+                Null,
+                Null
+            ],
+            vec![
+                text("Enabled"),
+                text("BOOLEAN"),
+                text("YES"),
+                Null,
+                Null,
+                Null
+            ],
+        ]
+    );
+    db.execute(
+        "alter table t alter cost drop default; create table copy_t as select cost as Price from t",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("describe t").unwrap().rows[0][4], Null);
+    assert_eq!(
+        db.execute_one("select column_name, column_type from (describe copy_t)")
+            .unwrap()
+            .rows,
+        [vec![text("Price"), text("DOUBLE")]]
+    );
+    assert_eq!(
+        db.execute_one("select name from (show tables) order by name limit 1")
+            .unwrap()
+            .rows,
+        [vec![text("copy_t")]]
+    );
+}
+
+#[test]
+fn missing_relations_are_errors_not_empty_results() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); drop table t").unwrap();
+    assert!(
+        db.execute_one("describe t")
+            .unwrap_err()
+            .contains("Table with name t does not exist")
+    );
+    assert!(db.execute_one("show tables limit 1").is_err());
+    assert!(db.execute_one("describe").is_err());
+}
