@@ -135,10 +135,21 @@ impl Constraint {
         true
     }
 
+    fn has_null(&self, row: &Row) -> bool {
+        self.columns.iter().any(|&i| matches!(row[i], Value::Null))
+    }
+
+    fn key(&self, row: &Row) -> Vec<GroupKey> {
+        self.columns
+            .iter()
+            .map(|&i| GroupKey::new(&row[i]))
+            .collect()
+    }
+
     pub(super) fn check<'a>(&self, rows: impl Iterator<Item = &'a Row>) -> Result<()> {
         let mut seen = HashSet::new();
         for row in rows {
-            if self.columns.iter().any(|&i| matches!(row[i], Value::Null)) {
+            if self.has_null(row) {
                 if self.kind == Kind::Unique {
                     continue;
                 }
@@ -147,12 +158,7 @@ impl Constraint {
             if self.kind == Kind::NotNull {
                 continue;
             }
-            let key: Vec<_> = self
-                .columns
-                .iter()
-                .map(|&i| GroupKey::new(&row[i]))
-                .collect();
-            if !seen.insert(key) {
+            if !seen.insert(self.key(row)) {
                 return Err(if self.primary() {
                     "Constraint Error: Duplicate key violates primary key constraint"
                 } else {
@@ -163,4 +169,48 @@ impl Constraint {
         }
         Ok(())
     }
+}
+
+pub(super) fn skip_conflicts(
+    constraints: &[Constraint],
+    stored: &[Row],
+    rows: &mut Vec<Row>,
+) -> Result<()> {
+    let mut indexes = vec![];
+    for constraint in constraints {
+        if constraint.kind != Kind::Unique && rows.iter().any(|row| constraint.has_null(row)) {
+            return Err("Constraint Error: NOT NULL constraint failed".into());
+        }
+        if constraint.kind != Kind::NotNull {
+            let seen: HashSet<_> = stored
+                .iter()
+                .filter(|row| !constraint.has_null(row))
+                .map(|row| constraint.key(row))
+                .collect();
+            indexes.push((constraint, seen));
+        }
+    }
+    if indexes.is_empty() {
+        return Err("ON CONFLICT requires a PRIMARY KEY or UNIQUE constraint".into());
+    }
+
+    // A rejected row must not reserve any of its other keys.
+    let mut pending = Vec::with_capacity(indexes.len());
+    rows.retain(|row| {
+        pending.clear();
+        for (i, (constraint, seen)) in indexes.iter().enumerate() {
+            if !constraint.has_null(row) {
+                let key = constraint.key(row);
+                if seen.contains(&key) {
+                    return false;
+                }
+                pending.push((i, key));
+            }
+        }
+        for (i, key) in pending.drain(..) {
+            indexes[i].1.insert(key);
+        }
+        true
+    });
+    Ok(())
 }

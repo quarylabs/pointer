@@ -86,3 +86,25 @@ fn filtered_ctas_preserves_declared_alias_and_binds_case_insensitively() {
         [vec![Int(2)]]
     );
 }
+
+#[test]
+fn filter_precedes_distinct_and_keeps_per_group_state_independent() {
+    let out = Session::default()
+        .execute_one(
+            "SELECT k, count(DISTINCT x) FILTER (WHERE p),
+                    sum(DISTINCT x) FILTER (p OR x = 3),
+                    product(DISTINCT x) FILTER (p), max(DISTINCT x) FILTER (p)
+             FROM (VALUES (1,2,false), (1,2,true), (1,2,true), (1,3,false),
+                          (2,2,true), (2,4,true), (2,NULL,true), (3,5,NULL)) t(k,x,p)
+             GROUP BY k ORDER BY k",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), Int(1), Int(5), Real(2.0), Int(2)],
+            vec![Int(2), Int(2), Int(6), Real(8.0), Int(4)],
+            vec![Int(3), Int(0), Null, Null, Null]
+        ]
+    );
+}

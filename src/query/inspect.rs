@@ -36,7 +36,7 @@ impl Query {
                 }
             }
             for item in items {
-                if let Item::Expression(_, Some(name)) | Item::Aggregate(_, _, Some(name)) = item {
+                if let Item::Expression(_, Some(name)) | Item::Aggregate(_, Some(name)) = item {
                     aliases.insert(name.to_ascii_lowercase(), name.clone());
                 }
             }
@@ -134,6 +134,7 @@ impl Type {
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
+            Self::TextList => "VARCHAR[]",
             Self::Null | Self::Mixed => return Err("invalid stored type".into()),
         }
         .into())
@@ -147,6 +148,14 @@ impl Expr {
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(v) => v.to_string(),
+            Self::Regex(call) => {
+                let args = call
+                    .args
+                    .iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?;
+                format!("{}({})", call.name(), args.join(", "))
+            }
             Self::Neg(x) => {
                 let operand = x.default_sql()?;
                 if operand.starts_with('-') {
@@ -159,6 +168,7 @@ impl Expr {
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
+            Self::Or(l, r) => format!("({} OR {})", l.default_sql()?, r.default_sql()?),
             Self::Between(args) => {
                 let [value, lower, upper] = args.as_ref();
                 format!(
