@@ -6,7 +6,7 @@ fn narrow_casts_check_bounds_after_rounding() {
     assert_eq!(
         db.execute_one(
             "select (-128)::int1, '126.5'::tinyint, (-32768)::int2, 32767::short,
-                    2.5::int16, 128::int8, null::tinyint, concat((-12)::tinyint, 3::smallint)"
+                    2.5::double::int16, 128::int8, null::tinyint, concat((-12)::tinyint, 3::smallint)"
         )
         .unwrap()
         .rows,

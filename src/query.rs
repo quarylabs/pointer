@@ -13,6 +13,7 @@ enum GroupKey {
     // Keep exact keys without imposing i128 alignment on the entire hash table.
     Integer([u8; 16]),
     BigNum(Box<num_bigint::BigInt>),
+    Decimal(Box<num_bigint::BigInt>, u32),
     Number(u64),
 }
 
@@ -22,6 +23,9 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
+            Value::Decimal(d) if ty != Type::Double => {
+                return Self::Decimal(Box::new(d.coefficient.clone()), d.scale);
+            }
             Value::BigNum(n) => return Self::BigNum(n.clone()),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
@@ -377,6 +381,9 @@ impl Aggregate {
                             *total = total.checked_add(n).ok_or_else(|| {
                                 super::Error::Overflow("Overflow in UHUGEINT addition".into())
                             })?;
+                        }
+                        Value::Decimal(total) => {
+                            total.coefficient += value.scaled(total.scale)?;
                         }
                         Value::BigNum(total) => {
                             let Value::BigNum(n) = value.cast(ty)? else {
@@ -1018,12 +1025,14 @@ impl Session {
         struct Inputs {
             unsigned: bool,
             bignum: bool,
+            decimal: bool,
             floating: bool,
         }
         impl Inputs {
             fn include(&mut self, ty: Type) {
                 self.unsigned |= ty.unsigned();
                 self.bignum |= ty == Type::BigNum;
+                self.decimal |= matches!(ty, Type::Decimal(..));
                 self.floating |= matches!(ty, Type::Float | Type::Double);
             }
         }
@@ -1107,13 +1116,15 @@ impl Session {
             for (i, input) in inputs.iter().enumerate() {
                 // An earlier signed/UHUGEINT pair can select DOUBLE before
                 // encountering a BIGNUM that covers both ranges exactly.
-                if types[i] == Type::Double && input.bignum && !input.floating {
+                if types[i] == Type::Double && input.bignum && !input.floating && !input.decimal {
                     types[i] = Type::BigNum;
                 }
                 let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
-                    || (!insert_target && ty == Type::BigNum)
-                    || (!insert_target && ty == Type::Double && (input.unsigned || input.bignum))
+                    || (!insert_target && matches!(ty, Type::BigNum | Type::Decimal(..)))
+                    || (!insert_target
+                        && ty == Type::Double
+                        && (input.unsigned || input.bignum || input.decimal))
                 {
                     for row in &mut result.rows {
                         if row[i].ty() != ty {
@@ -1317,6 +1328,7 @@ impl Session {
                                 Type::Float | Type::Double => Type::Double,
                                 Type::Bool | Type::Null => Type::HugeInt,
                                 Type::UHugeInt => Type::UHugeInt,
+                                Type::Decimal(w, s) => Type::decimal_sum(w, s)?,
                                 Type::BigNum => Type::BigNum,
                                 ty if ty.integer() => Type::HugeInt,
                                 _ => return Err("expected number in SUM".into()),
@@ -1464,6 +1476,15 @@ impl Session {
             Cow::Owned(input) => input.into_iter().try_for_each(|row| consume(&row))?,
         }
         for (i, agg) in aggregates {
+            if matches!(agg, Aggregate::Sum(_)) && matches!(types[i], Type::Decimal(..)) {
+                for row in &out.rows {
+                    if let Value::Decimal(d) = &row[i]
+                        && d.coefficient.magnitude().to_str_radix(10).len() > d.width as usize
+                    {
+                        return Err(super::Error::Overflow("Overflow in SUM of DECIMAL".into()));
+                    }
+                }
+            }
             if types[i] == Type::Double && (group.is_some() || matches!(agg, Aggregate::Max(_))) {
                 for row in &mut out.rows {
                     row[i] = row[i].clone().cast(Type::Double)?;

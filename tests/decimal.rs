@@ -1,0 +1,119 @@
+use pointer::{Session, Value};
+
+fn row(sql: &str) -> Vec<String> {
+    let out = Session::default().execute_one(sql).unwrap();
+    assert_eq!(out.rows.len(), 1);
+    out.rows[0].iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn exact_literals_promotion_and_formatting() {
+    assert_eq!(
+        row(
+            "select typeof(42.), typeof(.34), typeof(-1.230), typeof(1.2e0),
+        typeof(1::numeric), typeof(1::dec(4)), decimal '1.0', (-.1)::decimal(3,3)::varchar,
+        0.1+0.2, 0.1+0.2=0.3, 5.50%2, -5.50%2, 0.125*0.2"
+        ),
+        [
+            "DECIMAL(2,0)",
+            "DECIMAL(2,2)",
+            "DECIMAL(4,3)",
+            "DOUBLE",
+            "DECIMAL(18,3)",
+            "DECIMAL(4,0)",
+            "1.000",
+            "-.100",
+            "0.3",
+            "true",
+            "1.50",
+            "-1.50",
+            "0.0250"
+        ]
+    );
+    assert_eq!(row("select typeof(1::decimal(38,2)+0.0001), typeof(1::decimal(18,3)*2), typeof(0.1::decimal(12,9)*0.1::decimal(12,9)),
+        99999999999999999999999999999999999999.99+0.01, 9007199254740992.1>9007199254740992,
+        9007199254740992.1>9007199254740992::bignum"),
+        ["DECIMAL(41,4)","DECIMAL(18,3)","DECIMAL(24,18)","100000000000000000000000000000000000000.00","true","true"]);
+}
+
+#[test]
+fn decimal_rounding_and_errors() {
+    assert_eq!(
+        row(
+            "select '  -0.000001235e6 '::decimal(4,2), (-2.5)::int, 254.5::utinyint,
+        try_cast(9.995 as decimal(3,2)), try_cast(true as dec(1,1)), false::decimal(1,1),
+        try_cast('1e999999999' as decimal), '1e-999999999'::decimal, try_cast('1.2.3' as decimal),
+        floor(-1.5), ceil(-1.5), trunc(-1.5), signbit(0::decimal(38,30)::float)"
+        ),
+        [
+            "-1.24", "-3", "255", "NULL", "NULL", "0.0", "NULL", "0.000", "NULL", "-2", "-1", "-1",
+            "false"
+        ]
+    );
+    for sql in [
+        "select 1::dec(0)",
+        "select 0::dec(4,5)",
+        "select 0::dec(4294967295,0)",
+        "select 1::decimal(-1)",
+        "select try_cast(99000000000000000.0*2 as decimal)",
+        "select 1.0%0",
+        "select try_cast(1::unknown as decimal)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn exact_division_uses_half_even() {
+    assert_eq!(
+        row(
+            "select decimal_division(10.00,4.00),decimal_division(1,8,2),
+        decimal_division(-3,8,2), decimal_division(12.34,3.5,0),typeof(decimal_division(10,4)),
+        decimal_division(null::decimal,2),typeof(1.0/2)"
+        ),
+        [
+            "2.500000",
+            "0.12",
+            "-0.38",
+            "4",
+            "DECIMAL(21,11)",
+            "NULL",
+            "DOUBLE"
+        ]
+    );
+    for expr in [
+        "decimal_division(1,0)",
+        "decimal_division(1,2,-1)",
+        "decimal_division(9.99,0.1::decimal(1,1),0)",
+    ] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select {expr}"))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn grouping_order_and_atomic_writes() {
+    let mut db = Session::default();
+    db.execute("create table t(d decimal(22,3)); insert into t values (9007199254740992.001),(9007199254740992.002),(9007199254740992.0010),(null)").unwrap();
+    assert!(db.execute_one("insert into t values (1),('1e30')").is_err());
+    let out = db
+        .execute_one("select d,count(*) from t group by d order by d")
+        .unwrap();
+    assert_eq!(out.rows.len(), 3);
+    assert_eq!(out.rows[0][0].to_string(), "9007199254740992.001");
+    assert_eq!(out.rows[0][1], Value::BigInt(2));
+    assert_eq!(out.rows[2][0], Value::Null);
+    let out = db
+        .execute_one("select sum(d), count(distinct d),max(d) from t")
+        .unwrap();
+    assert_eq!(out.rows[0][0].to_string(), "27021597764222976.004");
+    assert_eq!(out.rows[0][1], Value::BigInt(2));
+    assert_eq!(out.rows[0][2].to_string(), "9007199254740992.002");
+    assert!(
+        db.execute_one("select sum(d) from (values (repeat('9',38)::decimal(38,0)),(1)) t(d)")
+            .is_err()
+    );
+}
