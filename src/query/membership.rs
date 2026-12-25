@@ -24,7 +24,7 @@ impl Input {
 
 enum Candidates {
     Expressions(Vec<Expr>),
-    List(Vec<Expr>),
+    List(Vec<Expr>, Type),
     Query(Column),
     Bound(HashSet<GroupKey>),
 }
@@ -69,7 +69,7 @@ impl Parser {
             }
             self.expect(end)?;
             if list {
-                Candidates::List(items)
+                Candidates::List(items, Type::Null)
             } else {
                 Candidates::Expressions(items)
             }
@@ -115,7 +115,7 @@ impl Predicate {
         self.probe.depends_only_on(slot)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
-                Candidates::Expressions(xs) | Candidates::List(xs) => {
+                Candidates::Expressions(xs) | Candidates::List(xs, _) => {
                     xs.iter().all(|x| x.depends_only_on(slot))
                 }
             }
@@ -148,7 +148,30 @@ impl Predicate {
             Candidates::Bound(_) => {
                 return Ok(());
             }
-            Candidates::Expressions(xs) | Candidates::List(xs) => {
+            Candidates::List(xs, element) => {
+                // List construction coerces literals before list_contains sees the probe.
+                let mut has_strings = false;
+                for x in xs {
+                    x.bind(names, columns)?;
+                    if matches!(x, Expr::Literal(Value::Text(_))) {
+                        has_strings = true;
+                        continue;
+                    }
+                    let next = x.ty(columns);
+                    if *element != Type::Null
+                        && next != Type::Null
+                        && (*element == Type::Text) != (next == Type::Text)
+                    {
+                        return Err("incompatible list elements".into());
+                    }
+                    *element = comparison_type(*element, next)?;
+                }
+                if *element == Type::Null && has_strings {
+                    *element = Type::Text;
+                }
+                ty = comparison_type(ty, *element)?;
+            }
+            Candidates::Expressions(xs) => {
                 for x in xs {
                     x.bind(names, columns)?;
                     ty = comparison_type(ty, x.ty(columns))?;
@@ -167,11 +190,15 @@ impl Predicate {
                 probe != Value::Null && keys.contains(&GroupKey::new(&probe)),
                 !keys.is_empty() && (probe == Value::Null || keys.contains(&GroupKey::Null)),
             ),
-            Candidates::Expressions(xs) | Candidates::List(xs) => {
+            Candidates::Expressions(xs) | Candidates::List(xs, _) => {
                 let mut matched = false;
                 let mut unknown = probe == Value::Null;
                 for x in xs {
-                    let value = coerce(x.eval(row)?, self.ty)?;
+                    let mut value = x.eval(row)?;
+                    if let Candidates::List(_, element) = &self.candidates {
+                        value = coerce(value, *element)?;
+                    }
+                    let value = coerce(value, self.ty)?;
                     if value == Value::Null {
                         // list_contains ignores NULL elements, unlike SQL IN (...).
                         unknown |= matches!(self.candidates, Candidates::Expressions(_));

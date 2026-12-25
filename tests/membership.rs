@@ -145,3 +145,13 @@ fn negation_preserves_unknown_and_filters_can_stop_at_a_match() {
             .is_err()
     );
 }
+
+#[test]
+fn list_elements_are_coerced_before_comparing_with_the_probe() {
+    let out = Session::default()
+        .execute_one(
+            "select 1.4::double in [2, '1.4'], 1::double in ['1.4', 2], 1.4::double in (2, '1.4')",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(false), Bool(true), Bool(true)]]);
+}
