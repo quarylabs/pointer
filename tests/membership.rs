@@ -183,3 +183,19 @@ fn typed_nulls_participate_in_values_comparison_types() {
         .unwrap();
     assert_eq!(out.rows, [vec![Null, Null, Bool(true)]]);
 }
+
+#[test]
+fn inserts_cast_values_directly_to_the_destination() {
+    let mut db = Session::default();
+    db.execute_one("create table dest(s varchar, b boolean)")
+        .unwrap();
+    db.execute_one("insert into dest values (true, true), (2, null::double)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from dest").unwrap().rows,
+        [
+            vec![Text("true".into()), Bool(true)],
+            vec![Text("2".into()), Null]
+        ]
+    );
+}

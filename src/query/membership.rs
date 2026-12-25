@@ -11,7 +11,7 @@ pub(crate) struct Input {
 
 impl Input {
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
-        let table = catalog.query(self.query)?;
+        let table = catalog.query_with_types(self.query, input_type)?;
         let [ty] = table.types.as_slice() else {
             return Err("IN query must return one column".into());
         };
@@ -80,6 +80,14 @@ impl Parser {
             negated,
             ty: Type::Null,
         })))
+    }
+}
+
+fn input_type(left: Type, right: Type) -> Type {
+    use Type::*;
+    match (left, right) {
+        (Bool, t) | (t, Bool) if matches!(t, Int | Float | Double) => t,
+        (a, b) => a.common(b),
     }
 }
 
