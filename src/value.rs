@@ -4,6 +4,7 @@ use num_bigint::BigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::Arc;
 // Keep bound types Copy: a list is a scalar leaf plus its nesting depth.
 macro_rules! sql_types {
     ($($name:ident),*) => {
@@ -177,7 +178,7 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
-    List(Box<super::List>),
+    List(Arc<super::List>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -356,7 +357,9 @@ impl Value {
             && let Self::List(list) = self
         {
             let child = t.child()?;
-            return super::List::convert(t, list.values, |v| v.try_cast(child));
+            return super::List::convert(t, Arc::unwrap_or_clone(list).values, |v| {
+                v.try_cast(child)
+            });
         }
         match self.cast(t) {
             Err(
@@ -377,7 +380,7 @@ impl Value {
             let Self::List(l) = self else {
                 return Err("expected list".into());
             };
-            return super::List::build(t, l.values);
+            return super::List::build(t, Arc::unwrap_or_clone(l).values);
         }
         if t == Type::Timestamp {
             return self.as_timestamp().map(Self::Timestamp);

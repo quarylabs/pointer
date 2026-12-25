@@ -358,6 +358,7 @@ impl Aggregate {
                 let Value::List(l) = state else {
                     unreachable!()
                 };
+                let l = std::sync::Arc::make_mut(l);
                 l.values
                     .try_reserve(1)
                     .map_err(|_| "not enough memory for LIST")?;

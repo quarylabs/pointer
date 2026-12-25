@@ -207,3 +207,17 @@ fn temporal_promotion_is_not_used_to_validate_mixed_sort_keys() {
             .is_err()
     );
 }
+
+#[test]
+fn filtered_columns_share_stored_list_payloads() {
+    let mut db = Session::default();
+    db.execute("create table x(a int[]); insert into x values ([1,2])")
+        .unwrap();
+    let out = db
+        .execute_one("select a,a from x where a is not null")
+        .unwrap();
+    let [Value::List(a), Value::List(b)] = &out.rows[0][..] else {
+        panic!()
+    };
+    assert!(std::sync::Arc::ptr_eq(a, b));
+}

@@ -1,5 +1,5 @@
 use super::{Expr, Parser, Result, Token, Type, Value};
-use std::{cmp::Ordering, fmt};
+use std::{cmp::Ordering, fmt, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct List {
@@ -23,7 +23,7 @@ impl List {
         cast: impl FnMut(Value) -> Result<Value>,
     ) -> Result<Value> {
         let values = values.into_iter().map(cast).collect::<Result<_>>()?;
-        Ok(Value::List(Box::new(Self { ty, values })))
+        Ok(Value::List(Arc::new(Self { ty, values })))
     }
 
     pub(crate) fn compare(&self, other: &Self) -> Result<Ordering> {
@@ -418,7 +418,7 @@ fn index(value: &Value, len: i64) -> Result<i64> {
 fn elements(value: Value) -> Result<Vec<Value>> {
     match value {
         Value::Null => Ok(vec![]),
-        Value::List(l) => Ok(l.values),
+        Value::List(l) => Ok(Arc::unwrap_or_clone(l).values),
         _ => Err("expected list".into()),
     }
 }
