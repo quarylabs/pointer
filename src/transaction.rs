@@ -84,6 +84,7 @@ impl Session {
     pub fn connect(&self) -> Self {
         Self {
             committed: self.committed.clone(),
+            temporary: None,
             transaction: None,
             variables: Default::default(),
             prepared: Default::default(),

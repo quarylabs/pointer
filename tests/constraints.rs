@@ -6,6 +6,39 @@ fn rejected(db: &mut Session, sql: &str, reason: &str) {
 }
 
 #[test]
+fn restart_rebinds_committed_constraints_after_rollback_and_schema_changes() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(x int, a int, b int default 2, c int, d int not null, unique(c,d));
+         alter table t add primary key(a,b);
+         alter table t drop x;
+         alter table t rename column a to id;
+         insert into t(id,c,d) values (1,3,4);
+         create table u(i int);
+         begin; alter table u add primary key(i); rollback;
+         begin; drop table t; create table t(i int)",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        db = db.restart().unwrap();
+        rejected(&mut db, "insert into t(id,d) values (1,5)", "primary key");
+        rejected(&mut db, "insert into t values (null,2,5,6)", "NOT NULL");
+        rejected(
+            &mut db,
+            "insert into t values (2,2,3,4)",
+            "unique constraint",
+        );
+        rejected(&mut db, "update t set d=null", "NOT NULL");
+        db.execute(
+            "begin; insert into t values (2,2,null,4),(3,2,null,4);
+                    insert into u values (1),(1); rollback",
+        )
+        .unwrap();
+        assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 1);
+    }
+}
+
+#[test]
 fn keys_bind_after_columns_and_check_cast_rows_atomically() {
     let mut db = Session::default();
     db.execute(

@@ -30,6 +30,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    temporary: Option<std::fs::File>,
     variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,

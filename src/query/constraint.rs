@@ -3,14 +3,14 @@ use crate::Row;
 
 const DUPLICATE_PRIMARY: &str = "Constraint Error: Duplicate key violates primary key constraint";
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Kind {
     Primary,
     Unique,
     NotNull,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Constraint<C = usize> {
     kind: Kind,
     columns: Vec<C>,
@@ -113,6 +113,13 @@ impl Definition {
 }
 
 impl Constraint {
+    pub(super) fn definition(&self, names: &[String]) -> Definition {
+        Definition {
+            kind: self.kind,
+            columns: self.columns.iter().map(|&i| names[i].clone()).collect(),
+        }
+    }
+
     pub(super) fn includes(&self, slot: usize) -> bool {
         self.columns.contains(&slot)
     }
