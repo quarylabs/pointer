@@ -31,7 +31,8 @@ A nonnegative integer LIMIT applies after sorting the combined result.
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
-one million rows. WHERE supports three-valued AND.
+one million rows. Expressions support three-valued AND and OR, with AND
+binding more tightly than OR.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left

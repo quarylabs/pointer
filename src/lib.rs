@@ -130,6 +130,8 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if min <= 1 && self.keyword("or") {
+                left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 3 && self.keyword("is") {
@@ -170,6 +172,7 @@ enum Expr {
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
@@ -180,7 +183,7 @@ impl Expr {
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
-            Self::Binary(l, _, r) | Self::And(l, r) => {
+            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
             }
         }
@@ -202,7 +205,7 @@ impl Expr {
                 *self = Self::Slot(slot);
             }
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
-            Self::Binary(l, _, r) | Self::And(l, r) => {
+            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
                 l.bind(names)?;
                 r.bind(names)?;
             }
@@ -216,7 +219,7 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::IsNull(..) | Self::And(..) => Type::Bool,
+            Self::IsNull(..) | Self::And(..) | Self::Or(..) => Type::Bool,
             Self::Cast(_, t) => *t,
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
@@ -235,6 +238,9 @@ impl Expr {
         }
     }
     fn matches_filter(&self, row: &[Value]) -> Result<bool> {
+        if let Self::Or(l, r) = self {
+            return Ok(l.matches_filter(row)? || r.matches_filter(row)?);
+        }
         if let Self::And(l, r) = self {
             return Ok(l.matches_filter(row)? && r.matches_filter(row)?);
         }
@@ -255,6 +261,15 @@ impl Expr {
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
+            Self::Or(l, r) => match (l.eval(row)?, r.eval(row)?) {
+                (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a || b)),
+                (Value::Null, Value::Bool(true)) | (Value::Bool(true), Value::Null) => {
+                    Ok(Value::Bool(true))
+                }
+                (Value::Null, Value::Null | Value::Bool(false))
+                | (Value::Bool(false), Value::Null) => Ok(Value::Null),
+                _ => Err("expected boolean OR operands".into()),
+            },
             Self::And(l, r) => match (l.eval(row)?, r.eval(row)?) {
                 (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
                 (Value::Null, Value::Bool(false)) | (Value::Bool(false), Value::Null) => {
