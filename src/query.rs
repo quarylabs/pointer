@@ -1171,14 +1171,19 @@ impl Catalog {
         if let Some(x) = &mut filter {
             x.bind(&names, &columns)?
         }
-        let group = if let Some(mut key) = group {
+        let (group, group_type) = if let Some(mut key) = group {
             key.bind(&names, &columns)?;
-            let Expr::Slot(slot) = key else {
+            let ty = key.ty(&columns);
+            let mut column = &key;
+            while let Expr::Collate(inner, _) = column {
+                column = inner;
+            }
+            let Expr::Slot(slot) = column else {
                 return Err("expected GROUP BY column".into());
             };
-            Some(slot)
+            (Some(*slot), ty)
         } else {
-            None
+            (None, Type::Null)
         };
         let mut out = Output::default();
         let mut exprs = vec![];
@@ -1306,9 +1311,8 @@ impl Catalog {
                 // Avoid holding both old and new key tables at peak worker memory.
                 seen.try_reserve(out.rows.len())
                     .map_err(|_| "GROUP BY allocation failed")?;
-                out.rows.retain(|row| {
-                    seen.insert(GroupKey::group(&row[slot], columns[slot].collation()))
-                });
+                out.rows
+                    .retain(|row| seen.insert(GroupKey::group(&row[slot], group_type.collation())));
             }
             return Ok(Table { types, data: out });
         }
@@ -1340,7 +1344,7 @@ impl Catalog {
                 continue;
             }
             let index = if let Some(slot) = group {
-                match groups.entry(GroupKey::group(&row[slot], columns[slot].collation())) {
+                match groups.entry(GroupKey::group(&row[slot], group_type.collation())) {
                     Entry::Occupied(e) => *e.get(),
                     Entry::Vacant(e) => {
                         // Widen only the projected key, not filter or aggregate inputs.

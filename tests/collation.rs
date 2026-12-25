@@ -121,3 +121,25 @@ fn combined_text_keeps_the_rightmost_explicit_collation() {
         );
     }
 }
+
+#[test]
+fn explicit_grouping_uses_its_own_key() {
+    let mut db = Session::default();
+    db.execute("CREATE TABLE t(s VARCHAR); INSERT INTO t VALUES ('A'),('a')")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s COLLATE nocase, count(*) FROM t GROUP BY s COLLATE nocase"
+        ),
+        [["A", "2"]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT * FROM t GROUP BY s COLLATE nocase"),
+        [["A"]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT * FROM t GROUP BY s ORDER BY s"),
+        [["A"], ["a"]]
+    );
+}
