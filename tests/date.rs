@@ -63,6 +63,10 @@ fn truncation_clock_and_nulls() {
 
 #[test]
 fn truncation_errors() {
+    for expr in ["date_trunc(null,d)", "date_trunc(p,null::date)"] {
+        let sql = format!("select {expr} from (values (1,date 'epoch','day')) t(k,d,p) group by k");
+        assert!(Session::default().execute_one(&sql).is_err());
+    }
     for sql in [
         "select date_trunc('duck'::varchar, date 'epoch') where false",
         "select date_trunc(p, date 'epoch') from (values ('duck')) v(p)",

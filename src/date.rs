@@ -904,7 +904,12 @@ impl Calendar {
         }
         // DuckDB folds constant NULLs before resolving the part.
         if args.iter().any(null_literal) {
-            *args = vec![Expr::Literal(Value::Null)];
+            // Keep both expressions visible to GROUP BY validation.
+            for arg in args {
+                if null_literal(arg) {
+                    *arg = Expr::Literal(Value::Null);
+                }
+            }
         } else if let Some(Expr::Literal(Value::Text(name))) = args.get(1) {
             *unit = Some(Part::trunc_unit(name)?.ok_or(Part::UNSUPPORTED_TRUNC)?);
             args.pop();
@@ -950,6 +955,11 @@ impl Calendar {
     }
 
     pub(super) fn eval(&self, args: &[Expr], row: &[Value]) -> Result<Value> {
+        if matches!(self, Self::Trunc(_))
+            && args.iter().any(|a| matches!(a, Expr::Literal(Value::Null)))
+        {
+            return Ok(Value::Null);
+        }
         if let Self::Compare(pair, negated) = self {
             let [a, b] = pair.as_ref();
             let [Expr::Slot(i), Expr::Slot(j)] = args else {
