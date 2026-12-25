@@ -119,6 +119,16 @@ fn child_type_survives_empty_materialization() {
 }
 
 #[test]
+fn computed_lists_are_bounded_before_evaluating_more_arguments() {
+    let lists = "unnest([repeat('x', 1048576)]), ".repeat(33);
+    let sql = format!("select {lists}unnest([cast('bad' as int)])");
+    assert_eq!(
+        Session::default().execute_one(&sql).unwrap_err(),
+        "list materialization limit"
+    );
+}
+
+#[test]
 fn rejects_invalid_calls_even_without_rows() {
     for sql in [
         "select unnest(1) from range(0)",

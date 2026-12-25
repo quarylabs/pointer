@@ -50,9 +50,14 @@ pub(super) fn expand(
         }
         // Zip within one projection. Separate FROM sources expand successively.
         let mut lists = Vec::with_capacity(unnests.len());
+        let mut temporary = Budget::default();
         let mut count = 0;
         for &i in unnests {
-            let list = match exprs[i].eval(row)? {
+            let value = exprs[i].eval(row)?;
+            if !matches!(exprs[i], Expr::Slot(_)) {
+                temporary.charge(&value)?;
+            }
+            let list = match value {
                 Value::List(list) => {
                     count = count.max(list.as_slice().len());
                     Some(list)
