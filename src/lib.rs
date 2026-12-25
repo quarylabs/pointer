@@ -23,6 +23,7 @@ pub struct Output {
 #[derive(Default)]
 pub struct Session {
     tables: HashMap<String, StoredTable>,
+    default_null_order: query::NullOrder,
 }
 
 struct Parser {
