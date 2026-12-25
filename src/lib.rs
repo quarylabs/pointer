@@ -1,3 +1,4 @@
+mod like;
 mod prepared;
 mod query;
 mod regexp;
@@ -93,6 +94,8 @@ impl Parser {
             x
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+        } else if let Some(expr) = self.like_function(depth)? {
+            expr
         } else if let Some(call) = self.regexp(depth)? {
             call
         } else if self.function("current_setting") {
@@ -147,6 +150,14 @@ impl Parser {
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 4
+                && let Some(op) = self.like_operator()?
+            {
+                let mut args = vec![left, self.expr(5, depth + 1)?];
+                if self.keyword("escape") {
+                    args.push(self.expr(5, depth + 1)?);
+                }
+                left = Expr::Like(op, args);
+            } else if min <= 4
                 && (self.at_keyword(0, "between")
                     || self.at_keyword(0, "not") && self.at_keyword(1, "between"))
             {
@@ -187,6 +198,7 @@ impl Parser {
     }
 }
 enum Expr {
+    Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
@@ -207,6 +219,7 @@ enum Expr {
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
+            Self::Like(_, args) => args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
@@ -242,6 +255,11 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
+            Self::Like(_, args) => {
+                for arg in args {
+                    arg.bind(names)?;
+                }
+            }
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.bind(names)?
             }
@@ -265,6 +283,7 @@ impl Expr {
             Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
+            Self::Like(..) => Type::Bool,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
@@ -303,6 +322,7 @@ impl Expr {
         match self {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").1.clone()),
             Self::Literal(v) => Ok(v.clone()),
