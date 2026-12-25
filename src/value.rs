@@ -325,16 +325,20 @@ impl Value {
             _ => Err("expected number".into()),
         }
     }
+    pub(crate) fn as_timestamp(&self) -> Result<super::Timestamp> {
+        match self {
+            Self::Timestamp(t) => Ok(*t),
+            Self::Text(s) => super::Timestamp::parse(s),
+            Self::Date(d) => super::Timestamp::new(*d, 0),
+            _ => Err("unsupported TIMESTAMP cast".into()),
+        }
+    }
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
         }
         if t == Type::Timestamp {
-            return match self {
-                Self::Text(s) => super::Timestamp::parse(&s).map(Self::Timestamp),
-                Self::Date(d) => super::Timestamp::new(d, 0).map(Self::Timestamp),
-                _ => Err("unsupported TIMESTAMP cast".into()),
-            };
+            return self.as_timestamp().map(Self::Timestamp);
         }
         if t == Type::Date {
             return match self {

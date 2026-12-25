@@ -150,3 +150,20 @@ fn ordered_mixed_values_promote_before_comparing() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn sorting_does_not_change_direct_insert_casts() {
+    let mut db = Session::default();
+    db.execute_one("create table t(s varchar)").unwrap();
+    for order in ["", " order by 1"] {
+        db.execute_one(&format!(
+            "insert into t values (date 'epoch'),(timestamp 'epoch'){order}"
+        ))
+        .unwrap();
+    }
+    let out = db
+        .execute_one("select s,count(*) from t group by s order by s")
+        .unwrap();
+    assert_eq!(out.rows[0][0].to_string(), "1970-01-01");
+    assert_eq!(out.rows[0][1].to_string(), "2");
+}

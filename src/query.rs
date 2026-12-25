@@ -232,7 +232,11 @@ impl SortKey {
         // Compare mixed numeric keys at a single width without rounding stored values.
         let exact =
             |v: &Value| v.ty().integer() || matches!(v, Value::BigNum(_) | Value::Decimal(_));
-        let order = if ty == Type::Double && exact(a) && exact(b) {
+        let order = if ty == Type::Timestamp {
+            a.as_timestamp()
+                .expect("validated timestamp")
+                .cmp(&b.as_timestamp().expect("validated timestamp"))
+        } else if ty == Type::Double && exact(a) && exact(b) {
             a.real().unwrap().partial_cmp(&b.real().unwrap()).unwrap()
         } else {
             a.compare(b).expect("validated sort column")
@@ -1132,7 +1136,7 @@ impl Session {
                 }
                 let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
-                    || (ty == Type::Timestamp && (!insert_target || !q.order.is_empty()))
+                    || (ty == Type::Timestamp && !insert_target)
                     || (!insert_target && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!insert_target
                         && ty == Type::Double
@@ -1173,7 +1177,12 @@ impl Session {
                                 _ => {}
                             }
                         }
-                        value.compare(sample.get_or_insert(value))?;
+                        // On direct inserts coerce only the sort key, not the stored value.
+                        if types[slot] == Type::Timestamp {
+                            value.as_timestamp()?;
+                        } else {
+                            value.compare(sample.get_or_insert(value))?;
+                        }
                     }
                     keys.push((slot, key, first));
                 }
