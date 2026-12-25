@@ -68,6 +68,17 @@ fn null_empty_and_filtered_inputs() {
 }
 
 #[test]
+fn finite_sum_near_double_limit_keeps_a_finite_correction() {
+    let small = -3.0 * 2.0_f64.powi(970);
+    let large = f64::MAX;
+    for (a, b) in [(small, large), (large, small), (-small, -large)] {
+        let sql = format!("SELECT fsum(x), favg(x) FROM (VALUES ({a:e}), ({b:e})) t(x)");
+        let out = Session::default().execute_one(&sql).unwrap();
+        assert_eq!(out.rows, [vec![Real(a + b), Real((a + b) / 2.0)]]);
+    }
+}
+
+#[test]
 fn nonfinite_sums_ignore_invalid_corrections() {
     for (values, expected) in [
         ("(1e308),(1e308),(-1e308)", f64::INFINITY),

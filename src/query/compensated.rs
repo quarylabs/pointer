@@ -16,10 +16,14 @@ struct Accumulator {
 
 impl Accumulator {
     fn add(&mut self, value: f64) {
-        // DuckDB's KahanAddInternal uses TwoSum so either operand can be larger.
+        // FastTwoSum subtracts the larger operand first. Subtracting the smaller
+        // one can overflow near f64::MAX even when the sum itself is finite.
         let next = self.sum + value;
-        let part = next - self.sum;
-        self.correction += (self.sum - (next - part)) + (value - part);
+        self.correction += if self.sum.abs() >= value.abs() {
+            (self.sum - next) + value
+        } else {
+            (value - next) + self.sum
+        };
         self.sum = next;
         self.count += 1;
     }
