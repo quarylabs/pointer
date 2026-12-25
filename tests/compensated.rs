@@ -96,6 +96,16 @@ fn nonfinite_sums_ignore_invalid_corrections() {
 }
 
 #[test]
+fn distinct_on_another_aggregate_does_not_filter_compensated_inputs() {
+    let out = Session::default()
+        .execute_one(
+            "SELECT sum(DISTINCT x), fsum(x), favg(x) FROM (VALUES (2), (2), (5), (NULL)) t(x)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(7), Real(9.0), Real(3.0)]]);
+}
+
+#[test]
 fn rejects_invalid_arguments_even_without_rows() {
     for expr in [
         "fsum()",

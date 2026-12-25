@@ -1,7 +1,6 @@
-use super::{Aggregate, Expr, Parser, Result, Token, Type, Value};
+use super::{Aggregate, AggregateKind, Expr, Parser, Result, Token, Type, Value};
 
 pub(crate) struct Compensated {
-    input: Expr,
     output: Expr,
     average: bool,
     groups: Vec<Accumulator>,
@@ -56,43 +55,42 @@ impl Parser {
         {
             return Ok(None);
         }
-        let input = self.expr(0, 0)?;
+        let arg = self.expr(0, 0)?;
         self.expect(Token::RParen)?;
         // A trailing cast or arithmetic expression sees only the finalized DOUBLE.
         let mut output = self.expr_tail(Expr::Slot(0), 0, 0)?;
         output.bind(&[])?;
-        Ok(Some(Aggregate::Compensated(Box::new(Compensated {
-            input,
-            output,
-            average,
-            groups: Vec::new(),
-        }))))
+        Ok(Some(Aggregate {
+            arg,
+            distinct: false,
+            kind: AggregateKind::Compensated(Box::new(Compensated {
+                output,
+                average,
+                groups: Vec::new(),
+            })),
+        }))
     }
 }
 
 impl Compensated {
-    pub(super) fn bind(
-        &mut self,
-        names: &[(Option<String>, String)],
-        columns: &[Type],
-    ) -> Result<Type> {
-        self.input.bind(names)?;
-        match self.input.ty(columns) {
-            Type::Int | Type::Float | Type::Double | Type::Null => {}
-            _ => return Err("expected numeric argument to FSUM or FAVG".into()),
+    pub(super) fn result_type(&self, input: Type) -> Result<Type> {
+        match input {
+            Type::Int | Type::Float | Type::Double | Type::Null => {
+                Ok(self.output.ty(&[Type::Double]))
+            }
+            _ => Err("expected numeric argument to FSUM or FAVG".into()),
         }
-        Ok(self.output.ty(&[Type::Double]))
     }
 
-    pub(super) fn update(&mut self, row: &[Value], group: usize) -> Result<()> {
-        let value = self.input.eval(row)?;
-        if value != Value::Null {
-            let number = value.real()?;
-            if self.groups.len() <= group {
-                self.groups.resize_with(group + 1, Accumulator::default);
-            }
-            self.groups[group].add(number);
+    pub(super) fn update(&mut self, value: Value, group: usize) -> Result<()> {
+        let number = value.real()?;
+        if self.groups.len() <= group {
+            self.groups
+                .try_reserve(group + 1 - self.groups.len())
+                .map_err(|_| "not enough memory for compensated aggregate")?;
+            self.groups.resize_with(group + 1, Accumulator::default);
         }
+        self.groups[group].add(number);
         Ok(())
     }
 
