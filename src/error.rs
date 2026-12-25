@@ -1,11 +1,13 @@
 use super::{Token, Type};
 
 /// Only errors constructed at checked execution sites carry a numeric category.
-/// Parser, binding and unsupported-feature diagnostics always convert to Other.
+/// Unsupported features and unclassified diagnostics always convert to Other.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     Other(String),
+    NoMatchingFunction,
+    InvalidCodepoint,
     Range(&'static str),
     Overflow(String),
     Conversion(&'static str),
@@ -62,6 +64,7 @@ impl Error {
     /// Return the class and diagnostic only for verified numeric faults.
     pub fn numeric_diagnostic(&self) -> Option<(&'static str, &str)> {
         Some(match self {
+            Self::NoMatchingFunction | Self::InvalidCodepoint => return None,
             Self::Other(_) => return None,
             Self::Range(s) => ("Out of Range Error", s),
             Self::Overflow(s) => ("Out of Range Error", s),
@@ -79,6 +82,7 @@ impl Error {
 
     pub(crate) fn message(self) -> String {
         match self {
+            Self::NoMatchingFunction | Self::InvalidCodepoint => self.to_string(),
             Self::Other(s) | Self::DecimalConversion(s) | Self::BigNumConversion(s) => s,
             Self::Range(s) | Self::Conversion(s) => s.into(),
             Self::Overflow(_) => "integer overflow".into(),
@@ -92,6 +96,12 @@ impl Error {
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Self::NoMatchingFunction = self {
+            return f.write_str("Binder Error: No function matches the given argument types");
+        }
+        if let Self::InvalidCodepoint = self {
+            return f.write_str("Invalid Input Error: Invalid UTF8 codepoint");
+        }
         if let Self::Other(s) = self {
             return f.write_str(s);
         }

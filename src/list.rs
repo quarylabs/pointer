@@ -237,7 +237,12 @@ impl ListFn {
         }
         let index = usize::from(matches!(self, Prepend));
         let list = types[index];
-        let child = if list == Type::Null {
+        let child = if list == Type::Text && matches!(self, Extract | Slice { .. }) {
+            if n == 4 {
+                return Err("slicing with steps is not supported for strings".into());
+            }
+            Type::Text
+        } else if list == Type::Null {
             Type::Null
         } else {
             list.child()?
@@ -316,6 +321,16 @@ impl ListFn {
         }
         if values[0] == Null {
             return Ok(Null);
+        }
+        if let Value::Text(s) = &values[0] {
+            if values[1..].contains(&Null) {
+                return Ok(Null);
+            }
+            return Ok(Value::Text(match values.as_slice() {
+                [_, BigInt(i)] => super::text::Unit::Character.substring(s, *i, Some(1))?,
+                [_, BigInt(start), BigInt(end)] => super::text::string_slice(s, *start, *end),
+                _ => return Err("invalid string index".into()),
+            }));
         }
         let mut items = elements(std::mem::replace(&mut values[0], Null))?;
         let len = items.len() as i64;

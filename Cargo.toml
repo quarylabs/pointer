@@ -8,3 +8,4 @@ default-run = "pointer"
 num-bigint = "0.4.6"
 num-traits = "0.2.19"
 sqlparser = { version = "0.58", default-features = false, features = ["std"] }
+unicode-segmentation = "1.12.0"
