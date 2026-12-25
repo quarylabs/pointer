@@ -1,0 +1,222 @@
+mod query;
+mod value;
+use query::Table;
+use sqlparser::{
+    dialect::DuckDbDialect,
+    tokenizer::{Token, Tokenizer},
+};
+use std::collections::HashMap;
+use value::Type;
+pub use value::Value;
+
+type Result<T> = std::result::Result<T, String>;
+pub type Row = Vec<Value>;
+
+#[derive(Debug, Clone, Default)]
+pub struct Output {
+    pub names: Vec<String>,
+    pub rows: Vec<Row>,
+}
+
+#[derive(Default)]
+pub struct Session {
+    tables: HashMap<String, Table>,
+}
+
+struct Parser {
+    tokens: std::vec::IntoIter<Token>,
+}
+impl Parser {
+    fn peek(&self) -> &Token {
+        self.tokens.as_slice().first().unwrap_or(&Token::EOF)
+    }
+    fn eat(&mut self, t: Token) -> bool {
+        if self.peek() == &t {
+            self.tokens.next();
+            true
+        } else {
+            false
+        }
+    }
+    fn keyword(&mut self, k: &str) -> bool {
+        if matches!(self.peek(), Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(k))
+        {
+            self.tokens.next();
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, t: Token) -> Result<()> {
+        if self.eat(t.clone()) {
+            Ok(())
+        } else {
+            Err(format!("expected {t}, got {}", self.peek()))
+        }
+    }
+    fn ty(&mut self) -> Result<Type> {
+        match self.tokens.next() {
+            Some(Token::Word(w)) => Type::parse(&w.value),
+            _ => Err("expected type".into()),
+        }
+    }
+    fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
+        if depth > 64 {
+            return Err("expression depth limit".into());
+        }
+        let mut left = if self.eat(Token::LParen) {
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            x
+        } else if self.eat(Token::Minus) {
+            Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+        } else if self.keyword("abs") {
+            self.expect(Token::LParen)?;
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Abs(Box::new(x))
+        } else if self.keyword("cast") {
+            self.expect(Token::LParen)?;
+            let x = self.expr(0, depth + 1)?;
+            if !self.keyword("as") {
+                return Err("expected AS".into());
+            }
+            let ty = self.ty()?;
+            self.expect(Token::RParen)?;
+            Expr::Cast(Box::new(x), ty)
+        } else if self.keyword("true") {
+            Expr::Literal(Value::Bool(true))
+        } else if self.keyword("false") {
+            Expr::Literal(Value::Bool(false))
+        } else if self.keyword("null") {
+            Expr::Literal(Value::Null)
+        } else {
+            match self.tokens.next() {
+                Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
+                Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
+                Some(Token::Word(w)) => {
+                    let name = w.value.to_ascii_lowercase();
+                    if self.eat(Token::Period) {
+                        Expr::Column(Some(name), self.ident()?)
+                    } else {
+                        Expr::Column(None, name)
+                    }
+                }
+                t => return Err(format!("unsupported expression {t:?}")),
+            }
+        };
+        let mut chain = 0;
+        loop {
+            if self.eat(Token::DoubleColon) {
+                left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if min <= 3 && self.keyword("is") {
+                let negated = self.keyword("not");
+                self.require("null")?;
+                left = Expr::IsNull(Box::new(left), negated);
+            } else {
+                let prec = match self.peek() {
+                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
+                    Token::Plus | Token::Minus => 5,
+                    Token::Mul | Token::Div | Token::DuckIntDiv => 6,
+                    _ => break,
+                };
+                if prec < min {
+                    break;
+                }
+                let op = self.tokens.next().unwrap();
+                let right = self.expr(prec + 1, depth + 1)?;
+                left = Expr::Binary(Box::new(left), op, Box::new(right));
+            }
+            chain += 1;
+            if chain > 64 {
+                return Err("expression length limit".into());
+            }
+        }
+        Ok(left)
+    }
+}
+enum Expr {
+    Column(Option<String>, String),
+    Slot(usize),
+    IsNull(Box<Expr>, bool),
+
+    Literal(Value),
+    Neg(Box<Expr>),
+    Abs(Box<Expr>),
+    Cast(Box<Expr>, Type),
+    Binary(Box<Expr>, Token, Box<Expr>),
+}
+impl Expr {
+    fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
+        match self {
+            Self::Column(qualifier, name) => {
+                let mut slots = names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (q, n))| n == name && (qualifier.is_none() || q == qualifier));
+                let slot = slots
+                    .next()
+                    .ok_or_else(|| format!("unknown column {name}"))?
+                    .0;
+                if slots.next().is_some() {
+                    return Err(format!("ambiguous column {name}"));
+                }
+                *self = Self::Slot(slot);
+            }
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
+            Self::Binary(l, _, r) => {
+                l.bind(names)?;
+                r.bind(names)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn eval(&self, row: &[Value]) -> Result<Value> {
+        match self {
+            Self::Slot(i) => Ok(row[*i].clone()),
+            Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
+            Self::Literal(v) => Ok(v.clone()),
+            Self::Neg(x) => x.eval(row)?.unary(false),
+            Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
+        }
+    }
+}
+impl Session {
+    /// Execute a semicolon-separated batch against this in-memory catalog.
+    pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
+        Self::parse(sql)?.into_iter().map(|s| self.run(s)).collect()
+    }
+    /// Enforce the one-statement contract before evaluating a test record.
+    pub fn execute_one(&mut self, sql: &str) -> Result<Output> {
+        let mut statements = Self::parse(sql)?;
+        if statements.len() != 1 {
+            return Err("expected exactly one statement".into());
+        }
+        self.run(statements.remove(0))
+    }
+    fn parse(sql: &str) -> Result<Vec<query::Statement>> {
+        let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
+            .tokenize()
+            .map_err(|e| e.to_string())?;
+        tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+        let mut parser = Parser {
+            tokens: tokens.into_iter(),
+        };
+        let mut results = vec![];
+        while parser.peek() != &Token::EOF {
+            if parser.eat(Token::SemiColon) {
+                continue;
+            }
+            let stmt = parser.statement()?;
+            if parser.peek() != &Token::EOF {
+                parser.expect(Token::SemiColon)?
+            }
+            results.push(stmt);
+        }
+        Ok(results)
+    }
+}

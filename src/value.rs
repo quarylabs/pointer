@@ -1,0 +1,167 @@
+use super::{Result, Token};
+use std::fmt;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Type {
+    Int,
+    Float,
+    Double,
+    Text,
+}
+impl Type {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "integer" | "int" => Ok(Self::Int),
+            "real" | "float" => Ok(Self::Float),
+            "double" => Ok(Self::Double),
+            "varchar" | "text" => Ok(Self::Text),
+            _ => Err(format!("unsupported type {s}")),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Bool(bool),
+    Null,
+    Int(i32),
+    Float(f32),
+    Real(f64),
+    Text(String),
+}
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Null => write!(f, "NULL"),
+            Self::Int(n) => write!(f, "{n}"),
+            Self::Float(n) => write!(f, "{n:?}"),
+            Self::Real(n) => write!(f, "{n:?}"),
+            Self::Text(s) => write!(f, "{s}"),
+        }
+    }
+}
+impl Value {
+    pub(crate) fn number(n: &str) -> Result<Self> {
+        if n.contains(['.', 'e', 'E']) {
+            n.parse().map(Self::Real).map_err(|_| "invalid real".into())
+        } else {
+            n.parse()
+                .map(Self::Int)
+                .map_err(|_| "invalid or out of range integer".into())
+        }
+    }
+    fn real(&self) -> Result<f64> {
+        match self {
+            Self::Int(n) => Ok((*n).into()),
+            Self::Float(n) => Ok((*n).into()),
+            Self::Real(n) => Ok(*n),
+            _ => Err("expected number".into()),
+        }
+    }
+    pub(crate) fn cast(self, t: Type) -> Result<Self> {
+        if self == Self::Null {
+            return Ok(self);
+        }
+        if t == Type::Text {
+            return Ok(Self::Text(self.to_string()));
+        }
+        let n = match &self {
+            Self::Text(s) => s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| "invalid numeric cast")?,
+            _ => self.real()?,
+        };
+        let rounded = if matches!(self, Self::Text(_)) {
+            n.round()
+        } else {
+            n.round_ties_even()
+        };
+        match t {
+            Type::Int if (i32::MIN as f64..=i32::MAX as f64).contains(&rounded) => {
+                Ok(Self::Int(rounded as i32))
+            }
+            Type::Float if n.is_finite() && !(n as f32).is_finite() => {
+                Err("float out of range".into())
+            }
+            Type::Float => Ok(Self::Float(n as f32)),
+            Type::Double => Ok(Self::Real(n)),
+            _ => Err("integer out of range".into()),
+        }
+    }
+    pub(crate) fn unary(self, abs: bool) -> Result<Self> {
+        match self {
+            Self::Null => Ok(self),
+            Self::Float(n) => Ok(Self::Float(if abs { n.abs() } else { -n })),
+            Self::Int(n) => if abs {
+                n.checked_abs()
+            } else {
+                n.checked_neg()
+            }
+            .map(Self::Int)
+            .ok_or("integer overflow".into()),
+            _ => {
+                let n = self.real()?;
+                Ok(Self::Real(if abs { n.abs() } else { -n }))
+            }
+        }
+    }
+    pub(crate) fn binary(self, op: &Token, r: Self) -> Result<Self> {
+        use Token::*;
+        if self == Self::Null || r == Self::Null {
+            return Ok(Self::Null);
+        }
+        if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
+            let ord = match (&self, &r) {
+                (Self::Text(a), Self::Text(b)) => a.cmp(b),
+                (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+                _ => self
+                    .real()?
+                    .partial_cmp(&r.real()?)
+                    .ok_or("unsupported NaN comparison")?,
+            };
+            return Ok(Self::Bool(match op {
+                Eq => ord.is_eq(),
+                Neq => ord.is_ne(),
+                Gt => ord.is_gt(),
+                Lt => ord.is_lt(),
+                GtEq => ord.is_ge(),
+                LtEq => ord.is_le(),
+                _ => unreachable!(),
+            }));
+        }
+        if let (Self::Int(a), Self::Int(b)) = (&self, &r)
+            && *op != Div
+        {
+            return match op {
+                Plus => a.checked_add(*b),
+                Minus => a.checked_sub(*b),
+                Mul => a.checked_mul(*b),
+                DuckIntDiv if *b == 0 => return Err("Division by zero".into()),
+                DuckIntDiv => a.checked_div(*b),
+                _ => unreachable!(),
+            }
+            .map(Self::Int)
+            .ok_or("integer overflow".into());
+        }
+        if let (Self::Float(a), Self::Float(b)) = (&self, &r) {
+            return Ok(Self::Float(match op {
+                Plus => a + b,
+                Minus => a - b,
+                Mul => a * b,
+                DuckIntDiv if *b == 0. => return Err("Division by zero".into()),
+                Div | DuckIntDiv => a / b,
+                _ => unreachable!(),
+            }));
+        }
+        let (a, b) = (self.real()?, r.real()?);
+        Ok(Self::Real(match op {
+            Plus => a + b,
+            Minus => a - b,
+            Mul => a * b,
+            Div => a / b,
+            DuckIntDiv if b == 0. => return Err("Division by zero".into()),
+            DuckIntDiv => a / b,
+            _ => unreachable!(),
+        }))
+    }
+}

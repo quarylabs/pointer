@@ -1,0 +1,72 @@
+# Pointer
+
+A native Rust pilot for a small slice of DuckDB SQL, **not** a drop-in replacement.
+The CLI reads a batch from stdin in one in-memory session. Results are tab-separated,
+without headers or escaping. No native DuckDB library, alternate engine or SQL subprocess.
+
+```sh
+cargo run --locked <<'SQL'
+CREATE TABLE items(id INTEGER, price DOUBLE, label VARCHAR);
+INSERT INTO items VALUES (1, 1.5, 'tea'), (2, NULL, 'water'), (3, 4.5, 'cake');
+SELECT label, price * 2 AS total FROM items WHERE price > 1;
+SQL
+```
+
+Expected rows: tea with 3.0 and cake with 9.0. The library exposes
+`Session::execute` (batch) and `Session::execute_one` (one statement).
+
+## Scope
+
+The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
+Column names bind to row slots before projection. The catalog, typed values,
+casts and row executor are Rust. Tables support INT (i32), FLOAT, DOUBLE,
+VARCHAR and NULL; inserts cast all rows before appending. Queries support
+arithmetic, / vs //, abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
+comma products, VALUES, derived queries and UNION ALL.
+
+This is a materializing prototype for small trusted inputs. No persistence,
+transactions, optimizer, grouping, explicit JOIN, ordering or extensions.
+Types are checked mostly at evaluation, not planned statically. Decimal literals
+use f64, FLOAT casts round through f32, UNION ALL checks width but does not
+infer a common type, and identifier, cast and error behavior are incomplete.
+Prefer AS for aliases. No performance or general SQL compatibility claim.
+
+## Reproduce the pilot
+
+On Linux with stable Rust (edition 2024, 1.88+), GNU timeout and util-linux prlimit:
+
+```sh
+cargo test --locked
+rev=0a7e8df597f639b8e9d582962b9ae329a76e38e9
+curl -fsSL "https://codeload.github.com/duckdb/duckdb/tar.gz/$rev" |
+  tar xz "duckdb-$rev/test/sql"
+cargo run --locked --bin score -- "duckdb-$rev/test/sql" > score.tsv
+```
+
+The scorer inventories every .test and .test_slow recursively and checks the
+two totals. Use the pinned tree, not just any directory with matching counts.
+Each file runs in a separate Rust worker (256 MiB address space, 2 CPU seconds,
+3 wall seconds). Only the harness uses process isolation. TSV reports the path,
+passed record prefix, blank-line-delimited block count excluding comment-only
+blocks, and PASS or the first failure. Blocks are a diagnostic count, not an
+expansion of unsupported loops or directives. Read/worker errors are nonpasses
+with unknown totals. CI compares whole-file passes against a fresh base run,
+fails on regressions and uploads TSVs.
+
+Only nonempty, fully checked files pass. Supported records: statement ok, single
+queries with I/R/T width markers and tab-separated rows (nosort or rowsort),
+and statement error with an exact supported runtime message (integer overflow
+or invalid numeric cast). Parse errors never satisfy expected errors.
+Other directives including skips, requirements, labels, hashes and unsupported
+expectations are nonpasses. Comparison uses exact text, NULL, boolean forms,
+integer parsing and DuckDB's floating tolerance. This conservative subset can
+reject valid upstream results; it does not implement the full SQLLogicTest runner.
+See LICENSE.duckdb for upstream attribution.
+
+| Stage | .test | .test_slow | Combined |
+|---|---:|---:|---:|
+| Arithmetic | 2/6173 | 0/905 | 2/7078 |
+| In-memory pilot | 7/6173 | 0/905 | 7/7078 |
+
+The empty repository had no measured baseline. These seven small files cover
+21 records, not a representative percentage of DuckDB functionality.
