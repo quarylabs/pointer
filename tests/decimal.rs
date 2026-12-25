@@ -117,3 +117,27 @@ fn grouping_order_and_atomic_writes() {
             .is_err()
     );
 }
+
+#[test]
+fn wide_decimal_float_overflow() {
+    assert_eq!(
+        row(
+            "select try_cast('1e40'::decimal(45,2) as float), try_cast('-2e308'::decimal(309,0) as double)"
+        ),
+        ["NULL", "NULL"]
+    );
+    let mut session = Session::default();
+    session.execute_one("create table f(x float)").unwrap();
+    assert!(
+        session
+            .execute_one("insert into f values (1), ('1e40'::decimal(45,2))")
+            .is_err()
+    );
+    assert!(
+        session
+            .execute_one("select * from f")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}

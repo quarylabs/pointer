@@ -291,7 +291,16 @@ impl Value {
             Self::UInt(n) => Ok((*n).into()),
             Self::UBigInt(n) => Ok(*n as f64),
             Self::UHugeInt(n) => Ok(*n as f64),
-            Self::Decimal(d) => d.to_string().parse().map_err(|_| "invalid double".into()),
+            Self::Decimal(d) => d
+                .to_string()
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| {
+                    Error::DecimalConversion(format!(
+                        "Casting value \"{d}\" to type DOUBLE failed: value is out of range!"
+                    ))
+                }),
             Self::BigNum(n) => n.to_f64().filter(|x| x.is_finite()).ok_or_else(|| {
                 Error::BigNumConversion(format!("Could not convert bignum '{n}' to Double"))
             }),
@@ -320,9 +329,15 @@ impl Value {
                 Type::Bool => Ok(Self::Bool(!d.coefficient.is_zero())),
                 Type::Float => d
                     .to_string()
-                    .parse()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|x| x.is_finite())
                     .map(Self::Float)
-                    .map_err(|_| "invalid float".into()),
+                    .ok_or_else(|| {
+                        Error::DecimalConversion(format!(
+                            "Casting value \"{d}\" to type FLOAT failed: value is out of range!"
+                        ))
+                    }),
                 Type::Double => self.real().map(Self::Real),
                 Type::BigNum => Ok(Self::BigNum(Box::new(d.rescale(0)))),
                 t if t.integer() => {
