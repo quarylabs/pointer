@@ -1,5 +1,5 @@
 use super::{
-    Expr, Output, Parser, Result, Session, Token, Value,
+    Expr, Output, Parser, Result, Session, Token, Type, Value,
     query::{Query, Statement},
 };
 use std::sync::{Arc, OnceLock};
@@ -16,7 +16,7 @@ pub(super) enum Action {
 pub(super) struct Lookup {
     name: Expr,
     required: bool,
-    value: Arc<OnceLock<Value>>,
+    value: Arc<OnceLock<(Type, Value)>>,
 }
 
 impl Parser {
@@ -123,25 +123,26 @@ impl Session {
                     None if lookup.required => {
                         return Err(format!("Values were not provided for parameter {name}"));
                     }
-                    None => Value::Null,
+                    None => (Type::Null, Value::Null),
                 },
-                Value::Null => Value::Null,
+                Value::Null => (Type::Null, Value::Null),
                 _ => return Err("getvariable requires a constant VARCHAR name".into()),
             };
             lookup.value.get_or_init(|| value);
         }
         match action {
-            Action::Statement(stmt) => return self.run_statement(stmt),
+            Action::Statement(stmt) => return Ok(self.run_statement(stmt)?.data),
             Action::Reset(name) => {
                 self.variables.remove(&name);
             }
             Action::Set(name, expr) => {
                 let value = expr.eval(&[])?;
-                self.variables.insert(name, value);
+                self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut output = self.run_statement(Statement::Read(query))?;
-                if output.names.len() != 1 || output.rows.len() > 1 {
+                let mut table = self.run_statement(Statement::Read(query))?;
+                let mut output = table.data;
+                if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());
                 }
                 let value = output
@@ -149,7 +150,7 @@ impl Session {
                     .pop()
                     .and_then(|mut row| row.pop())
                     .unwrap_or(Value::Null);
-                self.variables.insert(name, value);
+                self.variables.insert(name, (table.types.remove(0), value));
             }
         }
         Ok(Output::default())

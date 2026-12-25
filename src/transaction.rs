@@ -126,7 +126,7 @@ impl Session {
         Ok(Output::default())
     }
 
-    pub(super) fn run_statement(&mut self, stmt: Statement) -> Result<Output> {
+    pub(super) fn run_statement(&mut self, stmt: Statement) -> Result<super::query::Table> {
         let Some(tx) = &mut self.transaction else {
             if matches!(stmt, Statement::Read(_)) && Arc::strong_count(&self.committed) > 1 {
                 // Keep a consistent view without locking out other connections during evaluation.

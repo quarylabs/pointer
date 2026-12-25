@@ -105,3 +105,17 @@ fn settings_and_user_variables_are_separate() {
     assert_eq!(out[3].rows, [[Text("a.b.c".into()), Int(3), Int(2)]]);
     assert_eq!(out[5].rows, [[Null]]);
 }
+
+#[test]
+fn typed_nulls_keep_their_column_types() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "set variable x = NULL::VARCHAR;
+        set variable y = (select 'duck' where false);
+        create table t as select getvariable('x') as a, $y as b;
+        insert into t values ('duck', 'goose'); select * from t where a is not null",
+        )
+        .unwrap();
+    assert_eq!(out[4].rows, [[Text("duck".into()), Text("goose".into())]]);
+}

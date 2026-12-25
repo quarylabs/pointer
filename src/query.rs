@@ -38,8 +38,8 @@ const MAX_PRODUCT_ROWS: usize = 1_000_000;
 
 #[derive(Clone, Default)]
 pub(super) struct Table {
-    types: Vec<Type>,
-    data: Output,
+    pub(super) types: Vec<Type>,
+    pub(super) data: Output,
 }
 
 pub(super) enum Statement {
@@ -649,10 +649,10 @@ impl Parser {
 }
 
 impl Catalog {
-    pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
+    pub(super) fn run(&mut self, stmt: Statement) -> Result<Table> {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
-            Statement::Read(q) => return Ok(self.query(q)?.data),
+            Statement::Read(q) => return self.query(q),
             Statement::CreateAs(name, q) => {
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
@@ -705,7 +705,7 @@ impl Catalog {
                 Arc::make_mut(table).insert(columns, data)?;
             }
         }
-        Ok(Output::default())
+        Ok(Table::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
         let mut result = Output::default();

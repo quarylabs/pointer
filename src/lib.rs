@@ -27,7 +27,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
-    variables: HashMap<String, Value>,
+    variables: HashMap<String, (Type, Value)>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
 }
@@ -168,7 +168,7 @@ impl Parser {
     }
 }
 enum Expr {
-    Variable(Arc<OnceLock<Value>>),
+    Variable(Arc<OnceLock<(Type, Value)>>),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -225,7 +225,7 @@ impl Expr {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
-            Self::Variable(v) => v.get().expect("statement initialized").ty(),
+            Self::Variable(v) => v.get().expect("statement initialized").0,
             Self::Threads(_) => Type::Int,
             Self::IsNull(..) | Self::And(..) => Type::Bool,
             Self::Cast(_, t) => *t,
@@ -261,7 +261,7 @@ impl Expr {
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
-            Self::Variable(v) => Ok(v.get().expect("statement initialized").clone()),
+            Self::Variable(v) => Ok(v.get().expect("statement initialized").1.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Abs(x) => x.eval(row)?.unary(true),
