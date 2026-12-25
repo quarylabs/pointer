@@ -105,3 +105,20 @@ fn rejects_missing_ambiguous_and_invalid_keys_even_without_rows() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn update_from_offsets_merged_and_qualified_join_keys() {
+    let mut db = Session::default();
+    db.execute(
+        "create table dst(id int, v int);
+                insert into dst values (1,0),(2,0);
+                update dst set v=k+b.k
+                from (values (1)) a(k) full join (values (2)) b(k) using(k)
+                where dst.id=k and a.k is null",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select v from dst order by v").unwrap().rows,
+        [vec![Int(0)], vec![Int(4)]]
+    );
+}
