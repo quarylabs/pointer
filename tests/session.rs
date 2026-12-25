@@ -1,6 +1,17 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn grouping_normalizes_numeric_width_before_projection() {
+    for rows in ["(3),(3e0)", "(3e0),(3)"] {
+        let sql = format!("select x//2,count(*) from (values {rows}) r(x) group by x");
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap().rows,
+            [vec![Real(1.5), Int(2)]]
+        );
+    }
+}
+
+#[test]
 fn stepped_ranges_and_conjunctions() {
     let mut db = Session::default();
     assert_eq!(

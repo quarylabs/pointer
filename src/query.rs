@@ -703,7 +703,14 @@ impl Session {
             out.rows.push(project(&[])?);
         }
         let mut groups = HashMap::new();
-        for row in rows {
+        for mut row in rows {
+            if let Some(slot) = group {
+                match columns[slot] {
+                    Type::Mixed => return Err("unsupported mixed GROUP BY types".into()),
+                    Type::Double => row[slot] = row[slot].clone().cast(Type::Double)?,
+                    _ => {}
+                }
+            }
             if let Some(x) = &filter {
                 match x.eval(&row)? {
                     Value::Bool(true) => {}
