@@ -46,8 +46,15 @@ lists while `||` propagates them. LIST and ARRAY_AGG collect rows in input
 order, including NULLs, and return NULL on empty input. Lists compare
 lexicographically with NULL children last. Nesting is limited to 64 levels;
 computed projections and individual LIST aggregates have a 32 MiB list
-payload budget. No fixed-size arrays, string-to-list parsing, UNNEST,
-lambda expressions or aggregate-local ordering.
+payload budget. No string-to-list parsing, UNNEST, lambda expressions or
+aggregate-local ordering.
+
+Fixed-size ARRAYs use widths from 1 to 100,000, e.g. `INTEGER[3]`.
+Up to four fixed dimensions can be mixed with variable-length dimensions.
+`array_value(1, 2)` constructs an array, unlike the list literal `ARRAY[1, 2]`.
+Cast lists, arrays or bracketed text to arrays with `::` or CAST. Each fixed
+dimension checks its length. TRY_CAST nulls the mismatched dimension or
+failed element, not its parent.
 
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as

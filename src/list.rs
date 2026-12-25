@@ -17,13 +17,59 @@ impl List {
         Self::convert(ty, values, |v| v.cast(child))
     }
 
+    pub(crate) fn cast(input: Value, ty: Type, fallible: bool) -> Result<Value> {
+        let values = match input {
+            Value::Array(v) | Value::List(v) => Arc::unwrap_or_clone(v).values,
+            Value::Text(s) if ty.width().is_some() => match parse_children(&s) {
+                Ok(values) => values,
+                Err(_) if fallible => return Ok(Value::Null),
+                Err(e) => return Err(e),
+            },
+            _ if fallible && ty.width().is_some() => return Ok(Value::Null),
+            _ => return Err("expected list or array".into()),
+        };
+        if fallible && ty.width().is_some_and(|n| n as usize != values.len()) {
+            return Ok(Value::Null);
+        }
+        let child = ty.child()?;
+        Self::convert(ty, values, |v| {
+            if fallible {
+                v.try_cast(child)
+            } else {
+                v.cast(child)
+            }
+        })
+    }
+
     pub(crate) fn convert(
         ty: Type,
         values: Vec<Value>,
         cast: impl FnMut(Value) -> Result<Value>,
     ) -> Result<Value> {
-        let values = values.into_iter().map(cast).collect::<Result<_>>()?;
-        Ok(Value::List(Arc::new(Self { ty, values })))
+        if let Some(n) = ty.width()
+            && n as usize != values.len()
+        {
+            return Err(format!("expected array of size {n}, got {}", values.len()).into());
+        }
+        let mut budget = Budget::default();
+        let values = values
+            .into_iter()
+            .map(cast)
+            .map(|result| {
+                let value = result?;
+                if ty.width().is_some() {
+                    budget.charge(&value)?;
+                }
+                Ok(value)
+            })
+            .collect::<Result<_>>()?;
+        let fixed = ty.width().is_some();
+        let value = Arc::new(Self { ty, values });
+        Ok(if fixed {
+            Value::Array(value)
+        } else {
+            Value::List(value)
+        })
     }
 
     pub(crate) fn compare(&self, other: &Self) -> Result<Ordering> {
@@ -67,6 +113,7 @@ impl fmt::Display for List {
 #[derive(Clone, Copy)]
 pub(super) enum ListFn {
     Pack,
+    ArrayValue,
     Extract,
     Slice { open_start: bool, open_end: bool },
     Length,
@@ -96,6 +143,7 @@ impl Parser {
                 ("array", Token::LBracket) => (ListFn::Pack, Token::RBracket),
                 (_, Token::LParen) => {
                     let op = match name.as_str() {
+                        "array_value" => ListFn::ArrayValue,
                         "list_value" | "list_pack" => ListFn::Pack,
                         "list_extract" | "list_element" | "array_extract" | "array_element" => {
                             ListFn::Extract
@@ -196,6 +244,7 @@ impl ListFn {
         use ListFn::*;
         let n = args.len();
         let valid = match self {
+            ArrayValue => (1..=100_000).contains(&n),
             Pack => true,
             Concat => n >= 1,
             Length => matches!(n, 1 | 2),
@@ -207,7 +256,7 @@ impl ListFn {
             return Err("wrong number of arguments to list function".into());
         }
         let types: Vec<_> = args.iter().map(|a| a.ty(columns)).collect();
-        if matches!(self, Pack) {
+        if matches!(self, Pack | ArrayValue) {
             // Bare string literals can be converted to the other elements' type.
             let inferred = args
                 .iter()
@@ -222,7 +271,11 @@ impl ListFn {
             if child == Type::Mixed {
                 return Err("incompatible list elements".into());
             }
-            let ty = child.list();
+            let ty = if matches!(self, ArrayValue) {
+                child.array(n as u32)
+            } else {
+                child.list()
+            };
             if ty == Type::Mixed {
                 return Err("list depth limit".into());
             }
@@ -233,10 +286,10 @@ impl ListFn {
             if ty != Type::Null {
                 ty.child()?;
             }
-            return Ok(ty);
+            return Ok(ty.as_list());
         }
         let index = usize::from(matches!(self, Prepend));
-        let list = types[index];
+        let list = types[index].as_list();
         let child = if list == Type::Null {
             Type::Null
         } else {
@@ -265,7 +318,11 @@ impl ListFn {
                 if child != Type::Null {
                     child.child()?;
                 }
-                Ok(if child == Type::Null { list } else { child })
+                Ok(if child == Type::Null {
+                    list
+                } else {
+                    child.as_list()
+                })
             }
             Extract | Slice { .. } | Length => {
                 for (arg, ty) in args[1..].iter_mut().zip(&types[1..]) {
@@ -292,7 +349,7 @@ impl ListFn {
             .map(|a| a.eval(row))
             .collect::<Result<Vec<_>>>()?;
         match self {
-            Pack => return List::build(ty, values),
+            Pack | ArrayValue => return List::build(ty, values),
             Concat | Pipe => {
                 if ty == Type::Null || (matches!(self, Pipe) && values.contains(&Null)) {
                     return Ok(Null);
@@ -418,7 +475,7 @@ fn index(value: &Value, len: i64) -> Result<i64> {
 fn elements(value: Value) -> Result<Vec<Value>> {
     match value {
         Value::Null => Ok(vec![]),
-        Value::List(l) => Ok(Arc::unwrap_or_clone(l).values),
+        Value::Array(l) | Value::List(l) => Ok(Arc::unwrap_or_clone(l).values),
         _ => Err("expected list".into()),
     }
 }
@@ -443,7 +500,7 @@ impl Budget {
     pub(super) fn charge(&mut self, value: &Value) -> Result<()> {
         self.0 += size_of::<Value>();
         match value {
-            Value::List(l) => {
+            Value::Array(l) | Value::List(l) => {
                 for child in &l.values {
                     self.charge(child)?;
                 }
@@ -476,4 +533,71 @@ fn wide_numeric_payloads_count_toward_the_limit() {
         let mut budget = Budget(32 * 1024 * 1024 - 1024);
         assert!(budget.charge(&v).is_err());
     }
+}
+
+fn parse_children(text: &str) -> Result<Vec<Value>> {
+    let body = text
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or("expected bracketed array")?;
+    if body.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let mut values = vec![];
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut chars = body.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\'' | '"' => loop {
+                match chars.next() {
+                    Some((_, q)) if q == c => break,
+                    Some((_, '\\')) => {
+                        chars.next().ok_or("unfinished escape")?;
+                    }
+                    Some(_) => (),
+                    None => return Err("unfinished quoted element".into()),
+                }
+            },
+            '[' => depth += 1,
+            ']' => depth = depth.checked_sub(1).ok_or("unexpected ]")?,
+            ',' if depth == 0 => {
+                values.push(parse_child(&body[start..i])?);
+                start = i + 1;
+            }
+            _ => (),
+        }
+    }
+    if depth != 0 {
+        return Err("unfinished nested array".into());
+    }
+    values.push(parse_child(&body[start..])?);
+    Ok(values)
+}
+
+fn parse_child(raw: &str) -> Result<Value> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("null") {
+        return Ok(Value::Null);
+    }
+    if let Some(q @ ('\'' | '"')) = s.chars().next() {
+        let mut chars = s[1..].chars();
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            if c == q {
+                if !chars.as_str().is_empty() {
+                    return Err("unexpected text after quoted element".into());
+                }
+                return Ok(Value::Text(out));
+            }
+            out.push(if c == '\\' {
+                chars.next().ok_or("unfinished escape")?
+            } else {
+                c
+            });
+        }
+        return Err("unfinished quoted element".into());
+    }
+    Ok(Value::Text(s.into()))
 }

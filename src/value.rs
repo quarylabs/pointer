@@ -5,29 +5,52 @@ use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
-// Keep bound types Copy: a list is a scalar leaf plus its nesting depth.
+
+// Keep bound types Copy. Only fixed dimensions need metadata beyond depth.
+// Each pair holds the nesting level (counting from the leaf) and its width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Shape {
+    depth: u8,
+    fixed: [(u8, u32); 4],
+}
+impl Shape {
+    fn pop(mut self) -> Self {
+        if let Some(axis) = self.fixed.iter_mut().find(|a| a.0 == self.depth) {
+            *axis = (0, 0);
+        }
+        self.depth -= 1;
+        self
+    }
+}
+
 macro_rules! sql_types {
     ($($name:ident),*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         pub(crate) enum Leaf { $($name,)* Decimal(u32, u32) }
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-        pub(crate) enum Type { $($name,)* Decimal(u32, u32), Mixed, List(Leaf, u8) }
+        pub(crate) enum Type { $($name,)* Decimal(u32, u32), Mixed, List(Leaf, Shape) }
 
         impl Type {
             pub fn list(self) -> Self {
-                match self {
-                    Self::List(leaf, depth) if depth < 64 => Self::List(leaf, depth + 1),
-                    Self::Mixed | Self::List(..) => Self::Mixed,
-                    Self::Decimal(w,s) => Self::List(Leaf::Decimal(w,s), 1),
-                    $(Self::$name => Self::List(Leaf::$name, 1),)*
-                }
+                let (leaf, mut shape) = match self {
+                    Self::List(leaf, shape) if shape.depth < 64 => (leaf, shape),
+                    Self::Mixed | Self::List(..) => return Self::Mixed,
+                    Self::Decimal(w, s) => (Leaf::Decimal(w, s), Shape::default()),
+                    $(Self::$name => (Leaf::$name, Shape::default()),)*
+                };
+                shape.depth += 1;
+                Self::List(leaf, shape)
             }
             pub fn child(self) -> Result<Self> {
-                Ok(match self {
-                    Self::List(Leaf::Decimal(w,s), 1) => Self::Decimal(w,s),
-                    $(Self::List(Leaf::$name, 1) => Self::$name,)*
-                    Self::List(leaf, n) => Self::List(leaf, n-1),
-                    _ => return Err("expected list".into()),
+                let Self::List(leaf, shape) = self else {
+                    return Err("expected list".into());
+                };
+                if shape.depth > 1 {
+                    return Ok(Self::List(leaf, shape.pop()));
+                }
+                Ok(match leaf {
+                    Leaf::Decimal(w, s) => Self::Decimal(w, s),
+                    $(Leaf::$name => Self::$name,)*
                 })
             }
         }
@@ -39,6 +62,32 @@ sql_types!(
     UInt, UBigInt, UHugeInt, BigNum, Float, Double, Text
 );
 impl Type {
+    pub fn array(self, width: u32) -> Self {
+        let Self::List(leaf, mut shape) = self.list() else {
+            return Self::Mixed;
+        };
+        let Some(axis) = shape.fixed.iter_mut().find(|a| a.0 == 0) else {
+            return Self::Mixed;
+        };
+        if !(1..=100_000).contains(&width) {
+            return Self::Mixed;
+        }
+        *axis = (shape.depth, width);
+        Self::List(leaf, shape)
+    }
+    pub fn width(self) -> Option<u32> {
+        let Self::List(_, shape) = self else {
+            return None;
+        };
+        shape.fixed.iter().find(|a| a.0 == shape.depth).map(|a| a.1)
+    }
+    pub fn as_list(self) -> Self {
+        if self.width().is_some() {
+            self.child().unwrap().list()
+        } else {
+            self
+        }
+    }
     pub fn temporal(self) -> bool {
         matches!(self, Self::Date | Self::Timestamp)
     }
@@ -63,7 +112,13 @@ impl Type {
         Ok(match self {
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("no common type".into()),
-            Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
+            Self::List(..) => {
+                let name = self.child()?.sql_name()?;
+                return Ok(match self.width() {
+                    Some(n) => format!("{name}[{n}]"),
+                    None => format!("{name}[]"),
+                });
+            }
             Self::Bool => "BOOLEAN",
             Self::Date => "DATE",
             Self::Timestamp => "TIMESTAMP",
@@ -103,7 +158,11 @@ impl Type {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
             (Self::List(..), Self::List(..)) => {
-                self.child().unwrap().common(other.child().unwrap()).list()
+                let child = self.child().unwrap().common(other.child().unwrap());
+                match (self.width(), other.width()) {
+                    (Some(n), Some(m)) if n == m => child.array(n),
+                    _ => child.list(),
+                }
             }
             (Self::List(..), _) | (_, Self::List(..)) => Self::Mixed,
             (a, b) if a.temporal() && b.temporal() => Self::Timestamp,
@@ -179,6 +238,7 @@ pub enum Value {
     Real(f64),
     Text(String),
     List(Arc<super::List>),
+    Array(Arc<super::List>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -202,7 +262,7 @@ impl fmt::Display for Value {
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
-            Self::List(l) => l.fmt(f),
+            Self::List(l) | Self::Array(l) => l.fmt(f),
         }
     }
 }
@@ -228,7 +288,7 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
-            Self::List(l) => l.ty,
+            Self::List(l) | Self::Array(l) => l.ty,
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {
@@ -353,13 +413,8 @@ impl Value {
     }
     pub(crate) fn try_cast(self, t: Type) -> Result<Self> {
         // Conversion errors null the affected element, not the containing list.
-        if matches!(t, Type::List(..))
-            && let Self::List(list) = self
-        {
-            let child = t.child()?;
-            return super::List::convert(t, Arc::unwrap_or_clone(list).values, |v| {
-                v.try_cast(child)
-            });
+        if matches!(t, Type::List(..)) && self != Self::Null {
+            return super::List::cast(self, t, true);
         }
         match self.cast(t) {
             Err(
@@ -377,10 +432,7 @@ impl Value {
             return Ok(self);
         }
         if matches!(t, Type::List(..)) {
-            let Self::List(l) = self else {
-                return Err("expected list".into());
-            };
-            return super::List::build(t, Arc::unwrap_or_clone(l).values);
+            return super::List::cast(self, t, false);
         }
         if t == Type::Timestamp {
             return self.as_timestamp().map(Self::Timestamp);
@@ -618,7 +670,7 @@ impl Value {
             return Ok(self.integer().is_none().cmp(&other.integer().is_none()));
         }
         match (self, other) {
-            (Self::List(a), Self::List(b)) => a.compare(b),
+            (Self::List(a) | Self::Array(a), Self::List(b) | Self::Array(b)) => a.compare(b),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             (Self::Date(a), Self::Date(b)) => Ok(a.cmp(b)),

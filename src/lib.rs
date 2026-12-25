@@ -83,20 +83,19 @@ impl Parser {
             Some(Token::Word(w)) => Type::parse(&w.value),
             _ => return Err("expected type".into()),
         }?;
-        while self
-            .tokens
-            .as_slice()
-            .starts_with(&[Token::LBracket, Token::RBracket])
-        {
-            self.tokens.next();
-            self.tokens.next();
-            ty = ty.list();
+        while self.eat(Token::LBracket) {
+            ty = if self.eat(Token::RBracket) {
+                ty.list()
+            } else {
+                let Some(Token::Number(n, false)) = self.tokens.next() else {
+                    return Err("expected array size".into());
+                };
+                self.expect(Token::RBracket)?;
+                ty.array(n.parse().map_err(|_| "invalid array size")?)
+            };
             if ty == Type::Mixed {
-                return Err("list depth limit".into());
+                return Err("invalid array size or nesting depth".into());
             }
-        }
-        if self.peek() == &Token::LBracket {
-            return Err("fixed-size arrays not supported".into());
         }
         Ok(ty)
     }
@@ -438,7 +437,7 @@ impl Expr {
                         else {
                             unreachable!()
                         };
-                        *self = Self::ListCall(ListFn::Pipe, vec![*l, *r], ty);
+                        *self = Self::ListCall(ListFn::Pipe, vec![*l, *r], ty.as_list());
                         return Ok(());
                     }
                     if ty == Type::Mixed
