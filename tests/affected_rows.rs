@@ -34,6 +34,8 @@ fn skipped_ctas_binds_without_execution_or_count_row() {
     for source in [
         "select i from t",
         "select * from t order by i limit 1",
+        "select a.name from (show tables) a join (show tables) b on cast(a.name as int)=1",
+        "select a.column_name from (describe t) a join (describe t) b on cast(a.column_name as int)=1",
         "select cast('bad' as int)",
         "select * from (values (1//0)) v(x)",
         "select * from range(1000001)",
@@ -44,7 +46,12 @@ fn skipped_ctas_binds_without_execution_or_count_row() {
         assert_eq!(out.names, ["Count"]);
         assert!(out.rows.is_empty());
     }
-    for source in ["select * from absent", "select missing from t"] {
+    for source in [
+        "select * from absent",
+        "select missing from t",
+        "select * from (describe absent)",
+        "select missing from (show tables)",
+    ] {
         assert!(
             db.execute_one(&format!("create table if not exists t as {source}"))
                 .is_err()
