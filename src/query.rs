@@ -1036,30 +1036,34 @@ impl Session {
         })
     }
     fn scan(&self, source: Source) -> Result<Input<'_>> {
+        let mut stored_rows = None;
         let (table, qualifier) = match source.relation {
             Relation::Table(n) => (
-                Cow::Borrowed(
-                    &self
+                {
+                    let stored = &self
                         .tables
                         .get(&n)
                         .ok_or_else(|| format!("unknown table {n}"))?
-                        .table,
-                ),
+                        .table;
+                    stored_rows = Some(stored.data.rows.as_slice());
+                    Table {
+                        types: stored.types.clone(),
+                        data: Output {
+                            names: stored.data.names.clone(),
+                            rows: vec![],
+                        },
+                    }
+                },
                 source.alias.or(Some(n)),
             ),
-            Relation::Derived(q) => (Cow::Owned(self.query(q)?), source.alias),
-            Relation::Range(args) => (
-                Cow::Owned(range(args)?),
-                source.alias.or_else(|| Some("range".into())),
-            ),
+            Relation::Derived(q) => (self.query(q)?, source.alias),
+            Relation::Range(args) => (range(args)?, source.alias.or_else(|| Some("range".into()))),
         };
-        let (mut names, columns, rows) = match table {
-            Cow::Borrowed(t) => (
-                t.data.names.clone(),
-                t.types.clone(),
-                Cow::Borrowed(t.data.rows.as_slice()),
-            ),
-            Cow::Owned(t) => (t.data.names, t.types, Cow::Owned(t.data.rows)),
+        let mut names = table.data.names;
+        let columns = table.types;
+        let rows = match stored_rows {
+            Some(input) => Cow::Borrowed(input),
+            None => Cow::Owned(table.data.rows),
         };
         if source.columns.len() > names.len() {
             return Err("too many column aliases".into());
