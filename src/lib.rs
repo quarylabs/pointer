@@ -181,6 +181,7 @@ impl Parser {
         Ok(left)
     }
 }
+#[derive(Clone)]
 enum Expr {
     Parameter(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),

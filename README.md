@@ -28,6 +28,17 @@ positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
 A nonnegative integer LIMIT applies after sorting the combined result.
 
+WITH definitions are local to their query and can reference earlier definitions.
+They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
+… WITH. Only referenced definitions run; both MATERIALIZED and NOT MATERIALIZED
+use the same materializing executor.
+
+WITH RECURSIVE supports one anchor and one recursive member joined by UNION ALL.
+Each iteration reads the preceding iteration's rows and casts its output to the
+anchor types. The result must finish within 10,000 steps and one million rows;
+an outer LIMIT does not stop recursion early. No recursive UNION DISTINCT,
+USING KEY, mutual recursion or ORDER BY/LIMIT on the recursive union itself.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
@@ -188,6 +199,9 @@ See LICENSE.duckdb for upstream attribution.
 | Concurrent loops | 52/6173 | 2/905 | 54/7078 |
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
 | Primary keys and uniqueness | 59/6173 | 2/905 | 61/7078 |
+| Prepared statements and ranking windows | 62/6173 | 2/905 | 64/7078 |
+| Catalog inspection and BETWEEN | 66/6173 | 2/905 | 68/7078 |
+| Common table expressions | 69/6173 | 2/905 | 71/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
