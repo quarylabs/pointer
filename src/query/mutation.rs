@@ -9,7 +9,7 @@ pub(crate) struct StoredTable {
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
     pub(super) table: Table,
-    pub(super) defaults: Vec<Value>,
+    pub(crate) defaults: Vec<Expr>,
 }
 
 pub(crate) enum Mutation {
@@ -84,21 +84,24 @@ impl Parser {
     }
 }
 
-pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<Value> {
+pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<Expr> {
     match expr {
         Some(mut x) => {
             x.bind(&[])?;
+            if x.has_sequence() {
+                return Ok(x);
+            }
             let value = x.eval(&[])?;
             // Validate now, but preserve the constant if the column later changes type.
             value.clone().cast(ty)?;
-            Ok(value)
+            Ok(Expr::Literal(value))
         }
-        None => Ok(Value::Null),
+        None => Ok(Expr::Literal(Value::Null)),
     }
 }
 
 impl StoredTable {
-    pub(super) fn new(table: Table, defaults: Vec<Value>) -> Self {
+    pub(super) fn new(table: Table, defaults: Vec<Expr>) -> Self {
         let next_id = table.data.rows.len() as u64;
         Self {
             table,
@@ -193,11 +196,8 @@ impl StoredTable {
             .ok_or_else(|| format!("unknown column {column}"))
     }
 
-    pub(super) fn insert(&mut self, columns: Option<Vec<String>>, mut data: Output) -> Result<()> {
+    pub(super) fn insert_slots(&self, columns: Option<Vec<String>>) -> Result<Option<Vec<usize>>> {
         if let Some(columns) = columns {
-            if columns.len() != data.names.len() {
-                return Err("wrong insert width".into());
-            }
             let mut slots = vec![];
             for column in columns {
                 let slot = self.slot(&column)?;
@@ -206,8 +206,27 @@ impl StoredTable {
                 }
                 slots.push(slot);
             }
+            return Ok(Some(slots));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn insert(&mut self, slots: Option<Vec<usize>>, mut data: Output) -> Result<()> {
+        if let Some(slots) = slots {
+            if slots.len() != data.names.len() {
+                return Err("wrong insert width".into());
+            }
+            let omitted: Vec<_> = self
+                .defaults
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !slots.contains(i))
+                .collect();
             for row in &mut data.rows {
-                let values = std::mem::replace(row, self.defaults.clone());
+                let values = std::mem::replace(row, vec![Value::Null; self.defaults.len()]);
+                for &(i, default) in &omitted {
+                    row[i] = default.eval(&[])?;
+                }
                 for (&slot, value) in slots.iter().zip(values) {
                     row[slot] = value;
                 }
@@ -320,9 +339,11 @@ impl Catalog {
                     return Err(format!("duplicate column {column}"));
                 }
                 let default = default_value(default, ty)?;
-                let value = default.clone().cast(ty)?;
-                for row in &mut stored.table.data.rows {
-                    row.push(value.clone());
+                let values = (0..stored.table.data.rows.len())
+                    .map(|_| default.eval(&[])?.cast(ty))
+                    .collect::<Result<Vec<_>>>()?;
+                for (row, value) in stored.table.data.rows.iter_mut().zip(values) {
+                    row.push(value);
                 }
                 stored.table.data.names.push(column);
                 stored.table.types.push(ty);
@@ -346,7 +367,9 @@ impl Catalog {
             }
             Mutation::ChangeType(column, ty, using) => {
                 let i = stored.slot(&column)?;
-                stored.defaults[i].clone().cast(ty)?;
+                if !stored.defaults[i].has_sequence() {
+                    stored.defaults[i].eval(&[])?.cast(ty)?;
+                }
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name))?;
                 let rows = &mut stored.table.data.rows;
