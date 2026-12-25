@@ -27,6 +27,7 @@ impl Parser {
 pub(super) struct Transaction {
     base: Catalog,
     working: Catalog,
+    pending: Option<super::query::PendingAppend>,
     aborted: bool,
 }
 
@@ -95,12 +96,16 @@ impl Session {
                 self.transaction = Some(Transaction {
                     working: base.clone(),
                     base,
+                    pending: None,
                     aborted: false,
                 });
             }
             Command::Commit | Command::Rollback => {
-                let tx = self.transaction.take().ok_or("no active transaction")?;
+                let mut tx = self.transaction.take().ok_or("no active transaction")?;
                 if matches!(command, Command::Commit) && !tx.aborted {
+                    if let Some(batch) = tx.pending.take() {
+                        batch.flush(&mut tx.working);
+                    }
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
@@ -114,16 +119,109 @@ impl Session {
                     {
                         // Keep a consistent view without locking out other connections during evaluation.
                         let mut snapshot = self.committed.lock().unwrap().clone();
-                        return snapshot.run(stmt);
+                        return snapshot.run(stmt, None);
                     }
-                    return self.committed.lock().unwrap().run(stmt);
+                    return self.committed.lock().unwrap().run(stmt, None);
                 };
                 if tx.aborted {
                     return Err("transaction is aborted".into());
                 }
-                return tx.working.run(stmt).inspect_err(|_| self.abort());
+                return tx
+                    .working
+                    .run(stmt, Some(&mut tx.pending))
+                    .inspect_err(|_| self.abort());
             }
         }
         Ok(Output::default())
+    }
+}
+
+#[cfg(test)]
+mod append_tests {
+    use super::*;
+    use crate::Value::Int;
+
+    fn start() -> Session {
+        let mut db = Session::default();
+        db.execute("create table t(a int, b int); insert into t values (1,2); begin; insert into t values (3,4)").unwrap();
+        db
+    }
+
+    #[test]
+    fn rollback_keeps_the_snapshot_shared_through_private_edits() {
+        for sql in [
+            "delete from t where a=3",
+            "update t set a=b,b=a",
+            "alter table t drop column b",
+        ] {
+            let mut db = start();
+            db.execute_one(sql).unwrap();
+            let tx = db.transaction.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&tx.base.tables["t"], &tx.working.tables["t"]));
+            db.execute_one("rollback").unwrap();
+            assert_eq!(
+                db.execute_one("select * from t").unwrap().rows,
+                [vec![Int(1), Int(2)]]
+            );
+        }
+    }
+
+    #[test]
+    fn edits_see_both_slices_and_flush_before_dependent_statements() {
+        let mut db = start();
+        let mut other = db.connect();
+        db.execute_one("update t set a=b,b=a").unwrap();
+        assert_eq!(
+            other.execute_one("select * from t").unwrap().rows,
+            [vec![Int(1), Int(2)]]
+        );
+        assert_eq!(
+            db.execute_one("select * from t").unwrap().rows,
+            [vec![Int(2), Int(1)], vec![Int(4), Int(3)]]
+        );
+        db.execute("delete from t where a=2; commit; begin; insert into t values (5,6); alter table t drop column b; commit").unwrap();
+        assert_eq!(
+            other.execute_one("select * from t").unwrap().rows,
+            [vec![Int(4)], vec![Int(5)]]
+        );
+    }
+
+    #[test]
+    fn staged_edits_validate_now_and_preserve_conflict_detection() {
+        for sql in [
+            "update t set a='bad' where a=3",
+            "delete from t where missing=1",
+            "alter table t drop column missing",
+        ] {
+            let mut db = start();
+            assert!(db.execute_one(sql).is_err());
+            db.execute_one("commit").unwrap();
+            assert_eq!(
+                db.execute_one("select * from t").unwrap().rows,
+                [vec![Int(1), Int(2)]]
+            );
+        }
+        let mut db = start();
+        let mut other = db.connect();
+        db.execute_one("update t set a=a").unwrap();
+        other.execute_one("update t set a=9").unwrap();
+        assert!(db.execute_one("commit").is_err());
+        assert_eq!(
+            other.execute_one("select * from t").unwrap().rows,
+            [vec![Int(9), Int(2)]]
+        );
+    }
+
+    #[test]
+    fn private_deletes_merge_without_replaying_on_concurrent_inserts() {
+        let mut db = start();
+        let mut other = db.connect();
+        db.execute_one("delete from t where a=1").unwrap();
+        other.execute_one("insert into t values (1,5)").unwrap();
+        db.execute_one("commit").unwrap();
+        assert_eq!(
+            other.execute_one("select * from t").unwrap().rows,
+            [vec![Int(1), Int(5)], vec![Int(3), Int(4)]]
+        );
     }
 }

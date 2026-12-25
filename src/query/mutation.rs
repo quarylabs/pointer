@@ -115,13 +115,17 @@ impl StoredTable {
             .get_or_init(|| (0..self.next_id).map(|id| (id, 0)).collect())
     }
 
-    fn append(&mut self, rows: Vec<crate::Row>) {
+    pub(super) fn append(&mut self, rows: Vec<crate::Row>) {
         let end = self.next_id + rows.len() as u64;
         if let Some(versions) = self.versions.get_mut() {
             versions.extend((self.next_id..end).map(|id| (id, 0)));
         }
         self.next_id = end;
-        self.table.data.rows.extend(rows);
+        if self.table.data.rows.is_empty() {
+            self.table.data.rows = rows;
+        } else {
+            self.table.data.rows.extend(rows);
+        }
     }
 
     // Copy-on-write can detach a table even when no rows match.
@@ -193,7 +197,11 @@ impl StoredTable {
             .ok_or_else(|| format!("unknown column {column}"))
     }
 
-    pub(super) fn insert(&mut self, columns: Option<Vec<String>>, mut data: Output) -> Result<()> {
+    pub(super) fn prepare_insert(
+        &self,
+        columns: Option<Vec<String>>,
+        mut data: Output,
+    ) -> Result<Vec<crate::Row>> {
         if let Some(columns) = columns {
             if columns.len() != data.names.len() {
                 return Err("wrong insert width".into());
@@ -216,8 +224,7 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
-        self.append(data.rows);
-        Ok(())
+        Ok(data.rows)
     }
 
     fn bindings(&self, name: &str) -> Vec<(Option<String>, String)> {
@@ -229,19 +236,148 @@ impl StoredTable {
             .collect()
     }
 
-    fn matching_rows(&self, name: &str, mut filter: Option<Expr>) -> Result<Vec<usize>> {
+    fn matching_rows(
+        &self,
+        name: &str,
+        mut filter: Option<Expr>,
+        tail: &[crate::Row],
+    ) -> Result<Vec<usize>> {
         let rows = &self.table.data.rows;
         let Some(filter) = &mut filter else {
-            return Ok((0..rows.len()).collect());
+            return Ok((0..rows.len() + tail.len()).collect());
         };
         filter.bind(&self.bindings(name))?;
         let mut indices = vec![];
-        for (i, row) in rows.iter().enumerate() {
+        for (i, row) in rows.iter().chain(tail).enumerate() {
             if filter.matches_filter(row)? {
                 indices.push(i);
             }
         }
         Ok(indices)
+    }
+
+    fn prepare_edit(&self, name: &str, change: Mutation, tail: &[crate::Row]) -> Result<Edit> {
+        Ok(match change {
+            Mutation::Delete(filter) => Edit::Delete(self.matching_rows(name, filter, tail)?),
+            Mutation::Update(assignments, filter) => {
+                let bindings = self.bindings(name);
+                let mut updates = vec![];
+                for (col, mut expr) in assignments {
+                    let slot = self.slot(&col)?;
+                    if updates.iter().any(|(i, _)| *i == slot) {
+                        return Err(format!("duplicate assignment to {col}"));
+                    }
+                    expr.bind(&bindings)?;
+                    updates.push((slot, expr));
+                }
+
+                let indices = self.matching_rows(name, filter, tail)?;
+                let rows = &self.table.data.rows;
+                let mut values = vec![];
+                // Every assignment sees the original row, including in the append.
+                for &index in &indices {
+                    let row = rows.get(index).unwrap_or_else(|| &tail[index - rows.len()]);
+                    for (slot, expr) in &updates {
+                        values.push(expr.eval(row)?.cast(self.table.types[*slot])?);
+                    }
+                }
+                Edit::Update {
+                    indices,
+                    slots: updates.into_iter().map(|(s, _)| s).collect(),
+                    values,
+                }
+            }
+            Mutation::DropColumn(column) => {
+                let i = self.slot(&column)?;
+                if self.table.types.len() == 1 {
+                    return Err("cannot drop last column".into());
+                }
+                Edit::DropColumn(i)
+            }
+            _ => unreachable!(),
+        })
+    }
+
+    fn apply_edit(&mut self, edit: Edit) {
+        match edit {
+            Edit::Delete(indices) => self.delete(indices),
+            Edit::Update {
+                indices,
+                slots,
+                values,
+            } => {
+                if !indices.is_empty() {
+                    self.versions();
+                }
+                let mut values = values.into_iter();
+                for index in indices {
+                    self.versions.get_mut().unwrap()[index].1 += 1;
+                    for &slot in &slots {
+                        self.table.data.rows[index][slot] = values.next().unwrap();
+                    }
+                }
+            }
+            Edit::DropColumn(i) => {
+                self.table.data.names.remove(i);
+                self.table.types.remove(i);
+                self.defaults.remove(i);
+                for row in &mut self.table.data.rows {
+                    row.remove(i);
+                }
+                self.schema = Arc::new(());
+            }
+        }
+    }
+}
+
+enum Edit {
+    Delete(Vec<usize>),
+    Update {
+        indices: Vec<usize>,
+        slots: Vec<usize>,
+        values: Vec<Value>,
+    },
+    DropColumn(usize),
+}
+
+// One edit can use the two slices directly. A second requires the edited rows,
+// so materialize before it, before other statements, or at commit.
+// All fallible work is done immediately; neither predicates nor casts are replayed.
+pub(crate) struct PendingAppend {
+    name: String,
+    rows: Vec<crate::Row>,
+    edit: Option<Edit>,
+}
+
+impl PendingAppend {
+    pub(super) fn new(name: String, rows: Vec<crate::Row>) -> Self {
+        Self {
+            name,
+            rows,
+            edit: None,
+        }
+    }
+
+    pub(super) fn accepts(&self, name: &str, change: &Mutation) -> bool {
+        self.name == name
+            && self.edit.is_none()
+            && matches!(
+                change,
+                Mutation::Delete(_) | Mutation::Update(..) | Mutation::DropColumn(_)
+            )
+    }
+
+    pub(super) fn stage(&mut self, catalog: &Catalog, change: Mutation) -> Result<()> {
+        self.edit = Some(catalog.tables[&self.name].prepare_edit(&self.name, change, &self.rows)?);
+        Ok(())
+    }
+
+    pub(crate) fn flush(self, catalog: &mut Catalog) {
+        let stored = Arc::make_mut(catalog.tables.get_mut(&self.name).unwrap());
+        stored.append(self.rows);
+        if let Some(edit) = self.edit {
+            stored.apply_edit(edit);
+        }
     }
 }
 
@@ -265,39 +401,10 @@ impl Catalog {
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
         let ddl = !matches!(change, Mutation::Delete(_) | Mutation::Update(..));
         match change {
-            Mutation::Delete(filter) => {
-                stored.delete(stored.matching_rows(&name, filter)?);
-            }
-            Mutation::Update(assignments, filter) => {
-                let bindings = stored.bindings(&name);
-                let mut updates = vec![];
-                for (col, mut expr) in assignments {
-                    let slot = stored.slot(&col)?;
-                    if updates.iter().any(|(i, _)| *i == slot) {
-                        return Err(format!("duplicate assignment to {col}"));
-                    }
-                    expr.bind(&bindings)?;
-                    updates.push((slot, expr));
-                }
-                let indices = stored.matching_rows(&name, filter)?;
-                if !indices.is_empty() {
-                    stored.versions();
-                }
-                let rows = &mut stored.table.data.rows;
-                // All expressions see the original row, even when swapping columns.
-                let mut values = vec![];
-                for &index in &indices {
-                    for (slot, expr) in &updates {
-                        values.push(expr.eval(&rows[index])?.cast(stored.table.types[*slot])?);
-                    }
-                }
-                let mut values = values.into_iter();
-                for index in indices {
-                    stored.versions.get_mut().unwrap()[index].1 += 1;
-                    for (slot, _) in &updates {
-                        rows[index][*slot] = values.next().unwrap();
-                    }
-                }
+            Mutation::Delete(_) | Mutation::Update(..) | Mutation::DropColumn(_) => {
+                let edit = stored.prepare_edit(&name, change, &[])?;
+                stored.apply_edit(edit);
+                return Ok(());
             }
             Mutation::RenameTable(_) | Mutation::DropTable { .. } => unreachable!(),
             Mutation::RenameColumn(old, new) => {
@@ -327,18 +434,6 @@ impl Catalog {
                 stored.table.data.names.push(column);
                 stored.table.types.push(ty);
                 stored.defaults.push(default);
-            }
-            Mutation::DropColumn(column) => {
-                let i = stored.slot(&column)?;
-                if stored.table.types.len() == 1 {
-                    return Err("cannot drop last column".into());
-                }
-                stored.table.data.names.remove(i);
-                stored.table.types.remove(i);
-                stored.defaults.remove(i);
-                for row in &mut stored.table.data.rows {
-                    row.remove(i);
-                }
             }
             Mutation::Default(column, expr) => {
                 let i = stored.slot(&column)?;

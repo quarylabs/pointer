@@ -1,7 +1,7 @@
 mod mutation;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::StoredTable;
+pub(super) use mutation::{PendingAppend, StoredTable};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
@@ -649,7 +649,23 @@ impl Parser {
 }
 
 impl Catalog {
-    pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
+    pub(super) fn run(
+        &mut self,
+        stmt: Statement,
+        mut pending: Option<&mut Option<PendingAppend>>,
+    ) -> Result<Output> {
+        if let Some(slot) = &mut pending
+            && let Some(mut batch) = slot.take()
+        {
+            match stmt {
+                Statement::Mutate(name, change) if batch.accepts(&name, &change) => {
+                    batch.stage(self, change)?;
+                    **slot = Some(batch);
+                    return Ok(Output::default());
+                }
+                _ => batch.flush(self),
+            }
+        }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
@@ -702,7 +718,18 @@ impl Catalog {
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data)?;
+                let rows = table.prepare_insert(columns, data)?;
+                if rows.is_empty() {
+                    return Ok(Output::default());
+                }
+                if let Some(slot) = pending
+                    && !table.table.data.rows.is_empty()
+                    && Arc::strong_count(table) > 1
+                {
+                    *slot = Some(PendingAppend::new(name, rows));
+                } else {
+                    Arc::make_mut(table).append(rows);
+                }
             }
         }
         Ok(Output::default())
