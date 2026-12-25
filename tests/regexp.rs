@@ -211,3 +211,14 @@ fn values_validates_literal_patterns_before_nulls() {
     );
     assert!(db.execute_one("SELECT * FROM t").unwrap().rows.is_empty());
 }
+
+#[test]
+fn describe_preserves_regex_default_arguments() {
+    let mut db = Session::default();
+    db.execute_one("CREATE TABLE t(s VARCHAR DEFAULT regexp_extract('A', '(a)', 1, 'i'))")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("DESCRIBE t").unwrap().rows[0][4],
+        Value::Text("regexp_extract('A', '(a)', 1, 'i')".into())
+    );
+}

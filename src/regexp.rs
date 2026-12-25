@@ -54,10 +54,11 @@ impl Parser {
             return Err("missing regex argument".into());
         }
         let mut options = Options::default();
-        if (kind != Kind::Escape && args.len() == max)
-            || (kind == Kind::Extract && matches!(args.get(2), Some(Expr::Literal(Value::Text(_)))))
-        {
-            let flags = args.pop().unwrap();
+        let has_flags = (kind != Kind::Escape && args.len() == max)
+            || (kind == Kind::Extract
+                && matches!(args.get(2), Some(Expr::Literal(Value::Text(_)))));
+        if has_flags {
+            let flags = args.last().unwrap();
             let Expr::Literal(Value::Text(flags)) = flags else {
                 return Err("Regex options must be a constant non-NULL string".into());
             };
@@ -84,9 +85,9 @@ impl Parser {
                 }
             }
         }
-        let group = if kind == Kind::Extract && args.len() == 3 {
-            let arg = args.pop().unwrap();
-            if !constant_group(&arg) {
+        let group = if kind == Kind::Extract && args.len() - usize::from(has_flags) == 3 {
+            let arg = &args[2];
+            if !constant_group(arg) {
                 return Err("Group index must be a constant integer".into());
             }
             match arg.eval(&[])? {
@@ -121,6 +122,17 @@ fn constant_group(expr: &Expr) -> bool {
 }
 
 impl Call {
+    pub(super) fn name(&self) -> &'static str {
+        match self.kind {
+            Kind::Matches => "regexp_matches",
+            Kind::Full => "regexp_full_match",
+            Kind::Extract => "regexp_extract",
+            Kind::All => "regexp_extract_all",
+            Kind::Replace => "regexp_replace",
+            Kind::Escape => "regexp_escape",
+        }
+    }
+
     pub(super) fn bind_pattern(&mut self) -> Result<()> {
         self.compiled = self.literal_pattern()?;
         Ok(())
@@ -180,7 +192,10 @@ impl Call {
         if self.kind == Kind::Escape {
             return Ok(Value::Text(quote_meta(&input)));
         }
-        let third = self.args.get(2).map(|arg| arg.eval(row)).transpose()?;
+        let third = match self.kind {
+            Kind::Replace | Kind::All => self.args.get(2).map(|arg| arg.eval(row)).transpose()?,
+            _ => None,
+        };
         if matches!(third, Some(Value::Null)) {
             return Ok(Value::Null);
         }
