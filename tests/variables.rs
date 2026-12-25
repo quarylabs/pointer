@@ -119,3 +119,18 @@ fn typed_nulls_keep_their_column_types() {
         .unwrap();
     assert_eq!(out[4].rows, [[Text("duck".into()), Text("goose".into())]]);
 }
+
+#[test]
+fn limits_resolve_at_statement_start() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "set variable n=2; select 1 from range(3) limit $n;
+        set variable n=0; select 1 limit getvariable('n')",
+        )
+        .unwrap();
+    assert_eq!(out[1].rows, [[Int(1)], [Int(1)]]);
+    assert!(out[3].rows.is_empty());
+    assert!(db.execute_one("select 1 limit $missing").is_err());
+    assert!(db.execute("set variable n=-1; select 1 limit $n").is_err());
+}

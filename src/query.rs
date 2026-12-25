@@ -54,8 +54,27 @@ pub(super) enum Statement {
 pub(super) struct Query {
     terms: Vec<Term>,
     order: Vec<SortKey>,
-    limit: Option<usize>,
+    limit: Option<Limit>,
 }
+
+enum Limit {
+    Literal(usize),
+    Variable(Box<Expr>),
+}
+
+impl Limit {
+    fn count(&self) -> Result<usize> {
+        match self {
+            Self::Literal(n) => Ok(*n),
+            Self::Variable(expr) => match expr.eval(&[])? {
+                Value::Int(n) if n >= 0 => Ok(n as usize),
+                Value::Null => Ok(usize::MAX),
+                _ => Err("expected nonnegative integer limit".into()),
+            },
+        }
+    }
+}
+
 struct SortKey {
     column: SortColumn,
     descending: bool,
@@ -549,7 +568,14 @@ impl Parser {
         }
         let limit = self
             .keyword("limit")
-            .then(|| self.nonnegative_integer())
+            .then(|| {
+                if matches!(self.peek(), Token::Placeholder(_)) || self.keyword_at(0, "getvariable")
+                {
+                    self.expr(0, 0).map(Box::new).map(Limit::Variable)
+                } else {
+                    self.nonnegative_integer().map(Limit::Literal)
+                }
+            })
             .transpose()?;
         Ok(Query {
             terms,
@@ -708,6 +734,7 @@ impl Catalog {
         Ok(Table::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
+        let limit = q.limit.as_ref().map(Limit::count).transpose()?;
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
@@ -790,7 +817,7 @@ impl Catalog {
                     .find(|ord| !ord.is_eq())
                     .unwrap_or(std::cmp::Ordering::Equal)
             };
-            match q.limit {
+            match limit {
                 Some(0) => {}
                 Some(k) if k <= 64 && k < result.rows.len() => {
                     // Keep a stable, sorted prefix; ties follow earlier rows.
@@ -807,7 +834,7 @@ impl Catalog {
                 _ => result.rows.sort_by(compare),
             }
         }
-        if let Some(limit) = q.limit {
+        if let Some(limit) = limit {
             result.rows.truncate(limit);
         }
         // A batch keeps each result alive, even after grouping or LIMIT drops most rows.

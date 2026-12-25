@@ -69,7 +69,7 @@ impl Parser {
         Some(text)
     }
 
-    fn keyword_at(&self, offset: usize, keyword: &str) -> bool {
+    pub(super) fn keyword_at(&self, offset: usize, keyword: &str) -> bool {
         matches!(self.tokens.as_slice().get(offset), Some(Token::Word(w))
             if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(keyword))
     }
