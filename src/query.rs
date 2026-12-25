@@ -1,5 +1,5 @@
 mod mutation;
-use super::{Binding, Catalog, Expr, Output, Parser, Result, Token, Type, Value};
+use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -115,9 +115,10 @@ pub(super) enum Term {
     },
 }
 pub(super) enum Item {
-    Star(Option<String>),
+    Star,
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
+    QualifiedStar(String),
 }
 pub(super) enum Aggregate {
     Count(Option<Expr>),
@@ -180,7 +181,7 @@ enum Join {
 }
 
 struct Input {
-    names: Vec<Binding>,
+    names: Vec<super::Binding>,
     columns: Vec<Type>,
     rows: Vec<super::Row>,
 }
@@ -199,8 +200,8 @@ impl Input {
             Condition::On(expr) => predicates.push(expr),
             Condition::Using(keys) => {
                 for key in keys {
-                    let (li, l) = Binding::lookup(&self.names, &None, &key)?;
-                    let (ri, r) = Binding::lookup(&right.names, &None, &key)?;
+                    let (li, l) = super::Binding::lookup(&self.names, &None, &key)?;
+                    let (ri, r) = super::Binding::lookup(&right.names, &None, &key)?;
                     let r = left_width + r;
                     predicates.push(Expr::Binary(
                         Box::new(Expr::Slot(l)),
@@ -519,7 +520,7 @@ impl Parser {
                 let mut items = vec![];
                 loop {
                     if self.eat(Token::Mul) {
-                        items.push(Item::Star(None))
+                        items.push(Item::Star)
                     } else if matches!(
                         self.tokens.as_slice(),
                         [Token::Word(_), Token::Period, Token::Mul, ..]
@@ -527,7 +528,7 @@ impl Parser {
                         let table = self.ident()?;
                         self.expect(Token::Period)?;
                         self.expect(Token::Mul)?;
-                        items.push(Item::Star(Some(table)))
+                        items.push(Item::QualifiedStar(table))
                     } else if self.function("count") {
                         let arg = if self.eat(Token::Mul) || self.peek() == &Token::RParen {
                             None
@@ -941,7 +942,7 @@ impl Catalog {
                 .names
                 .into_iter()
                 .enumerate()
-                .map(|(i, n)| Binding::new(qualifier.clone(), n, i))
+                .map(|(i, n)| super::Binding::new(qualifier.clone(), n, i))
                 .collect(),
             columns: data.types,
             rows: data.data.rows,
@@ -957,7 +958,7 @@ impl Catalog {
     ) -> Result<Table> {
         let mut types = vec![];
         for item in &items {
-            if let Item::Star(Some(table)) = item {
+            if let Item::QualifiedStar(table) = item {
                 let mut matches = sources
                     .iter()
                     .flat_map(|chain| {
@@ -1041,7 +1042,12 @@ impl Catalog {
                     }
                     aggregates.push((exprs.len() - 1, agg));
                 }
-                Item::Star(qualifier) => {
+                Item::Star | Item::QualifiedStar(_) => {
+                    let qualifier = if let Item::QualifiedStar(table) = item {
+                        Some(table)
+                    } else {
+                        None
+                    };
                     let start = exprs.len();
                     for binding in &names {
                         if let Some(i) = binding.resolve(&qualifier) {
