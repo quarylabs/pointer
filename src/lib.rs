@@ -1,4 +1,5 @@
 mod blob;
+mod like;
 mod prepared;
 mod query;
 mod regexp;
@@ -105,6 +106,8 @@ impl Parser {
             x
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(8, depth + 1)?))
+        } else if let Some(expr) = self.like_function(depth)? {
+            expr
         } else if let Some(call) = self.regexp(depth)? {
             call
         } else if self.function("current_setting") {
@@ -183,6 +186,14 @@ impl Parser {
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 4
+                && let Some(op) = self.like_operator()?
+            {
+                let mut args = vec![left, self.expr(5, depth + 1)?];
+                if self.keyword("escape") {
+                    args.push(self.expr(5, depth + 1)?);
+                }
+                left = Expr::Like(op, args);
+            } else if min <= 4
                 && (self.at_keyword(0, "between")
                     || self.at_keyword(0, "not") && self.at_keyword(1, "between"))
             {
@@ -228,6 +239,7 @@ enum Expr {
     Concat(Vec<Expr>),
     TypeOf(Box<Expr>),
     OctetLength(Box<Expr>),
+    Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
@@ -249,7 +261,9 @@ impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Scalar(_) | Self::TypeOf(_) => true,
-            Self::Concat(args) => args.iter().all(|arg| arg.depends_only_on(slot)),
+            Self::Like(_, args) | Self::Concat(args) => {
+                args.iter().all(|arg| arg.depends_only_on(slot))
+            }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
@@ -289,7 +303,7 @@ impl Expr {
                     return Err("octet_length expects a BLOB".into());
                 }
             }
-            Self::Concat(args) => {
+            Self::Like(_, args) | Self::Concat(args) => {
                 for arg in args {
                     arg.bind(names, columns, catalog)?;
                 }
@@ -339,6 +353,7 @@ impl Expr {
             Self::Threads(_) | Self::OctetLength(_) => Type::Int,
             Self::Concat(_) | Self::TypeOf(_) => Type::Text,
             Self::Scalar(_) => Type::Mixed,
+            Self::Like(..) => Type::Bool,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
@@ -403,6 +418,7 @@ impl Expr {
             },
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").1.clone()),
             Self::Literal(v) => Ok(v.clone()),

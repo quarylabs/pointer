@@ -151,6 +151,16 @@ impl Expr {
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(v @ Value::Blob(_)) => format!("BLOB '{v}'"),
             Self::Literal(v) => v.to_string(),
+            Self::Like(op, args) => {
+                let input = args[0].default_sql()?;
+                let pattern = args[1].default_sql()?;
+                let op = op.sql_operator();
+                if let Some(escape) = args.get(2) {
+                    format!("({input} {op} {pattern} ESCAPE {})", escape.default_sql()?)
+                } else {
+                    format!("({input} {op} {pattern})")
+                }
+            }
             Self::Regex(call) => {
                 let args = call
                     .args
