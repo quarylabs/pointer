@@ -35,7 +35,14 @@ fn grouping_normalizes_numeric_width_before_projection() {
         );
         assert_eq!(
             Session::default().execute_one(&filtered).unwrap().rows,
-            [vec![Real(1.5), Int(1), Int(1)]]
+            [vec![Real(1.5), Real(1.0), Int(1)]]
+        );
+        let derived = format!(
+            "select k//2,m//2 from (select x as k,min(x) as m from (values {rows}) r(x) group by x) q"
+        );
+        assert_eq!(
+            Session::default().execute_one(&derived).unwrap().rows,
+            [vec![Real(1.5), Real(1.5)]]
         );
     }
 }

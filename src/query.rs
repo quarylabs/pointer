@@ -736,6 +736,15 @@ impl Session {
                 agg.update(&mut out.rows[index][*i], &row)?;
             }
         }
+        if group.is_some() {
+            for (i, _) in aggregates {
+                if types[i] == Type::Double {
+                    for row in &mut out.rows {
+                        row[i] = row[i].clone().cast(Type::Double)?;
+                    }
+                }
+            }
+        }
         Ok(Table { types, data: out })
     }
 }
