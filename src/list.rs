@@ -449,11 +449,31 @@ impl Budget {
                 }
             }
             Value::Text(s) => self.0 += s.len(),
+            Value::BigNum(n) => self.0 += size_of_val(n.as_ref()) + n.bits().div_ceil(8) as usize,
+            Value::Decimal(n) => {
+                self.0 += size_of_val(n.as_ref()) + n.coefficient.bits().div_ceil(8) as usize
+            }
             _ => {}
         }
         if self.0 > 32 * 1024 * 1024 {
             return Err("list materialization limit".into());
         }
         Ok(())
+    }
+}
+
+#[test]
+fn wide_numeric_payloads_count_toward_the_limit() {
+    let n = num_bigint::BigInt::from(1) << 8192usize;
+    for v in [
+        Value::BigNum(Box::new(n.clone())),
+        Value::Decimal(Box::new(super::Decimal {
+            coefficient: n,
+            width: 2500,
+            scale: 0,
+        })),
+    ] {
+        let mut budget = Budget(32 * 1024 * 1024 - 1024);
+        assert!(budget.charge(&v).is_err());
     }
 }
