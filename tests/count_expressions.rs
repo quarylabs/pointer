@@ -84,3 +84,11 @@ fn invalid_count_projections_fail() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn scalar_operators_receive_the_declared_aggregate_type() {
+    let result = Session::default()
+        .execute_one("select min(x) // count(*) from (values (3),(4.5)) t(x)")
+        .unwrap();
+    assert_eq!(result.rows, [vec![Real(1.5)]]);
+}

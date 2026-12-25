@@ -1379,7 +1379,7 @@ impl Catalog {
         }
         for (i, agg, _) in aggregates {
             if types[i] == Type::Double
-                && (group.is_some() || agg.distinct || agg.kind == AggregateKind::Max)
+                && (i >= width || group.is_some() || agg.distinct || agg.kind == AggregateKind::Max)
             {
                 for row in &mut out.rows {
                     row[i] = row[i].clone().cast(Type::Double)?;
