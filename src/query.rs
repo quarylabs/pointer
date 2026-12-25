@@ -1480,7 +1480,7 @@ impl Session {
                 .map_err(|_| "not enough memory for projection")?;
             for expr in &exprs {
                 let value = expr.eval(row)?;
-                if matches!(value, Value::List(_)) {
+                if !matches!(expr, Expr::Slot(_)) && matches!(value, Value::List(_)) {
                     budget.charge(&value)?;
                 }
                 values.push(value);
@@ -1535,7 +1535,7 @@ impl Session {
             let mut budget = super::list::Budget::default();
             for row in &mut input {
                 row[0] = exprs[0].eval(row)?;
-                if matches!(row[0], Value::List(_)) {
+                if !matches!(exprs[0], Expr::Slot(_)) && matches!(row[0], Value::List(_)) {
                     budget.charge(&row[0])?;
                 }
             }
