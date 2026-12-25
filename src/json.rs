@@ -5,9 +5,15 @@ use super::{Expr, List, Parser, Result, Token, Type, Value};
 use document::Node;
 
 pub(super) fn parse_path(parser: &mut Parser, min: u8, depth: u8) -> Result<Expr> {
-    if !parser.eat(Token::LBracket) {
+    let tokens = parser.tokens.as_slice();
+    let parens = tokens.iter().take_while(|t| **t == Token::LParen).count();
+    if tokens.get(parens) != Some(&Token::LBracket) {
         return parser.expr(min, depth);
     }
+    if usize::from(depth) + parens > 64 {
+        return Err("expression depth limit".into());
+    }
+    parser.tokens.nth(parens);
     let mut paths = Vec::new();
     while !parser.eat(Token::RBracket) {
         let Some(Token::SingleQuotedString(key)) = parser.tokens.next() else {
@@ -20,6 +26,9 @@ pub(super) fn parse_path(parser: &mut Parser, min: u8, depth: u8) -> Result<Expr
             parser.expect(Token::RBracket)?;
             break;
         }
+    }
+    for _ in 0..parens {
+        parser.expect(Token::RParen)?;
     }
     Ok(Expr::Literal(Value::List(
         List {

@@ -226,3 +226,19 @@ fn json_cast_uses_typed_list_items_not_sql_display() {
         ]
     );
 }
+
+#[test]
+fn parentheses_preserve_constant_path_lists() {
+    assert_eq!(
+        row("select json_exists('{}', ((['a']))), '[]' -> (['$'])")
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["[false]", "[[]]"]
+    );
+    assert!(
+        Session::default()
+            .execute_one("select json_exists('{}', (['a'])")
+            .is_err()
+    );
+}
