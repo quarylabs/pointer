@@ -108,9 +108,21 @@ impl Parser {
             self.tokens.next();
             self.tokens.next();
             let mut args = vec![self.expr(0, depth + 1)?];
-            for _ in 1..function.arity() {
-                self.expect(Token::Comma)?;
+            if matches!(function, TextFn::Overlay) && self.keyword("placing") {
                 args.push(self.expr(0, depth + 1)?);
+                self.require("from")?;
+                args.push(self.expr(0, depth + 1)?);
+                if self.keyword("for") {
+                    args.push(self.expr(0, depth + 1)?);
+                }
+            } else {
+                for _ in 1..function.min_arity() {
+                    self.expect(Token::Comma)?;
+                    args.push(self.expr(0, depth + 1)?);
+                }
+                if matches!(function, TextFn::Overlay) && self.eat(Token::Comma) {
+                    args.push(self.expr(0, depth + 1)?);
+                }
             }
             self.expect(Token::RParen)?;
             Expr::TextCall(function, args)
