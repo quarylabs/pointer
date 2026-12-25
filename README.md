@@ -46,8 +46,16 @@ lists while `||` propagates them. LIST and ARRAY_AGG collect rows in input
 order, including NULLs, and return NULL on empty input. Lists compare
 lexicographically with NULL children last. Nesting is limited to 64 levels;
 computed projections and individual LIST aggregates have a 32 MiB list
-payload budget. No fixed-size arrays, string-to-list parsing, UNNEST,
-lambda expressions or aggregate-local ordering.
+payload budget. No fixed-size arrays, string-to-list parsing, lambda
+expressions or aggregate-local ordering.
+
+Top-level SELECT items can UNNEST a LIST one level after WHERE. Each input
+row produces as many rows as its longest list, repeating scalar columns
+and padding shorter lists with NULL. Empty and NULL lists have length zero.
+FROM UNNEST(xs) AS u(x) exposes one column (default name: unnest); comma
+and CROSS JOIN sources can reference preceding columns and expand separately.
+Expansion is capped at one million rows and a 32 MiB materialization budget.
+Grouped projections, recursive options and WITH ORDINALITY aren't supported.
 
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
