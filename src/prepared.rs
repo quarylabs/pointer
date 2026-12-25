@@ -205,12 +205,16 @@ impl Entry {
     }
 
     fn result_types(command: Command, count: usize) -> Option<Vec<String>> {
-        use super::query::Statement;
+        use super::query::{Mutation, Statement};
         let Command::Sql(stmt, ..) = command else {
             return None;
         };
         match stmt {
-            Statement::Insert(..) | Statement::Mutate(..) => Some(vec!["BIGINT".into()]),
+            Statement::Insert(.., returning)
+            | Statement::Mutate(
+                _,
+                Mutation::Update { returning, .. } | Mutation::Delete(_, returning),
+            ) if returning.is_empty() => Some(vec!["BIGINT".into()]),
             Statement::Read(query) if count == 0 => {
                 // A scan of mutable database state must rebind on EXECUTE.
                 // Bind against an empty catalog: no stored rows or external readers.

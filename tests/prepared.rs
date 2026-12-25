@@ -300,6 +300,26 @@ fn types(names: &[&str]) -> pointer::Value {
 }
 
 #[test]
+fn returning_projections_do_not_report_changed_row_counts() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int);
+         prepare ins as insert into t values (1) returning *;
+         prepare upd as update t set i=2 returning i;
+         prepare del as delete from t returning *",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        vec![vec![Null]; 3]
+    );
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+    assert_eq!(db.execute_one("execute ins").unwrap().rows, [vec![Int(1)]]);
+}
+
+#[test]
 fn regex_lists_and_prepared_type_lists_share_a_type() {
     let mut db = Session::default();
     db.execute_one("prepare p as select regexp_extract_all('abc', '.')")
