@@ -1,3 +1,5 @@
+mod decimal;
+pub use decimal::Decimal;
 mod conditional;
 use conditional::Case;
 mod numeric;
@@ -65,6 +67,14 @@ impl Parser {
     }
     fn ty(&mut self) -> Result<Type> {
         match self.tokens.next() {
+            Some(Token::Word(w))
+                if matches!(
+                    w.value.to_ascii_lowercase().as_str(),
+                    "decimal" | "numeric" | "dec"
+                ) =>
+            {
+                self.decimal_type()
+            }
             Some(Token::Word(w)) => Type::parse(&w.value),
             _ => Err("expected type".into()),
         }
@@ -134,6 +144,9 @@ impl Parser {
                 self.expect(Token::Comma)?;
                 args.push(self.expr(0, depth + 1)?);
             }
+            if matches!(function, NumericFn::DecimalDivision) && self.eat(Token::Comma) {
+                args.push(self.expr(0, depth + 1)?);
+            }
             self.expect(Token::RParen)?;
             Expr::Numeric(function, args, Type::Null)
         } else if self.function("position") {
@@ -181,6 +194,17 @@ impl Parser {
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
             Expr::Cast(Box::new(x), ty, fallible)
+        } else if let [Token::Word(w), Token::SingleQuotedString(_), ..] = self.tokens.as_slice()
+            && matches!(
+                w.value.to_ascii_lowercase().as_str(),
+                "decimal" | "numeric" | "dec"
+            )
+        {
+            let ty = self.ty()?;
+            let Some(Token::SingleQuotedString(text)) = self.tokens.next() else {
+                unreachable!()
+            };
+            Expr::Cast(Box::new(Expr::Literal(Value::Text(text))), ty, false)
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -339,10 +363,14 @@ impl Expr {
                 l.bind(names, columns)?;
                 r.bind(names, columns)?;
                 // A DOUBLE derived column can still contain integer rows.
-                // Resolve BIGNUM operations by the bound type, not each row.
+                // Resolve exact numeric operations by the bound type, not each row.
                 let floating = match (l.ty(columns), r.ty(columns)) {
-                    (Type::BigNum, Type::Float | Type::Double) => Some(r.as_mut()),
-                    (Type::Float | Type::Double, Type::BigNum) => Some(l.as_mut()),
+                    (Type::BigNum | Type::Decimal(..), Type::Float | Type::Double) => {
+                        Some(r.as_mut())
+                    }
+                    (Type::Float | Type::Double, Type::BigNum | Type::Decimal(..)) => {
+                        Some(l.as_mut())
+                    }
                     _ => None,
                 };
                 if let Some(expr) = floating {
@@ -404,6 +432,9 @@ impl Expr {
                 _ => match (l.ty(columns), r.ty(columns)) {
                     (Type::Float, Type::Float) => Type::Float,
                     _ if *op == Token::Div => Type::Double,
+                    (a @ Type::Decimal(..), b) | (a, b @ Type::Decimal(..)) => {
+                        a.decimal_result(b, Some(op))
+                    }
                     (Type::BigNum, t) | (t, Type::BigNum) => Type::BigNum.common(t),
                     (a, b) if a.integer() && b.integer() => a.common(b),
                     (Type::Null, t) | (t, Type::Null) => t,
@@ -429,7 +460,7 @@ impl Expr {
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
             Self::Case(case) => case.eval(row),
-            Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?.into())),
+            Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?)),
             Self::Numeric(function, args, ty) => function.eval(args, *ty, row),
             Self::TextCall(function, args) => function.eval(args, row),
             Self::Concat(args) => {
@@ -477,6 +508,7 @@ impl Expr {
                 Err(
                     Error::Conversion(_)
                     | Error::IntegerConversion(_)
+                    | Error::DecimalConversion(_)
                     | Error::BigNumConversion(_)
                     | Error::InvalidNumericText,
                 ) if *try_cast => Ok(Value::Null),

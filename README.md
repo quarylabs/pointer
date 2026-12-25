@@ -21,9 +21,9 @@ The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
-UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), BIGNUM (VARINT), FLOAT, DOUBLE,
+UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), BIGNUM (VARINT), DECIMAL, FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
-arithmetic, / vs //, % (zero divisor errors for unsigned pairs and BIGNUM integer arithmetic, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
+arithmetic, / vs //, % (zero divisor errors for unsigned pairs, DECIMAL and BIGNUM integer arithmetic, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order. Single, ungrouped
@@ -71,12 +71,27 @@ DuckDB for special cases. REPEAT, growing REPLACE and `||` limit results to
 16 MiB. Only text overloads are supported.
 
 Numeric calls include BIT_COUNT (signed storage width), GCD, LCM,
-FACTORIAL (also postfix !), BINOM, SIGN, FLOOR, CEIL/CEILING, unary TRUNC,
+FACTORIAL (also postfix !), BINOM, SIGN, SIGNBIT, FLOOR, CEIL/CEILING, unary TRUNC,
 EVEN, POW/POWER (also ^), SQRT, CBRT, EXP, SIN, COS, TAN, ATAN and ATAN2.
 FACTORIAL and BINOM accept up to INTEGER and check HUGEINT overflow.
 ADD, SUBTRACT, MULTIPLY, DIVIDE and MOD use the existing operators
 (+, -, *, // and % respectively). TYPEOF reports the inferred SQL type
-without evaluating its argument. No DECIMAL or configurable IEEE mode.
+without evaluating its argument. No configurable IEEE mode.
+
+Fixed-point literals such as 1.20 use DECIMAL(3,2); scientific notation uses
+DOUBLE. DECIMAL (also DEC or NUMERIC) defaults to (18,3), or scale zero
+when only a width is given. Precision is limited to 65,535 digits in this
+pilot. The executor stores a signed BigInt coefficient with width and scale.
+Addition, subtraction, multiplication, remainder, comparisons and grouping
+stay exact for decimals and integers. Small products can overflow DuckDB's
+checked 18-digit tier. SUM keeps the scale and checks the final result at
+width 38 (input width plus 20 for wide decimals).
+
+Casts round halves away from zero before checking the destination range.
+DECIMAL_DIVISION(a, b[, scale]) rounds ties to even and accepts an optional
+nonnegative integer literal scale. Ordinary / and // on decimals use DOUBLE.
+Mixed floating arithmetic is approximate. Configurable max_decimal_width
+and general mixed BIGNUM/DECIMAL arithmetic are not implemented.
 
 Integer literals start at INT and widen as needed, reaching BIGNUM beyond
 128 bits. BIGNUM uses Rust's num-bigint for exact integer comparisons and
@@ -85,7 +100,7 @@ BIGNUM text accepts a sign and decimal point but no whitespace or exponent;
 halfway values round away from zero, while FLOAT and DOUBLE round ties to even.
 Conversions back to fixed integers and DOUBLE check range. TRY_CAST returns
 NULL for recognized conversion failures, not errors evaluating the input or
-unsupported casts. This does not implement TRY(expr) or DECIMAL.
+unsupported casts. This does not implement TRY(expr).
 
 In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
@@ -111,8 +126,7 @@ do not leave partial changes. DROP TABLE accepts IF EXISTS.
 
 This is a materializing prototype for small trusted inputs. No persistence,
 transactions, optimizer, multi-key grouping or extensions.
-Types are checked mostly at evaluation, not planned statically. Decimal literals
-use f64, FLOAT casts round through f32, UNION ALL checks width but only
+Types are checked mostly at evaluation, not planned statically. FLOAT casts round through f32, UNION ALL checks width but only
 partially applies type promotion, and identifier, cast and error behavior are incomplete.
 Prefer AS for aliases. No performance or general SQL compatibility claim.
 
@@ -139,19 +153,21 @@ with unknown totals. CI compares whole-file passes against a fresh base run,
 fails on regressions and uploads TSVs.
 
 Only nonempty, fully checked files pass. Supported records: statement ok, single
-queries with I/R/T width markers and tab-separated rows (nosort or rowsort),
+queries with I/R/T width markers and tab-separated rows or one value per line in row-major order (nosort or rowsort),
 and statement error with a single explicit numeric diagnostic.
 `Session::execute_one_detailed` distinguishes checked numeric faults (range,
 overflow, conversion and integer division by zero) from all other errors.
 The runner checks an exact class, detail, full diagnostic or overflow category.
 It also recognizes a limited `<REGEX>:` subset: a complete detail after `.*`,
 or a class and a multiword detail phrase separated by `.*`, with optional
-leading/trailing `.*`. Only literal ASCII letters, digits and spaces are
+leading/trailing `.*`. For decimal conversions it also checks an explicit
+cast failure prefix or two ordered literal phrases after the error class.
+Only literal ASCII letters, digits and spaces are
 supported within these phrases. Blank expectations, wildcard-only patterns,
 parse errors and unsupported features never satisfy expected errors.
 Other directives including skips, requirements, labels, hashes and unsupported
 expectations are nonpasses. Comparison uses exact text, NULL, boolean forms,
-integer parsing and DuckDB's floating tolerance. This conservative subset can
+integer parsing, exact decimal digits ignoring fractional zero padding, and DuckDB's floating tolerance. This conservative subset can
 reject valid upstream results; it does not implement the full SQLLogicTest runner.
 See LICENSE.duckdb for upstream attribution.
 

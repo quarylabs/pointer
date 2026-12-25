@@ -542,7 +542,7 @@ fn identity_grouping_keeps_first_occurrence_without_mutating_source() {
     assert_eq!(grouped.rows, [vec![Int(2)], vec![Null], vec![Int(1)]]);
     assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 5);
     let widened = db
-        .execute_one("select * from (values (1),(1.0),(2)) v(x) group by x")
+        .execute_one("select * from (values (1),(1.0::double),(2)) v(x) group by x")
         .unwrap();
     assert_eq!(widened.rows, [vec![Real(1.0)], vec![Real(2.0)]]);
 }

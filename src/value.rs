@@ -1,3 +1,4 @@
+use super::decimal::Decimal;
 use super::{Error, Result, Token};
 use num_bigint::BigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
@@ -20,6 +21,7 @@ pub(crate) enum Type {
     UBigInt,
     UHugeInt,
     BigNum,
+    Decimal(u32, u32),
     Float,
     Double,
     Text,
@@ -42,7 +44,7 @@ impl Type {
             _ => unreachable!(),
         }
     }
-    pub fn sql_name(self) -> Result<&'static str> {
+    pub fn sql_name(self) -> Result<String> {
         Ok(match self {
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("no common type".into()),
@@ -60,8 +62,10 @@ impl Type {
             Self::BigNum => "BIGNUM",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
+            Self::Decimal(w, s) => return Ok(format!("DECIMAL({w},{s})")),
             Self::Text => "VARCHAR",
-        })
+        }
+        .into())
     }
     pub fn unsigned(self) -> bool {
         matches!(
@@ -80,6 +84,7 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
+            (Self::Decimal(..), _) | (_, Self::Decimal(..)) => self.decimal_result(other, None),
             (Self::BigNum, t) | (t, Self::BigNum) if t.integer() => Self::BigNum,
             (Self::BigNum, Self::Float | Self::Double)
             | (Self::Float | Self::Double, Self::BigNum) => Self::Double,
@@ -142,6 +147,7 @@ pub enum Value {
     UBigInt(u64),
     UHugeInt(u128),
     BigNum(Box<BigInt>),
+    Decimal(Box<Decimal>),
     Float(f32),
     Real(f64),
     Text(String),
@@ -161,6 +167,7 @@ impl fmt::Display for Value {
             Self::UInt(n) => write!(f, "{n}"),
             Self::UBigInt(n) => write!(f, "{n}"),
             Self::UHugeInt(n) => write!(f, "{n}"),
+            Self::Decimal(d) => d.fmt(f),
             Self::BigNum(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
@@ -183,6 +190,7 @@ impl Value {
             Self::UInt(_) => Type::UInt,
             Self::UBigInt(_) => Type::UBigInt,
             Self::UHugeInt(_) => Type::UHugeInt,
+            Self::Decimal(d) => Type::Decimal(d.width, d.scale),
             Self::BigNum(_) => Type::BigNum,
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
@@ -190,7 +198,10 @@ impl Value {
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {
-        if n.contains(['.', 'e', 'E']) {
+        if n.contains('.') && !n.contains(['e', 'E']) {
+            return Decimal::literal(n);
+        }
+        if n.contains(['e', 'E']) {
             n.parse().map(Self::Real).map_err(|_| "invalid real".into())
         } else {
             n.parse()
@@ -248,7 +259,7 @@ impl Value {
             _ => None,
         }
     }
-    fn exact_integer(&self) -> Option<Cow<'_, BigInt>> {
+    pub(crate) fn exact_integer(&self) -> Option<Cow<'_, BigInt>> {
         Some(match self {
             Self::BigNum(n) => Cow::Borrowed(n),
             Self::UHugeInt(n) => Cow::Owned((*n).into()),
@@ -280,6 +291,16 @@ impl Value {
             Self::UInt(n) => Ok((*n).into()),
             Self::UBigInt(n) => Ok(*n as f64),
             Self::UHugeInt(n) => Ok(*n as f64),
+            Self::Decimal(d) => d
+                .to_string()
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| {
+                    Error::DecimalConversion(format!(
+                        "Casting value \"{d}\" to type DOUBLE failed: value is out of range!"
+                    ))
+                }),
             Self::BigNum(n) => n.to_f64().filter(|x| x.is_finite()).ok_or_else(|| {
                 Error::BigNumConversion(format!("Could not convert bignum '{n}' to Double"))
             }),
@@ -293,7 +314,48 @@ impl Value {
             return Ok(self);
         }
         if t == Type::Text {
+            if let Self::Decimal(d) = &self
+                && d.width == d.scale
+            {
+                return Ok(Self::Text(d.to_string().replacen("0.", ".", 1)));
+            }
             return Ok(Self::Text(self.to_string()));
+        }
+        if let Type::Decimal(w, s) = t {
+            return Decimal::convert(&self, w, s);
+        }
+        if let Self::Decimal(d) = &self {
+            return match t {
+                Type::Bool => Ok(Self::Bool(!d.coefficient.is_zero())),
+                Type::Float => d
+                    .to_string()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|x| x.is_finite())
+                    .map(Self::Float)
+                    .ok_or_else(|| {
+                        Error::DecimalConversion(format!(
+                            "Casting value \"{d}\" to type FLOAT failed: value is out of range!"
+                        ))
+                    }),
+                Type::Double => self.real().map(Self::Real),
+                Type::BigNum => Ok(Self::BigNum(Box::new(d.rescale(0)))),
+                t if t.integer() => {
+                    let n = d.rescale(0);
+                    let result = if t.unsigned() {
+                        n.to_u128().and_then(|x| Self::from_unsigned(x, t))
+                    } else {
+                        n.to_i128().and_then(|x| Self::from_integer(x, t))
+                    };
+                    result.ok_or_else(|| {
+                        Error::IntegerConversion(format!(
+                            "Failed to cast decimal value {d} to type {}",
+                            t.storage_name()
+                        ))
+                    })
+                }
+                _ => Err("unsupported decimal cast".into()),
+            };
         }
         if t == Type::BigNum {
             return self.to_bignum().map(|n| Self::BigNum(Box::new(n)));
@@ -407,6 +469,12 @@ impl Value {
         }
     }
     pub(crate) fn unary(self, abs: bool) -> Result<Self> {
+        if let Self::Decimal(mut d) = self {
+            if !abs || d.coefficient.is_negative() {
+                d.coefficient = -d.coefficient;
+            }
+            return Ok(Self::Decimal(d));
+        }
         if let Self::BigNum(n) = self {
             return Ok(Self::BigNum(Box::new(if abs { n.abs() } else { -*n })));
         }
@@ -444,6 +512,17 @@ impl Value {
         }
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        if matches!(self, Self::Decimal(_)) || matches!(other, Self::Decimal(_)) {
+            let scale = |v: &Value| match v {
+                Self::Decimal(d) => Some(d.scale),
+                Self::BigNum(_) => Some(0),
+                _ if v.ty().integer() => Some(0),
+                _ => None,
+            };
+            if let (Some(x), Some(y)) = (scale(self), scale(other)) {
+                return Ok(self.scaled(x.max(y))?.cmp(&other.scaled(x.max(y))?));
+            }
+        }
         if self.ty().common(other.ty()) == Type::BigNum
             && let (Some(a), Some(b)) = (self.exact_integer(), other.exact_integer())
         {
@@ -486,6 +565,13 @@ impl Value {
                 LtEq => ord.is_le(),
                 _ => unreachable!(),
             }));
+        }
+        if matches!(self, Self::Decimal(_)) || matches!(r, Self::Decimal(_)) {
+            match self.ty().decimal_result(r.ty(), Some(op)) {
+                Type::Decimal(w, s) => return Decimal::binary(self, op, r, w, s),
+                Type::Double => {}
+                _ => return Err("unsupported decimal arithmetic".into()),
+            }
         }
         let ty = self.ty().common(r.ty());
         if ty == Type::BigNum && *op != Div {

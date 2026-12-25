@@ -46,6 +46,33 @@ fn verified_error(error: &Error, expected: &str) -> bool {
     if matches!(error, Error::InvalidNumericText) && expected == "invalid numeric cast" {
         return true;
     }
+    if matches!(error, Error::DecimalConversion(_)) {
+        if expected == "Could not cast value" && detail.starts_with("Could not cast value ") {
+            return true;
+        }
+        if let Some(body) = expected
+            .strip_prefix("<REGEX>:Conversion Error.*")
+            .and_then(|s| s.strip_suffix(".*"))
+            && let Some((first, last)) = body.split_once(".*")
+            && literal(first)
+            && first.split_whitespace().count() >= 2
+            && literal(last)
+            && last
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.len() >= 2)
+            && let Some(rest) = detail.strip_prefix(first)
+        {
+            return rest.starts_with(' ')
+                && rest.match_indices(last).any(|(i, _)| {
+                    rest[..i].ends_with(' ')
+                        && rest[i + last.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !c.is_ascii_alphanumeric())
+                });
+        }
+    }
     match expected.strip_prefix("<REGEX>:") {
         Some(pattern) => diagnostic_pattern(pattern, class, detail),
         None => expected == detail || expected == class || expected == error.to_string(),
@@ -70,6 +97,10 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
         ));
     }
     let mut wanted: Vec<Vec<_>> = expected.iter().map(|s| s.split('\t').collect()).collect();
+    // SQLLogicTest also permits one value per line in row-major order.
+    if width > 1 && wanted.iter().all(|r| r.len() == 1) && expected.len().is_multiple_of(width) {
+        wanted = expected.chunks_exact(width).map(<[_]>::to_vec).collect();
+    }
     if wanted.iter().any(|r| r.len() != width) {
         return Err("unsupported expected row width".into());
     }
@@ -106,6 +137,24 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
                             && n.is_finite()
                             && (x - n).abs() <= n.abs() * 0.01 + 1e-8)
                 }),
+                Value::Decimal(d) => {
+                    // Compare exact decimal values, ignoring only fractional padding.
+                    fn normalized(s: &str) -> &str {
+                        if let Some((whole, frac)) = s.split_once('.')
+                            && !frac.is_empty()
+                            && frac.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            let trimmed = s.trim_end_matches('0');
+                            return if trimmed.ends_with('.') {
+                                whole
+                            } else {
+                                trimmed
+                            };
+                        }
+                        s
+                    }
+                    normalized(&d.to_string()) == normalized(s)
+                }
                 Value::Bool(b) => {
                     s.eq_ignore_ascii_case(if *b { "true" } else { "false" })
                         || s == if *b { "1" } else { "0" }
@@ -274,6 +323,29 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_decimal_and_flat_row_checks() {
+        assert_eq!(run("query II\nselect 1.20,2.00\n----\n1.2\n2").2, "PASS");
+        for expected in ["1.2", "1.2\n2\n3", "1.200000000000000001\n2", "2\n1.2"] {
+            assert_ne!(
+                run(&format!("query II\nselect 1.20,2.00\n----\n{expected}")).2,
+                "PASS"
+            );
+        }
+        let pattern = "<REGEX>:Conversion Error.*Casting value.*is out of range.*";
+        for (sql, pass) in [
+            ("9.99::decimal(2,1)", true),
+            ("'9.99'::decimal(2,1)", false),
+            ("1::decimal(0)", false),
+            ("1::unsupported", false),
+        ] {
+            assert_eq!(
+                run(&format!("statement error\nselect {sql}\n----\n{pattern}")).2 == "PASS",
+                pass
+            );
+        }
+    }
+
     #[test]
     fn checks_order_and_values() {
         assert_eq!(run("query I rowsort\nvalues (2),(1)\n----\n1\n2").2, "PASS");

@@ -11,8 +11,10 @@ pub enum Error {
     Conversion(&'static str),
     IntegerConversion(String),
     BigNumConversion(String),
+    DecimalConversion(String),
     InvalidNumericText,
     DivisionByZero,
+    DecimalDivisionByZero,
 }
 
 impl From<String> for Error {
@@ -64,18 +66,24 @@ impl Error {
             Self::Range(s) => ("Out of Range Error", s),
             Self::Overflow(s) => ("Out of Range Error", s),
             Self::Conversion(s) => ("Conversion Error", s),
-            Self::IntegerConversion(s) | Self::BigNumConversion(s) => ("Conversion Error", s),
+            Self::IntegerConversion(s) | Self::DecimalConversion(s) | Self::BigNumConversion(s) => {
+                ("Conversion Error", s)
+            }
             Self::InvalidNumericText => ("Conversion Error", "Could not convert string"),
+            Self::DecimalDivisionByZero => {
+                ("Invalid Input Error", "decimal_division: division by zero")
+            }
             Self::DivisionByZero => ("Invalid Input Error", "Division by zero"),
         })
     }
 
     pub(crate) fn message(self) -> String {
         match self {
-            Self::Other(s) | Self::BigNumConversion(s) => s,
+            Self::Other(s) | Self::DecimalConversion(s) | Self::BigNumConversion(s) => s,
             Self::Range(s) | Self::Conversion(s) => s.into(),
             Self::Overflow(_) => "integer overflow".into(),
             Self::IntegerConversion(_) => "integer out of range".into(),
+            Self::DecimalDivisionByZero => "decimal_division: division by zero".into(),
             Self::DivisionByZero => "Division by zero".into(),
             Self::InvalidNumericText => "invalid numeric cast".into(),
         }
