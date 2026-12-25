@@ -1,4 +1,3 @@
-mod csv;
 mod mutation;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -242,6 +241,8 @@ impl Input {
         Ok(())
     }
 }
+
+mod csv;
 
 struct Source {
     relation: Relation,
