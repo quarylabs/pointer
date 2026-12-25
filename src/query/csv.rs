@@ -189,6 +189,16 @@ impl Scan {
         }
         let delim = self.delimiter.unwrap_or_else(|| detect_delimiter(input));
         let records = self.records(input, delim)?;
+        if records.is_empty() && !self.columns.is_empty() && self.header != Some(true) {
+            let (names, types) = self.columns.iter().cloned().unzip();
+            return Ok(Table {
+                types,
+                data: Output {
+                    names,
+                    rows: vec![],
+                },
+            });
+        }
         let first = records.first().ok_or("empty CSV fixture")?;
         let width = first.len();
         let header = self.header.unwrap_or_else(|| {
