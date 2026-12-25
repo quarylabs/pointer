@@ -14,7 +14,7 @@ use std::{
 };
 use transaction::{Command, Transaction};
 use value::Type;
-pub use value::Value;
+pub use value::{List, Value};
 
 type Result<T> = std::result::Result<T, String>;
 pub type Row = Vec<Value>;
@@ -150,7 +150,8 @@ impl Parser {
                 } else {
                     json::Function::String
                 };
-                left = fun.expression(left, Some(Box::new(self.expr(5, depth + 1)?)))?;
+                left =
+                    fun.expression(left, Some(Box::new(json::parse_path(self, 5, depth + 1)?)))?;
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 3 && self.keyword("is") {
@@ -248,7 +249,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
-            Self::Json(fun, ..) => fun.ty(),
+            Self::Json(fun, _, path) => fun.ty(path.as_deref()),
             Self::Not(_) => Type::Bool,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
@@ -285,10 +286,7 @@ impl Expr {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
-            Self::Json(fun, x, path) => fun.eval(
-                x.eval(row)?,
-                path.as_ref().map(|p| p.eval(row)).transpose()?,
-            ),
+            Self::Json(fun, x, path) => fun.eval(x.eval(row)?, path.as_deref(), row),
             Self::Not(x) => match x.eval(row)? {
                 Value::Null => Ok(Value::Null),
                 Value::Bool(b) => Ok(Value::Bool(!b)),

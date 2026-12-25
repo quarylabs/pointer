@@ -10,6 +10,7 @@ pub(crate) enum Type {
     Double,
     Text,
     Json,
+    List(&'static Type),
 }
 impl Type {
     pub fn common(self, other: Self) -> Self {
@@ -43,10 +44,42 @@ pub enum Value {
     Real(f64),
     Text(String),
     Json(String),
+    List(std::sync::Arc<List>),
 }
+#[derive(Debug, Clone, PartialEq)]
+pub struct List {
+    pub(crate) ty: Type,
+    pub(crate) values: Vec<Value>,
+}
+
+impl List {
+    pub fn as_slice(&self) -> &[Value] {
+        &self.values
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            Self::List(list) => {
+                write!(f, "[")?;
+                for (i, v) in list.values.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    if let Self::Text(s) = v
+                        && (s.is_empty()
+                            || s.eq_ignore_ascii_case("NULL")
+                            || s.trim() != s
+                            || s.contains([',', '[', ']', '\'', '"', '\\']))
+                    {
+                        write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?;
+                    } else {
+                        write!(f, "{v}")?;
+                    }
+                }
+                write!(f, "]")
+            }
             Self::Bool(b) => write!(f, "{b}"),
             Self::Null => write!(f, "NULL"),
             Self::Int(n) => write!(f, "{n}"),
@@ -66,6 +99,7 @@ impl Value {
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
             Self::Json(_) => Type::Json,
+            Self::List(list) => list.ty,
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {
@@ -143,6 +177,20 @@ impl Value {
                 let text = if matches!(self, Self::Text(_)) { a } else { b };
                 Self::Text(text.clone()).cast(Type::Json)?;
                 Ok(a.cmp(b))
+            }
+            (Self::List(a), Self::List(b)) if a.ty == b.ty => {
+                for (l, r) in a.values.iter().zip(&b.values) {
+                    let ord = match (l, r) {
+                        (Self::Null, _) | (_, Self::Null) => {
+                            (*l == Self::Null).cmp(&(*r == Self::Null))
+                        }
+                        _ => l.compare(r)?,
+                    };
+                    if !ord.is_eq() {
+                        return Ok(ord);
+                    }
+                }
+                Ok(a.values.len().cmp(&b.values.len()))
             }
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {

@@ -161,3 +161,95 @@ fn path_keys_keep_non_quote_escapes_literal() {
         [Json("1".into()), Json("3".into())]
     );
 }
+
+#[test]
+fn ordered_path_lists_preserve_missing_and_null_values() {
+    let result = row(r#"select
+        json_array_length(j, ['$.a', 'b', '/c', 'missing', 'n', 'a']),
+        json_exists(j, ['$.n', '$.missing', 'n']),
+        json_type(j, ['n', 'missing']),
+        j -> ['n','missing','a'],
+        j ->> ['n','missing','s'],
+        json_value(j, ['a','c','n','missing'])
+        from (select json '{"a":[1,2],"b":[],"c":42,"n":null,"s":"NULL"}' as j) t"#);
+    let expected = [
+        vec![Int(2), Int(0), Int(0), Null, Int(0), Int(2)],
+        vec![Bool(true), Bool(false), Bool(true)],
+        vec![Text("NULL".into()), Null],
+        vec![Json("null".into()), Null, Json("[1,2]".into())],
+        vec![Null, Null, Text("NULL".into())],
+        vec![Null, Text("42".into()), Null, Null],
+    ];
+    assert_eq!(result.len(), expected.len());
+    for (value, items) in result.iter().zip(expected) {
+        let List(list) = value else {
+            panic!("expected list: {value:?}")
+        };
+        assert_eq!(list.as_slice(), items);
+    }
+    assert_eq!(result[2].to_string(), "['NULL', NULL]");
+    assert_eq!(result[3].to_string(), "[null, NULL, [1,2]]");
+}
+
+#[test]
+fn path_lists_propagate_sql_null_and_validate_all_paths() {
+    assert_eq!(
+        row("select json_exists(NULL,['a']), json_array_length(NULL,[]), json_extract('[]', NULL)"),
+        [Null, Null, Null]
+    );
+    assert_eq!(row("select json_exists('null',[])")[0].to_string(), "[]");
+    for sql in [
+        "select json_exists('bad',[])",
+        "select json_type(NULL,['a', '$.bad['])",
+        "select json_array_length('{}',['a',NULL])",
+        "select json_extract('[]',['$[*]'])",
+        "select json_exists('{}',[p]) from (select 'a' as p) t",
+        "select json_exists('{}',p) from (select json_extract_string('[]',['a']) as p) t",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn json_cast_uses_typed_list_items_not_sql_display() {
+    assert_eq!(
+        row(r#"select
+        json_extract_string('["true","a,b"]', ['$[0]','$[1]','missing'])::json,
+        json_extract('["true",null]', ['$[0]','$[1]','missing'])::json,
+        json_exists('null',['$','missing'])::json,
+        json_array_length('[]',['$','missing'])::json"#),
+        [
+            Json(r#"["true","a,b",null]"#.into()),
+            Json(r#"["true",null,null]"#.into()),
+            Json("[true,false]".into()),
+            Json("[0,null]".into())
+        ]
+    );
+}
+
+#[test]
+fn parentheses_preserve_constant_path_lists() {
+    assert_eq!(
+        row("select json_exists('{}', ((['a']))), '[]' -> (['$'])")
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["[false]", "[[]]"]
+    );
+    assert!(
+        Session::default()
+            .execute_one("select json_exists('{}', (['a'])")
+            .is_err()
+    );
+}
+
+#[test]
+fn arrow_cast_requires_parenthesizing_the_result() {
+    for sql in [
+        "select '{}' -> (['a'])::json",
+        "select '{}' ->> ['a']::varchar",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(row("select ('{}' -> ['a'])::json"), [Json("[null]".into())]);
+}
