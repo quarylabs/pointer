@@ -1,4 +1,4 @@
-use super::{Expr, Parser, Result, StoredTable};
+use super::{Expr, Output, Parser, Projection, Result, StoredTable};
 use crate::{Row, Token};
 use std::collections::{HashMap, HashSet};
 
@@ -14,16 +14,12 @@ impl ConflictClause {
 }
 
 struct ConflictUpdate {
-    name: String,
     assignments: Vec<(String, Option<Expr>)>,
     filter: Option<Expr>,
 }
 
 impl Parser {
-    pub(in crate::query) fn conflict_clause(
-        &mut self,
-        name: &str,
-    ) -> Result<Option<Box<ConflictClause>>> {
+    pub(in crate::query) fn conflict_clause(&mut self) -> Result<Option<Box<ConflictClause>>> {
         if !self.keyword("on") {
             return Ok(None);
         }
@@ -64,7 +60,6 @@ impl Parser {
                 }
             }
             Some(ConflictUpdate {
-                name: name.to_owned(),
                 assignments,
                 filter: self.filter()?,
             })
@@ -74,7 +69,13 @@ impl Parser {
 }
 
 impl StoredTable {
-    pub(super) fn upsert(&mut self, clause: ConflictClause, rows: Vec<Row>) -> Result<()> {
+    pub(super) fn upsert(
+        &mut self,
+        name: &str,
+        clause: ConflictClause,
+        rows: Vec<Row>,
+        mut projection: Projection,
+    ) -> Result<Output> {
         let mut slots = vec![];
         for col in clause.target {
             let slot = self.slot(&col)?;
@@ -90,10 +91,10 @@ impl StoredTable {
         let mut assignments = vec![];
         let mut filter = None;
         if let Some(update) = clause.update {
-            let mut bindings = self.bindings(&update.name);
+            let mut bindings = self.bindings(name);
             let width = bindings.len();
             bindings.extend(self.bindings("excluded"));
-            let bind = |expr: &mut Expr| expr.bind_visible(&bindings, width);
+            let bind = |expr: &mut Expr| expr.bind_visible(&bindings, &mut [], 0, width);
             for (col, expr) in update.assignments {
                 let slot = self.slot(&col)?;
                 if assignments.iter().any(|(i, _)| *i == slot) {
@@ -111,7 +112,7 @@ impl StoredTable {
 
         let stored = &self.table.data.rows;
         let mut inserts = vec![];
-        let mut updates = HashMap::new();
+        let mut updates = std::collections::BTreeMap::new();
         {
             // Match against the statement snapshot, never against earlier SET results.
             let existing: HashMap<_, _> = stored
@@ -162,6 +163,11 @@ impl StoredTable {
         for key in &self.constraints {
             key.check(result.clone())?;
         }
+        if !projection.exprs.is_empty() {
+            for row in updates.values().chain(&inserts) {
+                projection.push(row)?;
+            }
+        }
         if !updates.is_empty() {
             self.versions();
             for (i, row) in updates {
@@ -170,6 +176,6 @@ impl StoredTable {
             }
         }
         self.append(inserts);
-        Ok(())
+        Ok(projection.result)
     }
 }

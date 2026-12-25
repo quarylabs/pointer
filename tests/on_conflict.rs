@@ -232,3 +232,30 @@ fn regex_and_or_keep_excluded_columns_qualified_only() {
         ["force", "keep", "new"].map(|s| vec![pointer::Value::Text(s.into())])
     );
 }
+
+#[test]
+fn returning_projects_only_applied_actions_and_errors_roll_back_the_batch() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int primary key, v int, label varchar);
+                insert into t values (1,2,'old'),(2,4,'keep')",
+    )
+    .unwrap();
+    let out = db
+        .execute_one(
+            "insert into t as dest values (1,3,'x'),(1,3,'x'),(2,5,'x'),(3,6,'x')
+        on conflict(id) do update set v=v+excluded.v where label like 'o%'
+        returning dest.id, v",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1), Int(5)], vec![Int(3), Int(6)]]);
+    let before = db.execute_one("select * from t").unwrap().rows;
+    assert!(
+        db.execute_one(
+            "insert into t values (1,7,'x'),(4,0,'x')
+        on conflict do update set v=excluded.v returning 10//v"
+        )
+        .is_err()
+    );
+    assert_eq!(db.execute_one("select * from t").unwrap().rows, before);
+}
