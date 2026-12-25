@@ -229,10 +229,14 @@ impl Input<'_> {
             }
         }
         if matches!(kind, Join::Right | Join::Full) {
-            for (matched, r) in matched_right.into_iter().zip(right.rows.iter()) {
+            let mut right_rows = right.rows;
+            for (i, matched) in matched_right.into_iter().enumerate() {
                 if !matched {
                     let mut row = vec![Value::Null; left_width];
-                    row.extend_from_slice(r);
+                    match &mut right_rows {
+                        Cow::Borrowed(input) => row.extend_from_slice(&input[i]),
+                        Cow::Owned(input) => row.append(&mut input[i]),
+                    }
                     rows.push(row);
                 }
             }
