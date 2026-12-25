@@ -36,6 +36,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    schema_only: bool,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }

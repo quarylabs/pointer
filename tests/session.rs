@@ -1,6 +1,30 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn from_first_distinct_requires_explicit_select() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); insert into t values (1),(1),(2)")
+        .unwrap();
+    for sql in [
+        "from t distinct",
+        "from t s distinct",
+        "from t distinct order by x limit 2",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("from t order by x limit 2").unwrap().rows,
+        [vec![Int(1)], vec![Int(1)]]
+    );
+    assert_eq!(
+        db.execute_one("from t s select distinct x order by x limit 2")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)]]
+    );
+}
+
+#[test]
 fn distinct_compares_complete_projected_rows() {
     let mut db = Session::default();
     let out = db
