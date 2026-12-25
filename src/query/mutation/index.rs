@@ -320,6 +320,26 @@ mod tests {
     }
 
     #[test]
+    fn returning_errors_leave_indexed_keys_unchanged() {
+        let mut db = Session::default();
+        db.execute("create table t(k int, v varchar); insert into t values (1,'2'),(1,'bad'); create index idx on t(k)").unwrap();
+        assert!(
+            db.execute("update t set k=3 where k=1 returning cast(v as int)")
+                .is_err()
+        );
+        compare(&mut db, 1, 2);
+        compare(&mut db, 3, 0);
+        assert_eq!(
+            db.execute_one("update t set k=3 where k=1 returning k")
+                .unwrap()
+                .rows,
+            [vec![Value::Int(3)], vec![Value::Int(3)]]
+        );
+        compare(&mut db, 1, 0);
+        compare(&mut db, 3, 2);
+    }
+
+    #[test]
     fn self_copy_appends_duplicate_postings() {
         let mut db = Session::default();
         db.execute(
