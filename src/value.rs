@@ -4,30 +4,40 @@ use num_bigint::BigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 use std::borrow::Cow;
 use std::fmt;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Type {
-    Null,
-    Mixed,
-    Bool,
-    Date,
-    Timestamp,
-    // Each integer family is ordered by width for common type inference.
-    TinyInt,
-    SmallInt,
-    Int,
-    BigInt,
-    HugeInt,
-    UTinyInt,
-    USmallInt,
-    UInt,
-    UBigInt,
-    UHugeInt,
-    BigNum,
-    Decimal(u32, u32),
-    Float,
-    Double,
-    Text,
+use std::sync::Arc;
+// Keep bound types Copy: a list is a scalar leaf plus its nesting depth.
+macro_rules! sql_types {
+    ($($name:ident),*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub(crate) enum Leaf { $($name,)* Decimal(u32, u32) }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub(crate) enum Type { $($name,)* Decimal(u32, u32), Mixed, List(Leaf, u8) }
+
+        impl Type {
+            pub fn list(self) -> Self {
+                match self {
+                    Self::List(leaf, depth) if depth < 64 => Self::List(leaf, depth + 1),
+                    Self::Mixed | Self::List(..) => Self::Mixed,
+                    Self::Decimal(w,s) => Self::List(Leaf::Decimal(w,s), 1),
+                    $(Self::$name => Self::List(Leaf::$name, 1),)*
+                }
+            }
+            pub fn child(self) -> Result<Self> {
+                Ok(match self {
+                    Self::List(Leaf::Decimal(w,s), 1) => Self::Decimal(w,s),
+                    $(Self::List(Leaf::$name, 1) => Self::$name,)*
+                    Self::List(leaf, n) => Self::List(leaf, n-1),
+                    _ => return Err("expected list".into()),
+                })
+            }
+        }
+    }
 }
+// Integer families are ordered by width for common type inference.
+sql_types!(
+    Null, Bool, Date, Timestamp, TinyInt, SmallInt, Int, BigInt, HugeInt, UTinyInt, USmallInt,
+    UInt, UBigInt, UHugeInt, BigNum, Float, Double, Text
+);
 impl Type {
     pub fn temporal(self) -> bool {
         matches!(self, Self::Date | Self::Timestamp)
@@ -53,6 +63,7 @@ impl Type {
         Ok(match self {
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("no common type".into()),
+            Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
             Self::Bool => "BOOLEAN",
             Self::Date => "DATE",
             Self::Timestamp => "TIMESTAMP",
@@ -91,6 +102,10 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
+            (Self::List(..), Self::List(..)) => {
+                self.child().unwrap().common(other.child().unwrap()).list()
+            }
+            (Self::List(..), _) | (_, Self::List(..)) => Self::Mixed,
             (a, b) if a.temporal() && b.temporal() => Self::Timestamp,
             (Self::Decimal(..), _) | (_, Self::Decimal(..)) => self.decimal_result(other, None),
             (Self::BigNum, t) | (t, Self::BigNum) if t.integer() => Self::BigNum,
@@ -163,6 +178,7 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
+    List(Arc<super::List>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -186,6 +202,7 @@ impl fmt::Display for Value {
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
+            Self::List(l) => l.fmt(f),
         }
     }
 }
@@ -211,6 +228,7 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
+            Self::List(l) => l.ty,
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {
@@ -333,9 +351,36 @@ impl Value {
             _ => Err("unsupported TIMESTAMP cast".into()),
         }
     }
+    pub(crate) fn try_cast(self, t: Type) -> Result<Self> {
+        // Conversion errors null the affected element, not the containing list.
+        if matches!(t, Type::List(..))
+            && let Self::List(list) = self
+        {
+            let child = t.child()?;
+            return super::List::convert(t, Arc::unwrap_or_clone(list).values, |v| {
+                v.try_cast(child)
+            });
+        }
+        match self.cast(t) {
+            Err(
+                Error::Conversion(_)
+                | Error::IntegerConversion(_)
+                | Error::DecimalConversion(_)
+                | Error::BigNumConversion(_)
+                | Error::InvalidNumericText,
+            ) => Ok(Self::Null),
+            result => result,
+        }
+    }
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
+        }
+        if matches!(t, Type::List(..)) {
+            let Self::List(l) = self else {
+                return Err("expected list".into());
+            };
+            return super::List::build(t, Arc::unwrap_or_clone(l).values);
         }
         if t == Type::Timestamp {
             return self.as_timestamp().map(Self::Timestamp);
@@ -573,6 +618,7 @@ impl Value {
             return Ok(self.integer().is_none().cmp(&other.integer().is_none()));
         }
         match (self, other) {
+            (Self::List(a), Self::List(b)) => a.compare(b),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             (Self::Date(a), Self::Date(b)) => Ok(a.cmp(b)),
@@ -585,6 +631,13 @@ impl Value {
             }
         }
     }
+    pub(crate) fn compare_promoted(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::Timestamp(a), Self::Date(b)) => Ok(a.cmp(&super::Timestamp::new(*b, 0)?)),
+            (Self::Date(a), Self::Timestamp(b)) => Ok(super::Timestamp::new(*a, 0)?.cmp(b)),
+            _ => self.compare(other),
+        }
+    }
     pub(crate) fn binary(&self, op: &Token, r: &Self) -> Result<Self> {
         use Token::*;
         if matches!(self, Self::Null) || matches!(r, Self::Null) {
@@ -594,13 +647,11 @@ impl Value {
             // Coerce strings for predicates only: mixed sort keys must have
             // a single total order, not alternate lexical and calendar order.
             let ord = match (self, r) {
-                (Self::Timestamp(a), Self::Date(b)) => a.cmp(&super::Timestamp::new(*b, 0)?),
-                (Self::Date(a), Self::Timestamp(b)) => super::Timestamp::new(*a, 0)?.cmp(b),
                 (Self::Timestamp(a), Self::Text(s)) => a.cmp(&super::Timestamp::parse(s)?),
                 (Self::Text(s), Self::Timestamp(b)) => super::Timestamp::parse(s)?.cmp(b),
                 (Self::Date(a), Self::Text(s)) => a.cmp(&super::Date::parse(s)?),
                 (Self::Text(s), Self::Date(b)) => super::Date::parse(s)?.cmp(b),
-                _ => self.compare(r)?,
+                _ => self.compare_promoted(r)?,
             };
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),

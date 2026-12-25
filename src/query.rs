@@ -12,6 +12,7 @@ enum GroupKey {
     Date(super::Date),
     Timestamp(super::Timestamp),
     Text(String),
+    List(Vec<GroupKey>),
     // Keep exact keys without imposing i128 alignment on the entire hash table.
     Integer([u8; 16]),
     BigNum(Box<num_bigint::BigInt>),
@@ -27,6 +28,9 @@ impl GroupKey {
             Value::Date(d) => return Self::Date(*d),
             Value::Timestamp(t) => return Self::Timestamp(*t),
             Value::Text(s) => return Self::Text(s.clone()),
+            Value::List(l) => {
+                return Self::List(l.values.iter().map(|v| Self::new(v, v.ty())).collect());
+            }
             Value::Decimal(d) if ty != Type::Double => {
                 return Self::Decimal(Box::new(d.coefficient.clone()), d.scale);
             }
@@ -268,6 +272,7 @@ pub(super) enum Aggregate {
     Min(Expr),
     Max(Expr),
     Sum(Expr),
+    List(Expr, super::list::Budget),
 }
 pub(super) struct Distinct {
     ty: Type,
@@ -344,6 +349,21 @@ impl Aggregate {
 
     fn update(&mut self, state: &mut Value, ty: Type, row: &[Value], group: usize) -> Result<()> {
         match self {
+            Self::List(x, budget) => {
+                let value = x.eval(row)?.cast(ty.child()?)?;
+                budget.charge(&value)?;
+                if *state == Value::Null {
+                    *state = super::List::build(ty, vec![])?;
+                }
+                let Value::List(l) = state else {
+                    unreachable!()
+                };
+                let l = std::sync::Arc::make_mut(l);
+                l.values
+                    .try_reserve(1)
+                    .map_err(|_| "not enough memory for LIST")?;
+                l.values.push(value);
+            }
             Self::Count(_) | Self::CountDistinct(..) => {
                 if let Self::Count(Some(x)) | Self::CountDistinct(x, _) = self {
                     let value = x.eval(row)?;
@@ -762,6 +782,13 @@ impl Parser {
                         };
                         self.expect(Token::RParen)?;
                         items.push(Item::Aggregate(count, self.alias()?))
+                    } else if self.function("list") || self.function("array_agg") {
+                        let arg = self.expr(0, 0)?;
+                        self.expect(Token::RParen)?;
+                        items.push(Item::Aggregate(
+                            Aggregate::List(arg, Default::default()),
+                            self.alias()?,
+                        ))
                     } else if self.function("sum") {
                         let arg = self.expr(0, 0)?;
                         self.expect(Token::RParen)?;
@@ -972,6 +999,9 @@ impl Session {
                 for ty in &mut table.types {
                     match ty {
                         Type::Null => *ty = Type::Int,
+                        Type::List(crate::value::Leaf::Null, depth) => {
+                            *ty = Type::List(crate::value::Leaf::Int, *depth)
+                        }
                         Type::Mixed => return Err("unsupported mixed column types".into()),
                         _ => {}
                     }
@@ -1148,6 +1178,7 @@ impl Session {
                 let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
                     || (ty == Type::Timestamp && (!insert_target || !single))
+                    || (matches!(ty, Type::List(..)) && (!insert_target || !single))
                     || (!insert_target && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!insert_target
                         && ty == Type::Double
@@ -1167,7 +1198,24 @@ impl Session {
                 let first = key
                     .nulls_first
                     .unwrap_or_else(|| self.default_null_order.first(key.descending));
-                for slot in key.resolve(&branches)? {
+                for mut slot in key.resolve(&branches)? {
+                    // Direct inserts must keep exact elements for the destination cast.
+                    // Sort by a hidden common-typed key when list types differ.
+                    let ty = types[slot];
+                    if insert_target
+                        && single
+                        && matches!(ty, Type::List(..))
+                        && result
+                            .rows
+                            .iter()
+                            .any(|r| r[slot] != Value::Null && r[slot].ty() != ty)
+                    {
+                        for row in &mut result.rows {
+                            row.push(row[slot].clone().cast(ty)?);
+                        }
+                        slot = types.len();
+                        types.push(ty);
+                    }
                     // UNION ALL and VALUES may contain mixed types. Reject incomparable
                     // keys before handing an infallible comparator to sort_by.
                     let mut sample = None;
@@ -1177,6 +1225,11 @@ impl Session {
                         .map(|row| &row[slot])
                         .filter(|v| **v != Value::Null)
                     {
+                        // An empty list compares with any list, so a sample alone cannot
+                        // prove the remaining child types are mutually comparable.
+                        if matches!(value, Value::List(_)) && types[slot] == Type::Mixed {
+                            return Err("incompatible list sort types".into());
+                        }
                         if matches!(value, Value::BigNum(_) | Value::Decimal(_)) {
                             match types[slot] {
                                 Type::Mixed => {
@@ -1355,6 +1408,15 @@ impl Session {
                             exprs.push(Expr::Literal(Value::BigInt(0)));
                             types.push(Type::BigInt);
                         }
+                        Aggregate::List(x, _) => {
+                            x.bind(&names, &columns)?;
+                            let ty = x.ty(&columns).list();
+                            if ty == Type::Mixed {
+                                return Err("invalid LIST element type".into());
+                            }
+                            exprs.push(Expr::Literal(Value::Null));
+                            types.push(ty);
+                        }
                         Aggregate::Sum(x) => {
                             x.bind(&names, &columns)?;
                             exprs.push(Expr::Literal(Value::Null));
@@ -1411,13 +1473,18 @@ impl Session {
                 }
             }
         }
-        let project = |row: &[Value]| -> Result<super::Row> {
+        let mut budget = super::list::Budget::default();
+        let mut project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
                 .try_reserve_exact(exprs.len())
                 .map_err(|_| "not enough memory for projection")?;
             for expr in &exprs {
-                values.push(expr.eval(row)?);
+                let value = expr.eval(row)?;
+                if !matches!(expr, Expr::Slot(_)) && matches!(value, Value::List(_)) {
+                    budget.charge(&value)?;
+                }
+                values.push(value);
             }
             Ok(values)
         };
@@ -1466,8 +1533,12 @@ impl Session {
             && columns.len() == 1
             && let Cow::Owned(mut input) = rows
         {
+            let mut budget = super::list::Budget::default();
             for row in &mut input {
                 row[0] = exprs[0].eval(row)?;
+                if !matches!(exprs[0], Expr::Slot(_)) && matches!(row[0], Value::List(_)) {
+                    budget.charge(&row[0])?;
+                }
             }
             out.rows = input;
             return Ok(Table { types, data: out });

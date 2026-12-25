@@ -1,3 +1,6 @@
+mod list;
+pub use list::List;
+use list::ListFn;
 mod date;
 pub use date::{Date, Timestamp};
 mod decimal;
@@ -68,7 +71,7 @@ impl Parser {
         }
     }
     fn ty(&mut self) -> Result<Type> {
-        match self.tokens.next() {
+        let mut ty = match self.tokens.next() {
             Some(Token::Word(w))
                 if matches!(
                     w.value.to_ascii_lowercase().as_str(),
@@ -78,14 +81,32 @@ impl Parser {
                 self.decimal_type()
             }
             Some(Token::Word(w)) => Type::parse(&w.value),
-            _ => Err("expected type".into()),
+            _ => return Err("expected type".into()),
+        }?;
+        while self
+            .tokens
+            .as_slice()
+            .starts_with(&[Token::LBracket, Token::RBracket])
+        {
+            self.tokens.next();
+            self.tokens.next();
+            ty = ty.list();
+            if ty == Type::Mixed {
+                return Err("list depth limit".into());
+            }
         }
+        if self.peek() == &Token::LBracket {
+            return Err("fixed-size arrays not supported".into());
+        }
+        Ok(ty)
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
         if depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if self.eat(Token::LParen) {
+        let mut left = if let Some(list) = self.list_expr(depth)? {
+            list
+        } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             x
@@ -232,7 +253,9 @@ impl Parser {
         };
         let mut chain = 0;
         loop {
-            if self.eat(Token::DoubleColon) {
+            if self.eat(Token::LBracket) {
+                left = self.subscript(left, depth)?;
+            } else if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?, false);
             } else if self.eat(Token::ExclamationMark) {
                 left = Expr::Numeric(NumericFn::Factorial, vec![left], Type::Null);
@@ -279,6 +302,7 @@ impl Parser {
     }
 }
 enum Expr {
+    ListCall(ListFn, Vec<Expr>, Type),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
@@ -302,7 +326,8 @@ impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
-            Self::Numeric(_, args, _)
+            Self::ListCall(_, args, _)
+            | Self::Numeric(_, args, _)
             | Self::Calendar(_, args)
             | Self::TextCall(_, args)
             | Self::Concat(args)
@@ -333,6 +358,12 @@ impl Expr {
                     function.check(arg.ty(columns))?;
                 }
             }
+            Self::ListCall(function, args, ty) => {
+                for arg in args.iter_mut() {
+                    arg.bind(names, columns)?;
+                }
+                *ty = function.bind(args, columns)?;
+            }
             Self::Numeric(function, args, ty) => {
                 for arg in args.iter_mut() {
                     arg.bind(names, columns)?;
@@ -340,8 +371,21 @@ impl Expr {
                 *ty = function.bind(args, columns)?;
             }
             Self::TextCall(function, args) => {
-                for (i, arg) in args.iter_mut().enumerate() {
+                for arg in args.iter_mut() {
                     arg.bind(names, columns)?;
+                }
+                if args.iter().any(|x| matches!(x.ty(columns), Type::List(..))) {
+                    let op = match function {
+                        TextFn::Contains => ListFn::Contains,
+                        TextFn::Length => ListFn::Length,
+                        TextFn::Concat => ListFn::Pipe,
+                        _ => return Err("invalid list argument".into()),
+                    };
+                    let ty = op.bind(args, columns)?;
+                    *self = Self::ListCall(op, std::mem::take(args), ty);
+                    return Ok(());
+                }
+                for (i, arg) in args.iter().enumerate() {
                     function.check_type(i, arg.ty(columns))?;
                 }
                 if matches!(function, TextFn::Contains)
@@ -351,8 +395,12 @@ impl Expr {
                 }
             }
             Self::Concat(args) => {
-                for arg in args {
+                for arg in args.iter_mut() {
                     arg.bind(names, columns)?;
+                }
+                if args.iter().any(|x| matches!(x.ty(columns), Type::List(..))) {
+                    let ty = ListFn::Concat.bind(args, columns)?;
+                    *self = Self::ListCall(ListFn::Concat, std::mem::take(args), ty);
                 }
             }
             Self::Coalesce(args, ty) => {
@@ -382,6 +430,38 @@ impl Expr {
                 l.bind(names, columns)?;
                 r.bind(names, columns)?;
                 let (a, b) = (l.ty(columns), r.ty(columns));
+                if matches!(a, Type::List(..)) || matches!(b, Type::List(..)) {
+                    let ty = a.common(b);
+                    if *op == Token::Plus && ty != Type::Mixed {
+                        let Self::Binary(l, _, r) =
+                            std::mem::replace(self, Self::Literal(Value::Null))
+                        else {
+                            unreachable!()
+                        };
+                        *self = Self::ListCall(ListFn::Pipe, vec![*l, *r], ty);
+                        return Ok(());
+                    }
+                    if ty == Type::Mixed
+                        || !matches!(
+                            op,
+                            Token::Eq
+                                | Token::Neq
+                                | Token::Lt
+                                | Token::Gt
+                                | Token::LtEq
+                                | Token::GtEq
+                        )
+                    {
+                        return Err("incompatible list operands".into());
+                    }
+                    if a != ty {
+                        l.coerce(ty)
+                    }
+                    if b != ty {
+                        r.coerce(ty)
+                    }
+                    return Ok(());
+                }
                 if a.temporal() || b.temporal() {
                     if matches!(
                         op,
@@ -447,7 +527,7 @@ impl Expr {
             Self::Coalesce(_, ty) => *ty,
             Self::Concat(_) => Type::Text,
             Self::TypeOf(..) => Type::Text,
-            Self::Numeric(_, _, ty) => *ty,
+            Self::ListCall(_, _, ty) | Self::Numeric(_, _, ty) => *ty,
             Self::Calendar(function, _) => function.ty(),
             Self::TextCall(TextFn::Concat, args)
                 if args.iter().any(|arg| arg.ty(columns) == Type::Null) =>
@@ -500,6 +580,7 @@ impl Expr {
         match self {
             Self::Case(case) => case.eval(row),
             Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?)),
+            Self::ListCall(function, args, ty) => function.eval(args, *ty, row),
             Self::Numeric(function, args, ty) => function.eval(args, *ty, row),
             Self::Calendar(function, args) => function.eval(args, row),
             Self::TextCall(function, args) => function.eval(args, row),
@@ -544,16 +625,8 @@ impl Expr {
             Self::Literal(v) => Ok(v.clone()),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Abs(x) => x.eval(row)?.unary(true),
-            Self::Cast(x, t, try_cast) => match x.eval(row)?.cast(*t) {
-                Err(
-                    Error::Conversion(_)
-                    | Error::IntegerConversion(_)
-                    | Error::DecimalConversion(_)
-                    | Error::BigNumConversion(_)
-                    | Error::InvalidNumericText,
-                ) if *try_cast => Ok(Value::Null),
-                result => result,
-            },
+            Self::Cast(x, t, true) => x.eval(row)?.try_cast(*t),
+            Self::Cast(x, t, false) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => {
                 let left = match l.as_ref() {
                     Self::Literal(v) => v,
