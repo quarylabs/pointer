@@ -5,6 +5,7 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug)]
 pub(super) enum TextFn {
     Prefix,
+    Glob,
     Suffix,
     Contains,
     Instr,
@@ -44,7 +45,7 @@ impl TextFn {
 
     pub fn ty(self) -> Type {
         match self {
-            Self::Prefix | Self::Suffix | Self::Contains => Type::Bool,
+            Self::Prefix | Self::Suffix | Self::Contains | Self::Glob => Type::Bool,
             Self::Instr | Self::Length | Self::BitLength => Type::BigInt,
             _ => Type::Text,
         }
@@ -91,6 +92,7 @@ impl TextFn {
                 Text(s.repeat(n as usize))
             }
             (Self::Prefix, [Text(s), Text(pattern), _]) => Bool(s.starts_with(&pattern)),
+            (Self::Glob, [Text(s), Text(pattern), _]) => Bool(crate::glob::matches(&s, &pattern)),
             (Self::Suffix, [Text(s), Text(pattern), _]) => Bool(s.ends_with(&pattern)),
             (Self::Contains, [Text(s), Text(pattern), _]) => Bool(s.contains(&pattern)),
             (Self::Instr, [Text(s), Text(pattern), _]) => BigInt(

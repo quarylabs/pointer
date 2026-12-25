@@ -1,5 +1,6 @@
 mod conditional;
 use conditional::Case;
+mod glob;
 mod query;
 mod text;
 use text::TextFn;
@@ -65,6 +66,29 @@ impl Parser {
             _ => Err("expected type".into()),
         }
     }
+    fn glob_operator(&mut self) -> bool {
+        use sqlparser::keywords::Keyword;
+        // At a projection boundary, GLOB can be an implicit column alias.
+        match self.tokens.as_slice().get(1) {
+            None | Some(Token::EOF | Token::SemiColon | Token::Comma | Token::RParen) => false,
+            Some(Token::Word(w))
+                if matches!(
+                    w.keyword,
+                    Keyword::FROM
+                        | Keyword::WHERE
+                        | Keyword::GROUP
+                        | Keyword::HAVING
+                        | Keyword::ORDER
+                        | Keyword::LIMIT
+                        | Keyword::OFFSET
+                        | Keyword::UNION
+                ) =>
+            {
+                false
+            }
+            _ => self.keyword("glob"),
+        }
+    }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
         if depth > 64 {
             return Err("expression depth limit".into());
@@ -82,7 +106,7 @@ impl Parser {
                 self.tokens.next();
                 Expr::Literal(value)
             } else {
-                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+                Expr::Neg(Box::new(self.expr(8, depth + 1)?))
             }
         } else if self.keyword("case") {
             self.case_expr(depth + 1)?
@@ -162,6 +186,8 @@ impl Parser {
                 left = Expr::Cast(Box::new(left), self.ty()?);
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
+            } else if min <= 4 && self.glob_operator() {
+                left = Expr::TextCall(TextFn::Glob, vec![left, self.expr(5, depth + 1)?]);
             } else if min <= 3 && self.keyword("is") {
                 let negated = self.keyword("not");
                 self.require("null")?;
@@ -169,9 +195,9 @@ impl Parser {
             } else {
                 let prec = match self.peek() {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
-                    Token::StringConcat | Token::CaretAt => 4,
-                    Token::Plus | Token::Minus => 5,
-                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
+                    Token::StringConcat | Token::CaretAt => 5,
+                    Token::Plus | Token::Minus => 6,
+                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 7,
                     _ => break,
                 };
                 if prec < min {
