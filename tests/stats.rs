@@ -1,6 +1,18 @@
 use pointer::Session;
 
 #[test]
+fn repeated_summary_shares_one_payload() {
+    let mut db = Session::default();
+    assert_eq!(
+        row(
+            &mut db,
+            "select s.min, s.max from (select stats(i) s from range(250000) t(i) limit 1)"
+        ),
+        ["0", "249999"]
+    );
+}
+
+#[test]
 fn skipped_stats_do_not_raise_execution_errors() {
     let mut db = Session::default();
     assert_eq!(

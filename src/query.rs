@@ -1543,6 +1543,12 @@ impl Session {
             }
         }
         let mut budget = super::list::Budget::default();
+        // A folded STRUCT literal shares its payload across the entire projection.
+        for expr in &exprs {
+            if let Expr::Literal(value @ Value::Struct(_)) = expr {
+                budget.charge(value)?;
+            }
+        }
         let mut project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
@@ -1550,7 +1556,7 @@ impl Session {
                 .map_err(|_| "not enough memory for projection")?;
             for (i, expr) in exprs.iter().enumerate() {
                 let value = expr.eval(if i < input_end { row } else { &values })?;
-                if !matches!(expr, Expr::Slot(_))
+                if !matches!(expr, Expr::Slot(_) | Expr::Literal(Value::Struct(_)))
                     && matches!(value, Value::List(_) | Value::Struct(_))
                 {
                     budget.charge(&value)?;
@@ -1604,10 +1610,9 @@ impl Session {
             && columns.len() == 1
             && let Cow::Owned(mut input) = rows
         {
-            let mut budget = super::list::Budget::default();
             for row in &mut input {
                 row[0] = exprs[0].eval(row)?;
-                if !matches!(exprs[0], Expr::Slot(_))
+                if !matches!(exprs[0], Expr::Slot(_) | Expr::Literal(Value::Struct(_)))
                     && matches!(row[0], Value::List(_) | Value::Struct(_))
                 {
                     budget.charge(&row[0])?;
