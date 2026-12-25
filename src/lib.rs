@@ -286,9 +286,15 @@ impl Expr {
                 use std::fmt::Write;
                 let mut text = String::with_capacity(24);
                 for arg in args {
-                    let value = arg.eval(row)?;
-                    if value != Value::Null {
-                        write!(text, "{value}").unwrap();
+                    let value = match arg {
+                        Self::Literal(v) => v,
+                        Self::Slot(i) => &row[*i],
+                        _ => &arg.eval(row)?,
+                    };
+                    match value {
+                        Value::Null => {}
+                        Value::Text(s) => text.push_str(s),
+                        v => write!(text, "{v}").unwrap(),
                     }
                 }
                 Ok(Value::Text(text))

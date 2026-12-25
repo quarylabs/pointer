@@ -41,31 +41,89 @@ impl GroupKey {
     }
 }
 
-// Ordered integer keys need only the previous non-NULL key and a NULL flag.
-// Check order before mutating so unsorted inputs can still use the hash set.
-fn group_ordered_integers(rows: &mut Cow<'_, [super::Row]>, slot: usize) -> bool {
-    if !rows
-        .iter()
-        .filter_map(|row| row[slot].integer())
-        .is_sorted()
-    {
-        return false;
+// Grouping only needs a total order compatible with equality. Compare string
+// lengths first to avoid inspecting bytes for differently sized keys.
+fn text_key(value: &Value) -> Option<(usize, &str)> {
+    match value {
+        Value::Text(s) => Some((s.len(), s)),
+        _ => None,
     }
+}
+
+fn ordered_unique<'a, K: Ord>(
+    rows: &'a [super::Row],
+    slot: usize,
+    key: impl Fn(&'a Value) -> Option<K>,
+    mut emit: impl FnMut(usize),
+) -> bool {
     let mut last = None;
     let mut seen_null = false;
-    let mut keep = |row: &super::Row| match row[slot].integer() {
-        Some(key) => last.replace(key) != Some(key),
-        None => !std::mem::replace(&mut seen_null, true),
-    };
-    match rows {
-        Cow::Owned(input) => input.retain(keep),
-        Cow::Borrowed(input) => {
-            let mut unique = Vec::with_capacity(input.len());
-            unique.extend(input.iter().filter(|row| keep(row)));
-            *rows = Cow::Owned(unique.into_iter().cloned().collect());
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(k) = key(&row[slot]) {
+            if let Some(prev) = &last {
+                match k.cmp(prev) {
+                    std::cmp::Ordering::Less => return false,
+                    std::cmp::Ordering::Equal => continue,
+                    std::cmp::Ordering::Greater => {}
+                }
+            }
+            last = Some(k);
+        } else if std::mem::replace(&mut seen_null, true) {
+            continue;
         }
+        emit(index);
     }
     true
+}
+
+fn group_identity<'a>(
+    rows: Cow<'a, [super::Row]>,
+    slot: usize,
+    ty: Type,
+) -> Result<Vec<super::Row>> {
+    let mut unique = Vec::with_capacity(rows.len());
+    let mut emit = |row| unique.push(row);
+    let ordered = match ty {
+        Type::Text => ordered_unique(&rows, slot, text_key, &mut emit),
+        ty if ty.integer() => ordered_unique(&rows, slot, Value::integer, &mut emit),
+        _ => false,
+    };
+    if !ordered && ty == Type::Text {
+        unique.clear();
+        let mut seen = HashSet::new();
+        for (index, row) in rows.iter().enumerate() {
+            seen.try_reserve(1)
+                .map_err(|_| "not enough memory for grouping")?;
+            if seen.insert(text_key(&row[slot])) {
+                unique.push(index);
+            }
+        }
+    }
+    if ordered || ty == Type::Text {
+        if unique.len() == rows.len() {
+            return Ok(rows.into_owned());
+        }
+        return Ok(match rows {
+            Cow::Borrowed(input) => unique.into_iter().map(|i| input[i].clone()).collect(),
+            Cow::Owned(mut input) => {
+                let mut indices = unique.into_iter().peekable();
+                let mut i = 0;
+                input.retain(|_| {
+                    let keep = indices.next_if_eq(&i).is_some();
+                    i += 1;
+                    keep
+                });
+                input
+            }
+        });
+    }
+    drop(unique);
+    let mut rows = rows.into_owned();
+    let mut seen = HashSet::new();
+    seen.try_reserve(rows.len())
+        .map_err(|_| "not enough memory for grouping")?;
+    rows.retain(|row| seen.insert(GroupKey::new(&row[slot], ty)));
+    Ok(rows)
 }
 
 const MAX_PRODUCT_ROWS: usize = 1_000_000;
@@ -172,6 +230,64 @@ pub(super) struct Distinct {
 }
 
 impl Aggregate {
+    // Direct column reductions can borrow values instead of evaluating and
+    // cloning a scalar for each input row.
+    fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
+        let result = match self {
+            Self::Count(None) => Value::BigInt(rows.len() as i64),
+            Self::Count(Some(Expr::Slot(i))) => {
+                let mut n = 0;
+                for row in rows {
+                    n += i64::from(!matches!(row[*i], Value::Null));
+                }
+                Value::BigInt(n)
+            }
+            Self::Sum(Expr::Slot(i)) if matches!(columns[*i], Type::Int | Type::BigInt) => {
+                // Even a million i64 values fit in i128.
+                let mut sum = 0i128;
+                let mut any = false;
+                for row in rows {
+                    match row[*i] {
+                        Value::Null => continue,
+                        Value::Int(n) => sum += i128::from(n),
+                        Value::BigInt(n) => sum += i128::from(n),
+                        _ => return None,
+                    }
+                    any = true;
+                }
+                if any {
+                    Value::HugeInt(sum)
+                } else {
+                    Value::Null
+                }
+            }
+            Self::Min(Expr::Slot(i)) | Self::Max(Expr::Slot(i)) if columns[*i] == Type::Text => {
+                let mut best: Option<&str> = None;
+                let less = matches!(self, Self::Min(_));
+                for row in rows {
+                    if let Value::Text(text) = &row[*i] {
+                        let s = text.as_str();
+                        if best.is_none_or(|b| if less { s < b } else { s > b }) {
+                            best = Some(s);
+                        }
+                    }
+                }
+                best.map_or(Value::Null, |s| Value::Text(s.to_owned()))
+            }
+            Self::CountDistinct(Expr::Slot(i), _) if columns[*i] == Type::Text => {
+                let mut n = 0;
+                if !ordered_unique(rows, *i, text_key, |index| {
+                    n += i64::from(!matches!(rows[index][*i], Value::Null))
+                }) {
+                    return None;
+                }
+                Value::BigInt(n)
+            }
+            _ => return None,
+        };
+        Some(result)
+    }
+
     fn update(&mut self, state: &mut Value, ty: Type, row: &[Value], group: usize) -> Result<()> {
         match self {
             Self::Count(_) | Self::CountDistinct(..) => {
@@ -379,6 +495,14 @@ impl Table {
     }
 
     fn cast_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
+        if let [ty] = types {
+            for row in rows {
+                if !matches!(row[0], Value::Null) && row[0].ty() != *ty {
+                    row[0] = row[0].clone().cast(*ty)?;
+                }
+            }
+            return Ok(());
+        }
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
                 if v.ty() != *t {
@@ -1084,6 +1208,15 @@ impl Session {
             if aggregates.len() != exprs.len() {
                 return Err("mixed aggregate and scalar projections not supported".into());
             }
+            if filter.is_none()
+                && let Some(values) = aggregates
+                    .iter()
+                    .map(|(_, agg)| agg.reduce(&rows, &columns))
+                    .collect::<Option<Vec<_>>>()
+            {
+                out.rows.push(values);
+                return Ok(Table { types, data: out });
+            }
             out.rows.push(project(&[])?);
         }
         // Identity projections can reuse the scan, unless grouping must widen the key.
@@ -1095,39 +1228,10 @@ impl Session {
                 .all(|(i, expr)| matches!(expr, Expr::Slot(j) if *j == i))
             && group.is_none_or(|slot| columns[slot] != Type::Double)
         {
-            if let (Cow::Borrowed(input), Some(slot)) = (&rows, group)
-                && columns[slot] == Type::Text
-            {
-                let mut seen = HashSet::new();
-                let mut unique = Vec::with_capacity(input.len());
-                for row in *input {
-                    let key = match &row[slot] {
-                        Value::Null => None,
-                        Value::Text(text) => Some(text.as_str()),
-                        _ => return Err("expected text group key".into()),
-                    };
-                    seen.try_reserve(1)
-                        .map_err(|_| "not enough memory for grouping")?;
-                    if seen.insert(key) {
-                        unique.push(row);
-                    }
-                }
-                drop(seen);
-                out.rows = unique.into_iter().cloned().collect();
-                return Ok(Table { types, data: out });
-            }
-            let mut rows = rows;
-            let hashed = group.filter(|&slot| {
-                !(columns[slot].integer() && group_ordered_integers(&mut rows, slot))
-            });
-            out.rows = rows.into_owned();
-            if let Some(slot) = hashed {
-                let mut seen = HashSet::new();
-                seen.try_reserve(out.rows.len())
-                    .map_err(|_| "not enough memory for grouping")?;
-                out.rows
-                    .retain(|row| seen.insert(GroupKey::new(&row[slot], columns[slot])));
-            }
+            out.rows = match group {
+                Some(slot) => group_identity(rows, slot, columns[slot])?,
+                None => rows.into_owned(),
+            };
             return Ok(Table { types, data: out });
         }
         // Reuse the row buffers for a single computed column on owned inputs.

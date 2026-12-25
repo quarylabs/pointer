@@ -116,15 +116,16 @@ See LICENSE.duckdb for upstream attribution.
 | Row reuse and bounded top-N sorting | 36/6173 | 0/905 | 36/7078 |
 | Wider integers and aggregate types | 38/6173 | 1/905 | 39/7078 |
 | Conditional expressions | 41/6173 | 1/905 | 42/7078 |
+| Grouped inserts | 41/6173 | 2/905 | 43/7078 |
 
-The default debug build still passes 42 files: the million-row
-`insert_from_many_groups.test_slow` exceeds the worker CPU limit locally.
-Using `cargo run --release --locked --bin score` on both revisions with the same
-worker limits, the conditional baseline passes 42 files and the grouped insert
-build passes 43 (41 regular and 2 slow, 251 records), including all 14 records
-in that file.
+Both the default debug run and a separate release run pass all 14 records in
+`insert_from_many_groups.test_slow` under the same worker limits. The executor
+borrows stored rows for scans and reduces simple column aggregates directly.
+Ordered integer and text keys can be deduplicated in one pass; unordered keys
+use hashing. Text grouping uses length then bytes to detect ordered runs, not
+to change the lexical comparisons used by MIN, MAX or ORDER BY.
 
-The empty repository had no measured baseline. The 42 debug passes cover
-237 records, not a representative percentage of DuckDB functionality.
+The empty repository had no measured baseline. These 43 files cover
+251 records, not a representative percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
 case_insensitive_caps) check only statement success, not query results.

@@ -168,7 +168,7 @@ impl Value {
                 n.checked_neg()
             }
             .and_then(|n| Self::from_integer(n, self.ty()))
-            .ok_or("integer overflow".into());
+            .ok_or_else(|| "integer overflow".into());
         }
         match self {
             Self::Null => Ok(self),
@@ -225,7 +225,7 @@ impl Value {
                 _ => unreachable!(),
             }
             .and_then(|n| Self::from_integer(n, self.ty().common(r.ty())))
-            .ok_or("integer overflow".into());
+            .ok_or_else(|| "integer overflow".into());
         }
         if let (Self::Float(a), Self::Float(b)) = (&self, &r) {
             return Ok(Self::Float(match op {

@@ -103,3 +103,49 @@ fn distinct_compares_numeric_keys_at_the_bound_width() {
         [vec![BigInt(2)]]
     );
 }
+
+#[test]
+fn text_grouping_handles_unordered_keys_and_interleaved_nulls() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(v varchar);
+                insert into t values ('z'),(null),('aa'),('z'),(''),(null),('aa');",
+    )
+    .unwrap();
+    let expected = [
+        vec![Text("z".into())],
+        vec![Null],
+        vec![Text("aa".into())],
+        vec![Text(String::new())],
+    ];
+    for sql in [
+        "select * from t group by v",
+        "select * from (select * from t) d group by v",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, expected);
+    }
+    assert_eq!(
+        db.execute_one("select count(distinct v), min(v), max(v) from t")
+            .unwrap()
+            .rows,
+        [vec![BigInt(3), Text(String::new()), Text("z".into())]]
+    );
+}
+
+#[test]
+fn direct_reductions_match_row_evaluation() {
+    let mut db = Session::default();
+    db.execute("create table t(i bigint, v varchar)").unwrap();
+    for sql in [
+        "insert into t values (null,null)",
+        "insert into t values (9223372036854775807,'a'),(1,null),(-1,'a'),(1,'zz')",
+        "insert into t values (1,'b')",
+    ] {
+        db.execute_one(sql).unwrap();
+        let query = "select count(*), sum(i), count(i), min(v), max(v), count(distinct v) from t";
+        assert_eq!(
+            db.execute_one(query).unwrap().rows,
+            db.execute_one(&format!("{query} where true")).unwrap().rows
+        );
+    }
+}
