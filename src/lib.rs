@@ -32,8 +32,27 @@ pub struct Session {
     transaction: Option<Transaction>,
 }
 
+type CsvReader = dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync;
+
+impl Session {
+    /// Install a host-supplied data source. SQL itself has no filesystem access.
+    pub fn with_csv_reader(
+        reader: impl Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        let catalog = Catalog {
+            csv: Some(Arc::new(reader)),
+            ..Catalog::default()
+        };
+        Self {
+            committed: Arc::new(Mutex::new(catalog)),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Catalog {
+    csv: Option<Arc<CsvReader>>,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }

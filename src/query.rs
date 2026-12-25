@@ -256,6 +256,8 @@ impl Input {
     }
 }
 
+mod csv;
+
 struct Source {
     relation: Relation,
     alias: Option<String>,
@@ -266,7 +268,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(_) => Some("range"),
-            Relation::Derived(_) => None,
+            Relation::Derived(_) | Relation::Csv(_) => None,
         })
     }
 }
@@ -274,6 +276,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     Range(Vec<Expr>),
+    Csv(Box<csv::Scan>),
 }
 
 fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
@@ -516,9 +519,16 @@ impl Parser {
             if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
-                self.require("select")?;
+                let from_csv = self.csv_shorthand();
                 let mut items = vec![];
+                if !from_csv {
+                    self.require("select")?;
+                }
                 loop {
+                    if from_csv {
+                        items.push(Item::Star);
+                        break;
+                    }
                     if self.eat(Token::Mul) {
                         items.push(Item::Star)
                     } else if self.function("count") {
@@ -697,6 +707,8 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Relation::Range(args)
+        } else if self.function("read_csv") || self.function("read_csv_auto") {
+            Relation::Csv(Box::new(self.csv_scan()?))
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -992,6 +1004,7 @@ impl Catalog {
                 .clone(),
             Relation::Derived(q) => self.query(q)?,
             Relation::Range(args) => range(args, &self.threads)?,
+            Relation::Csv(scan) => scan.read(self)?,
         };
         if source.columns.len() > data.data.names.len() {
             return Err("too many column aliases".into());

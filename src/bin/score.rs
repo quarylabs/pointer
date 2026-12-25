@@ -1,4 +1,6 @@
 //! Run each file in a fresh, resource-limited copy of this executable.
+#[path = "score/fixtures.rs"]
+mod fixtures;
 use pointer::{Output, Session, Value};
 use std::{
     collections::HashMap,
@@ -282,7 +284,12 @@ fn require(name: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 fn run(input: &str) -> (usize, usize, String) {
+    run_with(input, Session::default())
+}
+
+fn run_with(input: &str, default: Session) -> (usize, usize, String) {
     let lines: Vec<_> = input.lines().collect();
     let mut records = vec![];
     for mut block in lines.split(|s| s.trim().is_empty()) {
@@ -306,7 +313,11 @@ fn run(input: &str) -> (usize, usize, String) {
     if records.is_empty() {
         return (0, 0, "empty".into());
     }
-    match execute(&records, 0..records.len(), Connections::default(), vec![]) {
+    let connections = Connections {
+        default,
+        ..Connections::default()
+    };
+    match execute(&records, 0..records.len(), connections, vec![]) {
         Ok(()) => (records.len(), records.len(), "PASS".into()),
         Err((i, message)) if i == records.len() => (i, i, message),
         Err((i, message)) => (i, records.len(), format!("record {}: {message}", i + 1)),
@@ -493,7 +504,11 @@ fn main() -> io::Result<()> {
                 return Ok(());
             }
         };
-        let (passed, total, status) = run(&input);
+        let session = match args.next() {
+            Some(dir) => fixtures::session(Path::new(&dir))?,
+            None => Session::default(),
+        };
+        let (passed, total, status) = run_with(&input, session);
         println!(
             "{passed}\t{total}\t{}",
             status
@@ -505,6 +520,14 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     let root = Path::new(&root);
+    let fixtures = match (args.next(), args.next(), args.next()) {
+        (None, None, None) => None,
+        (Some(flag), Some(dir), None) if flag == "--fixture-root" => {
+            fixtures::session(Path::new(&dir))?;
+            Some(dir)
+        }
+        _ => return Err(io::Error::other("score TEST_SQL [--fixture-root DATA_CSV]")),
+    };
     let mut files = vec![];
     inventory(root, &mut files)?;
     files.sort();
@@ -530,6 +553,7 @@ fn main() -> io::Result<()> {
             .arg(&exe)
             .arg("--worker")
             .arg(&path)
+            .args(&fixtures)
             .output()?;
         let line = if out.status.success() {
             String::from_utf8_lossy(&out.stdout).trim_end().to_string()

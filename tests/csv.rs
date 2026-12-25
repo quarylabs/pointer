@@ -1,0 +1,117 @@
+use pointer::{Session, Value::*};
+
+fn csv(text: &'static str) -> Session {
+    Session::with_csv_reader(move |_| Ok(text.to_owned()))
+}
+
+#[test]
+fn matching_varchar_names_override_castability() {
+    let sql = "from read_csv('test', columns={'name':'varchar'})";
+    for input in ["Name\nAlice", "Alice"] {
+        assert_eq!(
+            csv(input).execute_one(sql).unwrap().rows,
+            vec![vec![Text("Alice".into())]]
+        );
+    }
+}
+
+#[test]
+fn typed_first_row_is_not_a_header() {
+    for text in ["001\n002", "id\n001\n002"] {
+        let result = csv(text)
+            .execute_one("from read_csv('test', columns={'id':'int'})")
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![Int(1)], vec![Int(2)]]);
+    }
+}
+
+#[test]
+fn leading_blanks_do_not_replace_the_header() {
+    for sql in [
+        "from read_csv('test', columns={'id':'int'}, header=true)",
+        "from read_csv('test', columns={'id':'int'})",
+    ] {
+        assert_eq!(
+            csv("\n\r\nid\n1\n\n").execute_one(sql).unwrap().rows,
+            vec![vec![Int(1)], vec![Null]]
+        );
+    }
+}
+
+#[test]
+fn explicit_single_column_preserves_blank_records() {
+    let result = csv("\r\n1\n\n")
+        .execute_one("from read_csv('test', columns={'id':'int'}, header=false)")
+        .unwrap();
+    assert_eq!(result.rows, vec![vec![Null], vec![Int(1)], vec![Null]]);
+}
+
+#[test]
+fn empty_csv_can_use_a_declared_schema() {
+    let result = csv("")
+        .execute_one("from read_csv('test', columns={'id':'int'}, auto_detect=false)")
+        .unwrap();
+    assert_eq!(result.names, ["id"]);
+    assert!(result.rows.is_empty());
+    assert!(csv("").execute_one("from read_csv('test')").is_err());
+}
+
+#[test]
+fn handles_quotes_newlines_and_inferred_types() {
+    let mut db = csv(
+        "\u{feff}ID;Price;ok;Note;Note\r\n2;2.5;true;\"a;\"\"b\"\"\r\nc\";\"\"\r\n1;1;false;;x",
+    );
+    let out = db.execute_one("select f.id, price, ok, note, note_1 from read_csv_auto('test', allow_quoted_nulls=false) as f order by id").unwrap();
+    assert_eq!(
+        out.rows,
+        vec![
+            vec![Int(1), Real(1.0), Bool(false), Null, Text("x".into())],
+            vec![
+                Int(2),
+                Real(2.5),
+                Bool(true),
+                Text("a;\"b\"\r\nc".into()),
+                Text(String::new())
+            ],
+        ]
+    );
+}
+
+#[test]
+fn explicit_schema_and_automatic_names() {
+    let mut db = csv("notes\n001|2\n002|NA\n");
+    db.execute_one("create table t as from read_csv('test', skip=1, columns={'id':'varchar','n':'int'}, auto_detect=false, sep='|',nullstr='NA')").unwrap();
+    assert_eq!(
+        db.execute_one("select id,n from t").unwrap().rows,
+        vec![
+            vec![Text("001".into()), Int(2)],
+            vec![Text("002".into()), Null]
+        ]
+    );
+    assert_eq!(db.execute_one("select column0 from read_csv('test', skip=1, header=false, all_varchar=true) where column1='2'").unwrap().rows,
+        vec![vec![Text("001".into())]]);
+}
+
+#[test]
+fn rejects_invalid_input_without_partial_results() {
+    for text in ["id\n\"1", "id\n\"1\"x", "id,n\n1\n", "id\n\0"] {
+        assert!(csv(text).execute_one("from read_csv('test')").is_err());
+    }
+    let mut db = csv("1\nx");
+    assert!(
+        db.execute_one(
+            "create table t as select * from read_csv('test', columns={'i':'int'}, header=false)"
+        )
+        .is_err()
+    );
+    assert!(db.execute_one("select * from t").is_err());
+    for args in [
+        "'test', ignore_errors=true",
+        "'test', sep=',', delim='|'",
+        "'test', auto_detect=false",
+        "['test']",
+        "'test', columns={'a':'int','A':'int'}",
+    ] {
+        assert!(db.execute_one(&format!("from read_csv({args})")).is_err());
+    }
+}
