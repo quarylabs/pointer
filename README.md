@@ -24,12 +24,17 @@ VARCHAR and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
-positions, with ASC/DESC and NULLS FIRST/LAST (default last). A nonnegative
+positions, or ALL for every output column in order, with ASC/DESC and
+NULLS FIRST/LAST (default last). A nonnegative
 integer LIMIT applies after sorting the combined result.
 
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
-comma products are capped at one million rows. WHERE supports three-valued AND.
+join products are capped at one million rows. WHERE supports three-valued AND.
+Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
+FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
+outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
+columns. No USING, lateral references, hash joins or filter pushdown.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr) and MIN(expr) can project alongside expressions of the group key
 or constants when grouped. Range values and counts use INT, not BIGINT.
@@ -40,7 +45,7 @@ duplicate names and incompatible mixed types are rejected. Untyped NULL
 columns default to INT.
 
 This is a materializing prototype for small trusted inputs. No persistence,
-transactions, optimizer, multi-key grouping, explicit JOIN or extensions.
+transactions, optimizer, multi-key grouping or extensions.
 Types are checked mostly at evaluation, not planned statically. Decimal literals
 use f64, FLOAT casts round through f32, UNION ALL checks width but does not
 infer a common type, and identifier, cast and error behavior are incomplete.
@@ -84,7 +89,8 @@ See LICENSE.duckdb for upstream attribution.
 | In-memory pilot | 7/6173 | 0/905 | 7/7078 |
 | Ordering, limits, range and aggregates | 12/6173 | 0/905 | 12/7078 |
 | Table creation from queries and grouping | 19/6173 | 0/905 | 19/7078 |
+| Explicit joins and ORDER BY ALL | 25/6173 | 0/905 | 25/7078 |
 
-The empty repository had no measured baseline. These nineteen small files cover
-70 records, not a representative percentage of DuckDB functionality. One file
+The empty repository had no measured baseline. These 25 small files cover
+117 records, not a representative percentage of DuckDB functionality. One file
 (test_filter_pushdown_duplicate) checks setup statements only, not query results.

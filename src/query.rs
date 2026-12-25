@@ -56,15 +56,17 @@ struct SortKey {
     nulls_first: bool,
 }
 enum SortColumn {
+    All,
     Name(String),
     Position(usize),
 }
 
 impl SortKey {
-    fn resolve(&self, branches: &[Vec<String>]) -> Result<usize> {
-        match &self.column {
-            SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => Ok(n - 1),
-            SortColumn::Position(_) => Err("ORDER BY position out of range".into()),
+    fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
+        let index = match &self.column {
+            SortColumn::All => return Ok(0..branches[0].len()),
+            SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
+            SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
             SortColumn::Name(name) => {
                 let mut slot = None;
                 for names in branches {
@@ -74,9 +76,10 @@ impl SortKey {
                         }
                     }
                 }
-                slot.ok_or_else(|| format!("unknown ORDER BY column {name}"))
+                slot.ok_or_else(|| format!("unknown ORDER BY column {name}"))?
             }
-        }
+        };
+        Ok(index..index + 1)
     }
 
     fn compare(&self, a: &Value, b: &Value) -> std::cmp::Ordering {
@@ -100,7 +103,7 @@ pub(super) enum Term {
     Values(Vec<Vec<Expr>>),
     Select {
         items: Vec<Item>,
-        sources: Vec<Source>,
+        sources: Vec<FromItem>,
         filter: Option<Expr>,
         group: Option<Expr>,
     },
@@ -136,7 +139,92 @@ impl Aggregate {
         Ok(())
     }
 }
-pub(super) struct Source {
+pub(super) struct FromItem {
+    first: Source,
+    joins: Vec<(Join, Source, Option<Expr>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Join {
+    Cross,
+    Inner,
+    Left,
+    Right,
+    Full,
+    Semi,
+    Anti,
+}
+
+struct Input {
+    names: Vec<(Option<String>, String)>,
+    columns: Vec<Type>,
+    rows: Vec<super::Row>,
+}
+
+impl Input {
+    fn join(&mut self, kind: Join, right: Input, mut on: Option<Expr>) -> Result<()> {
+        let left_width = self.names.len();
+        let right_width = right.names.len();
+        self.names.extend(right.names);
+        if let Some(expr) = &mut on {
+            expr.bind(&self.names)?;
+        }
+        let existence = matches!(kind, Join::Semi | Join::Anti);
+        if existence {
+            self.names.truncate(left_width);
+        } else {
+            self.columns.extend(right.columns);
+        }
+        if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
+            return Err("cross product limit".into());
+        }
+        let mut rows = vec![];
+        let mut matched_right = vec![false; right.rows.len()];
+        for mut left in self.rows.drain(..) {
+            let mut matched = false;
+            for (i, r) in right.rows.iter().enumerate() {
+                left.extend_from_slice(r);
+                let hit = match &on {
+                    Some(expr) => expr.matches_filter(&left)?,
+                    None => true,
+                };
+                if hit && !existence {
+                    rows.push(left.clone());
+                }
+                left.truncate(left_width);
+                if hit {
+                    matched = true;
+                    if existence {
+                        break;
+                    }
+                    matched_right[i] = true;
+                }
+            }
+            if existence && matched == (kind == Join::Semi) {
+                rows.push(left);
+            } else if !matched && matches!(kind, Join::Left | Join::Full) {
+                left.resize(left_width + right_width, Value::Null);
+                rows.push(left);
+            }
+        }
+        if matches!(kind, Join::Right | Join::Full) {
+            for (matched, r) in matched_right.into_iter().zip(right.rows) {
+                if !matched {
+                    let mut row = vec![Value::Null; left_width];
+                    row.extend(r);
+                    rows.push(row);
+                }
+            }
+        }
+        if rows.len() > MAX_PRODUCT_ROWS {
+            return Err("join result limit".into());
+        }
+        self.rows = rows;
+        Ok(())
+    }
+}
+
+struct Source {
     relation: Relation,
     alias: Option<String>,
     columns: Vec<String>,
@@ -296,7 +384,19 @@ impl Parser {
                 let mut sources = vec![];
                 if self.keyword("from") {
                     loop {
-                        sources.push(self.source(depth)?);
+                        let first = self.source(depth)?;
+                        let mut joins = vec![];
+                        while let Some(kind) = self.join_kind()? {
+                            let right = self.source(depth)?;
+                            let on = if kind == Join::Cross {
+                                None
+                            } else {
+                                self.require("on")?;
+                                Some(self.expr(0, 0)?)
+                            };
+                            joins.push((kind, right, on));
+                        }
+                        sources.push(FromItem { first, joins });
                         if !self.eat(Token::Comma) {
                             break;
                         }
@@ -329,7 +429,9 @@ impl Parser {
         if self.keyword("order") {
             self.require("by")?;
             loop {
-                let column = if matches!(self.peek(), Token::Number(..)) {
+                let column = if order.is_empty() && self.keyword("all") {
+                    SortColumn::All
+                } else if matches!(self.peek(), Token::Number(..)) {
                     SortColumn::Position(self.nonnegative_integer()?)
                 } else {
                     SortColumn::Name(self.ident()?)
@@ -342,12 +444,13 @@ impl Parser {
                         self.require("last")?;
                         false
                     };
+                let all = matches!(column, SortColumn::All);
                 order.push(SortKey {
                     column,
                     descending,
                     nulls_first,
                 });
-                if !self.eat(Token::Comma) {
+                if all || !self.eat(Token::Comma) {
                     break;
                 }
             }
@@ -390,6 +493,29 @@ impl Parser {
             self.tokens.next();
         }
         Ok(Term::Values(rows))
+    }
+    fn join_kind(&mut self) -> Result<Option<Join>> {
+        if self.keyword("join") {
+            return Ok(Some(Join::Inner));
+        }
+        for (keyword, kind) in [
+            ("cross", Join::Cross),
+            ("inner", Join::Inner),
+            ("left", Join::Left),
+            ("right", Join::Right),
+            ("full", Join::Full),
+            ("semi", Join::Semi),
+            ("anti", Join::Anti),
+        ] {
+            if self.keyword(keyword) {
+                if matches!(kind, Join::Left | Join::Right | Join::Full) {
+                    self.keyword("outer");
+                }
+                self.require("join")?;
+                return Ok(Some(kind));
+            }
+        }
+        Ok(None)
     }
     fn source(&mut self, depth: u8) -> Result<Source> {
         let relation = if self.eat(Token::LParen) {
@@ -538,20 +664,21 @@ impl Session {
         }
         if !q.order.is_empty() {
             let mut keys = vec![];
-            for key in q.order {
-                let slot = key.resolve(&branches)?;
-                // UNION ALL and VALUES may contain mixed types. Reject incomparable
-                // keys before handing an infallible comparator to sort_by.
-                let mut sample = None;
-                for value in result
-                    .rows
-                    .iter()
-                    .map(|row| &row[slot])
-                    .filter(|v| **v != Value::Null)
-                {
-                    value.compare(sample.get_or_insert(value))?;
+            for key in &q.order {
+                for slot in key.resolve(&branches)? {
+                    // UNION ALL and VALUES may contain mixed types. Reject incomparable
+                    // keys before handing an infallible comparator to sort_by.
+                    let mut sample = None;
+                    for value in result
+                        .rows
+                        .iter()
+                        .map(|row| &row[slot])
+                        .filter(|v| **v != Value::Null)
+                    {
+                        value.compare(sample.get_or_insert(value))?;
+                    }
+                    keys.push((slot, key));
                 }
-                keys.push((slot, key));
             }
             result.rows.sort_by(|a, b| {
                 keys.iter()
@@ -569,7 +696,7 @@ impl Session {
             data: result,
         })
     }
-    fn scan(&self, source: Source) -> Result<(Table, Option<String>)> {
+    fn scan(&self, source: Source) -> Result<Input> {
         let (mut data, qualifier) = match source.relation {
             Relation::Table(n) => (
                 self.tables
@@ -589,46 +716,49 @@ impl Session {
                 *name = alias.clone()
             }
         }
-        Ok((data, qualifier))
+        if data.data.rows.len() > MAX_PRODUCT_ROWS {
+            return Err("cross product limit".into());
+        }
+        Ok(Input {
+            names: data
+                .data
+                .names
+                .into_iter()
+                .map(|n| (qualifier.clone(), n))
+                .collect(),
+            columns: data.types,
+            rows: data.data.rows,
+        })
     }
     fn select(
         &self,
         items: Vec<Item>,
-        sources: Vec<Source>,
+        sources: Vec<FromItem>,
         mut filter: Option<Expr>,
         group: Option<Expr>,
     ) -> Result<Table> {
-        let mut names = vec![];
-        let mut columns = vec![];
         let mut types = vec![];
-        let mut rows: Vec<super::Row> = vec![vec![]];
-        for (index, source) in sources.into_iter().enumerate() {
-            let (
-                Table {
-                    types: source_types,
-                    data: right,
-                },
-                q,
-            ) = self.scan(source)?;
-            columns.extend(source_types);
-            if rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
-                return Err("cross product limit".into());
+        let mut input: Option<Input> = None;
+        for source in sources {
+            let mut chain = self.scan(source.first)?;
+            for (kind, right, on) in source.joins {
+                chain.join(kind, self.scan(right)?, on)?;
             }
-            names.extend(right.names.into_iter().map(|n| (q.clone(), n)));
-            if index == 0 {
-                rows = right.rows;
-                continue;
+            if let Some(left) = &mut input {
+                left.join(Join::Cross, chain, None)?;
+            } else {
+                input = Some(chain);
             }
-            rows = rows
-                .iter()
-                .flat_map(|l| {
-                    right
-                        .rows
-                        .iter()
-                        .map(move |r| l.iter().chain(r).cloned().collect())
-                })
-                .collect();
         }
+        let Input {
+            names,
+            columns,
+            rows,
+        } = input.unwrap_or_else(|| Input {
+            names: vec![],
+            columns: vec![],
+            rows: vec![vec![]],
+        });
         if let Some(x) = &mut filter {
             x.bind(&names)?
         }

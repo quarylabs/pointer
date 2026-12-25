@@ -1,6 +1,89 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn full_join_preserves_unmatched_rows_and_duplicates() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select * from (values (1),(2),(null)) a(x)
+        full outer join (values (2),(2),(3),(null)) b(y) on x=y
+        order by all desc nulls first",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Null, Null],
+            vec![Null, Null],
+            vec![Null, Int(3)],
+            vec![Int(2), Int(2)],
+            vec![Int(2), Int(2)],
+            vec![Int(1), Null],
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select * from range(0) a(x) right join range(1) b(y) on true")
+            .unwrap()
+            .rows,
+        [vec![Null, Int(0)]]
+    );
+}
+
+#[test]
+fn join_filters_before_padding_and_where_after() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select a.x, count(b.y) from range(3) a(x)
+        left outer join range(3) b(y) on x=y and y>0
+        cross join range(2) c(z) where y is null group by x",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(0), Int(0)]]);
+    assert_eq!(
+        db.execute_one(
+            "select * from range(1) a(x) left join range(0) b(y) on true
+        inner join range(1) c(z) on x=z"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(0), Null, Int(0)]]
+    );
+}
+
+#[test]
+fn existence_joins_only_expose_left_columns() {
+    let mut db = Session::default();
+    for (kind, expected) in [("semi", vec![Int(1), Int(1)]), ("anti", vec![Int(2), Null])] {
+        let sql = format!(
+            "select * from (values (1),(1),(2),(null)) a(x)
+            {kind} join (values (1),(1),(null)) b(y) on x=y order by all"
+        );
+        let out = db.execute_one(&sql).unwrap();
+        assert_eq!(out.names, ["x"]);
+        assert_eq!(
+            out.rows,
+            expected.into_iter().map(|x| vec![x]).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn join_binding_and_limits() {
+    for sql in [
+        "select * from range(0) a join range(1) b on missing=0",
+        "select * from range(1) a join range(1) b on range=0",
+        "select b.y from range(1) a semi join range(1) b(y) on true",
+        "select * from range(1) a join range(1) b",
+        "select * from range(1) a join range(1) b on 1",
+        "select * from range(1001) a join range(1000) b on false",
+        "select * from range(1) order by all, 1",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn division_has_numeric_output_after_filtering() {
     let mut db = Session::default();
     db.execute_one(
