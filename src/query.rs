@@ -139,6 +139,7 @@ pub(super) enum Term {
     Describe(String),
     Values(Vec<Vec<Expr>>),
     Select {
+        distinct: bool,
         items: Vec<Item>,
         sources: Vec<FromItem>,
         filter: Option<Expr>,
@@ -708,6 +709,10 @@ impl Parser {
                 } else {
                     !self.keyword("select")
                 };
+                let distinct = !implicit_star && self.keyword("distinct");
+                if distinct && self.keyword("on") {
+                    return Err("DISTINCT ON is not supported".into());
+                }
                 let mut items = vec![];
                 loop {
                     if implicit_star {
@@ -741,6 +746,7 @@ impl Parser {
                     None
                 };
                 terms.push(Term::Select {
+                    distinct,
                     items,
                     sources,
                     filter,
@@ -1020,6 +1026,7 @@ impl Query {
     fn direct_scan(&self) -> Option<&str> {
         if let [
             Term::Select {
+                distinct: false,
                 items,
                 sources,
                 filter: None,
@@ -1045,6 +1052,7 @@ impl Catalog {
     fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
         let [
             Term::Select {
+                distinct: false,
                 items,
                 sources,
                 filter: None,
@@ -1311,12 +1319,24 @@ impl Catalog {
                     Table { types, data }
                 }
                 Term::Select {
+                    distinct,
                     items,
                     sources,
                     filter,
                     group,
                     qualify,
-                } => self.select(items, sources, filter, group, qualify, result.rows.len())?,
+                } => {
+                    // For DISTINCT the UNION size is only known after deduplication.
+                    let prior = if distinct { 0 } else { result.rows.len() };
+                    let mut table = self.select(items, sources, filter, group, qualify, prior)?;
+                    if distinct {
+                        let mut seen = HashSet::new();
+                        table.data.rows.retain(|row| {
+                            seen.insert(row.iter().map(GroupKey::new).collect::<Vec<_>>())
+                        });
+                    }
+                    table
+                }
             };
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
