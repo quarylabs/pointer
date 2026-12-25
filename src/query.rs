@@ -1,6 +1,7 @@
 mod constraint;
 mod inspect;
 mod mutation;
+mod set;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -80,6 +81,7 @@ pub(super) enum Statement {
 #[derive(Default)]
 pub(super) struct Query {
     terms: Vec<Term>,
+    ops: Vec<set::SetOp>,
     order: Vec<SortKey>,
     limit: Option<usize>,
     offset: usize,
@@ -135,6 +137,7 @@ impl<C> SortKey<C> {
     }
 }
 pub(super) enum Term {
+    Nested(Box<Query>),
     ShowTables,
     Describe(String),
     Values(Vec<Vec<Expr>>),
@@ -594,7 +597,16 @@ impl Parser {
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
-            let columns = if self.eat(Token::LParen) {
+            let columns = if matches!(
+                self.tokens.as_slice(),
+                [
+                    Token::LParen,
+                    Token::Word(_),
+                    Token::Comma | Token::RParen,
+                    ..
+                ]
+            ) {
+                self.tokens.next();
                 let mut list = vec![self.ident()?];
                 while self.eat(Token::Comma) {
                     list.push(self.ident()?);
@@ -697,8 +709,12 @@ impl Parser {
             });
         }
         let mut terms = vec![];
+        let mut ops = vec![];
         loop {
-            if self.keyword("values") {
+            if self.eat(Token::LParen) {
+                terms.push(Term::Nested(Box::new(self.query(depth + 1)?)));
+                self.expect(Token::RParen)?;
+            } else if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
                 let leading = self.parse_from_clause(depth)?;
@@ -748,10 +764,10 @@ impl Parser {
                     qualify: self.qualify()?,
                 });
             }
-            if !self.keyword("union") {
+            let Some(op) = self.set_op() else {
                 break;
-            }
-            self.require("all")?;
+            };
+            ops.push(op);
         }
         let mut order = vec![];
         if self.keyword("order") {
@@ -784,6 +800,7 @@ impl Parser {
         }
         Ok(Query {
             terms,
+            ops,
             order,
             limit,
             offset: offset.unwrap_or_default(),
@@ -1233,6 +1250,9 @@ impl Catalog {
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
+        self.query_with_aliases(q, &mut vec![])
+    }
+    fn query_with_aliases(&self, q: Query, aliases: &mut Vec<Vec<String>>) -> Result<Table> {
         if !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = q.limit
             && !q.order.is_empty()
@@ -1274,15 +1294,16 @@ impl Catalog {
                 },
             });
         }
-        let mut result = Output::default();
-        let mut types: Vec<Type> = vec![];
-        let mut branches: Vec<Vec<String>> = vec![];
-        let union = q.terms.len() > 1;
-        for term in q.terms {
-            let Table {
-                types: branch_types,
-                data,
-            } = match term {
+        let mut nested = vec![];
+        let (
+            Table {
+                types,
+                data: mut result,
+            },
+            mut branches,
+        ) = set::evaluate(q.terms, q.ops, |term, prior| {
+            Ok(match term {
+                Term::Nested(query) => self.query_with_aliases(*query, &mut nested)?,
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
@@ -1316,31 +1337,10 @@ impl Catalog {
                     filter,
                     group,
                     qualify,
-                } => self.select(items, sources, filter, group, qualify, result.rows.len())?,
-            };
-            if union {
-                check_union_size(result.rows.len(), data.rows.len())?;
-            }
-            if branches
-                .first()
-                .is_some_and(|names| names.len() != data.names.len())
-            {
-                return Err("UNION width mismatch".into());
-            }
-            if branches.is_empty() {
-                types = branch_types;
-            } else {
-                for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
-                }
-            }
-            branches.push(data.names);
-            if result.rows.is_empty() {
-                result.rows = data.rows;
-            } else {
-                result.rows.extend(data.rows);
-            }
-        }
+                } => self.select(items, sources, filter, group, qualify, prior)?,
+            })
+        })?;
+        branches.append(&mut nested);
         if !q.order.is_empty() {
             let compare = order_by(&q.order, &branches, &result.rows)?;
             match prefix {
@@ -1361,6 +1361,7 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        aliases.append(&mut branches);
         Ok(Table {
             types,
             data: result,
