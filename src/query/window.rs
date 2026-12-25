@@ -274,7 +274,13 @@ impl Window {
                     for &i in partition {
                         agg.update(&mut state, rows[i], self.result_type)?;
                     }
-                    state
+                    if matches!(agg, Aggregate::Min(_) | Aggregate::Max(_))
+                        && self.result_type == Type::Double
+                    {
+                        state.cast(Type::Double)?
+                    } else {
+                        state
+                    }
                 }
                 Function::Average(x) => {
                     let mut sum = 0.0;

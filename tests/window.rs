@@ -257,3 +257,12 @@ fn reject_invalid_aggregate_windows_before_execution() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn window_extrema_widen_before_outer_arithmetic() {
+    check(
+        "select m + 1 from (select min(v) over () as m
+           from (values (2147483647),(2147483648.0)) t(v)) s",
+        &["2147483648.0", "2147483648.0"],
+    );
+}
