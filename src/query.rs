@@ -187,14 +187,14 @@ impl Input {
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
+        self.columns.extend(right.columns);
         if let Some(expr) = &mut on {
-            expr.bind(&self.names)?;
+            expr.bind(&self.names, &self.columns)?;
         }
         let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
             self.names.truncate(left_width);
-        } else {
-            self.columns.extend(right.columns);
+            self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
@@ -259,7 +259,8 @@ enum Relation {
 fn range(args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
-    for arg in args {
+    for mut arg in args {
+        arg.bind(&[], &[])?;
         match arg.eval(&[])? {
             Value::Int(n) => bounds.push(i64::from(n)),
             Value::Null => empty = true,
@@ -754,7 +755,10 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for row in rows {
+                    for mut row in rows {
+                        for expr in &mut row {
+                            expr.bind(&[], &[])?;
+                        }
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
@@ -936,10 +940,10 @@ impl Catalog {
             rows: vec![vec![]],
         });
         if let Some(x) = &mut filter {
-            x.bind(&names)?
+            x.bind(&names, &columns)?
         }
         let group = if let Some(mut key) = group {
-            key.bind(&names)?;
+            key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
                 return Err("expected GROUP BY column".into());
             };
@@ -958,13 +962,13 @@ impl Catalog {
                     match &mut agg {
                         Aggregate::Count(arg) => {
                             if let Some(x) = arg {
-                                x.bind(&names)?;
+                                x.bind(&names, &columns)?;
                             }
                             exprs.push(Expr::Literal(Value::Int(0)));
                             types.push(Type::Int);
                         }
                         Aggregate::Sum(x) => {
-                            x.bind(&names)?;
+                            x.bind(&names, &columns)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(match x.ty(&columns) {
                                 Type::Float | Type::Double => Type::Double,
@@ -973,7 +977,7 @@ impl Catalog {
                             });
                         }
                         Aggregate::Min(x) => {
-                            x.bind(&names)?;
+                            x.bind(&names, &columns)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(x.ty(&columns));
                         }
@@ -995,7 +999,7 @@ impl Catalog {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    x.bind(&names)?;
+                    x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }

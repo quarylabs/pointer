@@ -191,7 +191,7 @@ impl Expr {
             }
         }
     }
-    fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
+    fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
         match self {
             Self::Column(qualifier, name) => {
                 let mut slots = names
@@ -207,12 +207,19 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
-                x.bind(names)?
+            Self::Cast(x, target, optional) => {
+                x.bind(names, columns)?;
+                if *optional
+                    && !matches!(target, Type::Enum(_))
+                    && !matches!(x.ty(columns), Type::Enum(_))
+                {
+                    return Err("TRY_CAST requires an enum source or target".into());
+                }
             }
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) => x.bind(names, columns)?,
             Self::Binary(l, _, r) | Self::And(l, r) => {
-                l.bind(names)?;
-                r.bind(names)?;
+                l.bind(names, columns)?;
+                r.bind(names, columns)?;
             }
             _ => {}
         }
@@ -262,13 +269,7 @@ impl Expr {
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t, optional) => {
-                let value = x.eval(row)?;
-                let enum_cast =
-                    matches!(value, Value::Enum(_) | Value::Null) || matches!(t, Type::Enum(_));
-                let result = value.cast(t.clone());
-                if *optional && !enum_cast {
-                    return Err("TRY_CAST requires an enum source or target".into());
-                }
+                let result = x.eval(row)?.cast(t.clone());
                 if *optional {
                     Ok(result.unwrap_or(Value::Null))
                 } else {

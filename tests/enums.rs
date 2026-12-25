@@ -152,3 +152,29 @@ fn typed_null_does_not_mix_ordinal_and_lexical_sorting() {
         ["a"]
     );
 }
+
+#[test]
+fn try_cast_checks_declared_types_before_evaluating_nulls() {
+    let mut db = Session::default();
+    db.execute("create type e as enum ('1'); create table t (v e, s varchar)")
+        .unwrap();
+    for sql in [
+        "select try_cast(null::varchar as int)",
+        "values(try_cast(null::varchar as int))",
+        "select try_cast(s as int) from t",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .contains("requires an enum")
+        );
+    }
+    db.execute_one("insert into t values(null, null)").unwrap();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select try_cast(v as int), try_cast(s as e) from t"
+        ),
+        ["NULL", "NULL"]
+    );
+}
