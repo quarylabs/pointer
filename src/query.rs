@@ -10,6 +10,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Date(super::Date),
+    Time(super::Time),
     Timestamp(super::Timestamp),
     Interval(super::Interval),
     Text(String),
@@ -27,6 +28,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Date(d) => return Self::Date(*d),
+            Value::Time(t) => return Self::Time(*t),
             Value::Timestamp(t) => return Self::Timestamp(*t),
             Value::Interval(i) => return Self::Interval(*i),
             Value::Text(s) => return Self::Text(s.clone()),
@@ -1116,7 +1118,9 @@ impl Session {
                                 && let Some(target) = targets.and_then(|t| t.get(i))
                                 && matches!(
                                     (target, expr.ty(&[])),
-                                    (Type::Interval, Type::Text) | (Type::Text, Type::Interval)
+                                    (Type::Time, Type::Timestamp)
+                                        | (Type::Interval | Type::Time, Type::Text)
+                                        | (Type::Text, Type::Interval | Type::Time)
                                 )
                             {
                                 expr.coerce(*target);
@@ -1133,9 +1137,9 @@ impl Session {
                             *ty = ty.common(t);
                         }
                     }
-                    // Bare strings can adopt TIMESTAMP or INTERVAL, unlike explicit VARCHAR.
+                    // Bare strings can adopt TIME, TIMESTAMP or INTERVAL, unlike explicit VARCHAR.
                     for (ty, inferred) in types.iter_mut().zip(non_literals) {
-                        if matches!(inferred, Type::Timestamp | Type::Interval) {
+                        if matches!(inferred, Type::Time | Type::Timestamp | Type::Interval) {
                             *ty = inferred;
                         }
                     }
@@ -1195,7 +1199,7 @@ impl Session {
                 }
                 let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
-                    || (matches!(ty, Type::Timestamp | Type::Interval)
+                    || (matches!(ty, Type::Time | Type::Timestamp | Type::Interval)
                         && (!insert_target || !single))
                     || (matches!(ty, Type::List(..)) && (!insert_target || !single))
                     || (!insert_target && matches!(ty, Type::BigNum | Type::Decimal(..)))

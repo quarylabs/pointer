@@ -119,9 +119,12 @@ pub(super) fn result_type<'a>(
     columns: &[Type],
 ) -> Result<Type> {
     // Only bare strings adopt temporal types. Cast the selected arm at evaluation time.
-    let temporal = args
-        .clone()
-        .any(|x| matches!(x.ty(columns), Type::Date | Type::Timestamp | Type::Interval));
+    let temporal = args.clone().any(|x| {
+        matches!(
+            x.ty(columns),
+            Type::Date | Type::Time | Type::Timestamp | Type::Interval
+        )
+    });
     let args = args.filter(|x| !temporal || !matches!(x, Expr::Literal(Value::Text(_))));
     let ty = args.fold(Type::Null, |ty, x| ty.common(x.ty(columns)));
     if ty == Type::Mixed {

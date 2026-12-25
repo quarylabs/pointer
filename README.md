@@ -22,7 +22,7 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
 UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), BIGNUM (VARINT), DECIMAL, FLOAT, DOUBLE,
-DATE, TIMESTAMP, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+DATE, TIME, TIMESTAMP, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (zero divisor errors for unsigned pairs, DECIMAL and BIGNUM integer arithmetic, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
@@ -126,8 +126,11 @@ units from days through microseconds. A text cast can include a local clock
 from the Unix epoch. Excess fractional digits round to nearest, ties to even.
 The local clock is preserved for accepted zone suffixes such as Z or +05:30.
 DATE converts to midnight; converting back drops the time. Calendar functions
-also accept TIMESTAMP. TIME, TIMESTAMPTZ and other timestamp precisions
-aren't supported.
+also accept TIMESTAMP. TIME stores microseconds from midnight through
+24:00:00 inclusive. Casting a finite TIMESTAMP to TIME keeps its local clock.
+TIME accepts numeric offsets but discards them. Adding a DATE produces a
+TIMESTAMP; adding or subtracting an INTERVAL wraps at midnight and ignores
+calendar days and months. TIMETZ, TIMESTAMPTZ and other precisions aren't supported.
 
 INTERVAL stores signed months, days and microseconds independently. Use
 `INTERVAL '1 month -2 days 04:30:00'`, `INTERVAL (n) DAY` or text casts.

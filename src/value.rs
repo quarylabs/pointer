@@ -35,12 +35,12 @@ macro_rules! sql_types {
 }
 // Integer families are ordered by width for common type inference.
 sql_types!(
-    Null, Bool, Date, Timestamp, Interval, TinyInt, SmallInt, Int, BigInt, HugeInt, UTinyInt,
+    Null, Bool, Date, Time, Timestamp, Interval, TinyInt, SmallInt, Int, BigInt, HugeInt, UTinyInt,
     USmallInt, UInt, UBigInt, UHugeInt, BigNum, Float, Double, Text
 );
 impl Type {
     pub fn temporal(self) -> bool {
-        matches!(self, Self::Date | Self::Timestamp)
+        matches!(self, Self::Date | Self::Time | Self::Timestamp)
     }
     pub fn storage_name(self) -> &'static str {
         match self {
@@ -66,6 +66,7 @@ impl Type {
             Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
             Self::Bool => "BOOLEAN",
             Self::Date => "DATE",
+            Self::Time => "TIME",
             Self::Timestamp => "TIMESTAMP",
             Self::Interval => "INTERVAL",
             Self::TinyInt => "TINYINT",
@@ -107,7 +108,7 @@ impl Type {
                 self.child().unwrap().common(other.child().unwrap()).list()
             }
             (Self::List(..), _) | (_, Self::List(..)) => Self::Mixed,
-            (a, b) if a.temporal() && b.temporal() => Self::Timestamp,
+            (Self::Date, Self::Timestamp) | (Self::Timestamp, Self::Date) => Self::Timestamp,
             (Self::Decimal(..), _) | (_, Self::Decimal(..)) => self.decimal_result(other, None),
             (Self::BigNum, t) | (t, Self::BigNum) if t.integer() => Self::BigNum,
             (Self::BigNum, Self::Float | Self::Double)
@@ -151,6 +152,7 @@ impl Type {
             "bool" | "boolean" => Ok(Self::Bool),
             "date" => Ok(Self::Date),
             "interval" => Ok(Self::Interval),
+            "time" => Ok(Self::Time),
             "timestamp" | "datetime" => Ok(Self::Timestamp),
             "real" | "float" => Ok(Self::Float),
             "double" | "float8" => Ok(Self::Double),
@@ -163,6 +165,7 @@ impl Type {
 pub enum Value {
     Bool(bool),
     Date(super::Date),
+    Time(super::Time),
     Timestamp(super::Timestamp),
     Interval(super::Interval),
     Null,
@@ -188,6 +191,7 @@ impl fmt::Display for Value {
         match self {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Date(d) => d.fmt(f),
+            Self::Time(t) => t.fmt(f),
             Self::Timestamp(t) => t.fmt(f),
             Self::Interval(i) => i.fmt(f),
             Self::Null => write!(f, "NULL"),
@@ -216,6 +220,7 @@ impl Value {
             Self::Null => Type::Null,
             Self::Bool(_) => Type::Bool,
             Self::Date(_) => Type::Date,
+            Self::Time(_) => Type::Time,
             Self::Timestamp(_) => Type::Timestamp,
             Self::Interval(_) => Type::Interval,
             Self::TinyInt(_) => Type::TinyInt,
@@ -398,6 +403,13 @@ impl Value {
             return match self {
                 Self::Text(s) => super::Interval::parse(&s).map(Self::Interval),
                 _ => Err("unsupported INTERVAL cast".into()),
+            };
+        }
+        if t == Type::Time {
+            return match self {
+                Self::Text(s) => super::Time::parse(&s).map(Self::Time),
+                Self::Timestamp(t) => t.time().map(Self::Time),
+                _ => Err("unsupported TIME cast".into()),
             };
         }
         if t == Type::Timestamp {
@@ -646,6 +658,7 @@ impl Value {
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             (Self::Interval(a), Self::Interval(b)) => Ok(a.cmp(b)),
             (Self::Date(a), Self::Date(b)) => Ok(a.cmp(b)),
+            (Self::Time(a), Self::Time(b)) => Ok(a.cmp(b)),
             (Self::Timestamp(a), Self::Timestamp(b)) => Ok(a.cmp(b)),
             _ => {
                 let (a, b) = (self.real()?, other.real()?);
@@ -671,6 +684,8 @@ impl Value {
             // Coerce strings for predicates only: mixed sort keys must have
             // a single total order, not alternate lexical and calendar order.
             let ord = match (self, r) {
+                (Self::Time(a), Self::Text(s)) => a.cmp(&super::Time::parse(s)?),
+                (Self::Text(s), Self::Time(b)) => super::Time::parse(s)?.cmp(b),
                 (Self::Timestamp(a), Self::Text(s)) => a.cmp(&super::Timestamp::parse(s)?),
                 (Self::Text(s), Self::Timestamp(b)) => super::Timestamp::parse(s)?.cmp(b),
                 (Self::Interval(a), Self::Text(s)) => a.cmp(&super::Interval::parse(s)?),
@@ -689,9 +704,13 @@ impl Value {
                 _ => unreachable!(),
             }));
         }
-        if matches!(self, Self::Date(_) | Self::Timestamp(_) | Self::Interval(_))
-            || matches!(r, Self::Date(_) | Self::Timestamp(_) | Self::Interval(_))
-        {
+        if matches!(
+            self,
+            Self::Date(_) | Self::Time(_) | Self::Timestamp(_) | Self::Interval(_)
+        ) || matches!(
+            r,
+            Self::Date(_) | Self::Time(_) | Self::Timestamp(_) | Self::Interval(_)
+        ) {
             return super::Date::binary(self, op, r);
         }
         if matches!(self, Self::Decimal(_)) || matches!(r, Self::Decimal(_)) {

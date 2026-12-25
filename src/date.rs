@@ -50,7 +50,7 @@ impl Date {
     }
 
     pub(crate) fn parse(s: &str) -> Result<Self> {
-        Self::parse_datetime(s, false)
+        Self::parse_datetime(s, ClockMode::Date)
             .map(|(date, _)| date)
             .map_err(|e| match e {
                 Format => Error::Conversion("invalid date field format"),
@@ -59,7 +59,7 @@ impl Date {
             })
     }
 
-    fn parse_datetime(s: &str, timestamp: bool) -> std::result::Result<(Self, i64), ParseError> {
+    fn parse_datetime(s: &str, mode: ClockMode) -> std::result::Result<(Self, i64), ParseError> {
         let s = s.trim_ascii();
         let (neg, s) = s.strip_prefix('-').map_or((false, s), |s| (true, s));
         if s.eq_ignore_ascii_case("epoch") {
@@ -78,10 +78,14 @@ impl Date {
         let suffix = if bc { &suffix[5..] } else { suffix };
         let clock = if !suffix.is_empty() {
             let time = suffix
-                .strip_prefix([' ', 'T'])
+                .strip_prefix(|c: char| {
+                    c == 'T'
+                        || c == ' '
+                        || (mode == ClockMode::Timestamp && c.is_ascii_whitespace())
+                })
                 .ok_or(Format)?
                 .trim_ascii_start();
-            parse_time(time, timestamp)?
+            parse_time(time, mode)?
         } else {
             0
         };
@@ -117,6 +121,9 @@ impl Date {
     pub(crate) fn result_type(l: Type, op: &Token, r: Type) -> Result<Type> {
         use Type::*;
         match (l, op, r) {
+            (Time, Token::Plus | Token::Minus, Interval | Null)
+            | (Interval | Null, Token::Plus, Time) => Ok(Time),
+            (Time, Token::Plus, Date) | (Date, Token::Plus, Time) => Ok(Timestamp),
             (Timestamp, Token::Minus, Date | Timestamp | Null)
             | (Date | Null, Token::Minus, Timestamp) => Ok(Interval),
             (Timestamp | Date, Token::Plus | Token::Minus, Interval)
@@ -142,8 +149,13 @@ impl Date {
     }
 
     pub(crate) fn binary(l: &Value, op: &Token, r: &Value) -> Result<Value> {
+        if let (Value::Time(t), Token::Plus, Value::Date(d))
+        | (Value::Date(d), Token::Plus, Value::Time(t)) = (l, op, r)
+        {
+            return Timestamp::new(*d, t.0).map(Value::Timestamp);
+        }
         match Self::result_type(l.ty(), op, r.ty())? {
-            Type::Interval | Type::Timestamp => return Interval::binary(l, op, r),
+            Type::Time | Type::Interval | Type::Timestamp => return Interval::binary(l, op, r),
             _ => {}
         }
         let (date, offset) = match (l, r) {
@@ -177,7 +189,7 @@ const DAY: i64 = 86_400 * SECOND;
 const TS_RANGE: Error = Error::Conversion("timestamp field value out of range");
 
 // TIMESTAMP validates numeric offsets but keeps the local wall clock.
-fn valid_offset(zone: &str) -> bool {
+fn valid_offset(zone: &str, hour_limit: u8) -> bool {
     if zone == "Z" {
         return true;
     }
@@ -195,17 +207,31 @@ fn valid_offset(zone: &str) -> bool {
             && s.parse::<u8>().is_ok_and(|v| v < max)
     };
     if body.len() == 4 && !body.contains(':') {
-        return valid(&body[..2], 24) && valid(&body[2..], 60);
+        return valid(&body[..2], hour_limit) && valid(&body[2..], 60);
     }
-    valid(first, 24) && fields.clone().count() <= 2 && fields.all(|s| valid(s, 60))
+    valid(first, hour_limit) && fields.clone().count() <= 2 && fields.all(|s| valid(s, 60))
 }
 
-fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseError> {
-    let (time, zone) = time.split_at(time.find(['+', '-', 'Z', ' ']).unwrap_or(time.len()));
+#[derive(Clone, Copy, PartialEq)]
+enum ClockMode {
+    Date,
+    Timestamp,
+    Time,
+}
+
+fn parse_time(time: &str, mode: ClockMode) -> std::result::Result<i64, ParseError> {
+    let strict = mode == ClockMode::Date;
+    let standalone = mode == ClockMode::Time;
+    let end = time
+        .find(|c: char| {
+            matches!(c, '+' | '-' | 'Z' | ' ') || (standalone && c.is_ascii_whitespace())
+        })
+        .unwrap_or(time.len());
+    let (time, zone) = time.split_at(end);
     let field = |s: &str, width: usize| {
         if s.is_empty()
             || s.len() > width
-            || (!timestamp && s.len() != 2)
+            || (strict && s.len() != 2)
             || !s.bytes().all(|b| b.is_ascii_digit())
         {
             return Err(Format);
@@ -213,9 +239,18 @@ fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseErro
         s.parse::<i64>().map_err(|_| Format)
     };
     let (hour, rest) = time.split_once(':').ok_or(Format)?;
-    let (minute, second) = rest.split_once(':').unwrap_or((rest, "00"));
+    // In a TIME cast only, an omitted final field after a colon means zero.
+    let (minute, second) = match rest.split_once(':') {
+        Some((m, "")) if standalone && zone.is_empty() => (m, "00"),
+        Some(fields) => fields,
+        None if standalone && !zone.is_empty() => return Err(Format),
+        None if standalone && rest.is_empty() => ("00", "00"),
+        None => (rest, "00"),
+    };
     let (second, fraction) = match second.split_once('.') {
-        Some((s, f)) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => (s, f),
+        Some((s, f)) if (!strict || !f.is_empty()) && f.bytes().all(|b| b.is_ascii_digit()) => {
+            (s, f)
+        }
         Some(_) => return Err(Format),
         None => (second, ""),
     };
@@ -223,21 +258,25 @@ fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseErro
     if m >= 60 || s >= 60 {
         return Err(Format);
     }
-    if h > 24 || (!timestamp && h == 24 && fraction.contains(|c| c != '0')) {
-        return Err(if timestamp { Range } else { Format });
+    if h > 24 || (strict && h == 24 && fraction.contains(|c| c != '0')) {
+        return Err(if strict { Format } else { Range });
     }
-    if !zone.is_empty() {
-        let named = timestamp
+    if standalone && !zone.is_empty() {
+        if !valid_offset(zone.trim_ascii_start(), 16) {
+            return Err(Format);
+        }
+    } else if !zone.is_empty() {
+        let named = mode == ClockMode::Timestamp
             && zone.strip_prefix(' ').is_some_and(|s| {
                 !s.is_empty()
                     && s.bytes().all(|c| {
                         c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'+' | b'-' | b':')
                     })
             });
-        if !valid_offset(zone) && !named {
+        if !valid_offset(zone, 24) && !named {
             return Err(Format);
         }
-        if !timestamp {
+        if strict {
             return Err(ParseError::Zone);
         }
     }
@@ -254,7 +293,7 @@ fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseErro
     }
     let clock = ((h * 60 + m) * 60 + s) * SECOND + micros;
     if clock > DAY {
-        return Err(if timestamp { Range } else { Format });
+        return Err(if strict { Format } else { Range });
     }
     Ok(clock)
 }
@@ -277,7 +316,7 @@ impl Timestamp {
             .ok_or(TS_RANGE)
     }
     pub(crate) fn parse(s: &str) -> Result<Self> {
-        let (date, clock) = Date::parse_datetime(s, true).map_err(|e| match e {
+        let (date, clock) = Date::parse_datetime(s, ClockMode::Timestamp).map_err(|e| match e {
             Range => TS_RANGE,
             ParseError::Zone => "unsupported TIMESTAMP zone".into(),
             _ => Error::Conversion("invalid timestamp field format"),
@@ -291,6 +330,12 @@ impl Timestamp {
             Date(self.0.div_euclid(DAY) as i32)
         }
     }
+    pub(crate) fn time(self) -> Result<Time> {
+        self.date()
+            .finite()
+            .then(|| Time(self.clock()))
+            .ok_or(TIME_RANGE)
+    }
     fn clock(self) -> i64 {
         self.0.rem_euclid(DAY)
     }
@@ -303,15 +348,40 @@ impl fmt::Display for Timestamp {
         if !date.finite() {
             return Ok(());
         }
-        let secs = self.clock() / SECOND;
+        write!(f, " {}", Time(self.clock()))
+    }
+}
+
+const TIME_RANGE: Error = Error::Conversion("time field value out of range");
+
+/// Microseconds since midnight, including the distinct endpoint 24:00:00.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Time(i64);
+
+impl Time {
+    pub(crate) fn parse(s: &str) -> Result<Self> {
+        let s = s.trim_ascii();
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        if s.as_bytes().get(digits) != Some(&b':') {
+            return Timestamp::parse(s).map_err(|_| TIME_RANGE)?.time();
+        }
+        parse_time(s, ClockMode::Time)
+            .map(Self)
+            .map_err(|_| TIME_RANGE)
+    }
+}
+
+impl fmt::Display for Time {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secs = self.0 / SECOND;
         write!(
             f,
-            " {:02}:{:02}:{:02}",
+            "{:02}:{:02}:{:02}",
             secs / 3600,
             secs / 60 % 60,
             secs % 60
         )?;
-        let fraction = self.clock() % SECOND;
+        let fraction = self.0 % SECOND;
         if fraction != 0 {
             write!(f, ".{}", format!("{fraction:06}").trim_end_matches('0'))?;
         }
@@ -597,10 +667,18 @@ impl Calendar {
                         Type::Text | Type::Float | Type::Double | Type::Decimal(..)
                     )
             }
+            Self::Part(
+                Part::Hour
+                | Part::Minute
+                | Part::Second
+                | Part::Millisecond
+                | Part::Microsecond
+                | Part::Epoch,
+            ) if t == Type::Time => true,
             Self::Part(_) if t == Type::Interval => true,
             Self::IntervalEpoch { .. } => t == Type::Interval,
             Self::Make => t.integer(),
-            _ => t.temporal(),
+            _ => matches!(t, Type::Date | Type::Timestamp),
         };
         if t == Type::Null || valid {
             Ok(())
@@ -621,6 +699,9 @@ impl Calendar {
         }
         if let Self::Construct(unit) = self {
             return Interval::construct(first, unit).map(Value::Interval);
+        }
+        if let (Self::Part(part), Value::Time(t)) = (self, &first) {
+            return Ok(part.extract(Date(0), t.0));
         }
         if let (Self::Part(part), Value::Interval(i)) = (self, &first) {
             return i.extract(part);

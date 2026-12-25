@@ -171,7 +171,8 @@ impl Interval {
                     Some(mm) if !mm.contains(':') => mm,
                     _ => clock,
                 };
-                let rest = parse_time(&format!("00:{clock}"), true).map_err(|_| INVALID)?;
+                let rest = parse_time(&format!("00:{clock}"), super::ClockMode::Timestamp)
+                    .map_err(|_| INVALID)?;
                 let us = i128::from(n) * 3600000000 + i128::from(rest);
                 let term = Self::new(0, 0, i128::from(sign) * us).map_err(|_| INVALID)?;
                 return result.combine(term, 1);
@@ -306,6 +307,12 @@ impl Interval {
         use Value::Interval as Span;
         let subtract = *op == Token::Minus;
         match (l, r) {
+            (Span(i), Value::Time(t)) | (Value::Time(t), Span(i)) => {
+                // Only the sub-day component affects a clock. Reduce before negating.
+                let offset = i.micros % DAY;
+                let clock = if subtract { t.0 - offset } else { t.0 + offset };
+                Ok(Value::Time(super::Time(clock.rem_euclid(DAY))))
+            }
             (Span(a), Span(b)) => a.combine(*b, if subtract { -1 } else { 1 }).map(Span),
             (Span(i), v) | (v, Span(i)) if v.ty().temporal() => {
                 let delta = if subtract { i.negate()? } else { *i };
