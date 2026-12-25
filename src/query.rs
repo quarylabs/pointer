@@ -569,9 +569,10 @@ impl Parser {
     fn nonnegative_integer(&mut self) -> Result<usize> {
         if let Some(Token::Number(n, false)) = self.tokens.next()
             && let Ok(n) = n.parse::<i64>()
-            && let Ok(n) = usize::try_from(n)
+            && n >= 0
         {
-            return Ok(n);
+            // A larger count already exceeds any materializable result on 32-bit.
+            return Ok(usize::try_from(n).unwrap_or(usize::MAX));
         }
         Err("expected nonnegative integer".into())
     }
