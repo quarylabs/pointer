@@ -465,3 +465,37 @@ fn float_operations_keep_single_precision() {
         .unwrap();
     assert_eq!(out.rows, [vec![Float(16777216.), Float(1. / 3.)]]);
 }
+
+#[test]
+fn limited_sort_matches_stable_full_sort() {
+    let mut db = Session::default();
+    for order in ["a desc nulls first", "a, b desc", "a desc, b"] {
+        let sql = format!(
+            "select * from (values (2,0),(2,1),(1,2),(null,3),(3,4),(2,5),(null,6)) t(a,b) order by {order}"
+        );
+        let full = db.execute_one(&sql).unwrap();
+        for k in 0..=full.rows.len() {
+            let limited = db.execute_one(&format!("{sql} limit {k}")).unwrap();
+            assert_eq!(limited.rows, full.rows[..k]);
+        }
+    }
+    assert!(
+        db.execute_one("values (1), ('bad') order by 1 limit 1")
+            .is_err()
+    );
+}
+
+#[test]
+fn identity_grouping_keeps_first_occurrence_without_mutating_source() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select * from (values (2),(null),(2),(1),(null)) v(x)")
+        .unwrap();
+    let grouped = db.execute_one("select x as y from t group by x").unwrap();
+    assert_eq!(grouped.names, ["y"]);
+    assert_eq!(grouped.rows, [vec![Int(2)], vec![Null], vec![Int(1)]]);
+    assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 5);
+    let widened = db
+        .execute_one("select * from (values (1),(1.0),(2)) v(x) group by x")
+        .unwrap();
+    assert_eq!(widened.rows, [vec![Real(1.0)], vec![Real(2.0)]]);
+}
