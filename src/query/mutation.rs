@@ -119,7 +119,9 @@ impl StoredTable {
     // Copy-on-write can detach a table even when no rows match.
     pub(crate) fn unchanged_from(&self, base: &Self) -> bool {
         std::ptr::eq(self, base)
-            || (Arc::ptr_eq(&self.schema, &base.schema) && self.versions == base.versions)
+            || (Arc::ptr_eq(&self.schema, &base.schema)
+                && self.next_id == base.next_id
+                && self.versions == base.versions)
     }
 
     // Rebase local edits onto the latest committed rows, never rerunning predicates.

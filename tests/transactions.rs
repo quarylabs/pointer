@@ -131,3 +131,18 @@ fn no_op_writes_do_not_conflict_with_schema_changes() {
         assert!(b.execute_one("select * from t").is_err());
     }
 }
+
+#[test]
+fn deleted_row_identity_is_not_reused_across_overlapping_snapshots() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    let mut c = a.connect();
+    a.execute("create table t(i int); begin; insert into t values (10)")
+        .unwrap();
+    b.execute_one("insert into t values (20)").unwrap();
+    c.execute("begin; update t set i=30").unwrap();
+    b.execute_one("delete from t").unwrap();
+    a.execute_one("commit").unwrap();
+    assert!(c.execute_one("commit").is_err());
+    assert_eq!(rows(&mut b), [vec![Value::Int(10)]]);
+}
