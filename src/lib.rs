@@ -134,8 +134,18 @@ impl Parser {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 3 && self.keyword("is") {
                 let negated = self.keyword("not");
-                self.require("null")?;
-                left = Expr::IsNull(Box::new(left), negated);
+                left = if self.keyword("distinct") {
+                    self.require("from")?;
+                    Expr::Distinct(Box::new(left), Box::new(self.expr(4, depth + 1)?), negated)
+                } else if self.keyword("null") || self.keyword("unknown") {
+                    Expr::IsNull(Box::new(left), negated)
+                } else {
+                    let expected = self.keyword("true");
+                    if !expected && !self.keyword("false") {
+                        return Err("expected NULL, UNKNOWN, TRUE, FALSE or DISTINCT FROM".into());
+                    }
+                    Expr::IsTruth(Box::new(left), expected, negated)
+                };
             } else {
                 let prec = match self.peek() {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
@@ -163,6 +173,8 @@ enum Expr {
     Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
+    IsTruth(Box<Expr>, bool, bool),
+    Distinct(Box<Expr>, Box<Expr>, bool),
 
     Literal(Value),
     Neg(Box<Expr>),
@@ -177,10 +189,12 @@ impl Expr {
             Self::Slot(i) => *i == slot,
             Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(slot)
-            }
-            Self::Binary(l, _, r) | Self::And(l, r) => {
+            Self::IsNull(x, _)
+            | Self::IsTruth(x, ..)
+            | Self::Neg(x)
+            | Self::Abs(x)
+            | Self::Cast(x, _) => x.depends_only_on(slot),
+            Self::Binary(l, _, r) | Self::Distinct(l, r, _) | Self::And(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
             }
         }
@@ -201,8 +215,12 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
-            Self::Binary(l, _, r) | Self::And(l, r) => {
+            Self::IsNull(x, _)
+            | Self::IsTruth(x, ..)
+            | Self::Neg(x)
+            | Self::Abs(x)
+            | Self::Cast(x, _) => x.bind(names)?,
+            Self::Binary(l, _, r) | Self::Distinct(l, r, _) | Self::And(l, r) => {
                 l.bind(names)?;
                 r.bind(names)?;
             }
@@ -216,7 +234,7 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::IsNull(..) | Self::And(..) => Type::Bool,
+            Self::IsNull(..) | Self::IsTruth(..) | Self::Distinct(..) | Self::And(..) => Type::Bool,
             Self::Cast(_, t) => *t,
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
@@ -249,6 +267,18 @@ impl Expr {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
+            Self::IsTruth(x, expected, negated) => {
+                let matches = x.eval(row)?.truth()? == Some(*expected);
+                Ok(Value::Bool(matches != *negated))
+            }
+            Self::Distinct(l, r, negated) => {
+                let distinct = match (l.eval(row)?, r.eval(row)?) {
+                    (Value::Null, Value::Null) => false,
+                    (Value::Null, _) | (_, Value::Null) => true,
+                    (a, b) => a.compare(&b)?.is_ne(),
+                };
+                Ok(Value::Bool(distinct != *negated))
+            }
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),

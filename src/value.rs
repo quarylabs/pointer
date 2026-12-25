@@ -73,6 +73,19 @@ impl Value {
                 .map_err(|_| "invalid or out of range integer".into())
         }
     }
+    pub(crate) fn truth(&self) -> Result<Option<bool>> {
+        Ok(Some(match self {
+            Self::Null => return Ok(None),
+            Self::Bool(value) => *value,
+            Self::Text(s) => match s.to_ascii_lowercase().as_str() {
+                "true" | "t" | "yes" | "y" | "1" => true,
+                "false" | "f" | "no" | "n" | "0" => false,
+                _ => return Err("invalid boolean cast".into()),
+            },
+            _ => self.real()? != 0.0,
+        }))
+    }
+
     pub(crate) fn real(&self) -> Result<f64> {
         match self {
             Self::Int(n) => Ok((*n).into()),
