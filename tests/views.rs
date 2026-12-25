@@ -192,3 +192,19 @@ fn concurrent_replacements_cannot_publish_a_cycle() {
         [vec![Int(2)]]
     );
 }
+
+#[test]
+fn renaming_a_dangling_view_does_not_require_its_source_at_commit() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); create view v as select * from t;
+        drop table t; begin; alter view v rename to w; commit",
+    )
+    .unwrap();
+    assert!(db.execute_one("alter view w rename to t").is_err());
+    db.execute("create table t as select 3 as i").unwrap();
+    assert_eq!(
+        db.execute_one("select * from w").unwrap().rows,
+        [vec![Int(3)]]
+    );
+}

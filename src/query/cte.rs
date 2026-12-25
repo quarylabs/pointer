@@ -71,7 +71,7 @@ impl Query {
         names
     }
 
-    fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
+    pub(super) fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
         self.dependencies_for(&self.terms)
     }
 

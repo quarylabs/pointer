@@ -80,6 +80,7 @@ impl Catalog {
         if self.relation_exists(&new) {
             return Err("Catalog Error: Could not rename view: name already exists".into());
         }
+        self.check_view_cycle(&new, &self.views[&name])?;
         let view = self.views.remove(&name).unwrap();
         self.views.insert(new, view);
         Ok(())
@@ -97,13 +98,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub(crate) fn expand_view(&self, name: &str, view: &View, depth: u8) -> Result<Table> {
-        if self.active_views.iter().any(|v| v == name) {
-            return Err("recursive view reference".into());
-        }
-        let mut scope = self.clone();
-        scope.active_views.push(name.to_owned());
-        scope.ctes.clear();
+    fn view_query(&self, view: &View, depth: u8) -> Result<super::Query> {
         // Reparse the stored tokens so statement-local settings aren't frozen at CREATE.
         let mut parser = Parser {
             tokens: view.tokens.clone().into_iter(),
@@ -113,6 +108,36 @@ impl Catalog {
         if let Some(value) = parser.current_threads {
             value.get_or_init(|| self.threads.count());
         }
+        Ok(query)
+    }
+
+    // Only follow free view names: an absent base table need not prevent a rename.
+    pub(crate) fn check_view_cycle(&self, name: &str, view: &View) -> Result<()> {
+        let mut pending = vec![view];
+        let mut seen = HashSet::new();
+        while let Some(current) = pending.pop() {
+            for input in self.view_query(current, 0)?.dependencies().0 {
+                if input == name {
+                    return Err("recursive view reference".into());
+                }
+                if let Some(source) = self.views.get(&input)
+                    && seen.insert(input)
+                {
+                    pending.push(source);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn expand_view(&self, name: &str, view: &View, depth: u8) -> Result<Table> {
+        if self.active_views.iter().any(|v| v == name) {
+            return Err("recursive view reference".into());
+        }
+        let mut scope = self.clone();
+        scope.active_views.push(name.to_owned());
+        scope.ctes.clear();
+        let query = self.view_query(view, depth)?;
         let mut table = scope.query(query)?;
         let names = &mut table.data.names;
         if view.aliases.len() > names.len() {

@@ -94,17 +94,15 @@ impl Transaction {
             return Err("transaction conflict: relation created".into());
         }
         // Disjoint replacements can each bind in isolation but form a cycle together.
-        next.schema_only = true;
         for (name, view) in &next.views {
             if !committed
                 .views
                 .get(name)
                 .is_some_and(|old| Arc::ptr_eq(old, view))
             {
-                next.expand_view(name, view, 1)?;
+                next.check_view_cycle(name, view)?;
             }
         }
-        next.schema_only = false;
         *committed = next;
         Ok(())
     }
