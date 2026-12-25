@@ -266,7 +266,6 @@ impl Expr {
         match self {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
-            Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::IsTruth(x, expected, negated) => {
                 let matches = x.eval(row)?.truth()? == Some(*expected);
                 Ok(Value::Bool(matches != *negated))
@@ -279,6 +278,7 @@ impl Expr {
                 };
                 Ok(Value::Bool(distinct != *negated))
             }
+            Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
