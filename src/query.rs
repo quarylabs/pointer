@@ -1118,7 +1118,8 @@ impl Session {
                                 && let Some(target) = targets.and_then(|t| t.get(i))
                                 && matches!(
                                     (target, expr.ty(&[])),
-                                    (Type::Interval | Type::Time, Type::Text)
+                                    (Type::Time, Type::Timestamp)
+                                        | (Type::Interval | Type::Time, Type::Text)
                                         | (Type::Text, Type::Interval | Type::Time)
                                 )
                             {

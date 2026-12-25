@@ -121,3 +121,18 @@ fn typed_keys_sort_group_join_and_survive_null_union() {
     assert!(matches!(joined.rows[0][0], Value::Time(_)));
     assert_eq!(joined.rows[1][0], Value::Null);
 }
+
+#[test]
+fn ordered_insert_uses_destination_clock_before_limit() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i time);
+        insert into t values (timestamp '2001-01-01 20:00'), (timestamp '2002-01-01 01:00')
+        order by 1 limit 1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select i from t").unwrap().rows[0][0].to_string(),
+        "01:00:00"
+    );
+}
