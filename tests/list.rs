@@ -367,3 +367,11 @@ fn bignum_uses_discrete_median() {
         ["1.5", "6.0", "2", "BIGNUM"]
     );
 }
+
+#[test]
+fn wide_decimal_interpolation_uses_positive_delta() {
+    assert_eq!(
+        row("select list_median([-2,-1]::decimal(40,0)[]),list_mad([-5,-2,-1,0]::decimal(40,0)[])"),
+        ["-2", "1"]
+    );
+}

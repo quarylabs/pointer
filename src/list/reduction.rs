@@ -281,7 +281,13 @@ fn median<'a>(values: impl Iterator<Item = &'a Value>, ty: Type, mad: bool) -> R
             .collect::<Result<Vec<_>>>()?;
         let middle = |data: &mut [BigInt]| -> BigInt {
             data.sort_unstable();
-            (&data[(data.len() - 1) / 2] + &data[data.len() / 2]) / 2
+            let lo = &data[(data.len() - 1) / 2];
+            let hi = &data[data.len() / 2];
+            if matches!(ty,Type::Decimal(w,_) if w>38) {
+                lo + (hi - lo) / 2
+            } else {
+                (lo + hi) / 2
+            }
         };
         let mut coefficient = middle(&mut data);
         if mad {
