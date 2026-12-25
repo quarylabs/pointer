@@ -138,6 +138,7 @@ pub(super) enum Item {
 #[derive(Clone, Copy, PartialEq)]
 enum AggregateKind {
     Count,
+    CountIf,
     Min,
     Max,
     Sum,
@@ -193,6 +194,8 @@ impl Aggregate {
         }
         match self.kind {
             Count => Ok(Type::Int),
+            CountIf if matches!(input, Type::Bool | Type::Null) => Ok(Type::Int),
+            CountIf => Err("expected boolean in COUNTIF".into()),
             Min | Max => Ok(input),
             Sum | Product => match input {
                 Type::Int | Type::Null if self.kind == Sum => Ok(Type::Int),
@@ -205,7 +208,8 @@ impl Aggregate {
     fn update(&self, state: &mut Value, value: Value, result_type: Type) -> Result<()> {
         use AggregateKind::*;
         match self.kind {
-            Count => *state = state.clone().binary(&Token::Plus, Value::Int(1))?,
+            CountIf if value != Value::Bool(true) => (),
+            Count | CountIf => *state = state.clone().binary(&Token::Plus, Value::Int(1))?,
             Sum | Product => {
                 let value = value.cast(result_type)?;
                 *state = if *state == Value::Null {
@@ -402,6 +406,8 @@ impl Parser {
         use AggregateKind::*;
         let kind = if self.function("count") {
             Count
+        } else if self.function("countif") || self.function("count_if") {
+            CountIf
         } else if self.function("min") {
             Min
         } else if self.function("max") {
@@ -1165,11 +1171,13 @@ impl Catalog {
                     );
                     agg.arg.bind(&names)?;
                     types.push(agg.result_type(agg.arg.ty(&columns))?);
-                    exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
-                        Value::Int(0)
-                    } else {
-                        Value::Null
-                    }));
+                    exprs.push(Expr::Literal(
+                        if matches!(agg.kind, AggregateKind::Count | AggregateKind::CountIf) {
+                            Value::Int(0)
+                        } else {
+                            Value::Null
+                        },
+                    ));
                     // Extrema are duplicate-insensitive, so don't retain their inputs.
                     let seen = (agg.distinct
                         && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))
