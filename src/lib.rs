@@ -245,6 +245,10 @@ impl Expr {
         }
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
+        #[cfg(test)]
+        if matches!(self, Self::Abs(_)) {
+            asof_tests::ABS_CALLS.with(|calls| calls.set(calls.get() + 1));
+        }
         match self {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
@@ -252,11 +256,7 @@ impl Expr {
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
-            Self::Abs(x) => {
-                #[cfg(test)]
-                asof_tests::ABS_CALLS.with(|calls| calls.set(calls.get() + 1));
-                x.eval(row)?.unary(true)
-            }
+            Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
             Self::And(l, r) => match (l.eval(row)?, r.eval(row)?) {
