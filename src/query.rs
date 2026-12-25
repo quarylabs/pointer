@@ -390,40 +390,7 @@ impl Aggregate {
                 *n = n.checked_add(1).ok_or("integer overflow")?;
             }
             Self::Sum(x) => {
-                let value = match x.eval(row)? {
-                    Value::Null => return Ok(()),
-                    Value::Bool(b) => Value::HugeInt(i128::from(b)),
-                    value => value,
-                };
-                if *state == Value::Null {
-                    *state = value.cast(ty)?;
-                } else {
-                    match state {
-                        Value::HugeInt(total) => {
-                            let n = value.integer().ok_or("expected integer in SUM")?;
-                            *total = total.checked_add(n).ok_or_else(|| {
-                                super::Error::Overflow("Overflow in HUGEINT addition".into())
-                            })?;
-                        }
-                        Value::UHugeInt(total) => {
-                            let n = value.unsigned().ok_or("expected unsigned integer in SUM")?;
-                            *total = total.checked_add(n).ok_or_else(|| {
-                                super::Error::Overflow("Overflow in UHUGEINT addition".into())
-                            })?;
-                        }
-                        Value::Decimal(total) => {
-                            total.coefficient += value.scaled(total.scale)?;
-                        }
-                        Value::BigNum(total) => {
-                            let Value::BigNum(n) = value.cast(ty)? else {
-                                unreachable!()
-                            };
-                            **total += *n;
-                        }
-                        Value::Real(total) => *total += value.real()?,
-                        _ => unreachable!(),
-                    }
-                }
+                add_sum(state, x.eval(row)?, ty)?;
             }
             Self::Min(x) | Self::Max(x) => {
                 let value = x.eval(row)?;
@@ -1420,15 +1387,7 @@ impl Session {
                         Aggregate::Sum(x) => {
                             x.bind(&names, &columns)?;
                             exprs.push(Expr::Literal(Value::Null));
-                            types.push(match x.ty(&columns) {
-                                Type::Float | Type::Double => Type::Double,
-                                Type::Bool | Type::Null => Type::HugeInt,
-                                Type::UHugeInt => Type::UHugeInt,
-                                Type::Decimal(w, s) => Type::decimal_sum(w, s)?,
-                                Type::BigNum => Type::BigNum,
-                                ty if ty.integer() => Type::HugeInt,
-                                _ => return Err("expected number in SUM".into()),
-                            });
+                            types.push(sum_type(x.ty(&columns))?);
                         }
                         Aggregate::Min(x) | Aggregate::Max(x) => {
                             x.bind(&names, &columns)?;
@@ -1583,11 +1542,7 @@ impl Session {
         for (i, agg) in aggregates {
             if matches!(agg, Aggregate::Sum(_)) && matches!(types[i], Type::Decimal(..)) {
                 for row in &out.rows {
-                    if let Value::Decimal(d) = &row[i]
-                        && d.coefficient.magnitude().to_str_radix(10).len() > d.width as usize
-                    {
-                        return Err(super::Error::Overflow("Overflow in SUM of DECIMAL".into()));
-                    }
+                    check_sum(&row[i])?;
                 }
             }
             if types[i] == Type::Double && (group.is_some() || matches!(agg, Aggregate::Max(_))) {
@@ -1598,4 +1553,61 @@ impl Session {
         }
         Ok(Table { types, data: out })
     }
+}
+
+pub(super) fn sum_type(input: Type) -> Result<Type> {
+    Ok(match input {
+        Type::Float | Type::Double => Type::Double,
+        Type::Bool | Type::Null => Type::HugeInt,
+        Type::UHugeInt => Type::UHugeInt,
+        Type::Decimal(w, s) => Type::decimal_sum(w, s)?,
+        Type::BigNum => Type::BigNum,
+        ty if ty.integer() => Type::HugeInt,
+        _ => return Err("expected number in SUM".into()),
+    })
+}
+pub(super) fn add_sum(state: &mut Value, value: Value, ty: Type) -> Result<()> {
+    let value = match value {
+        Value::Null => return Ok(()),
+        Value::Bool(b) => Value::HugeInt(i128::from(b)),
+        value => value,
+    };
+    if *state == Value::Null {
+        *state = value.cast(ty)?;
+    } else {
+        match state {
+            Value::HugeInt(total) => {
+                let n = value.integer().ok_or("expected integer in SUM")?;
+                *total = total
+                    .checked_add(n)
+                    .ok_or_else(|| super::Error::Overflow("Overflow in HUGEINT addition".into()))?;
+            }
+            Value::UHugeInt(total) => {
+                let n = value.unsigned().ok_or("expected unsigned integer in SUM")?;
+                *total = total.checked_add(n).ok_or_else(|| {
+                    super::Error::Overflow("Overflow in UHUGEINT addition".into())
+                })?;
+            }
+            Value::Decimal(total) => {
+                total.coefficient += value.scaled(total.scale)?;
+            }
+            Value::BigNum(total) => {
+                let Value::BigNum(n) = value.cast(ty)? else {
+                    unreachable!()
+                };
+                **total += *n;
+            }
+            Value::Real(total) => *total += value.real()?,
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+pub(super) fn check_sum(value: &Value) -> Result<()> {
+    if let Value::Decimal(d) = value
+        && d.coefficient.magnitude().to_str_radix(10).len() > d.width as usize
+    {
+        return Err(super::Error::Overflow("Overflow in SUM of DECIMAL".into()));
+    }
+    Ok(())
 }
