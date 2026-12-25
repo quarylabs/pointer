@@ -18,7 +18,7 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
-            Value::Text(s) => return Self::Text(s.clone()),
+            Value::Text(s) | Value::Json(s) => return Self::Text(s.clone()),
             Value::Int(n) => f64::from(*n),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,

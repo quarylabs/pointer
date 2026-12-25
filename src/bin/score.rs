@@ -264,6 +264,7 @@ fn record(
 
 fn require(name: &str) -> Result<(), String> {
     let present = match name.to_ascii_lowercase().as_str() {
+        "json" => true,
         "64bit" => cfg!(target_pointer_width = "64"),
         "linux" => cfg!(target_os = "linux"),
         "windows" => cfg!(windows),
@@ -772,6 +773,21 @@ select n from t
                 .2
                 .contains("record 6: row 1")
         );
+    }
+
+    #[test]
+    fn json_requirement_still_checks_every_record() {
+        let sql = "require json\n\nquery I\nselect json_valid('[]')\n----\ntrue";
+        assert_eq!(run(sql).2, "PASS");
+        assert_ne!(run("require json").2, "PASS");
+        assert_ne!(run(&sql.replace("true", "false")).2, "PASS");
+        for tail in [
+            "statement ok\nselect json_unknown('[]')",
+            "statement error\nselect 'bad'::json\n----\nMalformed JSON",
+            "require parquet",
+        ] {
+            assert_ne!(run(&format!("{sql}\n\n{tail}")).2, "PASS");
+        }
     }
 
     #[test]

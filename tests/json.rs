@@ -1,0 +1,126 @@
+use pointer::{
+    Session,
+    Value::{self, *},
+};
+
+fn row(sql: &str) -> Vec<Value> {
+    Session::default().execute_one(sql).unwrap().rows.remove(0)
+}
+
+#[test]
+fn json_columns_validate_before_appending_and_preserve_input() {
+    let mut db = Session::default();
+    db.execute("create table t(j json); insert into t values ('[ 1, 2 ]'),(NULL)")
+        .unwrap();
+    assert!(
+        db.execute_one("insert into t values ('true'), ('[1,,]')")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select j,j::varchar,json(j) from t")
+            .unwrap()
+            .rows,
+        [
+            vec![
+                Json("[ 1, 2 ]".into()),
+                Text("[ 1, 2 ]".into()),
+                Json("[1,2]".into())
+            ],
+            vec![Null, Null, Null]
+        ]
+    );
+    assert!(db.execute_one("select 'false true'::json").is_err());
+    assert!(db.execute_one("select json_extract('bad', '$')").is_err());
+}
+
+#[test]
+fn valid_checks_whole_documents_and_unicode() {
+    assert_eq!(
+        row(
+            r#"select json_valid('{"a":[inf,NaN,-Infinity,],}'), json_valid('01'), json_valid('"\ud800"'), json_valid('1x'), json_valid(NULL), not json_valid(''),not null"#
+        ),
+        [
+            Bool(true),
+            Bool(false),
+            Bool(false),
+            Bool(false),
+            Null,
+            Bool(true),
+            Null
+        ]
+    );
+    let nested = format!("{}0{}", "[".repeat(150), "]".repeat(150));
+    assert!(
+        Session::default()
+            .execute_one(&format!("select json_valid('{nested}')"))
+            .is_err()
+    );
+}
+
+#[test]
+fn distinguish_missing_json_null_and_sql_null() {
+    assert_eq!(
+        row(
+            "select j->0, j->>0, j->1, json_exists(j,0), json_exists(j,1), json_type(j,0),json_type(j,1),json_value(j,0),json_extract(j,NULL) from (select json '[null]' as j) t"
+        ),
+        [
+            Json("null".into()),
+            Null,
+            Null,
+            Bool(true),
+            Bool(false),
+            Text("NULL".into()),
+            Null,
+            Null,
+            Null
+        ]
+    );
+}
+
+#[test]
+fn paths_arrows_aliases_and_dynamic_keys() {
+    assert_eq!(
+        row(
+            r#"select j->k->-1->>'a/b~' = '🦆', json_extract_path_text(j,'/x.y/0/a~1b~0'), json_extract_path(j,'$."x.y"[#-1]'), json_array_length(j,k),json_value(j,'/x.y/0/a~1b~0'),json_value(j,k)
+    from (select '{"x.y":[{"a/b~":"\ud83e\udd86"}]}'::json as j,'x.y' as k) t"#
+        ),
+        [
+            Bool(true),
+            Text("🦆".into()),
+            Json(r#"{"a/b~":"🦆"}"#.into()),
+            Int(1),
+            Text("\"🦆\"".into()),
+            Null
+        ]
+    );
+    for path in [
+        "$.missing[",
+        "$[]",
+        "$[*]",
+        "$..key",
+        "$[12345678901234567890]",
+    ] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select '{{}}' -> '{path}'"))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn order_duplicates_large_numbers_and_scalar_casts() {
+    assert_eq!(
+        row(
+            r#"select json('{ "b": 1, "a": 2, "b": 3 }'), '{"b":1,"b":3}'->'b', json_type('18446744073709551615'), '18446744073709551616'->'$', ('[true]'->0)::boolean, ('[-42]'->0)::int"#
+        ),
+        [
+            Json(r#"{"b":1,"a":2,"b":3}"#.into()),
+            Json("1".into()),
+            Text("UBIGINT".into()),
+            Json("18446744073709551616".into()),
+            Bool(true),
+            Int(-42)
+        ]
+    );
+}
