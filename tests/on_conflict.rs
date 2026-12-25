@@ -259,3 +259,22 @@ fn returning_projects_only_applied_actions_and_errors_roll_back_the_batch() {
     );
     assert_eq!(db.execute_one("select * from t").unwrap().rows, before);
 }
+
+#[test]
+fn upsert_count_includes_only_applied_updates_and_inserts() {
+    let mut db = Session::default();
+    db.execute("create table t(id int primary key,v int); insert into t values (1,1),(2,2); begin")
+        .unwrap();
+    let out = db
+        .execute_one(
+            "insert into t values (1,3),(1,4),(2,0),(3,5)
+        on conflict do update set v=excluded.v where excluded.v>0",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![pointer::Value::BigInt(2)]]);
+    db.execute("rollback").unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by id").unwrap().rows,
+        [vec![Int(1), Int(1)], vec![Int(2), Int(2)]]
+    );
+}

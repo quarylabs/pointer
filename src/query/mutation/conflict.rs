@@ -1,4 +1,4 @@
-use super::{Expr, Output, Parser, Projection, Result, StoredTable};
+use super::{Expr, Parser, PreparedInsert, Projection, Result, StoredTable};
 use crate::{Row, Token};
 use std::collections::{HashMap, HashSet};
 
@@ -70,12 +70,12 @@ impl Parser {
 
 impl StoredTable {
     pub(super) fn upsert(
-        &mut self,
+        &self,
         name: &str,
         clause: ConflictClause,
         rows: Vec<Row>,
         mut projection: Projection,
-    ) -> Result<Output> {
+    ) -> Result<PreparedInsert> {
         let mut slots = vec![];
         for col in clause.target {
             let slot = self.slot(&col)?;
@@ -168,14 +168,22 @@ impl StoredTable {
                 projection.push(row)?;
             }
         }
-        if !updates.is_empty() {
-            self.versions();
-            for (i, row) in updates {
-                self.table.data.rows[i] = row;
-                self.versions.get_mut().unwrap()[i].1 += 1;
-            }
+        projection.set_count(updates.len() + inserts.len())?;
+        Ok(PreparedInsert {
+            rows: inserts,
+            updates,
+            output: projection.result,
+        })
+    }
+
+    pub(in crate::query) fn apply_upsert_updates(
+        &mut self,
+        updates: std::collections::BTreeMap<usize, Row>,
+    ) {
+        self.versions();
+        for (i, row) in updates {
+            self.table.data.rows[i] = row;
+            self.versions.get_mut().unwrap()[i].1 += 1;
         }
-        self.append(inserts);
-        Ok(projection.result)
     }
 }
