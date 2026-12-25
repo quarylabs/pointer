@@ -17,6 +17,11 @@ Expected rows: tea with 3.0 and cake with 9.0. The library exposes
 
 ## Scope
 
+Infix GLOB matches a whole string, case sensitively, without accessing files.
+Use * for any sequence, ? for one Unicode scalar, [a-z] for a range, [!abc]
+for exclusions and backslash to quote a literal outside brackets. Patterns can
+be columns. Malformed patterns return false; NULL operands return NULL.
+
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
