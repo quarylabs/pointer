@@ -437,36 +437,6 @@ impl Parser {
             Ok(Statement::Read(self.query(0)?))
         }
     }
-    fn projection(&mut self) -> Result<Vec<Item>> {
-        let mut items = vec![];
-        loop {
-            if self.eat(Token::Mul) {
-                items.push(Item::Star)
-            } else if self.function("count") {
-                let arg = if self.eat(Token::Mul) || self.peek() == &Token::RParen {
-                    None
-                } else {
-                    Some(self.expr(0, 0)?)
-                };
-                self.expect(Token::RParen)?;
-                items.push(Item::Aggregate(Aggregate::Count(arg), self.alias()?))
-            } else if self.function("sum") {
-                let arg = self.expr(0, 0)?;
-                self.expect(Token::RParen)?;
-                items.push(Item::Aggregate(Aggregate::Sum(arg), self.alias()?))
-            } else if self.function("min") {
-                let arg = self.expr(0, 0)?;
-                self.expect(Token::RParen)?;
-                items.push(Item::Aggregate(Aggregate::Min(arg), self.alias()?))
-            } else {
-                items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
-            }
-            if !self.eat(Token::Comma) {
-                break;
-            }
-        }
-        Ok(items)
-    }
     fn parse_from_list(&mut self, depth: u8) -> Result<Vec<FromItem>> {
         let mut sources = vec![];
         loop {
@@ -501,24 +471,48 @@ impl Parser {
             if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
-                let (items, sources) = if self.keyword("from") {
-                    let sources = self.parse_from_list(depth)?;
-                    let items = if self.keyword("select") {
-                        self.projection()?
-                    } else {
-                        vec![Item::Star]
-                    };
-                    (items, sources)
+                let from_first = self.keyword("from");
+                let mut sources = if from_first {
+                    self.parse_from_list(depth)?
                 } else {
                     self.require("select")?;
-                    let items = self.projection()?;
-                    let sources = if self.keyword("from") {
-                        self.parse_from_list(depth)?
-                    } else {
-                        vec![]
-                    };
-                    (items, sources)
+                    vec![]
                 };
+                let implicit_star = from_first && !self.keyword("select");
+                let mut items = vec![];
+                loop {
+                    if implicit_star {
+                        items.push(Item::Star);
+                        break;
+                    }
+                    if self.eat(Token::Mul) {
+                        items.push(Item::Star)
+                    } else if self.function("count") {
+                        let arg = if self.eat(Token::Mul) || self.peek() == &Token::RParen {
+                            None
+                        } else {
+                            Some(self.expr(0, 0)?)
+                        };
+                        self.expect(Token::RParen)?;
+                        items.push(Item::Aggregate(Aggregate::Count(arg), self.alias()?))
+                    } else if self.function("sum") {
+                        let arg = self.expr(0, 0)?;
+                        self.expect(Token::RParen)?;
+                        items.push(Item::Aggregate(Aggregate::Sum(arg), self.alias()?))
+                    } else if self.function("min") {
+                        let arg = self.expr(0, 0)?;
+                        self.expect(Token::RParen)?;
+                        items.push(Item::Aggregate(Aggregate::Min(arg), self.alias()?))
+                    } else {
+                        items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
+                    }
+                    if !self.eat(Token::Comma) {
+                        break;
+                    }
+                }
+                if !from_first && self.keyword("from") {
+                    sources = self.parse_from_list(depth)?;
+                }
                 let filter = self.filter()?;
                 let group = if self.keyword("group") {
                     self.require("by")?;
