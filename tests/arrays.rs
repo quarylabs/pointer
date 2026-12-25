@@ -134,3 +134,18 @@ fn array_text_can_contain_variable_length_dimensions() {
     assert_eq!(rows[0][1].to_string(), "[[[1], [NULL]], NULL]");
     assert!(db.execute_one("select '[1,2]'::integer[]").is_err());
 }
+
+#[test]
+fn boolean_array_text_preserves_nulls_and_rejects_invalid_elements() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select array_value(true,false,NULL)::varchar::boolean[3],
+        try_cast('[YeS, off, invalid]' as boolean[3])",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0][0].to_string(), "[true, false, NULL]");
+    assert_eq!(rows[0][1], rows[0][0]);
+    assert!(db.execute_one("select '[bad]'::boolean[1]").is_err());
+}

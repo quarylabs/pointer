@@ -38,6 +38,17 @@ impl List {
         }
         let child = ty.child()?;
         Self::convert(ty, values, |v| {
+            if in_array
+                && child == Type::Bool
+                && let Value::Text(s) = &v
+            {
+                return match s.to_ascii_lowercase().as_str() {
+                    "true" | "t" | "yes" | "y" | "on" | "1" => Ok(Value::Bool(true)),
+                    "false" | "f" | "no" | "n" | "off" | "0" => Ok(Value::Bool(false)),
+                    _ if fallible => Ok(Value::Null),
+                    _ => Err("invalid boolean array element".into()),
+                };
+            }
             if in_array && v != Value::Null && matches!(child, Type::List(..)) {
                 return Self::cast_nested(v, child, fallible, true);
             }
