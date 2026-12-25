@@ -57,6 +57,7 @@ fn validates_before_changing_the_setting() {
         .unwrap();
     for sql in [
         "set preserve_insertion_order=null",
+        "set preserve_insertion_order=regexp_extract_all('true','true')",
         "set preserve_insertion_order='maybe'",
         "pragma preserve_insertion_order='2'",
         "set local preserve_insertion_order=true",

@@ -37,7 +37,9 @@ pub(super) fn boolean(value: Expr) -> Result<bool> {
             "false" | "f" | "no" | "n" | "off" | "0" => Ok(false),
             _ => Err("expected boolean for preserve_insertion_order".into()),
         },
-        Value::Null => Err("preserve_insertion_order requires a boolean".into()),
+        Value::Null | Value::TextList(_) => {
+            Err("preserve_insertion_order requires a boolean".into())
+        }
     }
 }
 
