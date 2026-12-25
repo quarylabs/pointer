@@ -155,3 +155,11 @@ fn list_elements_are_coerced_before_comparing_with_the_probe() {
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(false), Bool(true), Bool(true)]]);
 }
+
+#[test]
+fn empty_lists_never_match_even_null() {
+    let out = Session::default()
+        .execute_one("select i in [], i not in [] from (values (null)) t(i) where i not in []")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(false), Bool(true)]]);
+}
