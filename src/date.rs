@@ -441,6 +441,7 @@ pub(super) enum Calendar {
     Infinite,
     LastDay,
     Parts(Vec<Part>, Arc<Schema>),
+    Compare(Box<[Projection; 2]>, bool),
     MonthName,
     DayName,
     Strftime(Option<String>),
@@ -735,10 +736,96 @@ impl Parser {
     }
 }
 
+// A bound projection reads a single temporal column. A packed row of
+// scalar parts has NULL fields on NULL input; DATE_PART itself returns NULL.
+#[derive(Clone)]
+pub(super) struct Projection {
+    parts: Vec<Part>,
+    packed: bool,
+}
+
+impl Projection {
+    fn bind(expr: &Expr, columns: &[Type]) -> Option<(Self, Expr)> {
+        let (parts, slot, packed) = match expr {
+            Expr::Calendar(Calendar::Parts(parts, _), args) => {
+                let Expr::Slot(i) = args[0] else { return None };
+                (parts.clone(), i, false)
+            }
+            Expr::StructCall(super::StructFn::Pack(..), args, _) => {
+                let mut slot = None;
+                let mut parts = Vec::with_capacity(args.len());
+                for arg in args {
+                    let Expr::Calendar(Calendar::Part(part), inputs) = arg else {
+                        return None;
+                    };
+                    let Expr::Slot(i) = inputs[0] else {
+                        return None;
+                    };
+                    if *slot.get_or_insert(i) != i {
+                        return None;
+                    }
+                    parts.push(*part);
+                }
+                (parts, slot?, true)
+            }
+            _ => return None,
+        };
+        if !matches!(columns[slot], Type::Date | Type::Timestamp) {
+            return None;
+        }
+        Some((Self { parts, packed }, Expr::Slot(slot)))
+    }
+
+    fn fields(&self, input: &Value) -> Result<Option<Fields>> {
+        let (date, clock) = match input {
+            Value::Date(d) => (*d, 0),
+            Value::Timestamp(t) => (t.date(), t.clock()),
+            Value::Null if self.packed => return Ok(Some(Fields::Nulls)),
+            Value::Null => return Ok(None),
+            _ => return Err("expected DATE or TIMESTAMP".into()),
+        };
+        Ok(Some(Fields::new(date, clock)))
+    }
+}
+
+enum Fields {
+    Nulls,
+    Finite(Date, i64, (i64, i64, i64)),
+}
+
+impl Fields {
+    fn new(date: Date, clock: i64) -> Self {
+        if date.finite() {
+            Self::Finite(date, clock, civil(date.0.into()))
+        } else {
+            Self::Nulls
+        }
+    }
+
+    fn extract(&self, part: Part) -> Value {
+        match *self {
+            Self::Finite(date, clock, civil) => part.extract_fields(date, clock, civil),
+            Self::Nulls => Value::Null,
+        }
+    }
+}
+
 impl Calendar {
+    pub(super) fn comparison(l: &Expr, op: &Token, r: &Expr, columns: &[Type]) -> Option<Expr> {
+        if !matches!(op, Token::Eq | Token::Neq) {
+            return None;
+        }
+        let (a, x) = Projection::bind(l, columns)?;
+        let (b, y) = Projection::bind(r, columns)?;
+        Some(Expr::Calendar(
+            Self::Compare(Box::new([a, b]), *op == Token::Neq),
+            vec![x, y],
+        ))
+    }
+
     pub(super) fn ty(&self) -> Type {
         match self {
-            Self::Finite | Self::Infinite => Type::Bool,
+            Self::Finite | Self::Infinite | Self::Compare(..) => Type::Bool,
             Self::Make | Self::LastDay => Type::Date,
             Self::Parts(_, schema) => Type::Struct(schema.clone()),
             Self::Part(part) => part.ty(),
@@ -760,6 +847,21 @@ impl Calendar {
     }
 
     pub(super) fn eval(&self, args: &[Expr], row: &[Value]) -> Result<Value> {
+        if let Self::Compare(pair, negated) = self {
+            let [a, b] = pair.as_ref();
+            let [Expr::Slot(i), Expr::Slot(j)] = args else {
+                unreachable!()
+            };
+            let (Some(x), Some(y)) = (a.fields(&row[*i])?, b.fields(&row[*j])?) else {
+                return Ok(Value::Null);
+            };
+            for (&left, &right) in a.parts.iter().zip(&b.parts) {
+                if x.extract(left) != y.extract(right) {
+                    return Ok(Value::Bool(*negated));
+                }
+            }
+            return Ok(Value::Bool(!negated));
+        }
         if let Self::Part(part) = self
             && let Expr::Slot(i) = args[0]
             && let Value::Date(date) = row[i]
@@ -769,6 +871,36 @@ impl Calendar {
             } else {
                 Value::Null
             });
+        }
+        if let (Self::Make, [year, month, day]) = (self, args) {
+            // Read simple components without recursively materializing each operand.
+            // Leave NULLs, errors and wider integers to the normal evaluator.
+            let component = |arg: &Expr| match arg {
+                Expr::Literal(Value::Int(n)) => Some(i64::from(*n)),
+                Expr::Literal(Value::BigInt(n)) => Some(*n),
+                Expr::Calendar(Self::Part(part), input) => {
+                    let Expr::Slot(i) = input[0] else { return None };
+                    let Value::Date(date) = row[i] else {
+                        return None;
+                    };
+                    if !date.finite() {
+                        return None;
+                    }
+                    match part.extract(date, 0) {
+                        Value::BigInt(n) => Some(n),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(y) = component(year)
+                && let Some(m) = component(month)
+                && let Some(d) = component(day)
+            {
+                return Date::new(y, m, d)
+                    .map(Value::Date)
+                    .ok_or(Error::Range("Date out of range"));
+            }
         }
         let first = args[0].eval(row)?;
         if first == Value::Null {
@@ -806,16 +938,8 @@ impl Calendar {
             Self::Finite => Value::Bool(date.finite()),
             Self::Infinite => Value::Bool(!date.finite()),
             Self::Parts(parts, schema) => {
-                let values = if date.finite() {
-                    let fields = civil(date.0.into());
-                    let mut values = Vec::with_capacity(parts.len());
-                    for part in parts {
-                        values.push(part.extract_fields(date, clock, fields));
-                    }
-                    values
-                } else {
-                    vec![Value::Null; parts.len()]
-                };
+                let fields = Fields::new(date, clock);
+                let values = parts.iter().map(|&part| fields.extract(part)).collect();
                 Value::Struct(Arc::new(Struct {
                     schema: schema.clone(),
                     values,
@@ -845,7 +969,7 @@ impl Calendar {
                 let (y, m, d) = civil(end);
                 Value::Date(Date::new(y, m, d).ok_or(Error::Range("Date out of range"))?)
             }
-            Self::Make => unreachable!(),
+            Self::Make | Self::Compare(..) => unreachable!(),
         })
     }
 }

@@ -263,3 +263,65 @@ fn dates_are_typed_keys_and_failed_inserts_are_atomic() {
         ["2", "0001-01-01 (BC)", "2001-01-01"]
     );
 }
+
+#[test]
+fn calendar_projection_equality() {
+    assert_eq!(
+        row("select (year(a), month(a)) = (year(b), month(b)),
+             (day(a), month(a)) <> (day(b), month(b)),
+             (hour(a), second(a)) = (hour(b), second(b)),
+             (year(a), month(b)) = (year(b), month(a)),
+             date_part(['year','month'], a) = {'year':year(b),'month':month(b)}
+             from (values (date '2024-02-29', timestamp '2024-02-28 13:00:00')) t(a,b)"),
+        ["true", "true", "false", "true", "true"]
+    );
+    assert_eq!(
+        row("select date_part(['year'],a) = {'year':year(b)},
+             (year(a),month(a)) = (year(b),month(b)),
+             date_part(['epoch'],b) <> {'epoch':epoch(a)},
+             date_part(['year'],b) = date_part(['year'],a)
+             from (values (null::date, date 'infinity')) t(a,b)"),
+        ["NULL", "true", "false", "NULL"]
+    );
+}
+
+#[test]
+fn canonical_date_casts_preserve_column_values() {
+    for input in [
+        "0001-12-31 (BC)",
+        "infinity",
+        "-infinity",
+        "2000-02-29",
+        "5877642-06-23 (BC)",
+        "5881580-07-10",
+    ] {
+        assert_eq!(
+            row(&format!(
+                "select d::varchar::date, date '{}'::varchar::date from (values (date '{}')) t(d)",
+                input, input
+            )),
+            [input, input]
+        );
+    }
+    assert_eq!(
+        row("select d::varchar::date from (values (null::date)) t(d)"),
+        ["NULL"]
+    );
+}
+
+#[test]
+fn make_from_calendar_components() {
+    assert_eq!(
+        row(
+            "select make_date(year(a),month(a),day(a)), make_date(year(a),1,2),
+        make_date(year(b),1,1), make_date(year(c),month(a),day(a))
+        from (values (date '2000-02-29',date 'infinity',null::date)) t(a,b,c)"
+        ),
+        ["2000-02-29", "2000-01-02", "NULL", "NULL"]
+    );
+    assert!(
+        Session::default()
+            .execute_one("select make_date(year(a),2,29) from (values (date '1900-03-01')) t(a)")
+            .is_err()
+    );
+}
