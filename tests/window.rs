@@ -316,7 +316,7 @@ fn null_order_changes_the_frame_not_peer_equality() {
                 sum(v) over (order by k desc nulls first),
                 max(v) over (order by k nulls last)
          from (values (null,4),(1,1),(null,8),(2,2)) t(k,v)",
-        &["15,12,8", "15,15,1", "15,12,8", "2,14,2"],
+        &["15,12,8", "3,15,1", "15,12,8", "2,14,2"],
     );
 }
 
