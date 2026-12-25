@@ -83,9 +83,14 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
 
 struct Loop<'a> {
     start: usize,
+    binding: Binding<'a>,
+    remaining: Box<dyn ExactSizeIterator<Item = String> + 'a>,
+}
+
+#[derive(Clone)]
+struct Binding<'a> {
     names: &'a str,
     value: String,
-    remaining: Box<dyn Iterator<Item = String> + 'a>,
 }
 
 // Type collections in pinned DuckDB LoopCommand::ForEachTokenReplace (LICENSE.duckdb).
@@ -139,8 +144,8 @@ fn tokens<'a>(args: &[&'a str]) -> Result<Vec<&'a str>, String> {
 
 impl<'a> Loop<'a> {
     fn new(start: usize, header: &[&'a str]) -> Result<Self, String> {
-        let mut remaining: Box<dyn Iterator<Item = String>> = match header {
-            ["loop", _, first, end] => {
+        let mut remaining: Box<dyn ExactSizeIterator<Item = String>> = match header {
+            ["loop" | "concurrentloop", _, first, end] => {
                 let bound = |s: &str| {
                     s.parse::<i32>()
                         .ok()
@@ -162,12 +167,13 @@ impl<'a> Loop<'a> {
         let value = remaining.next().ok_or("empty loop")?;
         Ok(Self {
             start,
-            names,
-            value,
+            binding: Binding { names, value },
             remaining,
         })
     }
+}
 
+impl Binding<'_> {
     fn substitute(&self, sql: &mut String) -> Result<(), String> {
         let values = if self.names.contains(',') {
             self.value.split(',').collect::<Vec<_>>()
@@ -190,24 +196,31 @@ impl<'a> Loop<'a> {
 struct Connections {
     default: Session,
     named: HashMap<String, Session>,
+    parallel: bool,
 }
 
 impl Connections {
-    fn select<'a>(&mut self, header: &'a [&'a str]) -> (&mut Session, &'a [&'a str]) {
+    fn select<'a>(
+        &mut self,
+        header: &'a [&'a str],
+    ) -> Result<(&mut Session, &'a [&'a str]), String> {
         // DuckDB reserves the query connection slot for sort styles first.
         let name = match header {
-            ["query", _, "none"] => return (&mut self.default, &header[..2]),
+            ["query", _, "none"] => return Ok((&mut self.default, &header[..2])),
             ["query", _, "nosort" | "rowsort" | "sort" | "valuesort"] => {
-                return (&mut self.default, header);
+                return Ok((&mut self.default, header));
             }
             ["query", _, name] | ["statement", "ok" | "error", name] => *name,
-            _ => return (&mut self.default, header),
+            _ => return Ok((&mut self.default, header)),
         };
+        if self.parallel {
+            return Err("named connection in concurrentloop".into());
+        }
         let db = self
             .named
             .entry(name.to_owned())
             .or_insert_with(|| self.default.connect());
-        (db, &header[..2])
+        Ok((db, &header[..2]))
     }
 }
 
@@ -215,16 +228,16 @@ fn record(
     connections: &mut Connections,
     header: &[&str],
     lines: &[&str],
-    loops: &[Loop<'_>],
+    bindings: &[Binding<'_>],
 ) -> Result<(), String> {
-    let (db, header) = connections.select(header);
+    let (db, header) = connections.select(header)?;
     let body = &lines[1..];
     let (sql, expected) = match body.iter().position(|s| *s == "----") {
         Some(i) => (&body[..i], Some(&body[i + 1..])),
         None => (body, None),
     };
     let mut sql = sql.join("\n");
-    for frame in loops {
+    for frame in bindings {
         frame.substitute(&mut sql)?;
     }
     match header {
@@ -278,7 +291,7 @@ fn run(input: &str) -> (usize, usize, String) {
             // A comment can terminate a single-line directive without a blank line.
             if matches!(
                 block[0].split_ascii_whitespace().next(),
-                Some("loop" | "foreach" | "endloop" | "require")
+                Some("loop" | "concurrentloop" | "foreach" | "endloop" | "require")
             ) && block.get(1).is_some_and(|s| s.starts_with('#'))
             {
                 records.push(&block[..1]);
@@ -289,57 +302,168 @@ fn run(input: &str) -> (usize, usize, String) {
             }
         }
     }
-    let mut db = Connections::default();
+
     if records.is_empty() {
         return (0, 0, "empty".into());
     }
-    let mut loops: Vec<Loop> = vec![];
+    match execute(&records, 0..records.len(), Connections::default(), vec![]) {
+        Ok(()) => (records.len(), records.len(), "PASS".into()),
+        Err((i, message)) if i == records.len() => (i, i, message),
+        Err((i, message)) => (i, records.len(), format!("record {}: {message}", i + 1)),
+    }
+}
+
+type Execution = Result<(), (usize, String)>;
+
+fn failure(i: usize, bindings: &[Binding<'_>], message: &str) -> (usize, String) {
+    let mut status = String::new();
+    for binding in bindings {
+        status.push_str(&format!("{}={}: ", binding.names, binding.value));
+    }
+    status.push_str(message);
+    (i, status)
+}
+
+fn execute<'a>(
+    records: &[&[&'a str]],
+    range: std::ops::Range<usize>,
+    mut db: Connections,
+    mut bindings: Vec<Binding<'a>>,
+) -> Execution {
+    let mut loops = vec![];
     let mut last_sql = None;
-    let mut i = 0;
-    while i < records.len() {
+    let mut i = range.start;
+    while i < range.end {
         let lines = records[i];
         let header: Vec<_> = lines[0].split_ascii_whitespace().collect();
         let single_line = lines.len() == 1;
         let result = match header.as_slice() {
             ["require", name] if single_line => require(name),
-            ["loop" | "foreach", ..] if single_line => {
-                Loop::new(i, &header).map(|frame| loops.push(frame))
+            ["concurrentloop", ..] if db.parallel => Err("nested concurrentloop".into()),
+            ["concurrentloop", ..] if single_line => {
+                let frame = Loop::new(i, &header).map_err(|e| failure(i, &bindings, &e))?;
+                let end = loop_end(records, i).map_err(|e| failure(i, &bindings, e))?;
+                concurrent(&db.default, frame, &bindings, |session, inherited| {
+                    let worker = Connections {
+                        default: session,
+                        named: HashMap::new(),
+                        parallel: true,
+                    };
+                    execute(records, i + 1..end, worker, inherited)
+                })?;
+                last_sql = Some(i);
+                i = end;
+                Ok(())
             }
-            ["endloop"] if single_line => match loops.pop() {
+            ["loop" | "foreach", ..] if single_line => Loop::new(i, &header).map(|frame| {
+                bindings.push(frame.binding);
+                loops.push((frame.start, frame.remaining));
+            }),
+            ["endloop"] if single_line => match loops.last_mut() {
                 None => Err("unmatched endloop".into()),
-                Some(frame) if last_sql <= Some(frame.start) => Err("empty loop body".into()),
-                Some(mut frame) => {
-                    if let Some(value) = frame.remaining.next() {
-                        frame.value = value;
-                        i = frame.start;
-                        loops.push(frame);
+                Some((start, _)) if last_sql <= Some(*start) => Err("empty loop body".into()),
+                Some((start, remaining)) => {
+                    if let Some(value) = remaining.next() {
+                        bindings.last_mut().unwrap().value = value;
+                        i = *start;
+                    } else {
+                        loops.pop();
+                        bindings.pop();
                     }
                     Ok(())
                 }
             },
-            _ => record(&mut db, &header, lines, &loops).map(|()| last_sql = Some(i)),
+            _ => record(&mut db, &header, lines, &bindings).map(|()| last_sql = Some(i)),
         };
-        if let Err(e) = result {
-            let mut status = format!("record {}: ", i + 1);
-            for frame in &loops {
-                status.push_str(&format!("{}={}: ", frame.names, frame.value));
-            }
-            status.push_str(&e);
-            return (i, records.len(), status);
-        }
+        result.map_err(|e| failure(i, &bindings, &e))?;
         i += 1;
     }
-    if let Some(frame) = loops.first() {
-        return (
-            frame.start,
-            records.len(),
-            format!("record {}: missing endloop", frame.start + 1),
-        );
+    if let Some((start, _)) = loops.first() {
+        return Err((*start, "missing endloop".into()));
     }
     if last_sql.is_none() {
-        return (records.len(), records.len(), "no SQL records".into());
+        if db.parallel {
+            return Err(failure(range.start - 1, &bindings, "empty loop body"));
+        }
+        return Err((range.end, "no SQL records".into()));
     }
-    (records.len(), records.len(), "PASS".into())
+    Ok(())
+}
+
+fn loop_end(records: &[&[&str]], start: usize) -> Result<usize, &'static str> {
+    let mut depth = 0;
+    for (i, lines) in records.iter().enumerate().skip(start + 1) {
+        if lines.len() != 1 {
+            continue;
+        }
+        let mut header = lines[0].split_ascii_whitespace();
+        match header.next() {
+            Some("concurrentloop") => return Err("nested concurrentloop"),
+            Some("loop" | "foreach") => depth += 1,
+            Some("endloop") if header.next().is_none() => {
+                if depth == 0 {
+                    return if i == start + 1 {
+                        Err("empty loop body")
+                    } else {
+                        Ok(i)
+                    };
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    Err("missing endloop")
+}
+
+fn concurrent<'a>(
+    db: &Session,
+    frame: Loop<'a>,
+    outer: &[Binding<'a>],
+    body: impl Fn(Session, Vec<Binding<'a>>) -> Execution + Sync,
+) -> Execution {
+    // Bound simultaneous stacks within the worker budget. Never serialize overflow.
+    const MAX_THREADS: usize = 64;
+    let fail = |message: &str| failure(frame.start, outer, message);
+    if frame.remaining.len() >= MAX_THREADS || frame.binding.names.contains(',') {
+        return Err(fail("unsupported concurrentloop width or variable"));
+    }
+    // Release all connections together only after every spawn succeeds.
+    let gate = std::sync::Mutex::new(false);
+    std::thread::scope(|scope| {
+        let mut ready = gate.lock().unwrap();
+        let mut workers = vec![];
+        for value in std::iter::once(frame.binding.value).chain(frame.remaining) {
+            let mut bindings = outer.to_vec();
+            bindings.push(Binding {
+                names: frame.binding.names,
+                value,
+            });
+            let session = db.connect();
+            let (gate, body) = (&gate, &body);
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    if !*gate.lock().unwrap() {
+                        return Err((frame.start, "concurrentloop cancelled".into()));
+                    }
+                    body(session, bindings)
+                })
+                .map_err(|e| fail(&format!("cannot spawn concurrentloop: {e}")))?;
+            workers.push(worker);
+        }
+        *ready = true;
+        drop(ready);
+        // Join in binding order so scheduling doesn't select the diagnostic.
+        let mut result = Ok(());
+        for worker in workers {
+            result = result.and(
+                worker
+                    .join()
+                    .unwrap_or_else(|_| Err(fail("concurrentloop worker panicked"))),
+            );
+        }
+        result
+    })
 }
 
 fn inventory(dir: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -427,6 +551,116 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn transactions_overlap_on_separate_connections() {
+        use std::{
+            sync::{Mutex, mpsc},
+            time::Duration,
+        };
+        let mut db = Session::default();
+        db.execute_one("create table t(i int)").unwrap();
+        let frame = Loop::new(0, &["concurrentloop", "id", "0", "2"]).unwrap();
+        let (tx0, rx0) = mpsc::channel();
+        let (tx1, rx1) = mpsc::channel();
+        let receivers = [Mutex::new(rx0), Mutex::new(rx1)];
+        let senders = [tx0, tx1];
+        concurrent(&db, frame, &[], |mut session, bindings| {
+            session.execute_one("begin").unwrap();
+            session.execute_one("insert into t values (1)").unwrap();
+            let id = bindings[0].value.parse::<usize>().unwrap();
+            senders[1 - id].send(()).unwrap();
+            receivers[id]
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let rows = session.execute_one("select i from t").unwrap();
+            assert_eq!(rows.rows.len(), 1);
+            session.execute_one("commit").unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.execute_one("select i from t").unwrap().rows.len(), 2);
+    }
+
+    #[test]
+    fn concurrent_workers_inherit_bindings_but_not_transactions() {
+        let input = "statement ok
+create table t(i int)
+
+statement ok
+begin
+
+statement ok
+insert into t values (99)
+
+foreach x 10 20
+
+concurrentloop id 1 3
+# Each connection sees only committed rows.
+query I rowsort
+select i from t where i = 99
+----
+
+statement ok
+begin
+
+loop j 0 2
+
+statement ok
+insert into t values ({x} + ${id} + {j})
+
+endloop
+
+statement ok
+commit
+
+endloop
+
+endloop
+
+statement ok
+rollback
+
+query II
+select count(*), sum(i) from t
+----
+8\t136";
+        assert_eq!(run(input).2, "PASS");
+    }
+
+    #[test]
+    fn concurrent_failures_keep_the_physical_record_and_bindings() {
+        let input = "concurrentloop i 1 4\n\nloop j 1 2\n\nquery I\nselect {i}\n----\n1\n\nendloop\n\nendloop";
+        let (prefix, total, error) = run(input);
+        assert_eq!((prefix, total), (2, 5));
+        assert!(
+            error.starts_with("record 3: i=2: j=1: row 1 column 1"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn concurrent_loops_fail_closed() {
+        for body in [
+            "",
+            "require skip_reload",
+            "statement ok con\nselect 1",
+            "query I con\nselect 1\n----\n1",
+            "statement error\nbad sql",
+            "onlyif i=0\nstatement ok\nselect 1",
+            "concurrentloop k 1 3\n\nstatement ok\nselect 1\n\nendloop",
+            "loop k 1 3\n\nstatement ok\nselect 1",
+        ] {
+            let input = format!("concurrentloop i 0 2\n\n{body}\n\nendloop");
+            assert_ne!(run(&input).2, "PASS", "{body}");
+        }
+        assert_ne!(
+            run("concurrentloop i 0 65\n\nstatement ok\nselect 1\n\nendloop").2,
+            "PASS"
+        );
+    }
+
+    #[test]
     fn foreach_accepts_comparison_operators_and_literal_braces() {
         let input = "foreach op < <= <>\n\nquery I\nselect 1 {op} 2\n----\n1\n\nendloop";
         assert_eq!(run(input).2, "PASS");
@@ -499,7 +733,7 @@ select n from t
             "foreach n <variable:x>",
             "foreach n <compression>",
             "foreach n a !a",
-            "concurrentloop i 0 1",
+            "concurrentloop i 0 0",
             "loop i 0 1\nrequire xyz",
         ] {
             assert_ne!(
@@ -631,6 +865,7 @@ invalid numeric cast";
             "# only",
             "query I valuesort\nselect 1\n----\n1",
             "query I rowsort label\nselect 1\n----\n1",
+            "require skip_reload",
             "statement ok con1 extra\nselect 1",
             "statement error con1\nunsupported",
             "query I con1\nselect 2; select 1\n----\n1",
