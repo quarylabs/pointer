@@ -989,7 +989,7 @@ impl Session {
             } = match term {
                 Term::Values(rows) => {
                     let width = rows[0].len();
-                    let mut types = vec![Type::Null; width];
+                    let mut types = vec![super::InferredType::Typed(Type::Null); width];
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
@@ -1004,10 +1004,16 @@ impl Session {
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                            *ty = ty.include(&expr, &[]);
                         }
                     }
-                    Table { types, data }
+                    Table {
+                        types: types
+                            .into_iter()
+                            .map(super::InferredType::resolve)
+                            .collect(),
+                        data,
+                    }
                 }
                 Term::Select {
                     items,
@@ -1040,7 +1046,7 @@ impl Session {
         // floating columns intact until a consumer chooses a destination type.
         if branches.len() > 1 || has_values {
             for (i, &ty) in types.iter().enumerate() {
-                if ty.integer() && ty != Type::TinyInt {
+                if ty.integer() {
                     for row in &mut result.rows {
                         if row[i].ty() != ty {
                             row[i] = row[i].clone().cast(ty)?;

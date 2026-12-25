@@ -183,6 +183,39 @@ enum Expr {
     Binary(Box<Expr>, Token, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
 }
+// A lone integer literal can still adopt a narrow type. Two literals
+// together resolve to their ordinary integer type.
+#[derive(Clone, Copy)]
+enum InferredType {
+    Typed(Type),
+    Literal(i32),
+}
+
+impl InferredType {
+    fn include(self, expr: &Expr, columns: &[Type]) -> Self {
+        let next = match expr {
+            Expr::Literal(Value::Int(n)) => Self::Literal(*n),
+            _ => Self::Typed(expr.ty(columns)),
+        };
+        match (self, next) {
+            (Self::Typed(Type::Null), t) | (t, Self::Typed(Type::Null)) => t,
+            (Self::Literal(n), Self::Typed(t)) | (Self::Typed(t), Self::Literal(n))
+                if matches!(t, Type::TinyInt | Type::SmallInt) && Value::Int(n).cast(t).is_ok() =>
+            {
+                Self::Typed(t)
+            }
+            _ => Self::Typed(self.resolve().common(next.resolve())),
+        }
+    }
+
+    fn resolve(self) -> Type {
+        match self {
+            Self::Typed(t) => t,
+            Self::Literal(_) => Type::Int,
+        }
+    }
+}
+
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {

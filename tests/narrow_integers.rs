@@ -115,6 +115,37 @@ fn narrow_columns_keep_width_and_reject_partial_writes() {
 }
 
 #[test]
+fn conditional_and_values_literals_adopt_narrow_widths() {
+    let mut db = Session::default();
+    for sql in [
+        "select coalesce(127::tinyint, 0) + 1",
+        "select if(true, 32767::smallint, 0) + 1",
+        "select x+1 from (values (0),(127::tinyint)) t(x)",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap_err(),
+            "integer overflow",
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("values (0, 0, 0::int), (1::tinyint, 1::smallint, 1::tinyint)")
+            .unwrap()
+            .rows,
+        [
+            vec![TinyInt(0), SmallInt(0), Int(0)],
+            vec![TinyInt(1), SmallInt(1), Int(1)]
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select coalesce(1::tinyint, 128), if(false, 2::smallint, 3)")
+            .unwrap()
+            .rows,
+        [vec![Int(1), SmallInt(3)]]
+    );
+}
+
+#[test]
 fn derived_columns_widen_before_arithmetic() {
     let mut db = Session::default();
     assert_eq!(

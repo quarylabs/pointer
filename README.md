@@ -57,7 +57,9 @@ counts unique non-NULL keys separately in each group. CONCAT accepts one or
 more scalar arguments, skips NULLs and returns text (empty for all NULLs).
 Integer literals start at INT and widen as needed. In integer arithmetic a
 literal that fits a TINYINT or SMALLINT operand adopts its width, unlike
-an explicit INT cast. Integer arithmetic checks overflow
+an explicit INT cast. CASE, COALESCE and VALUES also distinguish fitting
+literals from typed integers during type inference. BOOLEAN-to-integer
+and integer-to-BOOLEAN casts are not supported. Integer arithmetic checks overflow
 at the wider operand width; integer comparisons and grouping stay exact.
 
 CREATE TABLE AS SELECT materializes the query with its output names and
