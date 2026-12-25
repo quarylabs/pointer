@@ -37,6 +37,26 @@ fn ids_survive_filter_sort_mutations_and_rename() {
 }
 
 #[test]
+fn inferred_bigint_columns_preserve_integer_text_exactly() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); create table ids as select rowid as id from t;
+                insert into ids values ('9007199254740993'), ('9223372036854775807')",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("insert into ids values ('-9223372036854775809')")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select id from ids order by id")
+            .unwrap()
+            .rows,
+        [vec![BigInt(9007199254740993)], vec![BigInt(i64::MAX)]]
+    );
+}
+
+#[test]
 fn rowid_expressions_keep_signed_64_bit_precision() {
     let mut db = Session::default();
     db.execute("create table t as select range as i from range(2)")

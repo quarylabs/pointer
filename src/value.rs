@@ -95,6 +95,13 @@ impl Value {
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
+        if let (Type::BigInt, Self::Text(s)) = (t, &self) {
+            return s
+                .trim()
+                .parse()
+                .map(Self::BigInt)
+                .map_err(|_| "invalid BIGINT".into());
+        }
         let n = match &self {
             Self::Text(s) => s
                 .trim()
