@@ -87,6 +87,7 @@ fn input_type(left: Type, right: Type) -> Type {
     use Type::*;
     match (left, right) {
         (Bool, t) | (t, Bool) if matches!(t, Int | Float | Double) => t,
+        (Float, Int) | (Int, Float) => Float,
         (a, b) => a.common(b),
     }
 }
@@ -96,9 +97,7 @@ fn comparison_type(left: Type, right: Type) -> Result<Type> {
     let ty = match (left, right) {
         (Null, t) | (t, Null) => t,
         (Text, t) | (t, Text) => t,
-        (Bool, t) | (t, Bool) => t,
-        (Float, Int) | (Int, Float) => Float,
-        (a, b) => a.common(b),
+        (a, b) => input_type(a, b),
     };
     if ty == Mixed {
         return Err("incompatible IN types".into());

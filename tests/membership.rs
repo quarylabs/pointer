@@ -205,3 +205,9 @@ fn union_branches_share_a_membership_type() {
     let out = Session::default().execute_one("select 1 in (select true union all select 2), 0 not in (select 2 union all select false)").unwrap();
     assert_eq!(out.rows, [vec![Bool(true), Bool(false)]]);
 }
+
+#[test]
+fn mixed_membership_keeps_float_precision() {
+    let out = Session::default().execute_one("select '0.1' in (values (true), (2), (0.1::float)), '0.1' not in (values (0.1::float), (2), (false))").unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(false)]]);
+}
