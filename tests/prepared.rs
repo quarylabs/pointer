@@ -438,6 +438,19 @@ fn returning_sees_a_staged_column_drop() {
 }
 
 #[test]
+fn fixed_aggregate_types_survive_mixed_float_division() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select sum(v / 2::float), product(v / 2::float),
+        count(distinct v / 2::float) from (values (4::float), (6::double), ('bad')) t(v) where false").unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [vec![types(&["DOUBLE", "DOUBLE", "INTEGER"])]]
+    );
+}
+
+#[test]
 fn returning_division_depends_on_the_bound_parameter_type() {
     let mut db = Session::default();
     db.execute("create table t(f float); prepare p as insert into t values (4) returning f / ?")

@@ -1279,7 +1279,15 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names)?;
-                    types.push(agg.result_type(agg.arg.infer_type(&columns, self.schema_only))?);
+                    // Only extrema expose the input's FLOAT versus DOUBLE width.
+                    let preserves_width =
+                        matches!(agg.kind, AggregateKind::Min | AggregateKind::Max);
+                    types.push(
+                        agg.result_type(
+                            agg.arg
+                                .infer_type(&columns, self.schema_only && preserves_width),
+                        )?,
+                    );
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
                         Value::Int(0)
                     } else {
