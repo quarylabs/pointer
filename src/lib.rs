@@ -78,6 +78,9 @@ impl Parser {
         if depth > 64 {
             return Err("expression depth limit".into());
         }
+        if self.keyword("default") {
+            return Err("expression cannot contain DEFAULT clause".into());
+        }
         let mut left = if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;

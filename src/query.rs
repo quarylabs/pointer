@@ -106,7 +106,7 @@ impl SortKey {
     }
 }
 pub(super) enum Term {
-    Values(Vec<Vec<Expr>>),
+    Values(Vec<Vec<Option<Expr>>>),
     Select {
         items: Vec<Item>,
         sources: Vec<FromItem>,
@@ -405,7 +405,7 @@ impl Parser {
             loop {
                 let column = self.ident()?;
                 self.expect(Token::Eq)?;
-                assignments.push((column, self.expr(0, 0)?));
+                assignments.push((column, self.expr_or_default()?));
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -566,13 +566,22 @@ impl Parser {
         }
         Err("expected nonnegative integer".into())
     }
+    // None is the DEFAULT keyword; explicit NULL is a literal expression.
+    fn expr_or_default(&mut self) -> Result<Option<Expr>> {
+        if self.keyword("default") {
+            Ok(None)
+        } else {
+            self.expr(0, 0).map(Some)
+        }
+    }
+
     fn values(&mut self) -> Result<Term> {
         let mut rows = vec![];
         loop {
             self.expect(Token::LParen)?;
             let mut row = vec![];
             loop {
-                row.push(self.expr(0, 0)?);
+                row.push(self.expr_or_default()?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -773,13 +782,19 @@ impl Catalog {
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
-            Statement::Insert(name, columns, q) => {
+            Statement::Insert(name, columns, mut q) => {
+                let target = self
+                    .tables
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                target.bind_insert_values(&mut q, slots.as_deref())?;
                 let data = self.query(q)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data)?;
+                Arc::make_mut(table).insert(slots, data)?;
             }
         }
         Ok(Output::default())
@@ -829,11 +844,13 @@ impl Catalog {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        data.rows
-                            .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        let mut values = Vec::with_capacity(width);
                         for (ty, expr) in types.iter_mut().zip(row) {
+                            let expr = expr.ok_or("DEFAULT requires direct INSERT VALUES")?;
+                            values.push(expr.eval(&[])?);
                             *ty = ty.common(expr.ty(&[]));
                         }
+                        data.rows.push(values);
                     }
                     Table { types, data }
                 }

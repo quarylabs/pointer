@@ -1,4 +1,4 @@
-use super::{Catalog, Expr, Output, Parser, Result, Table, Type, Value};
+use super::{Catalog, Expr, Output, Parser, Query, Result, Table, Term, Type, Value};
 
 use std::sync::{Arc, OnceLock};
 
@@ -13,7 +13,7 @@ pub(crate) struct StoredTable {
 }
 
 pub(crate) enum Mutation {
-    Update(Vec<(String, Expr)>, Option<Expr>),
+    Update(Vec<(String, Option<Expr>)>, Option<Expr>),
     Delete(Option<Expr>),
     DropTable {
         if_exists: bool,
@@ -193,18 +193,54 @@ impl StoredTable {
             .ok_or_else(|| format!("unknown column {column}"))
     }
 
-    pub(super) fn insert(&mut self, columns: Option<Vec<String>>, mut data: Output) -> Result<()> {
-        if let Some(columns) = columns {
-            if columns.len() != data.names.len() {
+    pub(super) fn insert_slots(&self, columns: Option<Vec<String>>) -> Result<Option<Vec<usize>>> {
+        let Some(columns) = columns else {
+            return Ok(None);
+        };
+        let mut slots = Vec::with_capacity(columns.len());
+        for column in columns {
+            let slot = self.slot(&column)?;
+            if slots.contains(&slot) {
+                return Err(format!("duplicate column {column}"));
+            }
+            slots.push(slot);
+        }
+        Ok(Some(slots))
+    }
+
+    pub(super) fn bind_insert_values(
+        &self,
+        query: &mut Query,
+        slots: Option<&[usize]>,
+    ) -> Result<()> {
+        let [Term::Values(rows)] = query.terms.as_mut_slice() else {
+            return Ok(());
+        };
+        let width = slots.map_or(self.table.types.len(), <[usize]>::len);
+        for row in rows {
+            if row.len() != width {
                 return Err("wrong insert width".into());
             }
-            let mut slots = vec![];
-            for column in columns {
-                let slot = self.slot(&column)?;
-                if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}"));
-                }
-                slots.push(slot);
+            for (i, cell) in row.iter_mut().enumerate() {
+                let slot = slots.map_or(i, |indices| indices[i]);
+                let expr = cell
+                    .take()
+                    .unwrap_or_else(|| Expr::Literal(self.defaults[slot].clone()));
+                // Direct VALUES sorts in the target type before LIMIT selects rows.
+                *cell = Some(if query.order.is_empty() {
+                    expr
+                } else {
+                    Expr::Cast(Box::new(expr), self.table.types[slot])
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn insert(&mut self, slots: Option<Vec<usize>>, mut data: Output) -> Result<()> {
+        if let Some(slots) = slots {
+            if slots.len() != data.names.len() {
+                return Err("wrong insert width".into());
             }
             for row in &mut data.rows {
                 let values = std::mem::replace(row, self.defaults.clone());
@@ -271,11 +307,13 @@ impl Catalog {
             Mutation::Update(assignments, filter) => {
                 let bindings = stored.bindings(&name);
                 let mut updates = vec![];
-                for (col, mut expr) in assignments {
+                for (col, expr) in assignments {
                     let slot = stored.slot(&col)?;
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}"));
                     }
+                    let mut expr =
+                        expr.unwrap_or_else(|| Expr::Literal(stored.defaults[slot].clone()));
                     expr.bind(&bindings)?;
                     updates.push((slot, expr));
                 }
