@@ -144,6 +144,91 @@ fn grouping_normalizes_numeric_width_before_projection() {
 }
 
 #[test]
+fn inclusive_integer_series() {
+    let mut db = Session::default();
+    for (args, expected) in [
+        ("2", vec![0, 1, 2]),
+        ("4, 19, 5", vec![4, 9, 14, 19]),
+        ("4, 18, 5", vec![4, 9, 14]),
+        ("3, -3, -2", vec![3, 1, -1, -3]),
+        ("3, -2, -2", vec![3, 1, -1]),
+        ("7, 7, -3", vec![7]),
+        ("5, 1", vec![]),
+        ("1, 5, -2", vec![]),
+        ("null", vec![]),
+    ] {
+        let out = db
+            .execute_one(&format!(
+                "select generate_series.generate_series from GENERATE_SERIES({args})"
+            ))
+            .unwrap();
+        assert_eq!(out.names, ["generate_series"]);
+        assert_eq!(
+            out.rows,
+            expected
+                .into_iter()
+                .map(|n| vec![Int(n)])
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        db.execute_one("select t.x from generate_series(1, 2) t(x) where x > 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2)]]
+    );
+    assert!(
+        db.execute_one("select * from range(7, 7, -3)")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn series_bounds_and_materialization_limit() {
+    let mut db = Session::default();
+    for args in [
+        "",
+        "1,2,3,4",
+        "1,1,0",
+        "1.5",
+        "0,1000000",
+        "1000000,0,-1",
+        "-2147483647,2147483647",
+    ] {
+        assert!(
+            db.execute_one(&format!("select * from generate_series({args}) limit 1"))
+                .is_err(),
+            "{args}"
+        );
+    }
+    for (args, expected) in [
+        (
+            "-2147483647,2147483647,2147483647",
+            vec![-2147483647, 0, 2147483647],
+        ),
+        ("0,-2147483647-1,-2147483647-1", vec![0, i32::MIN]),
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("select * from generate_series({args})"))
+                .unwrap()
+                .rows,
+            expected
+                .into_iter()
+                .map(|n| vec![Int(n)])
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        db.execute_one("select count(*) from generate_series(1,1000000)")
+            .unwrap()
+            .rows,
+        [vec![Int(1000000)]]
+    );
+}
+
+#[test]
 fn stepped_ranges_and_conjunctions() {
     let mut db = Session::default();
     assert_eq!(
@@ -539,86 +624,148 @@ fn small_results_release_scan_capacity() {
 }
 
 #[test]
-fn inclusive_integer_series() {
+fn distinct_aggregates_keep_separate_inputs_and_groups() {
     let mut db = Session::default();
-    for (args, expected) in [
-        ("2", vec![0, 1, 2]),
-        ("4, 19, 5", vec![4, 9, 14, 19]),
-        ("4, 18, 5", vec![4, 9, 14]),
-        ("3, -3, -2", vec![3, 1, -1, -3]),
-        ("3, -2, -2", vec![3, 1, -1]),
-        ("7, 7, -3", vec![7]),
-        ("5, 1", vec![]),
-        ("1, 5, -2", vec![]),
-        ("null", vec![]),
-    ] {
-        let out = db
-            .execute_one(&format!(
-                "select generate_series.generate_series from GENERATE_SERIES({args})"
-            ))
-            .unwrap();
-        assert_eq!(out.names, ["generate_series"]);
-        assert_eq!(
-            out.rows,
-            expected
-                .into_iter()
-                .map(|n| vec![Int(n)])
-                .collect::<Vec<_>>()
-        );
-    }
+    let result = db
+        .execute_one(
+            "select k, count(distinct x), min(distinct x), max(distinct x),
+         sum(distinct x), product(distinct x), sum(x), product(x),
+         sum(distinct y), sum(distinct x%2), sum(distinct x)
+         from (values (1,2,3),(2,2,4),(1,2,4),(1,3,3),(2,null,4),(3,null,null)) t(k,x,y)
+         group by k order by k",
+        )
+        .unwrap();
     assert_eq!(
-        db.execute_one("select t.x from generate_series(1, 2) t(x) where x > 1")
-            .unwrap()
-            .rows,
-        [vec![Int(2)]]
-    );
-    assert!(
-        db.execute_one("select * from range(7, 7, -3)")
-            .unwrap()
-            .rows
-            .is_empty()
+        result.rows,
+        [
+            vec![
+                Int(1),
+                Int(2),
+                Int(2),
+                Int(3),
+                Int(5),
+                Real(6.),
+                Int(7),
+                Real(12.),
+                Int(7),
+                Int(1),
+                Int(5)
+            ],
+            vec![
+                Int(2),
+                Int(1),
+                Int(2),
+                Int(2),
+                Int(2),
+                Real(2.),
+                Int(2),
+                Real(2.),
+                Int(4),
+                Int(0),
+                Int(2)
+            ],
+            vec![
+                Int(3),
+                Int(0),
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null
+            ],
+        ]
     );
 }
 
 #[test]
-fn series_bounds_and_materialization_limit() {
+fn distinct_aggregates_use_input_equality_and_declared_types() {
     let mut db = Session::default();
-    for args in [
-        "",
-        "1,2,3,4",
-        "1,1,0",
-        "1.5",
-        "0,1000000",
-        "1000000,0,-1",
-        "-2147483647,2147483647",
-    ] {
-        assert!(
-            db.execute_one(&format!("select * from generate_series({args}) limit 1"))
-                .is_err(),
-            "{args}"
-        );
-    }
-    for (args, expected) in [
-        (
-            "-2147483647,2147483647,2147483647",
-            vec![-2147483647, 0, 2147483647],
-        ),
-        ("0,-2147483647-1,-2147483647-1", vec![0, i32::MIN]),
-    ] {
-        assert_eq!(
-            db.execute_one(&format!("select * from generate_series({args})"))
-                .unwrap()
-                .rows,
-            expected
-                .into_iter()
-                .map(|n| vec![Int(n)])
-                .collect::<Vec<_>>()
-        );
-    }
+    let result = db
+        .execute_one(
+            "select count(distinct x), min(distinct x), max(distinct x),
+         sum(distinct x), product(distinct x), min(distinct s), max(distinct s)
+         from (values (2,'b'),(2.0,'a'),(3,'b'),(null,null)) t(x,s)",
+        )
+        .unwrap();
     assert_eq!(
-        db.execute_one("select count(*) from generate_series(1,1000000)")
+        result.rows,
+        [vec![
+            Int(2),
+            Real(2.),
+            Real(3.),
+            Real(5.),
+            Real(6.),
+            Text("a".into()),
+            Text("b".into())
+        ]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x), sum(distinct x), product(distinct x)
+         from (values (0),(-0.0),(3),(null)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(2), Real(3.), Real(0.)]]
+    );
+    assert_eq!(
+        db.execute_one("select sum(distinct x) from (values (2147483647),(2147483647)) t(x)")
             .unwrap()
             .rows,
-        [vec![Int(1000000)]]
+        [vec![Int(i32::MAX)]]
+    );
+}
+
+#[test]
+fn distinct_aggregates_bind_even_on_empty_inputs() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x), min(distinct x), max(distinct x),
+         sum(distinct x), product(distinct x) from range(1) t(x) where false"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(0), Null, Null, Null, Null]]
+    );
+    for expr in [
+        "product(distinct 'a')",
+        "sum(distinct true)",
+        "min(distinct missing)",
+        "count(distinct *)",
+        "max(distinct)",
+        "sum(distinct x,x)",
+    ] {
+        assert!(
+            db.execute_one(&format!("select {expr} from range(0) t(x)"))
+                .is_err(),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn distinct_keys_span_small_integers_and_other_values() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x),sum(distinct x),product(distinct x)
+         from (values (-1),(63),(64),(63.0),(64.0),(-1.0),(0.5),(0.5)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(4), Real(126.5), Real(-2016.)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x) from (values (0/0),(-0.0/0),('NaN'::double)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(1)]]
     );
 }

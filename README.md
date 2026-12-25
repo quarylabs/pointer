@@ -33,15 +33,31 @@ The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
-one million rows. WHERE supports three-valued AND.
+one million rows. Expressions support three-valued AND and OR, with AND
+binding more tightly than OR.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
+String filters support NOT, regexp_matches (search) and regexp_full_match.
+regexp_extract returns one capture (default 0, constant index 0–9);
+regexp_extract_all returns a VARCHAR list, with NULL for unmatched groups.
+regexp_replace supports backslash-number captures and replaces the first
+match by default. regexp_escape quotes literal text. Patterns may be columns.
+Literal flags: i/c (case), l (literal), s or m/n/p (dot matches or excludes
+newlines), g (global replacement), k (keep input on failed single extraction).
+The Rust regex crate implements a subset of DuckDB's RE2 behavior; syntax,
+limits and diagnostics can differ. No byte-mode \C, named struct extraction,
+or general list operations.
+
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
-COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
-of the group key or constants when grouped. Range values, counts and integer
-sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
+COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
+project alongside expressions of the group key or constants when grouped.
+Each single-expression aggregate accepts DISTINCT independently, per group
+or across the filtered input without GROUP BY. NULL inputs are ignored;
+with no non-NULL inputs COUNT returns zero and the others return NULL.
+Range values, counts and integer sums use checked INT, not DuckDB's wider
+result types. Floating sums and all products use DOUBLE.
 
 Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
