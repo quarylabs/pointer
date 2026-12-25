@@ -2,6 +2,7 @@ use super::{Catalog, Output, Parser, Result, Session, query::Statement};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    Prepared(super::prepared::Action),
     Begin,
     Checkpoint,
     Commit,
@@ -14,6 +15,9 @@ impl Parser {
         if self.keyword("checkpoint") {
             return Ok(Command::Checkpoint);
         }
+        if let Some(action) = self.prepared_action()? {
+            return Ok(Command::Prepared(action));
+        }
         let command = if self.keyword("begin") {
             Command::Begin
         } else if self.keyword("commit") {
@@ -21,10 +25,14 @@ impl Parser {
         } else if self.keyword("rollback") {
             Command::Rollback
         } else {
-            return Ok(Command::Sql(self.statement()?, self.current_threads.take()));
+            return self.sql_command();
         };
         self.keyword("transaction");
         Ok(command)
+    }
+
+    pub(super) fn sql_command(&mut self) -> Result<Command> {
+        Ok(Command::Sql(self.statement()?, self.current_threads.take()))
     }
 }
 
@@ -76,6 +84,7 @@ impl Session {
             committed: self.committed.clone(),
             temporary_owner: false,
             transaction: None,
+            prepared: Default::default(),
         }
     }
 
@@ -97,6 +106,12 @@ impl Session {
                     return Err("cannot checkpoint inside a transaction".into());
                 }
                 self.flush_checkpoint()?;
+            }
+            Command::Prepared(action) => {
+                if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
+                    return Err("transaction is aborted".into());
+                }
+                return self.run_prepared(action).inspect_err(|_| self.abort());
             }
             Command::Begin => {
                 if self.transaction.is_some() {

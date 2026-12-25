@@ -17,6 +17,7 @@ struct Schema {
     names: Vec<String>,
     types: Vec<Type>,
     defaults: Vec<Value>,
+    constraints: Vec<super::constraint::Definition>,
     count: usize,
 }
 
@@ -191,6 +192,11 @@ impl Catalog {
             let Output { names, rows } = &stored.table.data;
             let schema = Schema {
                 name: name.clone(),
+                constraints: stored
+                    .constraints
+                    .iter()
+                    .map(|key| key.definition(names))
+                    .collect(),
                 names: names.clone(),
                 types: stored.table.types.clone(),
                 defaults: stored.defaults.clone(),
@@ -289,6 +295,7 @@ impl Snapshot {
                 names,
                 types,
                 defaults,
+                constraints,
                 count,
             }: Schema = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
             let rows = read_rows(&mut reader, count, types.len())?;
@@ -296,13 +303,16 @@ impl Snapshot {
                 types,
                 data: Output { names, rows },
             };
-            catalog
-                .tables
-                .insert(name, Arc::new(StoredTable::new(table, defaults)));
+            let mut stored = StoredTable::new(table, defaults);
+            for constraint in constraints {
+                stored.add_constraint(constraint).map_err(storage_error)?;
+            }
+            catalog.tables.insert(name, Arc::new(stored));
         }
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
         Ok(Session {
             temporary_owner: true,
+            prepared: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,
         })
@@ -487,6 +497,20 @@ mod tests {
     }
 
     #[test]
+    fn reopen_rejects_rows_that_violate_checkpointed_keys() {
+        let mut db = Session::default().load_temporary().unwrap();
+        db.execute("create table t(i int unique); insert into t values (1), (2)")
+            .unwrap();
+        {
+            let mut catalog = db.committed.lock().unwrap();
+            let stored = Arc::make_mut(catalog.tables.get_mut("t").unwrap());
+            stored.table.data.rows[1][0] = Value::Int(1);
+        }
+        let error = db.checkpoint().unwrap().open().err().unwrap();
+        assert!(error.contains("unique constraint"), "{error}");
+    }
+
+    #[test]
     fn checkpoint_drops_catalog_and_requires_file_contents() {
         let mut db = Session::default().load_temporary().unwrap();
         db.execute("create table t(i int); insert into t values (42)")
@@ -506,11 +530,19 @@ mod tests {
             "set threads=1;
                     create table t(i int, f float, d double, b boolean, s varchar);
                     insert into t values (1, 1.25, -4.5, true, 'λ'), (null,null,null,null,null);
-                    create table empty_table(x int)",
+                    create table empty_table(x int);
+                    prepare p as select $1",
         )
         .unwrap();
         let expected = db.execute_one("select * from t").unwrap();
         let mut reopened = db.restart().unwrap();
+        assert_eq!(
+            reopened
+                .execute_one("execute p(1)")
+                .unwrap_err()
+                .to_string(),
+            "unknown prepared statement"
+        );
         let actual = reopened.execute_one("select * from t").unwrap();
         assert_eq!(actual.names, expected.names);
         assert_eq!(actual.rows, expected.rows);
