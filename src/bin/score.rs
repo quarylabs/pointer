@@ -80,16 +80,129 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
     Ok(())
 }
 
-fn record(db: &mut Session, lines: &[&str]) -> Result<(), String> {
-    let header: Vec<_> = lines[0].split_whitespace().collect();
-    let (sql, expected) = match lines.iter().position(|s| *s == "----") {
-        Some(i) => (&lines[1..i], Some(&lines[i + 1..])),
-        None => (&lines[1..], None),
+struct Loop<'a> {
+    start: usize,
+    names: &'a str,
+    value: String,
+    remaining: Box<dyn Iterator<Item = String> + 'a>,
+}
+
+// Type collections in pinned DuckDB LoopCommand::ForEachTokenReplace (LICENSE.duckdb).
+fn tokens<'a>(args: &[&'a str]) -> Result<Vec<&'a str>, String> {
+    const TYPES: &[&str] = &[
+        "tinyint",
+        "smallint",
+        "integer",
+        "bigint",
+        "hugeint",
+        "utinyint",
+        "usmallint",
+        "uinteger",
+        "ubigint",
+        "uhugeint",
+        "float",
+        "double",
+        "bool",
+        "interval",
+        "varchar",
+    ];
+    let mut values = vec![];
+    for &arg in args {
+        match arg.to_ascii_lowercase().as_str() {
+            "<signed>" => values.extend_from_slice(&TYPES[..5]),
+            "<unsigned>" => values.extend_from_slice(&TYPES[5..10]),
+            "<integral>" => values.extend_from_slice(&TYPES[..10]),
+            "<numeric>" => values.extend_from_slice(&TYPES[..12]),
+            "<alltypes>" => values.extend_from_slice(TYPES),
+            "<" | "<=" | "<>" => values.push(arg),
+            _ if arg.starts_with(['<', '!'])
+                || [
+                    "{TEST_DIR}",
+                    "{TEMP_DIR}",
+                    "{TEMP_DIR_ABSOLUTE}",
+                    "{DATA_DIR}",
+                    "{WORKING_DIR}",
+                    "{BUILD_DIRECTORY}",
+                    "__BUILD_DIRECTORY__",
+                ]
+                .iter()
+                .any(|key| arg.contains(key)) =>
+            {
+                return Err(format!("unsupported foreach token: {arg}"));
+            }
+            _ => values.push(arg),
+        }
+    }
+    Ok(values)
+}
+
+impl<'a> Loop<'a> {
+    fn new(start: usize, header: &[&'a str]) -> Result<Self, String> {
+        let mut remaining: Box<dyn Iterator<Item = String>> = match header {
+            ["loop", _, first, end] => {
+                let bound = |s: &str| {
+                    s.parse::<i32>()
+                        .ok()
+                        .filter(|n| *n >= 0)
+                        .ok_or("invalid loop bound")
+                };
+                Box::new((bound(first)?..bound(end)?).map(|i| i.to_string()))
+            }
+            ["foreach", _, args @ ..] => Box::new(tokens(args)?.into_iter().map(str::to_owned)),
+            _ => return Err("invalid loop header".into()),
+        };
+        let names = header[1];
+        if names
+            .split(',')
+            .any(|n| n.is_empty() || n.contains(['{', '}']))
+        {
+            return Err("invalid loop variable".into());
+        }
+        let value = remaining.next().ok_or("empty loop")?;
+        Ok(Self {
+            start,
+            names,
+            value,
+            remaining,
+        })
+    }
+
+    fn substitute(&self, sql: &mut String) -> Result<(), String> {
+        let values = if self.names.contains(',') {
+            self.value.split(',').collect::<Vec<_>>()
+        } else {
+            vec![self.value.as_str()]
+        };
+        if values.len() != self.names.split(',').count() || values.contains(&"") {
+            return Err("wrong number of foreach values".into());
+        }
+        for (name, value) in self.names.split(',').zip(values) {
+            *sql = sql
+                .replace(&format!("${{{name}}}"), value)
+                .replace(&format!("{{{name}}}"), value);
+        }
+        Ok(())
+    }
+}
+
+fn record(
+    db: &mut Session,
+    header: &[&str],
+    lines: &[&str],
+    loops: &[Loop<'_>],
+) -> Result<(), String> {
+    let body = &lines[1..];
+    let (sql, expected) = match body.iter().position(|s| *s == "----") {
+        Some(i) => (&body[..i], Some(&body[i + 1..])),
+        None => (body, None),
     };
-    let sql = sql.join("\n");
-    match header.as_slice() {
+    let mut sql = sql.join("\n");
+    for frame in loops {
+        frame.substitute(&mut sql)?;
+    }
+    match header {
         ["query", ..] => compare(
-            &header,
+            header,
             db.execute_one(&sql)?,
             expected.ok_or("missing ----")?,
         ),
@@ -111,23 +224,68 @@ fn record(db: &mut Session, lines: &[&str]) -> Result<(), String> {
 
 fn run(input: &str) -> (usize, usize, String) {
     let lines: Vec<_> = input.lines().collect();
-    let records: Vec<_> = lines
-        .split(|s| s.trim().is_empty())
-        .filter_map(|block| {
-            let start = block
-                .iter()
-                .position(|s| !s.trim_start().starts_with('#'))?;
-            Some(&block[start..])
-        })
-        .collect();
+    let mut records = vec![];
+    for mut block in lines.split(|s| s.trim().is_empty()) {
+        while let Some(start) = block.iter().position(|s| !s.trim_start().starts_with('#')) {
+            block = &block[start..];
+            // A comment can terminate a single-line directive without a blank line.
+            if matches!(
+                block[0].split_ascii_whitespace().next(),
+                Some("loop" | "foreach" | "endloop")
+            ) && block.get(1).is_some_and(|s| s.starts_with('#'))
+            {
+                records.push(&block[..1]);
+                block = &block[1..];
+            } else {
+                records.push(block);
+                break;
+            }
+        }
+    }
     let mut db = Session::default();
     if records.is_empty() {
         return (0, 0, "empty".into());
     }
-    for (i, lines) in records.iter().enumerate() {
-        if let Err(e) = record(&mut db, lines) {
-            return (i, records.len(), format!("record {}: {e}", i + 1));
+    let mut loops: Vec<Loop> = vec![];
+    let mut i = 0;
+    while i < records.len() {
+        let lines = records[i];
+        let header: Vec<_> = lines[0].split_ascii_whitespace().collect();
+        let single_line = lines.len() == 1;
+        let result = match header.as_slice() {
+            ["loop" | "foreach", ..] if single_line => {
+                Loop::new(i, &header).map(|frame| loops.push(frame))
+            }
+            ["endloop"] if single_line => match loops.pop() {
+                None => Err("unmatched endloop".into()),
+                Some(frame) if i == frame.start + 1 => Err("empty loop body".into()),
+                Some(mut frame) => {
+                    if let Some(value) = frame.remaining.next() {
+                        frame.value = value;
+                        i = frame.start;
+                        loops.push(frame);
+                    }
+                    Ok(())
+                }
+            },
+            _ => record(&mut db, &header, lines, &loops),
+        };
+        if let Err(e) = result {
+            let mut status = format!("record {}: ", i + 1);
+            for frame in &loops {
+                status.push_str(&format!("{}={}: ", frame.names, frame.value));
+            }
+            status.push_str(&e);
+            return (i, records.len(), status);
         }
+        i += 1;
+    }
+    if let Some(frame) = loops.first() {
+        return (
+            frame.start,
+            records.len(),
+            format!("record {}: missing endloop", frame.start + 1),
+        );
     }
     (records.len(), records.len(), "PASS".into())
 }
@@ -216,6 +374,105 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn foreach_accepts_comparison_operators_and_literal_braces() {
+        let input = "foreach op < <= <>\n\nquery I\nselect 1 {op} 2\n----\n1\n\nendloop";
+        assert_eq!(run(input).2, "PASS");
+        let input = "foreach v '{abc}'\n\nquery T\nselect {v}\n----\n{abc}\n\nendloop";
+        assert_eq!(run(input).2, "PASS");
+        assert!(tokens(&["'{DATA_DIR}'"]).is_err());
+    }
+
+    #[test]
+    fn comments_can_separate_loop_directives_from_records() {
+        let input = "loop i 0 1\n# nested\nforeach n 2\n# check\nquery I\nselect {i}+{n}\n----\n2\n\nendloop\n# outer\nendloop\n# after\nquery I\nselect 3\n----\n3";
+        assert_eq!(run(input), (6, 6, "PASS".into()));
+        assert_ne!(run(&input.replace("select 3", "select 4")).2, "PASS");
+    }
+
+    #[test]
+    fn nested_loops_share_the_session_and_preserve_order() {
+        let input = "statement ok
+create table t (n int)
+
+loop i 1 3
+# Two iterations
+
+foreach x,y 1,2 3,4
+
+statement ok
+insert into t values ({i} * 100 + ${x} * 10 + {y})
+
+endloop
+
+endloop
+
+query I
+select n from t
+----
+112
+134
+212
+234";
+        assert_eq!(run(input), (7, 7, "PASS".into()));
+    }
+
+    #[test]
+    fn checks_each_iteration_without_rewriting_expected_values() {
+        let input = "foreach n 1 2\n\nquery I\nselect {n}\n----\n1\n\nendloop";
+        let (prefix, total, error) = run(input);
+        assert_eq!((prefix, total), (1, 3));
+        assert!(error.contains("record 2: n=2: row 1 column 1"), "{error}");
+        assert_ne!(
+            run("foreach n a\n\nquery T\nselect '{n}'\n----\n{n}\n\nendloop").2,
+            "PASS"
+        );
+        assert_eq!(tokens(&["<NUMERIC>"]).unwrap().len(), 12);
+        let input = "foreach t <numeric>\n\nquery T\nselect '{t}'\n----\ntinyint\n\nendloop";
+        assert!(run(input).2.contains("t=smallint: row 1"));
+    }
+
+    #[test]
+    fn rejects_malformed_or_unsupported_loops() {
+        let query = "query I\nselect 1\n----\n1";
+        for header in [
+            "loop i 0 0",
+            "loop i 2 1",
+            "loop i -1 2",
+            "loop i 1 bad",
+            "loop i 0 1 extra",
+            "foreach n",
+            "foreach x,y 1,2 3",
+            "foreach x,y 1,2,3",
+            "foreach n <variable:x>",
+            "foreach n <compression>",
+            "foreach n a !a",
+            "concurrentloop i 0 1",
+            "loop i 0 1\nrequire xyz",
+        ] {
+            assert_ne!(
+                run(&format!("{header}\n\n{query}\n\nendloop")).2,
+                "PASS",
+                "{header}"
+            );
+        }
+        for body in [
+            "",
+            "require xyz",
+            "skipif duckdb",
+            "load",
+            "continue",
+            "halt",
+        ] {
+            assert_ne!(
+                run(&format!("loop i 0 1\n\n{body}\n\nendloop\n\n{query}")).2,
+                "PASS"
+            );
+        }
+        assert_ne!(run(&format!("loop i 0 1\n\n{query}")).2, "PASS");
+        assert_ne!(run(&format!("{query}\n\nendloop")).2, "PASS");
+    }
+
     #[test]
     fn checks_order_and_values() {
         assert_eq!(run("query I rowsort\nvalues (2),(1)\n----\n1\n2").2, "PASS");

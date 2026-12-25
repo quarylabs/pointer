@@ -68,8 +68,10 @@ two totals. Use the pinned tree, not just any directory with matching counts.
 Each file runs in a separate Rust worker (256 MiB address space, 2 CPU seconds,
 3 wall seconds). Only the harness uses process isolation. TSV reports the path,
 passed record prefix, blank-line-delimited block count excluding comment-only
-blocks, and PASS or the first failure. Blocks are a diagnostic count, not an
-expansion of unsupported loops or directives. Read/worker errors are nonpasses
+blocks, and PASS or the first failure. A comment can also delimit a single-line
+loop directive. Counts are physical blocks, not expanded
+iterations: a failure inside a loop reports the failing block and current
+bindings, not the number of SQL commands executed. Read/worker errors are nonpasses
 with unknown totals. CI compares whole-file passes against a fresh base run,
 fails on regressions and uploads TSVs.
 
@@ -77,6 +79,12 @@ Only nonempty, fully checked files pass. Supported records: statement ok, single
 queries with I/R/T width markers and tab-separated rows (nosort or rowsort),
 and statement error with an exact supported runtime message (integer overflow
 or invalid numeric cast). Parse errors never satisfy expected errors.
+Sequential `loop i start end` (nonnegative i32 bounds, exclusive end) and
+`foreach name value ...` can nest and run in the same session until `endloop`.
+Bindings replace `{name}` or `${name}` in SQL only. Foreach supports literal
+tokens, comma-separated tuples and the pinned signed, unsigned, integral,
+numeric and alltypes collections. Empty loops, exclusions, dynamic collections,
+parallel loops and control flow like `continue` are nonpasses.
 Other directives including skips, requirements, labels, hashes and unsupported
 expectations are nonpasses. Comparison uses exact text, NULL, boolean forms,
 integer parsing and DuckDB's floating tolerance. This conservative subset can
