@@ -46,7 +46,7 @@ pub(super) enum Statement {
     Threads(Option<Expr>),
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
-    Insert(String, Option<Vec<String>>, Query),
+    Insert(String, Option<Vec<String>>, Query, Vec<mutation::Returning>),
     Mutate(String, Mutation),
     Read(Query),
 }
@@ -397,7 +397,12 @@ impl Parser {
             } else {
                 None
             };
-            Ok(Statement::Insert(name, columns, self.query(0)?))
+            Ok(Statement::Insert(
+                name,
+                columns,
+                self.query(0)?,
+                self.returning()?,
+            ))
         } else if self.keyword("update") {
             let name = self.ident()?;
             self.require("set")?;
@@ -412,13 +417,13 @@ impl Parser {
             }
             Ok(Statement::Mutate(
                 name,
-                Mutation::Update(assignments, self.filter()?),
+                Mutation::Update(assignments, self.filter()?, self.returning()?),
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
             Ok(Statement::Mutate(
                 self.ident()?,
-                Mutation::Delete(self.filter()?),
+                Mutation::Delete(self.filter()?, self.returning()?),
             ))
         } else if self.keyword("alter") {
             self.require("table")?;
@@ -695,14 +700,14 @@ impl Catalog {
                 self.tables
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
-            Statement::Mutate(name, change) => self.mutate(name, change)?,
-            Statement::Insert(name, columns, q) => {
+            Statement::Mutate(name, change) => return self.mutate(name, change),
+            Statement::Insert(name, columns, q, returning) => {
                 let data = self.query(q)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data)?;
+                return Arc::make_mut(table).insert(&name, columns, data, returning);
             }
         }
         Ok(Output::default())

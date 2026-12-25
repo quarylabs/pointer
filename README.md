@@ -53,6 +53,11 @@ uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE accepts IF EXISTS.
 
+INSERT, UPDATE and DELETE accept RETURNING with
+scalar expressions, aliases and wildcards. Results use cast, default-filled
+inserted rows, final updated rows or the original deleted rows. A failed
+projection leaves the whole statement unapplied.
+
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
 state. Statements autocommit individually unless enclosed in BEGIN and COMMIT
