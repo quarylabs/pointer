@@ -110,3 +110,24 @@ fn rollback_disconnect_and_aborted_commit_discard_only_private_changes() {
     assert!(a.execute_one("begin; commit").is_err());
     assert!(a.execute_one("rollback").is_err());
 }
+
+#[test]
+fn no_op_writes_do_not_conflict_with_schema_changes() {
+    for local_no_op in [false, true] {
+        let mut a = Session::default();
+        let mut b = a.connect();
+        a.execute("create table t(i int); begin; create table marker(i int)")
+            .unwrap();
+        let noop = "delete from t where i=0; update t set i=2; insert into t select * from t";
+        if local_no_op {
+            a.execute(noop).unwrap();
+            b.execute_one("drop table t").unwrap();
+        } else {
+            a.execute_one("drop table t").unwrap();
+            b.execute(noop).unwrap();
+        }
+        a.execute_one("commit").unwrap();
+        b.execute_one("select * from marker").unwrap();
+        assert!(b.execute_one("select * from t").is_err());
+    }
+}

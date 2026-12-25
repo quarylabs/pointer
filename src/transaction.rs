@@ -36,14 +36,14 @@ impl Transaction {
         let mut next = committed.clone();
         for (name, base) in &self.base.tables {
             let local = self.working.tables.get(name);
-            if local.is_some_and(|t| Arc::ptr_eq(t, base)) {
+            if local.is_some_and(|t| t.unchanged_from(base)) {
                 continue;
             }
             let current = next
                 .tables
                 .get_mut(name)
                 .ok_or("transaction conflict: table dropped")?;
-            if Arc::ptr_eq(current, base) {
+            if current.unchanged_from(base) {
                 if let Some(table) = local {
                     *current = table.clone();
                 } else {
