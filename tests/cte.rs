@@ -1,6 +1,19 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn anchor_values_have_the_declared_type_before_recursion() {
+    let out = Session::default().execute_one("with recursive r(x) as (values (2147483647),(1.5) union all select x+1 from r where x=2147483647) select * from r order by x").unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Real(1.5)],
+            vec![Real(2147483647.0)],
+            vec![Real(2147483648.0)]
+        ]
+    );
+}
+
+#[test]
 fn empty_anchor_can_seed_an_anti_join() {
     let out = Session::default().execute_one("with recursive r(x) as (select 1 where false union all select a.i from (values(1)) a(i) anti join r on a.i=r.x) select * from r").unwrap();
     assert_eq!(out.rows, [vec![Int(1)]]);

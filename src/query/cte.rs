@@ -147,6 +147,7 @@ impl Cte {
                 *ty = Type::Int;
             }
         }
+        Table::cast_rows(&result.types, &mut result.data.rows)?;
         let mut local = scope.clone();
         let mut frontier = result.clone();
         for _ in 0..10_000 {
