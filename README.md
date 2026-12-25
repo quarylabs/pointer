@@ -54,6 +54,10 @@ inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
 columns default to INT.
 
+CREATE OR REPLACE TABLE accepts either a typed definition or AS SELECT.
+The query can read the old table. Only a fully validated replacement
+overwrites its schema, defaults and rows, subject to transaction rollback.
+
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,
 default and extra in declaration order. Use a parenthesized inspection as a

@@ -50,12 +50,13 @@ pub(super) enum Statement {
     Threads(Option<Expr>),
     Create(
         String,
+        bool,
         Vec<String>,
         Vec<Type>,
         Vec<Option<Expr>>,
         Vec<constraint::Definition>,
     ),
-    CreateAs(String, Query),
+    CreateAs(String, bool, Query),
     Insert(String, Option<Vec<String>>, Query),
     Mutate(String, Mutation),
     Read(Query),
@@ -378,10 +379,14 @@ impl Parser {
             self.expect(Token::Eq)?;
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
+            let replace = self.keyword("or");
+            if replace {
+                self.require("replace")?;
+            }
             self.require("table")?;
             let name = self.declared_name()?;
             if self.keyword("as") {
-                return Ok(Statement::CreateAs(name, self.query(0)?));
+                return Ok(Statement::CreateAs(name, replace, self.query(0)?));
             }
             self.expect(Token::LParen)?;
             let mut names = vec![];
@@ -407,7 +412,14 @@ impl Parser {
                 }
             }
             self.expect(Token::RParen)?;
-            Ok(Statement::Create(name, names, types, defaults, constraints))
+            Ok(Statement::Create(
+                name,
+                replace,
+                names,
+                types,
+                defaults,
+                constraints,
+            ))
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
@@ -765,9 +777,9 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(display_name, q) => {
+            Statement::CreateAs(display_name, replace, q) => {
                 let name = display_name.to_ascii_lowercase();
-                if self.tables.contains_key(&name) {
+                if !replace && self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
                 let aliases = q.declared_aliases(self);
@@ -797,9 +809,9 @@ impl Catalog {
                     Arc::new(StoredTable::new(display_name, table, defaults)),
                 );
             }
-            Statement::Create(display_name, names, types, defaults, constraints) => {
+            Statement::Create(display_name, replace, names, types, defaults, constraints) => {
                 let name = display_name.to_ascii_lowercase();
-                if self.tables.contains_key(&name) {
+                if !replace && self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
                 let defaults = defaults
