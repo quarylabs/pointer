@@ -662,6 +662,11 @@ impl Parser {
 
 const VECTOR_SIZE: usize = 2048;
 
+struct Branch<'a> {
+    prior_rows: usize,
+    chunks: Option<&'a mut Vec<usize>>,
+}
+
 impl Catalog {
     pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
@@ -739,6 +744,11 @@ impl Catalog {
         let mut branches: Vec<Vec<String>> = vec![];
         let union = q.terms.len() > 1;
         for term in q.terms {
+            let mut source_ends = vec![];
+            let branch = Branch {
+                prior_rows: result.rows.len(),
+                chunks: chunks.as_ref().map(|_| &mut source_ends),
+            };
             let Table {
                 types: branch_types,
                 data,
@@ -767,13 +777,22 @@ impl Catalog {
                     sources,
                     filter,
                     group,
-                } => self.select(items, sources, filter, group, result.rows.len())?,
+                } => self.select(items, sources, filter, group, branch)?,
             };
             if let Some(ends) = chunks.as_deref_mut() {
                 // Each UNION ALL arm starts a new stream.
                 let start = result.rows.len();
                 let end = start + data.rows.len();
-                ends.extend((start + VECTOR_SIZE..end).step_by(VECTOR_SIZE));
+                if source_ends.is_empty() {
+                    ends.extend((start + VECTOR_SIZE..end).step_by(VECTOR_SIZE));
+                } else {
+                    ends.extend(
+                        source_ends
+                            .into_iter()
+                            .filter(|&n| n < data.rows.len())
+                            .map(|n| start + n),
+                    );
+                }
                 ends.push(end);
             }
             if union {
@@ -858,7 +877,7 @@ impl Catalog {
             data: result,
         })
     }
-    fn scan(&self, source: Source) -> Result<Input> {
+    fn scan(&self, source: Source, chunks: Option<&mut Vec<usize>>) -> Result<Input> {
         let (mut data, qualifier) = match source.relation {
             Relation::Table(n) => (
                 self.tables
@@ -868,7 +887,7 @@ impl Catalog {
                     .clone(),
                 source.alias.or(Some(n)),
             ),
-            Relation::Derived(q) => (self.query(q)?, source.alias),
+            Relation::Derived(q) => (self.query_with_target(q, chunks)?, source.alias),
             Relation::Range(args) => (
                 range(args, &self.threads)?,
                 source.alias.or_else(|| Some("range".into())),
@@ -902,14 +921,21 @@ impl Catalog {
         sources: Vec<FromItem>,
         mut filter: Option<Expr>,
         group: Option<Expr>,
-        prior_rows: usize,
+        mut branch: Branch<'_>,
     ) -> Result<Table> {
         let mut types = vec![];
         let mut input: Option<Input> = None;
+        // Only a projection of one stream preserves its input boundaries.
+        let projection = sources.len() == 1 && sources[0].joins.is_empty() && group.is_none();
         for source in sources {
-            let mut chain = self.scan(source.first)?;
+            let chunks = if projection {
+                branch.chunks.as_deref_mut()
+            } else {
+                None
+            };
+            let mut chain = self.scan(source.first, chunks)?;
             for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right)?, on)?;
+                chain.join(kind, self.scan(right, None)?, on)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, None)?;
@@ -1012,9 +1038,14 @@ impl Catalog {
             }
             out.rows.push(project(&[])?);
         }
+        if !aggregates.is_empty()
+            && let Some(ends) = branch.chunks.as_deref_mut()
+        {
+            ends.clear();
+        }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() {
-            check_union_size(prior_rows, rows.len())?;
+            check_union_size(branch.prior_rows, rows.len())?;
         }
         // Identity projections can reuse the scan, unless grouping must widen the key.
         if filter.is_none()
@@ -1049,6 +1080,19 @@ impl Catalog {
                 Ok(())
             })?;
             if filter.is_some() {
+                if let Some(ends) = branch.chunks {
+                    let mut start = 0;
+                    let mut kept = 0;
+                    for end in ends {
+                        let stop = (*end).min(out.rows.len());
+                        kept += out.rows[start..stop]
+                            .iter()
+                            .filter(|row| !row.is_empty())
+                            .count();
+                        start = stop;
+                        *end = kept;
+                    }
+                }
                 out.rows.retain(|row| !row.is_empty());
             }
             return Ok(Table { types, data: out });

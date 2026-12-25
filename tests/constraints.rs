@@ -255,3 +255,22 @@ fn values_probe_committed_keys_one_vector_at_a_time() {
         assert_eq!(v.diagnostic().1, expected);
     }
 }
+
+#[test]
+fn projections_preserve_derived_union_chunks() {
+    let mut db = Session::default();
+    db.execute("create table t(i int primary key);insert into t values(1)")
+        .unwrap();
+    for source in [
+        "select * from (select null union all select 1) r",
+        "select x from (select * from (select null union all select 1) r(x)) s where true",
+    ] {
+        let err = db
+            .execute_one_detailed(&format!("insert into t {source}"))
+            .unwrap_err();
+        let pointer::Error::Constraint(v) = err else {
+            panic!("{err}")
+        };
+        assert_eq!(v.diagnostic().1, "NOT NULL constraint failed: t.i");
+    }
+}
