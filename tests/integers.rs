@@ -187,3 +187,29 @@ fn mixed_columns_preserve_integer_writes_and_compare_at_one_width() {
         ]
     );
 }
+
+#[test]
+fn decimal_text_rounds_without_binary_floating_point() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select '9007199254740993.0'::bigint, '90071992547409935e-1'::hugeint,
+          '-.5'::int, '1.23e+5'::bigint, '-170141183460469231731687303715884105728.4'::hugeint,
+          '9223372036854775807.4'::bigint, '1e-9999'::int"
+        )
+        .unwrap()
+        .rows,
+        [vec![
+            BigInt(9007199254740993),
+            HugeInt(9007199254740994),
+            Int(-1),
+            BigInt(123000),
+            HugeInt(i128::MIN),
+            BigInt(i64::MAX),
+            Int(0)
+        ]]
+    );
+    for s in ["1e9999", "-.", "1.2.3", "1.e", "9223372036854775807.5"] {
+        assert!(db.execute_one(&format!("select '{s}'::bigint")).is_err());
+    }
+}
