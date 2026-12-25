@@ -22,7 +22,7 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
 UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), BIGNUM (VARINT), DECIMAL, FLOAT, DOUBLE,
-VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+DATE, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (zero divisor errors for unsigned pairs, DECIMAL and BIGNUM integer arithmetic, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
@@ -102,6 +102,15 @@ Conversions back to fixed integers and DOUBLE check range. TRY_CAST returns
 NULL for recognized conversion failures, not errors evaluating the input or
 unsupported casts. This does not implement TRY(expr).
 
+DATE stores signed days from 1970-01-01 in the proleptic Gregorian calendar.
+It accepts DATE literals and casts, including BC years, epoch and infinities.
+Adding or subtracting INTEGER days checks the finite range; subtracting dates
+returns BIGINT days. MAKE_DATE, LAST_DAY, ISFINITE, ISINF, EXTRACT and
+constant-unit DATE_PART support calendar queries, including ISO weeks.
+DATE_DIFF counts year, quarter and month boundaries, whole weeks, or fixed
+units from days through microseconds. A text cast can include a local clock
+(HH:MM[:SS[.fraction]]); TIMESTAMP, time zones and INTERVAL aren't supported.
+
 In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
 unlike an explicit INT cast. Mixing signed and unsigned integer operands
@@ -154,7 +163,7 @@ fails on regressions and uploads TSVs.
 
 Only nonempty, fully checked files pass. Supported records: statement ok, single
 queries with I/R/T width markers and tab-separated rows or one value per line in row-major order (nosort or rowsort),
-and statement error with a single explicit numeric diagnostic.
+and statement error with a single explicit numeric or DATE diagnostic.
 `Session::execute_one_detailed` distinguishes checked numeric faults (range,
 overflow, conversion and integer division by zero) from all other errors.
 The runner checks an exact class, detail, full diagnostic or overflow category.

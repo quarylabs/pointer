@@ -1,3 +1,5 @@
+mod date;
+pub use date::Date;
 mod decimal;
 pub use decimal::Decimal;
 mod conditional;
@@ -133,6 +135,8 @@ impl Parser {
             let r = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Binary(Box::new(l), op, Box::new(r))
+        } else if let Some(expr) = self.calendar(depth)? {
+            expr
         } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
             && w.quote_style.is_none()
             && let Some(function) = NumericFn::parse(&w.value)
@@ -197,7 +201,7 @@ impl Parser {
         } else if let [Token::Word(w), Token::SingleQuotedString(_), ..] = self.tokens.as_slice()
             && matches!(
                 w.value.to_ascii_lowercase().as_str(),
-                "decimal" | "numeric" | "dec"
+                "decimal" | "numeric" | "dec" | "date"
             )
         {
             let ty = self.ty()?;
@@ -240,7 +244,13 @@ impl Parser {
                 left = Expr::IsNull(Box::new(left), negated);
             } else {
                 let prec = match self.peek() {
-                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
+                    Token::Eq
+                    | Token::DoubleEq
+                    | Token::Neq
+                    | Token::Lt
+                    | Token::Gt
+                    | Token::LtEq
+                    | Token::GtEq => 3,
                     Token::StringConcat | Token::CaretAt => 4,
                     Token::Plus | Token::Minus => 5,
                     Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
@@ -253,6 +263,7 @@ impl Parser {
                 let op = self.tokens.next().unwrap();
                 let right = self.expr(prec + 1, depth + 1)?;
                 left = match op {
+                    Token::DoubleEq => Expr::Binary(Box::new(left), Token::Eq, Box::new(right)),
                     Token::Caret => Expr::Numeric(NumericFn::Pow, vec![left, right], Type::Null),
                     Token::CaretAt => Expr::TextCall(TextFn::Prefix, vec![left, right]),
                     Token::StringConcat => Expr::TextCall(TextFn::Concat, vec![left, right]),
@@ -281,6 +292,7 @@ enum Expr {
     Concat(Vec<Expr>),
     TypeOf(Box<Expr>, Type),
     Numeric(NumericFn, Vec<Expr>, Type),
+    Calendar(date::Calendar, Vec<Expr>),
     TextCall(TextFn, Vec<Expr>),
     Cast(Box<Expr>, Type, bool),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -291,6 +303,7 @@ impl Expr {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
             Self::Numeric(_, args, _)
+            | Self::Calendar(_, args)
             | Self::TextCall(_, args)
             | Self::Concat(args)
             | Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
@@ -313,6 +326,12 @@ impl Expr {
                 x.bind(names, columns)?;
                 *ty = x.ty(columns);
                 ty.sql_name()?;
+            }
+            Self::Calendar(function, args) => {
+                for arg in args {
+                    arg.bind(names, columns)?;
+                    function.check(arg.ty(columns))?;
+                }
             }
             Self::Numeric(function, args, ty) => {
                 for arg in args.iter_mut() {
@@ -362,6 +381,23 @@ impl Expr {
             Self::Binary(l, op, r) => {
                 l.bind(names, columns)?;
                 r.bind(names, columns)?;
+                let (a, b) = (l.ty(columns), r.ty(columns));
+                if a == Type::Date || b == Type::Date {
+                    if matches!(
+                        op,
+                        Token::Eq | Token::Neq | Token::Gt | Token::Lt | Token::GtEq | Token::LtEq
+                    ) {
+                        if ![a, b]
+                            .iter()
+                            .all(|t| matches!(t, Type::Null | Type::Date | Type::Text))
+                        {
+                            return Err("incompatible DATE comparison".into());
+                        }
+                    } else {
+                        Date::result_type(a, op, b)?;
+                    }
+                    return Ok(());
+                }
                 // A DOUBLE derived column can still contain integer rows.
                 // Resolve exact numeric operations by the bound type, not each row.
                 let floating = match (l.ty(columns), r.ty(columns)) {
@@ -413,6 +449,7 @@ impl Expr {
             Self::Concat(_) => Type::Text,
             Self::TypeOf(..) => Type::Text,
             Self::Numeric(_, _, ty) => *ty,
+            Self::Calendar(function, _) => function.ty(),
             Self::TextCall(TextFn::Concat, args)
                 if args.iter().any(|arg| arg.ty(columns) == Type::Null) =>
             {
@@ -430,6 +467,9 @@ impl Expr {
                     Type::Bool
                 }
                 _ => match (l.ty(columns), r.ty(columns)) {
+                    (a, b) if a == Type::Date || b == Type::Date => {
+                        Date::result_type(a, op, b).unwrap_or(Type::Mixed)
+                    }
                     (Type::Float, Type::Float) => Type::Float,
                     _ if *op == Token::Div => Type::Double,
                     (a @ Type::Decimal(..), b) | (a, b @ Type::Decimal(..)) => {
@@ -462,6 +502,7 @@ impl Expr {
             Self::Case(case) => case.eval(row),
             Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?)),
             Self::Numeric(function, args, ty) => function.eval(args, *ty, row),
+            Self::Calendar(function, args) => function.eval(args, row),
             Self::TextCall(function, args) => function.eval(args, row),
             Self::Concat(args) => {
                 use std::fmt::Write;
