@@ -578,3 +578,150 @@ fn small_results_release_scan_capacity() {
         assert!(output.rows.capacity() < 4096);
     }
 }
+
+#[test]
+fn distinct_aggregates_keep_separate_inputs_and_groups() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select k, count(distinct x), min(distinct x), max(distinct x),
+         sum(distinct x), product(distinct x), sum(x), product(x),
+         sum(distinct y), sum(distinct x%2), sum(distinct x)
+         from (values (1,2,3),(2,2,4),(1,2,4),(1,3,3),(2,null,4),(3,null,null)) t(k,x,y)
+         group by k order by k",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![
+                Int(1),
+                Int(2),
+                Int(2),
+                Int(3),
+                Int(5),
+                Real(6.),
+                Int(7),
+                Real(12.),
+                Int(7),
+                Int(1),
+                Int(5)
+            ],
+            vec![
+                Int(2),
+                Int(1),
+                Int(2),
+                Int(2),
+                Int(2),
+                Real(2.),
+                Int(2),
+                Real(2.),
+                Int(4),
+                Int(0),
+                Int(2)
+            ],
+            vec![
+                Int(3),
+                Int(0),
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null
+            ],
+        ]
+    );
+}
+
+#[test]
+fn distinct_aggregates_use_input_equality_and_declared_types() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select count(distinct x), min(distinct x), max(distinct x),
+         sum(distinct x), product(distinct x), min(distinct s), max(distinct s)
+         from (values (2,'b'),(2.0,'a'),(3,'b'),(null,null)) t(x,s)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Int(2),
+            Real(2.),
+            Real(3.),
+            Real(5.),
+            Real(6.),
+            Text("a".into()),
+            Text("b".into())
+        ]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x), sum(distinct x), product(distinct x)
+         from (values (0),(-0.0),(3),(null)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(2), Real(3.), Real(0.)]]
+    );
+    assert_eq!(
+        db.execute_one("select sum(distinct x) from (values (2147483647),(2147483647)) t(x)")
+            .unwrap()
+            .rows,
+        [vec![Int(i32::MAX)]]
+    );
+}
+
+#[test]
+fn distinct_aggregates_bind_even_on_empty_inputs() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x), min(distinct x), max(distinct x),
+         sum(distinct x), product(distinct x) from range(1) t(x) where false"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(0), Null, Null, Null, Null]]
+    );
+    for expr in [
+        "product(distinct 'a')",
+        "sum(distinct true)",
+        "min(distinct missing)",
+        "count(distinct *)",
+        "max(distinct)",
+        "sum(distinct x,x)",
+    ] {
+        assert!(
+            db.execute_one(&format!("select {expr} from range(0) t(x)"))
+                .is_err(),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn distinct_keys_span_small_integers_and_other_values() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x),sum(distinct x),product(distinct x)
+         from (values (-1),(63),(64),(63.0),(64.0),(-1.0),(0.5),(0.5)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(4), Real(126.5), Real(-2016.)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x) from (values (0/0),(-0.0/0),('NaN'::double)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(1)]]
+    );
+}
