@@ -20,7 +20,8 @@ Expected rows: tea with 3.0 and cake with 9.0. The library exposes
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
-INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
+INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
+UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
@@ -53,7 +54,8 @@ Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), COUNT(DISTINCT expr), MIN(expr), MAX(expr) and numeric SUM(expr)
 can project alongside expressions of the group key or constants when grouped.
 Range values and counts use BIGINT.
-Integer and boolean sums accumulate in checked HUGEINT, floating sums in DOUBLE.
+UHUGEINT sums accumulate in checked UHUGEINT, other integer and boolean
+sums in checked HUGEINT, floating sums in DOUBLE.
 SUM, MIN and MAX return NULL for empty or all-NULL inputs. COUNT(DISTINCT expr)
 counts unique non-NULL keys separately in each group. CONCAT accepts one or
 more scalar arguments, skips NULLs and returns text (empty for all NULLs).
@@ -77,9 +79,14 @@ ADD, SUBTRACT, MULTIPLY, DIVIDE and MOD use the existing operators
 without evaluating its argument. No DECIMAL or configurable IEEE mode.
 
 Integer literals start at INT and widen as needed. In integer arithmetic a
-literal that fits a TINYINT or SMALLINT operand adopts its width, unlike
-an explicit INT cast. Integer arithmetic checks overflow
-at the wider operand width; integer comparisons and grouping stay exact.
+literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
+unlike an explicit INT cast. Mixing signed and unsigned integer operands
+widens arithmetic to a signed type covering both ranges, or DOUBLE for
+UHUGEINT with a signed type. Integer arithmetic checks overflow; integer
+comparisons and grouping stay exact. Decimal and exponent text casts use
+integer digits and round halves away from zero. Floating-point casts to
+integers round ties to even. Radix prefixes and separators in numeric
+strings are not supported.
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;

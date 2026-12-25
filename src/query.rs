@@ -24,6 +24,7 @@ impl GroupKey {
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
             _ if ty == Type::Double => value.real().unwrap(),
+            Value::UHugeInt(n) => return Self::Integer(n.to_ne_bytes()),
             _ => return Self::Integer(value.integer().unwrap().to_ne_bytes()),
         };
         // Match numeric comparison across widths, signed zero and all NaNs.
@@ -81,6 +82,7 @@ fn group_identity<'a>(
     let mut emit = |row| unique.push(row);
     let ordered = match ty {
         Type::Text => ordered_unique(&rows, slot, text_key, &mut emit),
+        Type::UHugeInt => ordered_unique(&rows, slot, Value::unsigned, &mut emit),
         ty if ty.integer() => ordered_unique(&rows, slot, Value::integer, &mut emit),
         _ => false,
     };
@@ -218,10 +220,8 @@ impl SortKey {
             };
         }
         // Compare mixed numeric keys at a single width without rounding stored values.
-        let order = if ty == Type::Double
-            && let (Some(a), Some(b)) = (a.integer(), b.integer())
-        {
-            (a as f64).partial_cmp(&(b as f64)).unwrap()
+        let order = if ty == Type::Double && a.ty().integer() && b.ty().integer() {
+            a.real().unwrap().partial_cmp(&b.real().unwrap()).unwrap()
         } else {
             a.compare(b).expect("validated sort column")
         };
@@ -271,7 +271,10 @@ impl Aggregate {
                 }
                 Value::BigInt(n)
             }
-            Self::Sum(Expr::Slot(i)) if columns[*i].integer() && columns[*i] != Type::HugeInt => {
+            Self::Sum(Expr::Slot(i))
+                if columns[*i].integer()
+                    && !matches!(columns[*i], Type::HugeInt | Type::UHugeInt) =>
+            {
                 // Even a million i64 values fit in i128.
                 let mut sum = 0i128;
                 let mut any = false;
@@ -282,6 +285,10 @@ impl Aggregate {
                         Value::SmallInt(n) => sum += i128::from(n),
                         Value::Int(n) => sum += i128::from(n),
                         Value::BigInt(n) => sum += i128::from(n),
+                        Value::UTinyInt(n) => sum += i128::from(n),
+                        Value::USmallInt(n) => sum += i128::from(n),
+                        Value::UInt(n) => sum += i128::from(n),
+                        Value::UBigInt(n) => sum += i128::from(n),
                         _ => return None,
                     }
                     any = true;
@@ -360,6 +367,12 @@ impl Aggregate {
                             let n = value.integer().ok_or("expected integer in SUM")?;
                             *total = total.checked_add(n).ok_or_else(|| {
                                 super::Error::Overflow("Overflow in HUGEINT addition".into())
+                            })?;
+                        }
+                        Value::UHugeInt(total) => {
+                            let n = value.unsigned().ok_or("expected unsigned integer in SUM")?;
+                            *total = total.checked_add(n).ok_or_else(|| {
+                                super::Error::Overflow("Overflow in UHUGEINT addition".into())
                             })?;
                         }
                         Value::Real(total) => *total += value.real()?,
@@ -490,6 +503,9 @@ fn range(args: Vec<Expr>) -> Result<Table> {
             Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),
             Value::BigInt(n) => bounds.push(i128::from(n)),
+            Value::UTinyInt(n) => bounds.push(i128::from(n)),
+            Value::USmallInt(n) => bounds.push(i128::from(n)),
+            Value::UInt(n) => bounds.push(i128::from(n)),
             Value::Null => empty = true,
             _ => return Err("expected integer range bound".into()),
         }
@@ -1246,6 +1262,7 @@ impl Session {
                             types.push(match x.ty(&columns) {
                                 Type::Float | Type::Double => Type::Double,
                                 Type::Bool | Type::Null => Type::HugeInt,
+                                Type::UHugeInt => Type::UHugeInt,
                                 ty if ty.integer() => Type::HugeInt,
                                 _ => return Err("expected number in SUM".into()),
                             });
