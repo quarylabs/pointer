@@ -44,7 +44,10 @@ sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
-columns default to INT.
+columns default to INT. Successful creation returns one BIGINT `Count` row
+with the number of rows stored (zero for an empty result). With CREATE TABLE
+IF NOT EXISTS ... AS, an existing table skips execution after binding and
+returns the Count column with no rows. Plain column definitions emit no rows.
 
 ALTER TABLE can rename tables or columns, add or drop columns, change a
 column type (optionally USING an expression), and set or drop constant

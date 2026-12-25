@@ -81,11 +81,7 @@ impl Projection {
         if !self.exprs.is_empty() {
             return Ok(self.result);
         }
-        let count = i64::try_from(affected).map_err(|_| "affected row count out of range")?;
-        Ok(Output {
-            names: vec!["Count".into()],
-            rows: vec![vec![Value::BigInt(count)]],
-        })
+        affected_rows(affected)
     }
 
     fn push(&mut self, row: &[Value]) -> Result<()> {
@@ -97,6 +93,14 @@ impl Projection {
         );
         Ok(())
     }
+}
+
+pub(super) fn affected_rows(affected: usize) -> Result<Output> {
+    let count = i64::try_from(affected).map_err(|_| "affected row count out of range")?;
+    Ok(Output {
+        names: vec!["Count".into()],
+        rows: vec![vec![Value::BigInt(count)]],
+    })
 }
 
 pub(crate) enum Mutation {

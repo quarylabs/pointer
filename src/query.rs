@@ -47,7 +47,7 @@ pub(super) struct Table {
 pub(super) enum Statement {
     Threads(Option<Expr>),
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
-    CreateAs(String, Query),
+    CreateAs(String, Query, bool),
     Insert(String, Option<Vec<String>>, Query, Vec<mutation::Returning>),
     Mutate(String, Mutation),
     Read(Query),
@@ -364,9 +364,18 @@ impl Parser {
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
             self.require("table")?;
+            let if_missing = matches!(self.tokens.as_slice().get(1), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("not"))
+                && self.keyword("if");
+            if if_missing {
+                self.require("not")?;
+                self.require("exists")?;
+            }
             let name = self.ident()?;
             if self.keyword("as") {
-                return Ok(Statement::CreateAs(name, self.query(0)?));
+                return Ok(Statement::CreateAs(name, self.query(0)?, if_missing));
+            }
+            if if_missing {
+                return Err("IF NOT EXISTS requires CREATE TABLE AS".into());
             }
             self.expect(Token::LParen)?;
             let mut names = vec![];
@@ -660,8 +669,18 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(name, q) => {
+            Statement::CreateAs(name, q, if_missing) => {
                 if self.tables.contains_key(&name) {
+                    if if_missing {
+                        // DuckDB binds a skipped CTAS but does not execute its source.
+                        let mut scope = self.clone();
+                        scope.schema_only = true;
+                        scope.query(q)?;
+                        return Ok(Output {
+                            names: vec!["Count".into()],
+                            rows: vec![],
+                        });
+                    }
                     return Err(format!("table {name} already exists"));
                 }
                 let mut table = self.query(q)?;
@@ -679,9 +698,11 @@ impl Catalog {
                     }
                 }
                 Table::cast_rows(&table.types, &mut table.data.rows)?;
+                let result = mutation::affected_rows(table.data.rows.len())?;
                 let defaults = vec![Value::Null; table.types.len()];
                 self.tables
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
+                return Ok(result);
             }
             Statement::Create(name, names, types, defaults) => {
                 if self.tables.contains_key(&name) {
@@ -731,12 +752,18 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for row in rows {
+                    for mut row in rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        data.rows
-                            .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        if self.schema_only {
+                            for expr in &mut row {
+                                expr.bind(&[])?;
+                            }
+                        } else {
+                            data.rows
+                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        }
                         for (ty, expr) in types.iter_mut().zip(row) {
                             *ty = ty.common(expr.ty(&[]));
                         }
@@ -829,17 +856,35 @@ impl Catalog {
     }
     fn scan(&self, source: Source) -> Result<Input> {
         let (mut data, qualifier) = match source.relation {
-            Relation::Table(n) => (
-                self.tables
+            Relation::Table(n) => {
+                let table = &self
+                    .tables
                     .get(&n)
                     .ok_or_else(|| format!("unknown table {n}"))?
-                    .table
-                    .clone(),
-                source.alias.or(Some(n)),
-            ),
+                    .table;
+                let data = if self.schema_only {
+                    Table {
+                        types: table.types.clone(),
+                        data: Output {
+                            names: table.data.names.clone(),
+                            rows: vec![],
+                        },
+                    }
+                } else {
+                    table.clone()
+                };
+                (data, source.alias.or(Some(n)))
+            }
             Relation::Derived(q) => (self.query(q)?, source.alias),
             Relation::Range(args) => (
-                range(args, &self.threads)?,
+                if self.schema_only {
+                    for mut arg in args {
+                        arg.bind(&[])?;
+                    }
+                    Table::range(vec![])
+                } else {
+                    range(args, &self.threads)?
+                },
                 source.alias.or_else(|| Some("range".into())),
             ),
         };
@@ -979,7 +1024,12 @@ impl Catalog {
             if aggregates.len() != exprs.len() {
                 return Err("mixed aggregate and scalar projections not supported".into());
             }
-            out.rows.push(project(&[])?);
+            if !self.schema_only {
+                out.rows.push(project(&[])?);
+            }
+        }
+        if self.schema_only {
+            return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() {
