@@ -1,6 +1,19 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn order_by_all_distinguishes_quoted_alias() {
+    let mut db = Session::default();
+    let select = r#"select x, y as "all" from (values (1,2),(2,1)) t(x,y)"#;
+    for (key, first) in [
+        ("all", vec![Int(1), Int(2)]),
+        (r#""all", x"#, vec![Int(2), Int(1)]),
+    ] {
+        let sql = format!("{select} order by {key} limit 1");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [first]);
+    }
+}
+
+#[test]
 fn full_join_preserves_unmatched_rows_and_duplicates() {
     let mut db = Session::default();
     let out = db
