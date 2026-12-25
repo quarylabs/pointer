@@ -151,3 +151,18 @@ fn empty_destination() {
     );
     assert_eq!(row("select {}::struct,row()::struct"), ["{}", "{}"]);
 }
+
+#[test]
+fn concat_tuples() {
+    assert_eq!(
+        row(
+            "select struct_concat(row(1),row(2)),struct_concat(row(),row()),struct_concat(row(),{x:1})"
+        ),
+        ["(1, 2)", "{}", "{'x': 1}"]
+    );
+    assert!(
+        Session::default()
+            .execute_one("select struct_concat(row(1),{x:2})")
+            .is_err()
+    );
+}

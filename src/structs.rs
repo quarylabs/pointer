@@ -314,17 +314,21 @@ impl StructFn {
             ),
             Self::Concat(widths) => {
                 let mut fields = vec![];
+                let mut named = true;
                 for arg in args {
                     let Type::Struct(schema) = arg.ty(columns) else {
                         return Err("expected struct".into());
                     };
-                    if !schema.named {
-                        return Err("expected named struct".into());
+                    if !schema.fields.is_empty() {
+                        if !fields.is_empty() && named != schema.named {
+                            return Err("cannot concatenate named and unnamed fields".into());
+                        }
+                        named = schema.named;
                     }
                     widths.push(schema.fields.len());
                     fields.extend(schema.fields.iter().cloned());
                 }
-                Schema::checked(true, fields)
+                Schema::checked(named, fields)
             }
             Self::Extract | Self::ExtractAt | Self::Subscript => {
                 let [arg, key] = args else {
