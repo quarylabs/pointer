@@ -115,9 +115,11 @@ impl Catalog {
     }
 
     fn bind_cte(&mut self, name: String, table: Table) {
-        let defaults = vec![Value::Null; table.types.len()];
-        self.tables
-            .insert(name, Arc::new(StoredTable::new(table, defaults)));
+        let defaults = vec![(Value::Null, None); table.types.len()];
+        self.tables.insert(
+            name.clone(),
+            Arc::new(StoredTable::new(name, table, defaults)),
+        );
     }
 }
 
