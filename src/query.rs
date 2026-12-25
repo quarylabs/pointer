@@ -251,6 +251,7 @@ struct Source {
 enum Relation {
     Table(String),
     Derived(Query),
+    DatabaseSize,
     Range(Vec<Expr>),
 }
 
@@ -615,6 +616,9 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("pragma_database_size") {
+            self.expect(Token::RParen)?;
+            Relation::DatabaseSize
         } else if self.function("range") {
             let mut args = vec![self.expr(0, 0)?];
             while args.len() < 3 && self.eat(Token::Comma) {
@@ -832,6 +836,10 @@ impl Catalog {
                 source.alias.or(Some(n)),
             ),
             Relation::Derived(q) => (self.query(q)?, source.alias),
+            Relation::DatabaseSize => (
+                self.database_size()?,
+                source.alias.or_else(|| Some("pragma_database_size".into())),
+            ),
             Relation::Range(args) => (
                 range(args, &self.threads)?,
                 source.alias.or_else(|| Some("range".into())),

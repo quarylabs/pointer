@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 pub(super) enum Command {
     Begin,
+    Checkpoint,
     Commit,
     Rollback,
     Sql(Statement, Option<Arc<std::sync::OnceLock<i32>>>),
@@ -10,6 +11,9 @@ pub(super) enum Command {
 
 impl Parser {
     pub(super) fn command(&mut self) -> Result<Command> {
+        if self.keyword("checkpoint") {
+            return Ok(Command::Checkpoint);
+        }
         let command = if self.keyword("begin") {
             Command::Begin
         } else if self.keyword("commit") {
@@ -87,6 +91,13 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::Checkpoint => {
+                if self.transaction.is_some() {
+                    self.abort();
+                    return Err("cannot checkpoint inside a transaction".into());
+                }
+                self.flush_checkpoint()?;
+            }
             Command::Begin => {
                 if self.transaction.is_some() {
                     self.abort();

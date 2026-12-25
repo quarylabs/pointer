@@ -33,6 +33,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    checkpoint: Option<Arc<std::fs::Metadata>>,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }

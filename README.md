@@ -130,6 +130,16 @@ not a DuckDB file, WAL or crash recovery. No existing files, modes, storage
 versions or lifecycle operations inside parallel workers are supported.
 Neither directive counts as a SQL check.
 
+Outside a transaction, the connection that loaded the temporary database
+can run `CHECKPOINT` to replace its private snapshot with committed data.
+`SELECT * FROM pragma_database_size()` reports the last checkpoint visible
+to the catalog, not pending changes. The name is `temporary` or `memory`;
+the size is the file length in bytes (zero without a file). On Unix,
+`total_blocks` and `used_blocks` count the file's allocated 512-byte units
+as reported by the OS. There is no internal free list (`free_blocks = 0`).
+Block fields are NULL without a file or on non-Unix targets. WAL and memory
+metrics are NULL. These are not DuckDB storage pages or a durability guarantee.
+
 Sequential `loop i start end` (nonnegative i32 bounds, exclusive end) and
 `foreach name value ...` can nest and run in the same session until `endloop`.
 Bindings replace `{name}` or `${name}` in SQL and load labels. Foreach supports literal

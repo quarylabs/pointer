@@ -115,12 +115,111 @@ fn storage_error(error: impl std::fmt::Display) -> String {
     format!("temporary database: {error}")
 }
 
+impl Catalog {
+    pub(super) fn database_size(&self) -> Result<Table, String> {
+        let metadata = self.checkpoint.as_deref();
+        let bytes = metadata.map_or(0, std::fs::Metadata::len);
+        let (block_size, blocks, free) = match metadata {
+            #[cfg(unix)]
+            Some(file) => {
+                use std::os::unix::fs::MetadataExt;
+                // st_blocks counts allocated 512-byte units, not filesystem I/O sizes.
+                let count = i32::try_from(file.blocks()).map_err(storage_error)?;
+                (Value::Int(512), Value::Int(count), Value::Int(0))
+            }
+            _ => (Value::Null, Value::Null, Value::Null),
+        };
+        let name = if metadata.is_some() {
+            "temporary"
+        } else {
+            "memory"
+        };
+        Ok(Table {
+            types: vec![
+                Type::Text,
+                Type::Text,
+                Type::Int,
+                Type::Int,
+                Type::Int,
+                Type::Int,
+                Type::Text,
+                Type::Text,
+                Type::Text,
+            ],
+            data: Output {
+                names: [
+                    "database_name",
+                    "database_size",
+                    "block_size",
+                    "total_blocks",
+                    "used_blocks",
+                    "free_blocks",
+                    "wal_size",
+                    "memory_usage",
+                    "memory_limit",
+                ]
+                .map(String::from)
+                .into(),
+                rows: vec![vec![
+                    Value::Text(name.into()),
+                    Value::Text(format!("{bytes} bytes")),
+                    block_size,
+                    blocks.clone(),
+                    blocks,
+                    free,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ]],
+            },
+        })
+    }
+
+    fn write_snapshot(&self, file: &mut File) -> Result<(), String> {
+        let mut writer = BufWriter::new(file);
+        rmp_serde::encode::write(&mut writer, &self.tables.len()).map_err(storage_error)?;
+        for (name, stored) in &self.tables {
+            let Output { names, rows } = &stored.table.data;
+            let schema = Schema {
+                name: name.clone(),
+                names: names.clone(),
+                types: stored.table.types.clone(),
+                defaults: stored.defaults.clone(),
+                count: rows.len(),
+            };
+            rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
+            write_rows(&mut writer, rows, schema.types.len())?;
+        }
+        writer.flush().map_err(storage_error)
+    }
+}
+
 impl Session {
+    pub(crate) fn flush_checkpoint(&mut self) -> Result<(), String> {
+        let current = self
+            .temporary
+            .as_mut()
+            .ok_or("checkpoint requires the temporary database owner")?;
+        let mut catalog = self.committed.lock().map_err(storage_error)?;
+        // Publish only a fully written snapshot, leaving the old one intact on error.
+        let mut file = tempfile::tempfile().map_err(storage_error)?;
+        catalog.write_snapshot(&mut file)?;
+        catalog.checkpoint = Some(Arc::new(file.metadata().map_err(storage_error)?));
+        *current = file;
+        Ok(())
+    }
+
     /// Discard the current database and create a fresh disposable one.
     pub fn load_temporary(self) -> Result<Self, String> {
         drop(self);
+        let file = tempfile::tempfile().map_err(storage_error)?;
+        let fresh = Catalog {
+            checkpoint: Some(Arc::new(file.metadata().map_err(storage_error)?)),
+            ..Catalog::default()
+        };
         Ok(Self {
-            temporary: Some(tempfile::tempfile().map_err(storage_error)?),
+            committed: Arc::new(Mutex::new(fresh)),
+            temporary: Some(file),
             ..Self::default()
         })
     }
@@ -146,27 +245,9 @@ impl Session {
             .into_inner()
             .map_err(storage_error)?;
         let threads = catalog.threads.count();
-        // No transactions survive a restart. Rebuild row IDs and schema
-        // identities from the stored rows instead of persisting MVCC state.
         file.rewind().map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
-        let mut writer = BufWriter::new(&mut file);
-        rmp_serde::encode::write(&mut writer, &catalog.tables.len()).map_err(storage_error)?;
-        for (name, stored) in catalog.tables {
-            let stored = Arc::unwrap_or_clone(stored);
-            let Output { names, rows } = stored.table.data;
-            let schema = Schema {
-                name,
-                names,
-                types: stored.table.types,
-                defaults: stored.defaults,
-                count: rows.len(),
-            };
-            rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
-            write_rows(&mut writer, &rows, schema.types.len())?;
-        }
-        writer.flush().map_err(storage_error)?;
-        drop(writer);
+        catalog.write_snapshot(&mut file)?;
         Ok(Snapshot { file, threads })
     }
 }
@@ -176,7 +257,10 @@ impl Snapshot {
         self.file.rewind().map_err(storage_error)?;
         let mut reader = BufReader::new(&self.file);
         let tables: usize = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
-        let mut catalog = Catalog::default();
+        let mut catalog = Catalog {
+            checkpoint: Some(Arc::new(self.file.metadata().map_err(storage_error)?)),
+            ..Catalog::default()
+        };
         catalog
             .threads
             .set(Some(Expr::Literal(Value::Int(self.threads))))?;
@@ -208,6 +292,112 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sizes(db: &mut Session) -> Row {
+        let result = db
+            .execute_one("SELECT * FROM pragma_database_size()")
+            .unwrap();
+        assert_eq!(
+            result.names,
+            [
+                "database_name",
+                "database_size",
+                "block_size",
+                "total_blocks",
+                "used_blocks",
+                "free_blocks",
+                "wal_size",
+                "memory_usage",
+                "memory_limit"
+            ]
+        );
+        assert_eq!(result.rows.len(), 1);
+        result.rows.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn size_reports_only_backed_metrics_and_requires_no_arguments() {
+        let mut db = Session::default();
+        let row = sizes(&mut db);
+        assert_eq!(row[0], Value::Text("memory".into()));
+        assert_eq!(row[1], Value::Text("0 bytes".into()));
+        assert!(row[2..].iter().all(|v| *v == Value::Null));
+        assert!(
+            db.execute_one("SELECT * FROM pragma_database_size('file')")
+                .is_err()
+        );
+        assert!(db.execute_one("CHECKPOINT").is_err());
+        let mut db = db.load_temporary().unwrap();
+        assert_eq!(sizes(&mut db)[1], Value::Text("0 bytes".into()));
+        assert!(db.execute_one("CHECKPOINT other").is_err());
+        assert!(db.connect().execute_one("CHECKPOINT").is_err());
+    }
+
+    #[test]
+    fn size_tracks_committed_snapshots_not_pending_writes() {
+        let mut db = Session::default().load_temporary().unwrap();
+        db.execute(
+            "CREATE TABLE test(a INT, b INT, c INT);
+                    INSERT INTO test SELECT i, i, i FROM range(20000) t(i);
+                    ALTER TABLE test DROP COLUMN c;
+                    CHECKPOINT",
+        )
+        .unwrap();
+        let row = sizes(&mut db);
+        let meta = db.temporary.as_ref().unwrap().metadata().unwrap();
+        assert_eq!(row[0], Value::Text("temporary".into()));
+        assert_eq!(row[1], Value::Text(format!("{} bytes", meta.len())));
+        assert!(row[6..].iter().all(|v| *v == Value::Null));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let blocks = Value::Int(meta.blocks().try_into().unwrap());
+            assert_eq!(
+                row[2..6],
+                [Value::Int(512), blocks.clone(), blocks, Value::Int(0)]
+            );
+        }
+        assert_eq!(sizes(&mut db.connect()), row);
+        db.execute("BEGIN; ALTER TABLE test DROP COLUMN b").unwrap();
+        assert!(db.execute_one("CHECKPOINT").is_err());
+        db.execute_one("ROLLBACK").unwrap();
+        db.execute_one("CHECKPOINT").unwrap();
+        assert_eq!(sizes(&mut db)[1], row[1]);
+        let blocks = sizes(&mut db)[3].clone();
+        db.execute_one(
+            "CREATE TABLE total_blocks_tbl AS SELECT total_blocks FROM pragma_database_size()",
+        )
+        .unwrap();
+        let copied = db
+            .execute_one(
+                "SELECT s.total_blocks, t.total_blocks
+            FROM pragma_database_size() AS s, total_blocks_tbl AS t",
+            )
+            .unwrap();
+        assert_eq!(copied.rows, [vec![blocks.clone(), blocks]]);
+        db.execute_one("DROP TABLE test").unwrap();
+        assert_eq!(sizes(&mut db)[1], row[1]);
+        db.execute_one("CHECKPOINT").unwrap();
+        let smaller = db.temporary.as_ref().unwrap().metadata().unwrap().len();
+        assert!(smaller < meta.len());
+        let mut db = db.restart().unwrap();
+        assert_eq!(sizes(&mut db)[1], Value::Text(format!("{smaller} bytes")));
+    }
+
+    #[test]
+    fn explicit_checkpoint_keeps_other_sessions_writes_private() {
+        let mut owner = Session::default().load_temporary().unwrap();
+        owner.execute("CREATE TABLE t(i INT); CHECKPOINT").unwrap();
+        let mut other = owner.connect();
+        other.execute("BEGIN; INSERT INTO t VALUES (1)").unwrap();
+        let before = sizes(&mut other);
+        owner.execute_one("CHECKPOINT").unwrap();
+        assert_eq!(sizes(&mut owner)[1], before[1]);
+        other.execute_one("COMMIT").unwrap();
+        assert_eq!(sizes(&mut owner)[1], before[1]);
+        owner.execute_one("CHECKPOINT").unwrap();
+        assert_ne!(sizes(&mut other)[1], before[1]);
+    }
 
     #[test]
     fn mixed_pages_preserve_row_order_and_reject_truncation() {
