@@ -251,27 +251,22 @@ impl Expr {
             _ => Err("expected boolean filter".into()),
         }
     }
-    fn eval(&self, row: &[Value]) -> Result<Value> {
-        Ok(self.eval_scalar(row)?)
-    }
-    fn eval_scalar(&self, row: &[Value]) -> ScalarResult<Value> {
+    fn eval(&self, row: &[Value]) -> ScalarResult<Value> {
         match self {
-            Self::Try(x) => match x.eval_scalar(row) {
+            Self::Try(x) => match x.eval(row) {
                 Err(ScalarError::Recoverable(_)) => Ok(Value::Null),
                 result => result,
             },
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}").into()),
-            Self::IsNull(x, negated) => Ok(Value::Bool(
-                (x.eval_scalar(row)? == Value::Null) != *negated,
-            )),
+            Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
-            Self::Neg(x) => x.eval_scalar(row)?.unary(false),
-            Self::Abs(x) => x.eval_scalar(row)?.unary(true),
-            Self::Cast(x, t) => x.eval_scalar(row)?.cast(*t),
-            Self::Binary(l, op, r) => l.eval_scalar(row)?.binary(op, r.eval_scalar(row)?),
-            Self::And(l, r) => match (l.eval_scalar(row)?, r.eval_scalar(row)?) {
+            Self::Neg(x) => x.eval(row)?.unary(false),
+            Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
+            Self::And(l, r) => match (l.eval(row)?, r.eval(row)?) {
                 (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
                 (Value::Null, Value::Bool(false)) | (Value::Bool(false), Value::Null) => {
                     Ok(Value::Bool(false))
