@@ -511,10 +511,12 @@ impl Part {
         })
     }
 
-    fn trunc_unit(name: &str) -> Result<Self> {
+    const UNSUPPORTED_TRUNC: &'static str = "Specifier type not implemented for DATETRUNC";
+
+    fn trunc_unit(name: &str) -> Result<Option<Self>> {
         use Part::*;
         // Specifier aliases are not standalone scalar function names.
-        Ok(match name.to_ascii_lowercase().as_str() {
+        Ok(Some(match name.to_ascii_lowercase().as_str() {
             "y" | "yr" | "yrs" | "years" => Year,
             "quarters" => Quarter,
             "mon" | "mons" | "months" => Month,
@@ -530,19 +532,16 @@ impl Part {
             "ms" | "msec" | "msecs" | "msecond" | "mseconds" => Millisecond,
             "us" | "usec" | "usecs" | "usecond" | "useconds" => Microsecond,
             "era" | "timezone" | "timezone_hour" | "timezone_minute" => {
-                return Err("Specifier type not implemented for DATETRUNC".into());
+                return Ok(None);
             }
             unit => Self::parse(unit).ok_or_else(|| {
                 Error::DatePartConversion(format!("extract specifier \"{name}\" not recognized"))
             })?,
-        })
+        }))
     }
 
     fn truncate(self, date: Date, clock: i64, timestamp: bool) -> Result<Timestamp> {
         use Part::*;
-        if !date.finite() {
-            return Timestamp::new(date, 0);
-        }
         let width = match self {
             Microsecond => Some(1),
             Millisecond => Some(1000),
@@ -907,7 +906,7 @@ impl Calendar {
         if args.iter().any(null_literal) {
             *args = vec![Expr::Literal(Value::Null)];
         } else if let Some(Expr::Literal(Value::Text(name))) = args.get(1) {
-            *unit = Some(Part::trunc_unit(name)?);
+            *unit = Some(Part::trunc_unit(name)?.ok_or(Part::UNSUPPORTED_TRUNC)?);
             args.pop();
         }
         Ok(())
@@ -1042,14 +1041,21 @@ impl Calendar {
         Ok(match self {
             Self::Trunc(unit) => {
                 let part = match unit {
-                    Some(part) => *part,
+                    Some(part) => Some(*part),
                     None => match args[1].eval(row)? {
                         Value::Null => return Ok(Value::Null),
                         Value::Text(s) => Part::trunc_unit(&s)?,
                         _ => return Err("expected VARCHAR date part".into()),
                     },
                 };
-                Value::Timestamp(part.truncate(date, clock, timestamp)?)
+                // Dynamic units must be recognized, but infinity needs no truncation operator.
+                if !date.finite() {
+                    return Timestamp::new(date, 0).map(Value::Timestamp);
+                }
+                Value::Timestamp(
+                    part.ok_or(Part::UNSUPPORTED_TRUNC)?
+                        .truncate(date, clock, timestamp)?,
+                )
             }
             Self::Finite => Value::Bool(date.finite()),
             Self::Infinite => Value::Bool(!date.finite()),

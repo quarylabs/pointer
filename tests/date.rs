@@ -28,6 +28,13 @@ fn truncation_calendar_boundaries() {
 fn truncation_clock_and_nulls() {
     assert_eq!(
         row(
+            "select date_trunc(p, date 'infinity'), date_trunc(p, timestamp '-infinity')
+            from (values ('era')) v(p)"
+        ),
+        ["infinity", "-infinity"]
+    );
+    assert_eq!(
+        row(
             "select date_trunc('unknown', null::date), date_trunc(NULL, 'bad'::date),
             typeof(date_trunc('unknown', NULL::timestamp))"
         ),
@@ -71,6 +78,8 @@ fn truncation_errors() {
     }
     for sql in [
         "select date_trunc('era',date 'epoch')",
+        "select date_trunc(p,date 'epoch') from (values ('era')) v(p)",
+        "select date_trunc(p,date 'infinity') from (values ('bad')) v(p)",
         "select date_trunc(1,date 'epoch')",
         "select date_trunc('day',1)",
         "select date_trunc('week',date '-5877641-06-25')",
