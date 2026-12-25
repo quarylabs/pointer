@@ -17,6 +17,7 @@ struct Schema {
     names: Vec<String>,
     types: Vec<Type>,
     defaults: Vec<Value>,
+    constraints: Vec<super::constraint::Definition>,
     count: usize,
 }
 
@@ -157,6 +158,11 @@ impl Session {
             let Output { names, rows } = stored.table.data;
             let schema = Schema {
                 name,
+                constraints: stored
+                    .constraints
+                    .iter()
+                    .map(|key| key.definition(&names))
+                    .collect(),
                 names,
                 types: stored.table.types,
                 defaults: stored.defaults,
@@ -186,6 +192,7 @@ impl Snapshot {
                 names,
                 types,
                 defaults,
+                constraints,
                 count,
             }: Schema = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
             let rows = read_rows(&mut reader, count, types.len())?;
@@ -193,9 +200,11 @@ impl Snapshot {
                 types,
                 data: Output { names, rows },
             };
-            catalog
-                .tables
-                .insert(name, Arc::new(StoredTable::new(table, defaults)));
+            let mut stored = StoredTable::new(table, defaults);
+            for constraint in constraints {
+                stored.add_constraint(constraint).map_err(storage_error)?;
+            }
+            catalog.tables.insert(name, Arc::new(stored));
         }
         Ok(Session {
             temporary: Some(self.file),
@@ -229,6 +238,20 @@ mod tests {
         for len in [n, bytes.len() - 1] {
             assert!(read_rows(&mut &bytes[..len], rows.len(), 3).is_err());
         }
+    }
+
+    #[test]
+    fn reopen_rejects_rows_that_violate_checkpointed_keys() {
+        let mut db = Session::default().load_temporary().unwrap();
+        db.execute("create table t(i int unique); insert into t values (1), (2)")
+            .unwrap();
+        {
+            let mut catalog = db.committed.lock().unwrap();
+            let stored = Arc::make_mut(catalog.tables.get_mut("t").unwrap());
+            stored.table.data.rows[1][0] = Value::Int(1);
+        }
+        let error = db.checkpoint().unwrap().open().err().unwrap();
+        assert!(error.contains("unique constraint"), "{error}");
     }
 
     #[test]
