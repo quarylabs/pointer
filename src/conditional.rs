@@ -145,7 +145,7 @@ impl Case {
         }
         self.fallback.bind(names, columns)?;
         self.ty = result_type(
-            self.arms.iter().map(|a| &a.result).chain([&self.fallback]),
+            std::iter::once(&self.fallback).chain(self.arms.iter().map(|a| &a.result)),
             columns,
         )?;
         Ok(())

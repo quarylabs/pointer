@@ -127,7 +127,7 @@ fn modifications_and_nested_order() {
             "true",
             "true",
             "[{'a': 1, 'b': NULL}, {'a': NULL, 'b': 2}]",
-            "{'i': 1, 'j': NULL}"
+            "{'j': NULL, 'i': 1}"
         ]
     );
     let out = Session::default()
