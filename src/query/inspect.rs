@@ -159,13 +159,34 @@ impl Expr {
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
+            Self::Between(args) => {
+                let [value, lower, upper] = args.as_ref();
+                format!(
+                    "({} BETWEEN {} AND {})",
+                    value.default_sql()?,
+                    lower.default_sql()?,
+                    upper.default_sql()?
+                )
+            }
+            Self::Not(x) => format!("(NOT {})", x.default_sql()?),
             Self::IsNull(x, not) => format!(
                 "({} IS {}NULL)",
                 x.default_sql()?,
                 if *not { "NOT " } else { "" }
             ),
             Self::Threads(_) => "current_setting('threads')".into(),
-            Self::Column(..) | Self::Slot(_) => return Err("invalid column default".into()),
+            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
+                return Err("invalid column default".into());
+            }
         })
     }
+}
+
+#[test]
+fn defaults_reject_parameters() {
+    let parameter = Expr::Parameter(Default::default());
+    assert_eq!(
+        parameter.default_sql().unwrap_err(),
+        "invalid column default"
+    );
 }
