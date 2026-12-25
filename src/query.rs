@@ -135,6 +135,7 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
+    SetNullOrder(NullOrder),
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
     Insert(String, Option<Vec<String>>, Query),
@@ -150,7 +151,39 @@ pub(super) struct Query {
 struct SortKey {
     column: SortColumn,
     descending: bool,
-    nulls_first: bool,
+    nulls_first: Option<bool>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum NullOrder {
+    First,
+    #[default]
+    Last,
+    FirstOnAsc,
+    FirstOnDesc,
+}
+
+impl NullOrder {
+    fn parse(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "nulls_first" | "nulls first" | "null first" | "first" => Ok(Self::First),
+            "nulls_last" | "nulls last" | "null last" | "last" => Ok(Self::Last),
+            "nulls_first_on_asc_last_on_desc" | "sqlite" | "mysql" => Ok(Self::FirstOnAsc),
+            "nulls_last_on_asc_first_on_desc" | "postgres" => Ok(Self::FirstOnDesc),
+            _ => Err(format!(
+                "Unrecognized parameter for option NULL_ORDER \"{value}\""
+            )),
+        }
+    }
+
+    fn first(self, descending: bool) -> bool {
+        match self {
+            Self::First => true,
+            Self::Last => false,
+            Self::FirstOnAsc => !descending,
+            Self::FirstOnDesc => descending,
+        }
+    }
 }
 enum SortColumn {
     All,
@@ -179,10 +212,10 @@ impl SortKey {
         Ok(index..index + 1)
     }
 
-    fn compare(&self, a: &Value, b: &Value, ty: Type) -> std::cmp::Ordering {
+    fn compare(&self, a: &Value, b: &Value, ty: Type, nulls_first: bool) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
-            return if self.nulls_first {
+            return if nulls_first {
                 b_null.cmp(&a_null)
             } else {
                 a_null.cmp(&b_null)
@@ -542,7 +575,40 @@ impl Parser {
             Ok(None)
         }
     }
+    fn null_order_name(&mut self) -> Result<()> {
+        let name = self.ident()?;
+        if !matches!(name.as_str(), "default_null_order" | "null_order") {
+            return Err(format!("unsupported setting {name}"));
+        }
+        Ok(())
+    }
+
+    fn set_null_order(&mut self, pragma: bool) -> Result<Statement> {
+        self.null_order_name()?;
+        if pragma || !self.keyword("to") {
+            self.expect(Token::Eq)?;
+        }
+        let order = match self.tokens.next() {
+            Some(Token::SingleQuotedString(s)) => NullOrder::parse(&s)?,
+            Some(Token::Word(w)) => NullOrder::parse(&w.value)?,
+            _ => return Err("expected null order".into()),
+        };
+        Ok(Statement::SetNullOrder(order))
+    }
+
     pub(super) fn statement(&mut self) -> Result<Statement> {
+        if self.keyword("reset") {
+            self.keyword("session");
+            self.null_order_name()?;
+            return Ok(Statement::SetNullOrder(NullOrder::default()));
+        }
+        if self.keyword("set") {
+            self.keyword("session");
+            return self.set_null_order(false);
+        }
+        if self.keyword("pragma") {
+            return self.set_null_order(true);
+        }
         if self.keyword("create") {
             self.require("table")?;
             let name = self.ident()?;
@@ -724,13 +790,14 @@ impl Parser {
                     SortColumn::Name(self.ident()?)
                 };
                 let descending = !self.keyword("asc") && self.keyword("desc");
-                let nulls_first = self.keyword("nulls")
-                    && if self.keyword("first") {
-                        true
-                    } else {
-                        self.require("last")?;
-                        false
-                    };
+                let nulls_first = if !self.keyword("nulls") {
+                    None
+                } else if self.keyword("first") {
+                    Some(true)
+                } else {
+                    self.require("last")?;
+                    Some(false)
+                };
                 let all = matches!(column, SortColumn::All);
                 order.push(SortKey {
                     column,
@@ -846,6 +913,7 @@ impl Parser {
 impl Session {
     pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
+            Statement::SetNullOrder(order) => self.default_null_order = order,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(name, q) => {
                 if self.tables.contains_key(&name) {
@@ -984,6 +1052,9 @@ impl Session {
         if !q.order.is_empty() {
             let mut keys = vec![];
             for key in &q.order {
+                let first = key
+                    .nulls_first
+                    .unwrap_or_else(|| self.default_null_order.first(key.descending));
                 for slot in key.resolve(&branches)? {
                     // UNION ALL and VALUES may contain mixed types. Reject incomparable
                     // keys before handing an infallible comparator to sort_by.
@@ -996,12 +1067,12 @@ impl Session {
                     {
                         value.compare(sample.get_or_insert(value))?;
                     }
-                    keys.push((slot, key));
+                    keys.push((slot, key, first));
                 }
             }
             let compare = |a: &super::Row, b: &super::Row| {
                 keys.iter()
-                    .map(|(i, key)| key.compare(&a[*i], &b[*i], types[*i]))
+                    .map(|(i, key, first)| key.compare(&a[*i], &b[*i], types[*i], *first))
                     .find(|ord| !ord.is_eq())
                     .unwrap_or(std::cmp::Ordering::Equal)
             };

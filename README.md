@@ -25,7 +25,11 @@ arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NUL
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
-NULLS FIRST/LAST (default last). A nonnegative
+NULLS FIRST/LAST (default last). Use `SET default_null_order='nulls_first'`
+or `RESET default_null_order` to change the session default. The alias
+`null_order`, SET SESSION, PRAGMA assignments and direction-dependent modes
+(`sqlite`/`mysql` and `postgres`) are supported. Explicit NULLS clauses
+override the setting per key. A nonnegative
 integer LIMIT applies after sorting the combined result.
 
 Searched and simple CASE support nested results, optional ELSE (default NULL)
