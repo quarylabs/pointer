@@ -1,4 +1,4 @@
-use super::{Result, Token};
+use super::{Error, Result, Token};
 use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Type {
@@ -62,7 +62,7 @@ impl Type {
             "real" | "float" => Ok(Self::Float),
             "double" | "float8" => Ok(Self::Double),
             "varchar" | "text" | "string" => Ok(Self::Text),
-            _ => Err(format!("unsupported type {s}")),
+            _ => Err(format!("unsupported type {s}").into()),
         }
     }
 }
@@ -160,32 +160,52 @@ impl Value {
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
-        if t.integer() {
-            if let Some(n) = self.integer() {
-                return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
+        if let Self::Text(s) = &self {
+            let s = s.trim();
+            // DuckDB accepts digit separators and radix prefixes not handled here.
+            // Don't report those parser limitations as conversion errors.
+            let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+            if s.contains('_')
+                || ["0x", "0X", "0b", "0B"]
+                    .iter()
+                    .any(|prefix| unsigned.starts_with(prefix))
+            {
+                return Err("unsupported numeric text syntax".into());
             }
-            if let Self::Text(s) = &self {
-                let n = parse_integer(s.trim())?;
-                return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
-            }
+            return match t {
+                Type::Float => s
+                    .parse()
+                    .map(Self::Float)
+                    .map_err(|_| Error::InvalidNumericText),
+                Type::Double => s
+                    .parse()
+                    .map(Self::Real)
+                    .map_err(|_| Error::InvalidNumericText),
+                _ if t.integer() => {
+                    let n = parse_integer(s)?;
+                    Self::from_integer(n, t).ok_or(Error::Conversion("integer out of range"))
+                }
+                _ => Err("expected number".into()),
+            };
         }
-        let n = match &self {
-            Self::Text(s) => s
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| "invalid numeric cast")?,
-            _ => self.real()?,
-        };
+        if t.integer()
+            && let Some(n) = self.integer()
+        {
+            return Self::from_integer(n, t).ok_or(Error::Conversion("integer out of range"));
+        }
+        let n = self.real()?;
         let rounded = n.round_ties_even();
         match t {
             _ if t.integer() && (i128::MIN as f64..-(i128::MIN as f64)).contains(&rounded) => {
-                Self::from_integer(rounded as i128, t).ok_or_else(|| "integer out of range".into())
+                Self::from_integer(rounded as i128, t)
+                    .ok_or(Error::Conversion("integer out of range"))
             }
             Type::Float if n.is_finite() && !(n as f32).is_finite() => {
-                Err("float out of range".into())
+                Err(Error::Conversion("float out of range"))
             }
             Type::Float => Ok(Self::Float(n as f32)),
             Type::Double => Ok(Self::Real(n)),
+            _ if t.integer() => Err(Error::Conversion("integer out of range")),
             _ => Err("integer out of range".into()),
         }
     }
@@ -197,7 +217,13 @@ impl Value {
                 n.checked_neg()
             }
             .and_then(|n| Self::from_integer(n, self.ty()))
-            .ok_or_else(|| "integer overflow".into());
+            .ok_or_else(|| {
+                Error::Overflow(if abs {
+                    format!("Overflow on abs({n})")
+                } else {
+                    "Overflow in negation of numeric value!".into()
+                })
+            });
         }
         match self {
             Self::Null => Ok(self),
@@ -243,18 +269,19 @@ impl Value {
         if let (Some(a), Some(b)) = (self.integer(), r.integer())
             && *op != Div
         {
+            let ty = self.ty().max(r.ty());
             return match op {
                 Plus => a.checked_add(b),
                 Minus => a.checked_sub(b),
                 Mul => a.checked_mul(b),
                 Mod if b == 0 => return Ok(Self::Null),
                 Mod => Some(a.wrapping_rem(b)),
-                DuckIntDiv if b == 0 => return Err("Division by zero".into()),
+                DuckIntDiv if b == 0 => return Err(Error::DivisionByZero),
                 DuckIntDiv => a.checked_div(b),
                 _ => unreachable!(),
             }
-            .and_then(|n| Self::from_integer(n, self.ty().max(r.ty())))
-            .ok_or_else(|| "integer overflow".into());
+            .and_then(|n| Self::from_integer(n, ty))
+            .ok_or_else(|| Error::overflow(op, ty, a, b));
         }
         if let (Self::Float(a), Self::Float(b)) = (self, r) {
             return Ok(Self::Float(match op {
@@ -263,7 +290,7 @@ impl Value {
                 Mul => a * b,
                 Mod if *b == 0. => return Ok(Self::Null),
                 Mod => a % b,
-                DuckIntDiv if *b == 0. => return Err("Division by zero".into()),
+                DuckIntDiv if *b == 0. => return Err(Error::DivisionByZero),
                 Div | DuckIntDiv => a / b,
                 _ => unreachable!(),
             }));
@@ -276,7 +303,7 @@ impl Value {
             Mod if b == 0. => return Ok(Self::Null),
             Mod => a % b,
             Div => a / b,
-            DuckIntDiv if b == 0. => return Err("Division by zero".into()),
+            DuckIntDiv if b == 0. => return Err(Error::DivisionByZero),
             DuckIntDiv => a / b,
             _ => unreachable!(),
         }))
@@ -286,21 +313,29 @@ impl Value {
 // Text rounds half away from zero. Shift the decimal point before rounding
 // so BIGINT and HUGEINT never lose significant digits to binary floating point.
 fn parse_integer(s: &str) -> Result<i128> {
-    const INVALID: &str = "invalid numeric cast";
-    const RANGE: &str = "integer out of range";
+    const INVALID: Error = Error::InvalidNumericText;
+    const RANGE: Error = Error::Conversion("integer out of range");
     if !s.contains(['.', 'e', 'E']) {
-        return s.parse().map_err(|_| INVALID.into());
+        return s.parse().map_err(|_| INVALID);
     }
     let sign = if s.starts_with('-') { -1 } else { 1 };
     let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
     let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i32>().map_err(|_| INVALID)?),
+        Some((m, e)) => (
+            m,
+            e.parse::<i32>().map_err(|err| match err.kind() {
+                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
+                    "unsupported numeric exponent".into()
+                }
+                _ => INVALID,
+            })?,
+        ),
         None => (unsigned, 0),
     };
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let mut digits = whole.bytes().chain(fraction.bytes());
     if mantissa.is_empty() || mantissa == "." || !digits.clone().all(|d| d.is_ascii_digit()) {
-        return Err(INVALID.into());
+        return Err(INVALID);
     }
     let point = whole.len() as i64 + i64::from(exponent);
     if point < 0 {

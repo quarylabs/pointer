@@ -59,7 +59,7 @@ impl TextFn {
         if valid || ty == Type::Null {
             Ok(())
         } else {
-            Err(format!("invalid argument {} to {self:?}", i + 1))
+            Err(format!("invalid argument {} to {self:?}", i + 1).into())
         }
     }
 
@@ -116,7 +116,7 @@ impl TextFn {
                 }
                 Text(s.replace(&pattern, &replacement))
             }
-            _ => return Err(format!("invalid arguments to {self:?}")),
+            _ => return Err(format!("invalid arguments to {self:?}").into()),
         })
     }
 }

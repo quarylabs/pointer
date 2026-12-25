@@ -166,9 +166,7 @@ impl NullOrder {
             "nulls_last" | "nulls last" | "null last" | "last" => Ok(Self::Last),
             "nulls_first_on_asc_last_on_desc" | "sqlite" | "mysql" => Ok(Self::FirstOnAsc),
             "nulls_last_on_asc_first_on_desc" | "postgres" => Ok(Self::FirstOnDesc),
-            _ => Err(format!(
-                "Unrecognized parameter for option NULL_ORDER \"{value}\""
-            )),
+            _ => Err(format!("Unrecognized parameter for option NULL_ORDER \"{value}\"").into()),
         }
     }
 
@@ -200,7 +198,7 @@ impl SortKey {
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
                         if n == name && slot.replace(i).is_some_and(|old| old != i) {
-                            return Err(format!("ambiguous ORDER BY column {name}"));
+                            return Err(format!("ambiguous ORDER BY column {name}").into());
                         }
                     }
                 }
@@ -360,7 +358,9 @@ impl Aggregate {
                     match state {
                         Value::HugeInt(total) => {
                             let n = value.integer().ok_or("expected integer in SUM")?;
-                            *total = total.checked_add(n).ok_or("integer overflow")?;
+                            *total = total.checked_add(n).ok_or_else(|| {
+                                super::Error::overflow(&Token::Plus, Type::HugeInt, *total, n)
+                            })?;
                         }
                         Value::Real(total) => *total += value.real()?,
                         _ => unreachable!(),
@@ -559,7 +559,7 @@ impl Parser {
         if self.keyword(k) {
             Ok(())
         } else {
-            Err(format!("expected {k}"))
+            Err(format!("expected {k}").into())
         }
     }
     pub(super) fn ident(&mut self) -> Result<String> {
@@ -580,7 +580,7 @@ impl Parser {
     fn null_order_name(&mut self) -> Result<()> {
         let name = self.ident()?;
         if !matches!(name.as_str(), "default_null_order" | "null_order") {
-            return Err(format!("unsupported setting {name}"));
+            return Err(format!("unsupported setting {name}").into());
         }
         Ok(())
     }
@@ -624,7 +624,7 @@ impl Parser {
             loop {
                 let col = self.ident()?;
                 if names.contains(&col) {
-                    return Err(format!("duplicate column {col}"));
+                    return Err(format!("duplicate column {col}").into());
                 }
                 names.push(col);
                 types.push(self.ty()?);
@@ -919,13 +919,13 @@ impl Session {
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(name, q) => {
                 if self.tables.contains_key(&name) {
-                    return Err(format!("table {name} already exists"));
+                    return Err(format!("table {name} already exists").into());
                 }
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
                     if !seen.insert(col) {
-                        return Err(format!("duplicate column {col}"));
+                        return Err(format!("duplicate column {col}").into());
                     }
                 }
                 for ty in &mut table.types {
@@ -946,7 +946,7 @@ impl Session {
             }
             Statement::Create(name, names, types, defaults) => {
                 if self.tables.contains_key(&name) {
-                    return Err(format!("table {name} already exists"));
+                    return Err(format!("table {name} already exists").into());
                 }
                 let defaults = defaults
                     .into_iter()

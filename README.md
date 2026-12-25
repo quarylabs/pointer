@@ -124,8 +124,15 @@ fails on regressions and uploads TSVs.
 
 Only nonempty, fully checked files pass. Supported records: statement ok, single
 queries with I/R/T width markers and tab-separated rows (nosort or rowsort),
-and statement error with an exact supported runtime message (integer overflow
-or invalid numeric cast). Parse errors never satisfy expected errors.
+and statement error with a single explicit numeric diagnostic.
+`Session::execute_one_detailed` distinguishes checked numeric faults (range,
+overflow, conversion and integer division by zero) from all other errors.
+The runner checks an exact class, detail, full diagnostic or overflow category.
+It also recognizes a limited `<REGEX>:` subset: a complete detail after `.*`,
+or a class and a multiword detail phrase separated by `.*`, with optional
+leading/trailing `.*`. Only literal ASCII letters, digits and spaces are
+supported within these phrases. Blank expectations, wildcard-only patterns,
+parse errors and unsupported features never satisfy expected errors.
 Other directives including skips, requirements, labels, hashes and unsupported
 expectations are nonpasses. Comparison uses exact text, NULL, boolean forms,
 integer parsing and DuckDB's floating tolerance. This conservative subset can

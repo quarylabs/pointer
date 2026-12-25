@@ -15,7 +15,9 @@ use std::collections::HashMap;
 use value::Type;
 pub use value::Value;
 
-type Result<T> = std::result::Result<T, String>;
+mod error;
+pub use error::Error;
+type Result<T> = std::result::Result<T, Error>;
 pub type Row = Vec<Value>;
 
 #[derive(Debug, Clone, Default)]
@@ -58,7 +60,7 @@ impl Parser {
         if self.eat(t.clone()) {
             Ok(())
         } else {
-            Err(format!("expected {t}, got {}", self.peek()))
+            Err(format!("expected {t}, got {}", self.peek()).into())
         }
     }
     fn ty(&mut self) -> Result<Type> {
@@ -192,7 +194,7 @@ impl Parser {
                         Expr::Column(None, name)
                     }
                 }
-                t => return Err(format!("unsupported expression {t:?}")),
+                t => return Err(format!("unsupported expression {t:?}").into()),
             }
         };
         let mut chain = 0;
@@ -321,7 +323,7 @@ impl Expr {
                     .ok_or_else(|| format!("unknown column {name}"))?
                     .0;
                 if slots.next().is_some() {
-                    return Err(format!("ambiguous column {name}"));
+                    return Err(format!("ambiguous column {name}").into());
                 }
                 *self = Self::Slot(slot);
             }
@@ -446,7 +448,7 @@ impl Expr {
                 }
             }
             Self::Slot(i) => Ok(row[*i].clone()),
-            Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::Column(_, name) => Err(format!("unbound column {name}").into()),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
             Self::Neg(x) => x.eval(row)?.unary(false),
@@ -479,11 +481,18 @@ impl Expr {
 }
 impl Session {
     /// Execute a semicolon-separated batch against this in-memory catalog.
-    pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
-        Self::parse(sql)?.into_iter().map(|s| self.run(s)).collect()
+    pub fn execute(&mut self, sql: &str) -> std::result::Result<Vec<Output>, String> {
+        Self::parse(sql)
+            .and_then(|stmts| stmts.into_iter().map(|s| self.run(s)).collect())
+            .map_err(Error::message)
     }
     /// Enforce the one-statement contract before evaluating a test record.
-    pub fn execute_one(&mut self, sql: &str) -> Result<Output> {
+    pub fn execute_one(&mut self, sql: &str) -> std::result::Result<Output, String> {
+        self.execute_one_detailed(sql).map_err(Error::message)
+    }
+
+    /// Like execute_one, retaining the origin of numeric execution errors.
+    pub fn execute_one_detailed(&mut self, sql: &str) -> Result<Output> {
         let mut statements = Self::parse(sql)?;
         if statements.len() != 1 {
             return Err("expected exactly one statement".into());

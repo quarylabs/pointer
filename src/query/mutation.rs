@@ -94,7 +94,7 @@ impl StoredTable {
             .names
             .iter()
             .position(|n| n == column)
-            .ok_or_else(|| format!("unknown column {column}"))
+            .ok_or_else(|| format!("unknown column {column}").into())
     }
 
     pub(super) fn insert(&mut self, columns: Option<Vec<String>>, mut data: Output) -> Result<()> {
@@ -106,7 +106,7 @@ impl StoredTable {
             for column in columns {
                 let slot = self.slot(&column)?;
                 if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}"));
+                    return Err(format!("duplicate column {column}").into());
                 }
                 slots.push(slot);
             }
@@ -154,13 +154,13 @@ impl Session {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
-                return Err(missing());
+                return Err(missing().into());
             }
             return Ok(());
         }
         if let Mutation::RenameTable(new) = change {
             if new != name && self.tables.contains_key(&new) {
-                return Err(format!("table {new} already exists"));
+                return Err(format!("table {new} already exists").into());
             }
             let table = self.tables.remove(&name).ok_or_else(missing)?;
             self.tables.insert(new, table);
@@ -183,7 +183,7 @@ impl Session {
                 for (col, mut expr) in assignments {
                     let slot = stored.slot(&col)?;
                     if updates.iter().any(|(i, _)| *i == slot) {
-                        return Err(format!("duplicate assignment to {col}"));
+                        return Err(format!("duplicate assignment to {col}").into());
                     }
                     expr.bind(&bindings, &stored.table.types)?;
                     updates.push((slot, expr));
@@ -208,7 +208,7 @@ impl Session {
             Mutation::RenameColumn(old, new) => {
                 let i = stored.slot(&old)?;
                 if new != old && stored.table.data.names.contains(&new) {
-                    return Err(format!("duplicate column {new}"));
+                    return Err(format!("duplicate column {new}").into());
                 }
                 stored.table.data.names[i] = new;
             }
@@ -222,7 +222,7 @@ impl Session {
                     if if_missing {
                         return Ok(());
                     }
-                    return Err(format!("duplicate column {column}"));
+                    return Err(format!("duplicate column {column}").into());
                 }
                 let value = default_value(default, ty)?;
                 for row in &mut stored.table.data.rows {
