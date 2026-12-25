@@ -45,7 +45,9 @@ Named `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')` and inline ENUMs
 use case-sensitive string labels. Within one ordered label set, comparisons
 use declaration order; different sets and VARCHAR compare by label. Casts
 to another ENUM look up the label again. TRY_CAST is limited to enum casts.
-DROP TYPE removes the name, not the definitions held by existing columns.
+`CREATE TYPE quantity AS INTEGER` makes a transparent alias for casts and
+column declarations. Aliases can name other aliases or ENUMs. DROP TYPE
+removes the name, not the definitions held by existing aliases or columns.
 No query-defined enums, temporary types or schema-qualified names.
 
 CREATE TABLE AS SELECT materializes the query with its output names and

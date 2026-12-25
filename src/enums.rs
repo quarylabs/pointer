@@ -11,26 +11,34 @@ pub(crate) struct Definition {
     positions: BTreeMap<Arc<str>, usize>,
 }
 
-pub(crate) type Registry = HashMap<String, Arc<Definition>>;
-pub(crate) type References = HashMap<String, EnumType>;
+pub(crate) type Registry = HashMap<String, Arc<Type>>;
+pub(crate) type References = HashMap<String, NamedType>;
 
-// A batch is parsed up front. Resolve names against the statement snapshot,
-// including any CREATE TYPE earlier in the same batch.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct EnumType(Arc<OnceLock<Arc<Definition>>>);
+// Batches parse up front. Bind each name against its statement's snapshot,
+// then store only concrete types in the catalog (never a chain of aliases).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct NamedType(Arc<OnceLock<Arc<Type>>>);
+
+impl Type {
+    pub(crate) fn resolved(&self) -> Result<Self> {
+        match self {
+            Self::Named(ty) => Ok(ty.0.get().ok_or("unresolved type")?.as_ref().clone()),
+            _ => Ok(self.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EnumType(Arc<Definition>);
 
 impl EnumType {
-    fn definition(&self) -> &Arc<Definition> {
-        self.0.get().expect("enum resolved before execution")
-    }
-
     pub(crate) fn convert(self, value: Value) -> Result<Value> {
         let label = match &value {
             Value::Text(s) => s.as_str(),
             Value::Enum(e) => e.label(),
             _ => return Err("expected string or enum".into()),
         };
-        let Some(&index) = self.definition().positions.get(label) else {
+        let Some(&index) = self.0.positions.get(label) else {
             let message = match &value {
                 Value::Enum(e) => format!(
                     "Type {} with value {label} can't be cast to the destination type {self}",
@@ -46,15 +54,14 @@ impl EnumType {
 
 impl PartialEq for EnumType {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(self.definition(), other.definition())
-            || self.definition().labels == other.definition().labels
+        Arc::ptr_eq(&self.0, &other.0) || self.0.labels == other.0.labels
     }
 }
 
 impl fmt::Display for EnumType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ENUM(")?;
-        for (i, label) in self.definition().labels.iter().enumerate() {
+        for (i, label) in self.0.labels.iter().enumerate() {
             if i != 0 {
                 f.write_str(", ")?;
             }
@@ -72,7 +79,7 @@ pub struct EnumValue {
 
 impl EnumValue {
     pub fn label(&self) -> &str {
-        &self.ty.definition().labels[self.index]
+        &self.ty.0.labels[self.index]
     }
 
     pub(crate) fn compare(&self, other: &Self) -> std::cmp::Ordering {
@@ -117,11 +124,11 @@ impl Parser {
             if def.labels.is_empty() {
                 return Err("ENUM type requires at least one argument".into());
             }
-            return Ok(Type::Enum(EnumType(Arc::new(OnceLock::from(def)))));
+            return Ok(Type::Enum(EnumType(def)));
         }
         Type::parse(name).or_else(|_| {
-            Ok(Type::Enum(
-                self.enum_refs
+            Ok(Type::Named(
+                self.type_refs
                     .entry(name.to_ascii_lowercase())
                     .or_default()
                     .clone(),
@@ -129,7 +136,7 @@ impl Parser {
         })
     }
 
-    pub(crate) fn create_enum(&mut self) -> Result<Statement> {
+    pub(crate) fn create_type(&mut self) -> Result<Statement> {
         let if_missing = self.keyword("if");
         if if_missing {
             self.require("not")?;
@@ -140,16 +147,20 @@ impl Parser {
             return Err("built-in type name".into());
         }
         self.require("as")?;
-        self.require("enum")?;
-        Ok(Statement::CreateEnum(name, self.labels()?, if_missing))
+        let ty = if self.keyword("enum") {
+            Type::Enum(EnumType(self.labels()?))
+        } else {
+            self.ty()?
+        };
+        Ok(Statement::CreateType(name, ty, if_missing))
     }
 }
 
 impl Catalog {
-    pub(crate) fn resolve_enums(&self, refs: References) -> Result<()> {
+    pub(crate) fn resolve_types(&self, refs: References) -> Result<()> {
         for (name, ty) in refs {
             let def = self
-                .enums
+                .types
                 .get(&name)
                 .ok_or_else(|| format!("unsupported type {name}"))?;
             ty.0.get_or_init(|| def.clone());
