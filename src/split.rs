@@ -79,8 +79,9 @@ impl Parser {
             }
         }
         self.expect(Token::RParen)?;
+        // Cache valid literals, but report invalid patterns only when evaluated.
         let compiled = match (&options, &delimiter) {
-            (Some(opts), Expr::Literal(Value::Text(pattern))) => Some(opts.compile(pattern)?),
+            (Some(opts), Expr::Literal(Value::Text(pattern))) => opts.compile(pattern).ok(),
             _ => None,
         };
         Ok(Expr::Split(Box::new(Call {

@@ -81,3 +81,19 @@ fn rejects_bad_types_patterns_options_and_excess_fields() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn invalid_patterns_fail_only_when_evaluated() {
+    assert_eq!(
+        rows(
+            "select case when true then ['ok'] else str_split_regex('x','[') end,
+              str_split_regex(null,'[')"
+        ),
+        ["[ok]|NULL"]
+    );
+    assert!(
+        Session::default()
+            .execute_one("select str_split_regex('x','[')")
+            .is_err()
+    );
+}
