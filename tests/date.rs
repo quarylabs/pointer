@@ -36,6 +36,12 @@ fn ordered_calendar_fields() {
 fn week_formats_and_names() {
     assert_eq!(
         row(
+            "select strftime(date 'epoch','%Y'::varchar),strftime(cast('%A' as varchar), date 'epoch'),strftime(date 'epoch', NULL::varchar)"
+        ),
+        ["1970", "Thursday", "NULL"]
+    );
+    assert_eq!(
+        row(
             "select strftime('%Y',date '-infinity'),strftime(date 'epoch',NULL),strftime('%A',date 'epoch')"
         ),
         ["-infinity", "NULL", "Thursday"]

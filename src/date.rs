@@ -610,7 +610,16 @@ impl Parser {
                 let first = self.expr(0, depth + 1)?;
                 self.expect(Token::Comma)?;
                 let second = self.expr(0, depth + 1)?;
-                let (pattern, date) = match (first, second) {
+                fn text_literal(expr: Expr) -> Expr {
+                    match expr {
+                        Expr::Cast(inner, Type::Text, trying) => match text_literal(*inner) {
+                            literal @ Expr::Literal(Value::Text(_) | Value::Null) => literal,
+                            other => Expr::Cast(Box::new(other), Type::Text, trying),
+                        },
+                        other => other,
+                    }
+                }
+                let (pattern, date) = match (text_literal(first), text_literal(second)) {
                     (date, Expr::Literal(Value::Text(pattern)))
                     | (Expr::Literal(Value::Text(pattern)), date) => (Some(pattern), date),
                     (date, Expr::Literal(Value::Null)) | (Expr::Literal(Value::Null), date) => {
