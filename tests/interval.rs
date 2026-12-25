@@ -1,0 +1,161 @@
+use pointer::Session;
+
+fn row(sql: &str) -> Vec<String> {
+    let out = Session::default().execute_one(sql).unwrap();
+    assert_eq!(out.rows.len(), 1);
+    out.rows[0].iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn components_and_text_round_trip() {
+    assert_eq!(
+        row(
+            "select typeof(interval '0'), interval '1 year -2 months -1 day 35:04:03.1002',
+        '1.5 months'::interval, '2 weeks 3 milliseconds ago'::interval, '42.5'::interval,
+        interval '1 hour -00:30:00', interval '0.0000000005 day'"
+        ),
+        [
+            "INTERVAL",
+            "10 months -1 day 35:04:03.1002",
+            "1 month 15 days",
+            "-14 days -00:00:00.003",
+            "00:00:42.5",
+            "00:30:00",
+            "00:00:00.000043"
+        ]
+    );
+    assert_eq!(
+        row(
+            "select to_microseconds(-9223372036854775807 - 1)::varchar::interval,
+        interval '9223372036854775807 microseconds'::varchar::interval"
+        ),
+        ["-2562047788:00:54.775808", "2562047788:00:54.775807"]
+    );
+}
+
+#[test]
+fn calendar_order_clamping_and_clock_carry() {
+    assert_eq!(
+        row("select date '2024-01-31' + interval '1 month 1 day',
+    date_add(date '2000-02-29', interval 1 year),
+    interval '30 days' + date '2024-01-31',
+    timestamp '1970-01-01' - interval 1 microsecond,
+    timestamp '2001-03-31 03:00' - interval '1 month 5 hours',
+    date 'infinity' + interval '5 years'"),
+        [
+            "2024-03-01 00:00:00",
+            "2001-02-28 00:00:00",
+            "2024-03-01 00:00:00",
+            "1969-12-31 23:59:59.999999",
+            "2001-02-27 22:00:00",
+            "infinity"
+        ]
+    );
+}
+
+#[test]
+fn timestamp_differences_and_nulls() {
+    assert_eq!(row("select typeof(date 'epoch' + null::interval), typeof(timestamp 'epoch' - date 'epoch'),
+        timestamp '1969-12-30 23:59:59.999999' - date 'epoch',
+        date 'epoch' - timestamp '1969-12-30 23:59:59.999999',
+        timestamp 'epoch' + null::interval, interval 5 day / 0, to_days(null)"),
+        ["TIMESTAMP","INTERVAL","-1 day -00:00:00.000001","1 day 00:00:00.000001","NULL","NULL","NULL"]);
+}
+
+#[test]
+fn scaling_and_extraction() {
+    assert_eq!(
+        row(
+            "select interval '2 days 3 months' * 1.1, 2 * interval '12 hours',
+    interval '1 month 1 day' / 2, -interval '1 month' + interval 4 days,
+    extract(hour from interval '26 hours'), date_part('month', interval '14 months ago'),
+    epoch_us(interval '1 day'), epoch_ns(interval '1 microsecond'),
+    interval (1+2) week, to_seconds(1.125)"
+        ),
+        [
+            "3 months 11 days 04:48:00",
+            "24:00:00",
+            "15 days 12:00:00",
+            "-1 month 4 days",
+            "26",
+            "-2",
+            "86400000000",
+            "1000",
+            "21 days",
+            "00:00:01.125"
+        ]
+    );
+}
+
+#[test]
+fn typed_columns_group_on_duration_not_components() {
+    let mut db = Session::default();
+    db.execute("create table spans(i interval); insert into spans values ('1 month'), ('30 days'), ('720 hours'), ('31 days')").unwrap();
+    let out = db
+        .execute_one("select count(*) from spans group by i order by 1")
+        .unwrap();
+    assert_eq!(
+        out.rows
+            .iter()
+            .map(|r| r[0].to_string())
+            .collect::<Vec<_>>(),
+        ["1", "3"]
+    );
+    assert_eq!(
+        row(
+            "select count(*) from (values (interval '1 month'), ('30 days')) t(i) where i = '720 hours'"
+        ),
+        ["2"]
+    );
+    assert!(
+        db.execute_one("insert into spans values ('1 day'), ('not a duration')")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select count(*) from spans").unwrap().rows[0][0].to_string(),
+        "4"
+    );
+}
+
+#[test]
+fn conversion_and_arithmetic_are_checked() {
+    for s in [
+        "",
+        "1 nonsense",
+        "12:60",
+        "1:1:1:",
+        "2562047788:00:54.775808",
+        "2147483648 months",
+        "-2147483648 days ago",
+        "9223372036854775807 microseconds 00:00:01",
+        "1 day 2",
+    ] {
+        assert_eq!(
+            row(&format!("select try_cast('{s}' as interval)")),
+            ["NULL"]
+        );
+        assert!(
+            Session::default()
+                .execute_one(&format!("select '{s}'::interval"))
+                .is_err()
+        );
+    }
+    for expr in [
+        "-interval '-2147483648 months'",
+        "interval '2147483647 days' + interval 1 day",
+        "interval '1952257854 days 3 months' * 1.1",
+        "timestamp 'infinity' - timestamp 'epoch'",
+        "timestamp 'epoch' + interval '2147483647 months'",
+        "interval '1 month' - date 'epoch'",
+        "epoch_ns(interval '400 years')",
+        "interval 1 day + 1",
+        "interval 1 day < date 'epoch'",
+    ] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select {expr}"))
+                .is_err(),
+            "{expr}"
+        );
+    }
+}

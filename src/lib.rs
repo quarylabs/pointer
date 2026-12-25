@@ -2,7 +2,7 @@ mod list;
 pub use list::List;
 use list::ListFn;
 mod date;
-pub use date::{Date, Timestamp};
+pub use date::{Date, Interval, Timestamp};
 mod decimal;
 pub use decimal::Decimal;
 mod conditional;
@@ -462,12 +462,19 @@ impl Expr {
                     }
                     return Ok(());
                 }
-                if a.temporal() || b.temporal() {
+                if a.temporal() || b.temporal() || a == Type::Interval || b == Type::Interval {
                     if matches!(
                         op,
                         Token::Eq | Token::Neq | Token::Gt | Token::Lt | Token::GtEq | Token::LtEq
                     ) {
-                        if ![a, b].iter().all(|t| {
+                        if a == Type::Interval || b == Type::Interval {
+                            if ![a, b]
+                                .iter()
+                                .all(|t| matches!(t, Type::Null | Type::Interval | Type::Text))
+                            {
+                                return Err("incompatible interval comparison".into());
+                            }
+                        } else if ![a, b].iter().all(|t| {
                             matches!(t, Type::Null | Type::Date | Type::Timestamp | Type::Text)
                         }) {
                             return Err("incompatible temporal comparison".into());
@@ -546,7 +553,12 @@ impl Expr {
                     Type::Bool
                 }
                 _ => match (l.ty(columns), r.ty(columns)) {
-                    (a, b) if a.temporal() || b.temporal() => {
+                    (a, b)
+                        if a.temporal()
+                            || b.temporal()
+                            || a == Type::Interval
+                            || b == Type::Interval =>
+                    {
                         Date::result_type(a, op, b).unwrap_or(Type::Mixed)
                     }
                     (Type::Float, Type::Float) => Type::Float,

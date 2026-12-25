@@ -1,5 +1,7 @@
 use super::{Error, Expr, Parser, Result, Token, Type, Value};
 use std::fmt;
+mod interval;
+pub use interval::Interval;
 
 /// Signed days since 1970-01-01. DuckDB reserves ±INT_MAX, not INT_MIN.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -115,6 +117,17 @@ impl Date {
     pub(crate) fn result_type(l: Type, op: &Token, r: Type) -> Result<Type> {
         use Type::*;
         match (l, op, r) {
+            (Timestamp, Token::Minus, Date | Timestamp | Null)
+            | (Date | Null, Token::Minus, Timestamp) => Ok(Interval),
+            (Timestamp | Date, Token::Plus | Token::Minus, Interval)
+            | (Interval, Token::Plus, Timestamp | Date) => Ok(Timestamp),
+            (Interval, Token::Plus | Token::Minus, Interval | Null)
+            | (Null, Token::Plus | Token::Minus, Interval) => Ok(Interval),
+            (Interval, Token::Mul | Token::Div, t) | (t, Token::Mul, Interval)
+                if t.integer() || matches!(t, Float | Double | Decimal(..) | Null) =>
+            {
+                Ok(Interval)
+            }
             (Date | Null, Token::Minus, Date) => Ok(BigInt),
             (
                 Date,
@@ -129,7 +142,10 @@ impl Date {
     }
 
     pub(crate) fn binary(l: &Value, op: &Token, r: &Value) -> Result<Value> {
-        Self::result_type(l.ty(), op, r.ty())?;
+        match Self::result_type(l.ty(), op, r.ty())? {
+            Type::Interval | Type::Timestamp => return Interval::binary(l, op, r),
+            _ => {}
+        }
         let (date, offset) = match (l, r) {
             (Value::Date(a), Value::Date(b)) => {
                 return Ok(Value::BigInt(i64::from(a.0) - i64::from(b.0)));
@@ -325,6 +341,8 @@ pub(super) enum Calendar {
     LastDay,
     Part(Part),
     Diff(Part),
+    Construct(Part),
+    IntervalEpoch { nanos: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -468,6 +486,20 @@ impl Part {
 impl Parser {
     pub(super) fn calendar(&mut self, depth: u8) -> Result<Option<Expr>> {
         use Calendar::*;
+        if let Some(expr) = self.interval_expr(depth)? {
+            return Ok(Some(expr));
+        }
+        if self.function("date_add") {
+            let left = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let right = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            return Ok(Some(Expr::Binary(
+                Box::new(left),
+                Token::Plus,
+                Box::new(right),
+            )));
+        }
         let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice() else {
             return Ok(None);
         };
@@ -476,6 +508,9 @@ impl Parser {
         }
         let name = w.value.to_ascii_lowercase();
         let function = match name.as_str() {
+            "epoch_us" | "epoch_ns" => IntervalEpoch {
+                nanos: name == "epoch_ns",
+            },
             "make_date" => Make,
             "isfinite" => Finite,
             "isinf" => Infinite,
@@ -543,6 +578,7 @@ impl Parser {
 impl Calendar {
     pub(super) fn ty(self) -> Type {
         match self {
+            Self::Construct(_) => Type::Interval,
             Self::Finite | Self::Infinite => Type::Bool,
             Self::Make | Self::LastDay => Type::Date,
             Self::Part(Part::Epoch | Part::Julian) => Type::Double,
@@ -552,6 +588,15 @@ impl Calendar {
 
     pub(super) fn check(self, t: Type) -> Result<()> {
         let valid = match self {
+            Self::Construct(_) => {
+                t.integer()
+                    || matches!(
+                        t,
+                        Type::Text | Type::Float | Type::Double | Type::Decimal(..)
+                    )
+            }
+            Self::Part(_) if t == Type::Interval => true,
+            Self::IntervalEpoch { .. } => t == Type::Interval,
             Self::Make => t.integer(),
             _ => t.temporal(),
         };
@@ -566,6 +611,17 @@ impl Calendar {
         let first = args[0].eval(row)?;
         if first == Value::Null {
             return Ok(Value::Null);
+        }
+        if let Self::IntervalEpoch { nanos } = self
+            && let Value::Interval(i) = first
+        {
+            return i.epoch(nanos);
+        }
+        if let Self::Construct(unit) = self {
+            return Interval::construct(first, unit).map(Value::Interval);
+        }
+        if let (Self::Part(part), Value::Interval(i)) = (self, &first) {
+            return i.extract(part);
         }
         if matches!(self, Self::Make) {
             let integer = |v: Value| {
@@ -617,7 +673,7 @@ impl Calendar {
                 let (y, m, d) = civil(end);
                 Value::Date(Date::new(y, m, d).ok_or(Error::Range("Date out of range"))?)
             }
-            Self::Make => unreachable!(),
+            Self::IntervalEpoch { .. } | Self::Construct(_) | Self::Make => unreachable!(),
         })
     }
 }
