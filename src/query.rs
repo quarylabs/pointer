@@ -46,8 +46,14 @@ pub(super) struct Table {
     data: Output,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum IndexMethod {
+    Default,
+    Art,
+}
+
 pub(super) enum Statement {
-    CreateIndex(String, String, String, bool),
+    CreateIndex(String, String, String, bool, IndexMethod),
     DropIndex(String, bool),
     Threads(Option<Expr>),
     Create(
@@ -817,8 +823,8 @@ impl Catalog {
     pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
-            Statement::CreateIndex(name, table, column, optional) => {
-                self.add_index(name, table, column, optional)?
+            Statement::CreateIndex(name, table, column, optional, method) => {
+                self.add_index(name, table, column, optional, method)?
             }
             Statement::DropIndex(name, optional) => self.drop_index(name, optional)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
