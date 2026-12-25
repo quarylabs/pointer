@@ -798,7 +798,14 @@ impl Catalog {
         }
         // Mixed enum domains must use one lexical order throughout a sort.
         for (i, ty) in types.iter().enumerate() {
-            if *ty == Type::Text {
+            let mixed_labels = *ty == Type::Mixed
+                && result
+                    .rows
+                    .iter()
+                    .map(|row| row[i].ty())
+                    .fold(Type::Null, Type::common)
+                    == Type::Text;
+            if *ty == Type::Text || mixed_labels {
                 for row in &mut result.rows {
                     if let Value::Enum(e) = &row[i] {
                         row[i] = Value::Text(e.label().to_owned());

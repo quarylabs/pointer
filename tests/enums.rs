@@ -138,3 +138,17 @@ fn catalog_is_transactional_and_shared_between_connections() {
     assert!(a.execute_one("select * from t").is_err());
     assert_eq!(cells(&mut a, "select 'y'::e"), ["y"]);
 }
+
+#[test]
+fn typed_null_does_not_mix_ordinal_and_lexical_sorting() {
+    let mut db = Session::default();
+    db.execute("create type e as enum('z','a')").unwrap();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select 'z'::e as v union all select 'a'::e
+        union all select 'b' union all select null::int order by v limit 1"
+        ),
+        ["a"]
+    );
+}
