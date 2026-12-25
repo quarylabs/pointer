@@ -1,6 +1,22 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn bignum_covers_signed_and_unsigned_inputs_in_any_order() {
+    for source in [
+        "values (-1),(340282366920938463463374607431768211455),(0::bignum)",
+        "values (0::bignum),(340282366920938463463374607431768211455),(-1)",
+        "select -1 union all select 340282366920938463463374607431768211455 union all select 0::bignum",
+    ] {
+        let sql =
+            format!("select typeof(x), x::varchar from ({source}) t(x) order by x desc limit 1");
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap().rows,
+            [vec![Text("BIGNUM".into()), Text(u128::MAX.to_string())]]
+        );
+    }
+}
+
+#[test]
 fn incompatible_sort_types_fail_before_comparison() {
     let sql = "values (1),(null::varchar),(repeat('9',400)::bignum),(2::double) order by 1";
     assert!(Session::default().execute_one(sql).is_err());

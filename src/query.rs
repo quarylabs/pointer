@@ -1014,18 +1014,33 @@ impl Session {
     fn query_with_target(&self, mut q: Query, insert_target: bool) -> Result<Table> {
         let mut result = Output::default();
         // Use declared types, not the rows surviving LIMIT or a filter.
-        let mut wide_columns = HashSet::new();
+        #[derive(Default)]
+        struct Inputs {
+            unsigned: bool,
+            bignum: bool,
+            floating: bool,
+        }
+        impl Inputs {
+            fn include(&mut self, ty: Type) {
+                self.unsigned |= ty.unsigned();
+                self.bignum |= ty == Type::BigNum;
+                self.floating |= matches!(ty, Type::Float | Type::Double);
+            }
+        }
+        let mut inputs = Vec::<Inputs>::new();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         let single = q.terms.len() == 1;
         for term in q.terms {
+            let values = matches!(term, Term::Values(_));
             let Table {
                 types: branch_types,
                 data,
             } = match term {
                 Term::Values(rows) => {
                     let width = rows[0].len();
+                    inputs.resize_with(width, Inputs::default);
                     let mut types = vec![Type::Null; width];
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
@@ -1041,10 +1056,7 @@ impl Session {
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
-                            let input = expr.ty(&[]);
-                            if input.unsigned() || input == Type::BigNum {
-                                wide_columns.insert(i);
-                            }
+                            inputs[i].include(expr.ty(&[]));
                             *ty = ty.common(expr.ty(&[]));
                         }
                     }
@@ -1069,9 +1081,10 @@ impl Session {
             {
                 return Err("UNION width mismatch".into());
             }
-            for (i, ty) in branch_types.iter().enumerate() {
-                if ty.unsigned() || *ty == Type::BigNum {
-                    wide_columns.insert(i);
+            if !values {
+                inputs.resize_with(branch_types.len(), Inputs::default);
+                for (input, &ty) in inputs.iter_mut().zip(&branch_types) {
+                    input.include(ty);
                 }
             }
             if branches.is_empty() {
@@ -1090,10 +1103,16 @@ impl Session {
         }
         // Direct inserts cast to their destination without a DOUBLE round trip.
         if branches.len() > 1 || has_values {
-            for (i, &ty) in types.iter().enumerate() {
+            for (i, input) in inputs.iter().enumerate() {
+                // An earlier signed/UHUGEINT pair can select DOUBLE before
+                // encountering a BIGNUM that covers both ranges exactly.
+                if types[i] == Type::Double && input.bignum && !input.floating {
+                    types[i] = Type::BigNum;
+                }
+                let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
                     || ty == Type::BigNum
-                    || (!insert_target && ty == Type::Double && wide_columns.contains(&i))
+                    || (!insert_target && ty == Type::Double && (input.unsigned || input.bignum))
                 {
                     for row in &mut result.rows {
                         if row[i].ty() != ty {
