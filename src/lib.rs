@@ -199,6 +199,7 @@ impl Parser {
         Ok(left)
     }
 }
+#[derive(Clone)]
 enum Expr {
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),

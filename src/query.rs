@@ -1,4 +1,5 @@
 mod constraint;
+mod cte;
 mod inspect;
 mod mutation;
 mod window;
@@ -77,18 +78,21 @@ pub(super) enum Statement {
     Mutate(String, Mutation),
     Read(Query),
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Query {
+    ctes: Vec<cte::Cte>,
     terms: Vec<Term>,
     order: Vec<SortKey>,
     limit: Option<usize>,
     offset: usize,
 }
+#[derive(Clone)]
 struct SortKey<C = SortColumn> {
     column: C,
     descending: bool,
     nulls_first: bool,
 }
+#[derive(Clone)]
 enum SortColumn {
     All,
     Name(String),
@@ -134,6 +138,7 @@ impl<C> SortKey<C> {
         }
     }
 }
+#[derive(Clone)]
 pub(super) enum Term {
     ShowTables,
     Describe(String),
@@ -146,6 +151,7 @@ pub(super) enum Term {
         qualify: Option<Box<Qualify>>,
     },
 }
+#[derive(Clone)]
 pub(super) enum Item {
     Window(Window, Option<String>),
     Star,
@@ -161,6 +167,7 @@ enum AggregateKind {
     Product,
 }
 
+#[derive(Clone)]
 pub(super) struct Aggregate {
     kind: AggregateKind,
     arg: Expr,
@@ -251,6 +258,7 @@ impl Aggregate {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct FromItem {
     first: Source,
     joins: Vec<(Join, Source, Option<Expr>)>,
@@ -336,6 +344,7 @@ impl Input {
     }
 }
 
+#[derive(Clone)]
 struct Source {
     relation: Relation,
     alias: Option<String>,
@@ -350,6 +359,7 @@ impl Source {
         })
     }
 }
+#[derive(Clone)]
 enum Relation {
     Table(String),
     Derived(Query),
@@ -687,6 +697,7 @@ impl Parser {
                 ..Query::default()
             });
         }
+        let ctes = self.with_clause(depth)?;
         let mut terms = vec![];
         loop {
             if self.keyword("values") {
@@ -759,6 +770,7 @@ impl Parser {
             }
         }
         Ok(Query {
+            ctes,
             terms,
             order,
             limit,
@@ -881,8 +893,20 @@ impl Parser {
             Relation::Table(self.ident()?)
         };
         let alias = self.table_alias()?;
+        let columns = if alias.is_some() {
+            self.column_aliases()?
+        } else {
+            vec![]
+        };
+        Ok(Source {
+            relation,
+            alias,
+            columns,
+        })
+    }
+    fn column_aliases(&mut self) -> Result<Vec<String>> {
         let mut columns = vec![];
-        if alias.is_some() && self.eat(Token::LParen) {
+        if self.eat(Token::LParen) {
             loop {
                 columns.push(self.ident()?);
                 if !self.eat(Token::Comma) {
@@ -891,11 +915,7 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
-        Ok(Source {
-            relation,
-            alias,
-            columns,
-        })
+        Ok(columns)
     }
 }
 
@@ -1194,6 +1214,13 @@ impl Catalog {
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
+        self.scoped_query(q, self)
+    }
+    // Scans use the lexical scope; catalog inspection always sees stored tables.
+    fn scoped_query(&self, mut q: Query, catalog: &Catalog) -> Result<Table> {
+        if !q.ctes.is_empty() {
+            return self.with_scope(&mut q, catalog)?.scoped_query(q, catalog);
+        }
         if let Some(n @ 1..=MAX_TOP_N) = q.limit
             && !q.order.is_empty()
             && let Some(page) = self.projected_page(&q, q.offset, n)
@@ -1214,6 +1241,8 @@ impl Catalog {
             && !q.order.is_empty()
             && let Some(name) = q.direct_scan()
             && let Some(stored) = self.tables.get(name)
+            // Unlike physical tables, CTEs can retain incompatible VALUES.
+            && !stored.table.types.contains(&Type::Mixed)
         {
             let table = &stored.table;
             let rows = &table.data.rows;
@@ -1242,8 +1271,8 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
-                Term::ShowTables => self.show_tables(),
-                Term::Describe(name) => self.describe(&name)?,
+                Term::ShowTables => catalog.show_tables(),
+                Term::Describe(name) => catalog.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     let mut types = vec![Type::Null; width];
@@ -1266,10 +1295,17 @@ impl Catalog {
                 Term::Select {
                     items,
                     sources,
+                    mut filter,
+                    group,
+                    qualify,
+                } => self.select(
+                    items,
+                    self.select_input(sources, catalog, &mut filter)?,
                     filter,
                     group,
                     qualify,
-                } => self.select(items, sources, filter, group, qualify, result.rows.len())?,
+                    result.rows.len(),
+                )?,
             };
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
@@ -1319,7 +1355,7 @@ impl Catalog {
             data: result,
         })
     }
-    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input> {
+    fn scan(&self, source: Source, catalog: &Catalog, filter: &mut Option<Expr>) -> Result<Input> {
         use std::borrow::Cow;
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
@@ -1330,7 +1366,7 @@ impl Catalog {
                     .ok_or_else(|| format!("unknown table {n}"))?
                     .table,
             ),
-            Relation::Derived(q) => Cow::Owned(self.query(q)?),
+            Relation::Derived(q) => Cow::Owned(self.scoped_query(q, catalog)?),
             Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
         };
         if source.columns.len() > table.data.names.len() {
@@ -1383,12 +1419,12 @@ impl Catalog {
             rows,
         })
     }
-    fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input> {
+    fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input> {
         let mut input: Option<Input> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None)?;
+            let mut chain = self.scan(source.first, catalog, &mut None)?;
             for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right, &mut None)?, on)?;
+                chain.join(kind, self.scan(right, catalog, &mut None)?, on)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, None)?;
@@ -1402,11 +1438,26 @@ impl Catalog {
             rows: vec![vec![]],
         }))
     }
+    fn select_input(
+        &self,
+        mut sources: Vec<FromItem>,
+        catalog: &Catalog,
+        filter: &mut Option<Expr>,
+    ) -> Result<Input> {
+        if sources.len() == 1 && sources[0].joins.is_empty() {
+            return self.scan(sources.pop().unwrap().first, catalog, filter);
+        }
+        let input = self.scan_sources(sources, catalog)?;
+        if let Some(x) = filter {
+            x.bind(&input.names)?;
+        }
+        Ok(input)
+    }
     fn select(
         &self,
         items: Vec<Item>,
-        mut sources: Vec<FromItem>,
-        mut filter: Option<Expr>,
+        input: Input,
+        filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
         prior_rows: usize,
@@ -1416,15 +1467,7 @@ impl Catalog {
             names,
             columns,
             rows,
-        } = if sources.len() == 1 && sources[0].joins.is_empty() {
-            self.scan(sources.pop().unwrap().first, &mut filter)?
-        } else {
-            let input = self.scan_sources(sources)?;
-            if let Some(x) = &mut filter {
-                x.bind(&input.names)?;
-            }
-            input
-        };
+        } = input;
         let group = if let Some(mut key) = group {
             key.bind(&names)?;
             let Expr::Slot(slot) = key else {

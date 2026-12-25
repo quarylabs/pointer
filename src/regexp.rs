@@ -11,7 +11,7 @@ enum Kind {
     Escape,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Options {
     insensitive: bool,
     literal: bool,
@@ -20,6 +20,7 @@ struct Options {
     keep: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Call {
     kind: Kind,
     pub(super) args: Vec<Expr>,
