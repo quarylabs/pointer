@@ -115,13 +115,24 @@ insert into t values (1,2,'violates primary key constraint')";
     }
 
     #[test]
-    fn stored_conflict_precedes_earlier_incoming_duplicate() {
+    fn stored_conflict_takes_priority_only_in_the_same_chunk() {
         let sql = "insert into t values (3,4,null),(3,4,null),(1,2,null)";
         assert!(passes(
             sql,
             r#"Duplicate key "b: 2, a: 1" violates primary key constraint."#
         ));
         assert!(!passes(sql, "PRIMARY KEY or UNIQUE constraint violation"));
+
+        let union =
+            "insert into t select 3,4,null union all select 3,4,null union all select 1,2,null";
+        assert!(passes(
+            union,
+            r#"PRIMARY KEY or UNIQUE constraint violation: duplicate key "4, 3""#
+        ));
+        assert!(!passes(
+            union,
+            r#"Duplicate key "b: 2, a: 1" violates primary key constraint."#
+        ));
     }
 
     #[test]

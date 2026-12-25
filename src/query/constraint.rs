@@ -111,8 +111,42 @@ impl Definition {
     }
 }
 
+// Each chunk probes committed indexes, checks NULLs, then appends to
+// local indexes. Preserve this order while scanning one constraint at a time.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Committed,
+    NotNull,
+    Local,
+}
+
+#[derive(Default)]
+pub(super) struct InsertFailure(Option<(usize, Phase, Error)>);
+
+impl InsertFailure {
+    fn record(&mut self, ends: &[usize], row: usize, phase: Phase, error: impl FnOnce() -> Error) {
+        let chunk = ends.partition_point(|&end| end <= row);
+        if self
+            .0
+            .as_ref()
+            .is_none_or(|(first, step, _)| (chunk, &phase) < (*first, step))
+        {
+            self.0 = Some((chunk, phase, error()));
+        }
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        self.0.map_or(Ok(()), |(_, _, error)| Err(error))
+    }
+}
+
 pub(super) enum Check<'a> {
-    Insert(usize),
+    Insert {
+        start: usize,
+        ends: &'a [usize],
+        is_local: &'a dyn Fn(usize) -> bool,
+        failure: &'a mut InsertFailure,
+    },
     Update(&'a [usize]),
     Build,
     Commit,
@@ -148,7 +182,7 @@ impl Constraint {
         table: &str,
         names: &[String],
         rows: impl Iterator<Item = &'a Row>,
-        check: Check<'_>,
+        mut check: Check<'_>,
     ) -> Result<()> {
         // Every primary key needs an entry; avoid rehashing large appends.
         let mut seen = HashMap::with_capacity(if self.primary() {
@@ -166,10 +200,23 @@ impl Constraint {
                 if self.kind == Kind::Unique {
                     continue;
                 }
-                return Err(Error::Constraint(Violation::NotNull {
-                    table: table.to_owned(),
-                    column: names[slot].clone(),
-                }));
+                let error = || {
+                    Error::Constraint(Violation::NotNull {
+                        table: table.to_owned(),
+                        column: names[slot].clone(),
+                    })
+                };
+                if let Check::Insert {
+                    start,
+                    ends,
+                    failure,
+                    ..
+                } = &mut check
+                {
+                    failure.record(ends, index - *start, Phase::NotNull, error);
+                    continue;
+                }
+                return Err(error());
             }
             if self.kind == Kind::NotNull {
                 continue;
@@ -182,15 +229,33 @@ impl Constraint {
             if let Some(previous) = seen.insert(key, index) {
                 // Duplicates within a single write fail while building the new keys,
                 // unlike a lookup that collides with an existing row.
-                let conflict = match check {
-                    Check::Insert(existing) if previous >= existing => Conflict::Batch,
+                let conflict = match &mut check {
+                    Check::Insert {
+                        start,
+                        ends,
+                        is_local,
+                        failure,
+                    } => {
+                        let (phase, conflict) = if is_local(previous) {
+                            (Phase::Local, Conflict::Batch)
+                        } else {
+                            (Phase::Committed, Conflict::Existing)
+                        };
+                        failure.record(ends, index - *start, phase, || {
+                            self.duplicate(names, row, conflict)
+                        });
+                        if conflict == Conflict::Existing {
+                            break;
+                        }
+                        continue;
+                    }
                     Check::Update(indices)
                         if indices.binary_search(&previous).is_ok()
                             && indices.binary_search(&index).is_ok() =>
                     {
                         Conflict::Batch
                     }
-                    Check::Insert(_) | Check::Update(_) => Conflict::Existing,
+                    Check::Update(_) => Conflict::Existing,
                     Check::Commit => Conflict::Commit,
                     Check::Build => Conflict::Build,
                 };

@@ -93,7 +93,10 @@ impl Session {
                 }
                 let base = self.committed.lock().unwrap().clone();
                 self.transaction = Some(Transaction {
-                    working: base.clone(),
+                    working: Catalog {
+                        local_keys: Some(Default::default()),
+                        ..base.clone()
+                    },
                     base,
                     aborted: false,
                 });

@@ -1,4 +1,4 @@
-use super::constraint::{Check, Constraint, Definition};
+use super::constraint::{Check, Constraint, Definition, InsertFailure};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Type, Value};
 use crate::{Error, Violation};
 
@@ -13,6 +13,31 @@ pub(crate) struct StoredTable {
     pub(super) table: Table,
     pub(super) defaults: Vec<Value>,
     constraints: Vec<Constraint>,
+}
+
+// Inserts allocate increasing row IDs. Index-changing updates also move
+// their keys to transaction-local storage, even for a same-value assignment.
+#[derive(Clone)]
+pub(crate) struct LocalKeys {
+    first_insert: u64,
+    updated: std::collections::HashSet<u64>,
+}
+
+impl LocalKeys {
+    pub(super) fn new(table: &StoredTable) -> Self {
+        Self {
+            first_insert: table.next_id,
+            updated: Default::default(),
+        }
+    }
+
+    fn contains(&self, table: &StoredTable, index: usize) -> bool {
+        let id = table
+            .versions
+            .get()
+            .map_or(index as u64, |rows| rows[index].0);
+        id >= self.first_insert || self.updated.contains(&id)
+    }
 }
 
 pub(crate) enum Mutation {
@@ -231,6 +256,8 @@ impl StoredTable {
     pub(super) fn insert(
         &mut self,
         name: &str,
+        ends: &[usize],
+        local: Option<&LocalKeys>,
         columns: Option<Vec<String>>,
         mut data: Output,
     ) -> Result<()> {
@@ -256,14 +283,23 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
+        let mut failure = InsertFailure::default();
+        let is_local =
+            |i| i >= self.table.data.rows.len() || local.is_some_and(|keys| keys.contains(self, i));
         for key in &self.constraints {
             key.check(
                 name,
                 &self.table.data.names,
                 self.table.data.rows.iter().chain(&data.rows),
-                Check::Insert(self.table.data.rows.len()),
+                Check::Insert {
+                    start: self.table.data.rows.len(),
+                    ends,
+                    is_local: &is_local,
+                    failure: &mut failure,
+                },
             )?;
         }
+        failure.finish()?;
         self.append(data.rows);
         Ok(())
     }
@@ -297,6 +333,9 @@ impl Catalog {
     pub(super) fn mutate(&mut self, name: String, change: Mutation) -> Result<()> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
+            if let Some(local) = &mut self.local_keys {
+                local.remove(&name);
+            }
             if self.tables.remove(&name).is_none() && !if_exists {
                 return Err(missing().into());
             }
@@ -307,6 +346,11 @@ impl Catalog {
                 return Err(format!("table {new} already exists").into());
             }
             let table = self.tables.remove(&name).ok_or_else(missing)?;
+            if let Some(local) = &mut self.local_keys
+                && let Some(keys) = local.remove(&name)
+            {
+                local.insert(new.clone(), keys);
+            }
             self.tables.insert(new, table);
             return Ok(());
         }
@@ -364,6 +408,15 @@ impl Catalog {
                         swap(rows, &mut values);
                         return Err(err);
                     }
+                }
+                if let Some(local) = &mut self.local_keys
+                    && updates
+                        .iter()
+                        .any(|(i, _)| stored.constraints.iter().any(|key| key.indexes(*i)))
+                {
+                    let keys = local.entry(name).or_insert_with(|| LocalKeys::new(stored));
+                    keys.updated
+                        .extend(indices.iter().map(|&i| stored.versions()[i].0));
                 }
                 for index in indices {
                     stored.versions.get_mut().unwrap()[index].1 += 1;

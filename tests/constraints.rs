@@ -164,3 +164,68 @@ fn detailed_errors_distinguish_update_conflicts_and_keep_the_original_rows() {
         assert_eq!(before, db.execute_one("select * from t").unwrap().rows);
     }
 }
+
+#[test]
+fn insert_checks_committed_keys_before_local_keys_only_within_a_chunk() {
+    for (stored, expected) in [
+        (
+            4188162,
+            r#"Duplicate key "i: 4188162" violates primary key constraint."#,
+        ),
+        (
+            4192256,
+            r#"PRIMARY KEY or UNIQUE constraint violation: duplicate key "0""#,
+        ),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i int primary key);insert into t values ({stored})"
+        ))
+        .unwrap();
+        // x*x-x repeats zero immediately; the committed collision is at x=2047 or 2048.
+        let err = db
+            .execute_one_detailed("insert into t select x*x-x from range(2049) r(x)")
+            .unwrap_err();
+        let pointer::Error::Constraint(v) = err else {
+            panic!("{err}")
+        };
+        assert_eq!(v.diagnostic().1, expected);
+        assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 1);
+    }
+}
+
+#[test]
+fn local_keys_compete_in_append_order_until_commit() {
+    for setup in ["begin; insert into t values(1)", "begin; update t set i=1"] {
+        let mut db = Session::default();
+        db.execute("create table t(i int unique); insert into t values(2)")
+            .unwrap();
+        for (rows, first) in [("(3),(3),(1)", "3"), ("(1),(3),(3)", "1")] {
+            db.execute(setup).unwrap();
+            let err = db
+                .execute_one_detailed(&format!("insert into t values {rows}"))
+                .unwrap_err();
+            let pointer::Error::Constraint(v) = err else {
+                panic!("{err}")
+            };
+            assert_eq!(
+                v.diagnostic().1,
+                format!(r#"PRIMARY KEY or UNIQUE constraint violation: duplicate key "{first}""#)
+            );
+            assert!(db.execute_one("select * from t").is_err());
+            db.execute_one("rollback").unwrap();
+        }
+        db.execute(setup).unwrap();
+        db.execute_one("commit").unwrap();
+        let err = db
+            .execute_one_detailed("insert into t values(3),(3),(1)")
+            .unwrap_err();
+        let pointer::Error::Constraint(v) = err else {
+            panic!("{err}")
+        };
+        assert_eq!(
+            v.diagnostic().1,
+            r#"Duplicate key "i: 1" violates unique constraint."#
+        );
+    }
+}

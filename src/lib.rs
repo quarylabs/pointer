@@ -36,6 +36,8 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    // Present only in a transaction's private working copy, never published.
+    local_keys: Option<HashMap<String, query::LocalKeys>>,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }

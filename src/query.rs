@@ -2,7 +2,7 @@ mod constraint;
 mod mutation;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::StoredTable;
+pub(super) use mutation::{LocalKeys, StoredTable};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
@@ -660,6 +660,8 @@ impl Parser {
     }
 }
 
+const VECTOR_SIZE: usize = 2048;
+
 impl Catalog {
     pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
@@ -712,22 +714,32 @@ impl Catalog {
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
             Statement::Insert(name, columns, q) => {
-                let data = self.query(q)?.data;
+                let mut ends = vec![];
+                let data = self.query_with_target(q, Some(&mut ends))?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(&name, columns, data)?;
+                let local = self.local_keys.as_mut().map(|tables| {
+                    tables
+                        .entry(name.clone())
+                        .or_insert_with(|| LocalKeys::new(table))
+                });
+                Arc::make_mut(table).insert(&name, &ends, local.as_deref(), columns, data)?;
             }
         }
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
+        self.query_with_target(q, None)
+    }
+    fn query_with_target(&self, q: Query, mut chunks: Option<&mut Vec<usize>>) -> Result<Table> {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let union = q.terms.len() > 1;
         for term in q.terms {
+            let values = matches!(term, Term::Values(_));
             let Table {
                 types: branch_types,
                 data,
@@ -758,6 +770,16 @@ impl Catalog {
                     group,
                 } => self.select(items, sources, filter, group, result.rows.len())?,
             };
+            if let Some(ends) = chunks.as_deref_mut() {
+                // VALUES is one expression chunk. Each UNION ALL arm starts
+                // a new stream; ordered output is rechunked after sorting.
+                let start = result.rows.len();
+                let end = start + data.rows.len();
+                if !values {
+                    ends.extend((start + VECTOR_SIZE..end).step_by(VECTOR_SIZE));
+                }
+                ends.push(end);
+            }
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
             }
@@ -782,6 +804,11 @@ impl Catalog {
             }
         }
         if !q.order.is_empty() {
+            if let Some(ends) = chunks {
+                ends.clear();
+                ends.extend((VECTOR_SIZE..result.rows.len()).step_by(VECTOR_SIZE));
+                ends.push(result.rows.len());
+            }
             let mut keys = vec![];
             for key in &q.order {
                 for slot in key.resolve(&branches)? {
