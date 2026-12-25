@@ -198,8 +198,8 @@ enum Expr {
     Slot(usize),
     IsNull(Box<Expr>, bool),
     In(Box<membership::Predicate>),
-    Scalar(membership::Scalar),
-    Exists(membership::Exists),
+    Scalar(Arc<(Type, Value)>),
+    Subquery(membership::Subquery),
     Probe(Box<membership::Probe>),
 
     Literal(Value),
@@ -215,7 +215,7 @@ impl Expr {
         match self {
             Self::Slot(i) => allowed(*i),
             Self::Literal(_) | Self::Threads(_) | Self::Scalar(_) => true,
-            Self::Column(..) | Self::Exists(_) => false,
+            Self::Column(..) | Self::Subquery(_) => false,
             Self::Probe(p) => p.slots_match(allowed),
             Self::In(p) => p.slots_match(allowed),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
@@ -246,14 +246,11 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::Exists(cell) => {
+            Self::Subquery(cell) => {
                 *self = cell
                     .get()
-                    .ok_or("unresolved EXISTS")?
+                    .ok_or("unresolved subquery")?
                     .bind(names, columns)?
-            }
-            Self::Scalar(cell) if cell.get().is_none() => {
-                return Err("unresolved scalar subquery".into());
             }
             Self::In(p) => p.bind(names, columns)?,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
@@ -273,13 +270,11 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
-            Self::Exists(_)
-            | Self::Probe(_)
-            | Self::Not(_)
-            | Self::In(_)
-            | Self::IsNull(..)
-            | Self::And(..) => Type::Bool,
+            Self::Probe(p) => p.ty(),
+            Self::Scalar(cell) => cell.0,
+            Self::Subquery(_) | Self::Not(_) | Self::In(_) | Self::IsNull(..) | Self::And(..) => {
+                Type::Bool
+            }
             Self::Cast(_, t) => *t,
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
@@ -315,13 +310,13 @@ impl Expr {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
-            Self::Scalar(cell) => Ok(cell.get().ok_or("unresolved scalar subquery")?.1.clone()),
+            Self::Scalar(cell) => Ok(cell.1.clone()),
             Self::Not(x) => match x.eval(row)? {
                 Value::Null => Ok(Value::Null),
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 _ => Err("expected boolean NOT operand".into()),
             },
-            Self::Exists(_) => Err("unresolved EXISTS".into()),
+            Self::Subquery(_) => Err("unresolved subquery".into()),
             Self::Probe(p) => p.eval(row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
