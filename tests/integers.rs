@@ -147,3 +147,43 @@ fn range_distance_and_step_do_not_overflow_bigint() {
         "range limit"
     );
 }
+
+#[test]
+fn mixed_columns_preserve_integer_writes_and_compare_at_one_width() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x bigint);
+                insert into t values (9007199254740993), (1.5), (9223372036854775807)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [
+            vec![BigInt(9007199254740993)],
+            vec![BigInt(2)],
+            vec![BigInt(i64::MAX)]
+        ]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select k,count(*) from
+        (select x+1::bigint as k from (values (1),(1.0)) t(x)) q group by k"
+        )
+        .unwrap()
+        .rows,
+        [vec![Real(2.), BigInt(2)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select x+9007199254740992 as k,i from
+        (values (1,1),(0,2),(0.0,3)) t(x,i) order by k"
+        )
+        .unwrap()
+        .rows,
+        [
+            vec![BigInt(9007199254740993), Int(1)],
+            vec![BigInt(9007199254740992), Int(2)],
+            vec![Real(9007199254740992.), Int(3)]
+        ]
+    );
+}
