@@ -279,7 +279,7 @@ impl Expr {
             }
             Self::Like(_, args) => {
                 for arg in args {
-                    arg.bind(names)?;
+                    arg.bind_scope(names, aliases, offset)?;
                 }
             }
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
