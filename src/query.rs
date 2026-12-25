@@ -15,13 +15,15 @@ enum GroupKey {
 }
 
 impl GroupKey {
-    fn new(value: &Value) -> Self {
+    fn new(value: &Value, ty: Type) -> Self {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
             Value::Int(n) => f64::from(*n),
-            Value::BigInt(n) if n.unsigned_abs() > (1 << 53) => return Self::Wide(*n),
+            Value::BigInt(n) if ty != Type::Double && n.unsigned_abs() > (1 << 53) => {
+                return Self::Wide(*n);
+            }
             Value::BigInt(n) => *n as f64,
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
@@ -1060,7 +1062,7 @@ impl Catalog {
             if let Some(slot) = group {
                 let mut seen = HashSet::new();
                 out.rows
-                    .retain(|row| seen.insert(GroupKey::new(&row[slot])));
+                    .retain(|row| seen.insert(GroupKey::new(&row[slot], columns[slot])));
             }
             return Ok(Table { types, data: out });
         }
@@ -1099,7 +1101,7 @@ impl Catalog {
                 continue;
             }
             let index = if let Some(slot) = group {
-                match groups.entry(GroupKey::new(&row[slot])) {
+                match groups.entry(GroupKey::new(&row[slot], columns[slot])) {
                     Entry::Occupied(e) => *e.get(),
                     Entry::Vacant(e) => {
                         // Widen only the projected key, not filter or aggregate inputs.

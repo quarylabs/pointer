@@ -204,3 +204,23 @@ fn bigint_text_bounds() {
         .unwrap();
     scalar(&mut s, "select id from ids", i64::MIN);
 }
+
+#[test]
+fn group_keys_use_common_numeric_type() {
+    let mut s = Session::default();
+    let grouped = |values: &str| format!("select x from (values {values}) t(x) group by x");
+    assert_eq!(
+        s.execute_one(&grouped("(9007199254740994),(9007199254740994.0)"))
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    assert_eq!(
+        s.execute_one(&grouped("(9007199254740992),(9007199254740993)"))
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
+}
