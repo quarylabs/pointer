@@ -11,12 +11,14 @@ enum GroupKey {
     Bool(bool),
     Text(String),
     Number(u64),
+    List(Vec<GroupKey>),
 }
 
 impl GroupKey {
     fn new(value: &Value) -> Self {
         let n = match value {
             Value::Null => return Self::Null,
+            Value::List(list) => return Self::List(list.values.iter().map(Self::new).collect()),
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) | Value::Json(s) => return Self::Text(s.clone()),
             Value::Int(n) => f64::from(*n),

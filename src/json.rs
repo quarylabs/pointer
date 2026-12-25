@@ -1,8 +1,34 @@
 mod document;
 mod path;
 
-use super::{Expr, Parser, Result, Token, Type, Value};
+use super::{Expr, List, Parser, Result, Token, Type, Value};
 use document::Node;
+
+pub(super) fn parse_path(parser: &mut Parser, min: u8, depth: u8) -> Result<Expr> {
+    if !parser.eat(Token::LBracket) {
+        return parser.expr(min, depth);
+    }
+    let mut paths = Vec::new();
+    while !parser.eat(Token::RBracket) {
+        let Some(Token::SingleQuotedString(key)) = parser.tokens.next() else {
+            return Err("expected constant non-null JSON path string".into());
+        };
+        let path = Value::Text(key);
+        Node::Null.lookup(&path)?;
+        paths.push(path);
+        if !parser.eat(Token::Comma) {
+            parser.expect(Token::RBracket)?;
+            break;
+        }
+    }
+    Ok(Expr::Literal(Value::List(
+        List {
+            ty: Type::List(&Type::Text),
+            values: paths,
+        }
+        .into(),
+    )))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Function {
@@ -47,7 +73,7 @@ impl Function {
             Self::Type | Self::Length if parser.peek() == &Token::RParen => None,
             _ => {
                 parser.expect(Token::Comma)?;
-                Some(Box::new(parser.expr(0, depth)?))
+                Some(Box::new(parse_path(parser, 0, depth)?))
             }
         };
         parser.expect(Token::RParen)?;
@@ -61,16 +87,29 @@ impl Function {
         Ok(Expr::Json(self, Box::new(input), path))
     }
 
-    pub fn ty(self) -> Type {
+    fn scalar_type(self) -> &'static Type {
         match self {
-            Self::Valid | Self::Exists => Type::Bool,
-            Self::Extract | Self::Compact => Type::Json,
-            Self::String | Self::Type | Self::Value => Type::Text,
-            Self::Length => Type::Int,
+            Self::Valid | Self::Exists => &Type::Bool,
+            Self::Extract | Self::Compact => &Type::Json,
+            Self::String | Self::Type | Self::Value => &Type::Text,
+            Self::Length => &Type::Int,
         }
     }
 
-    pub fn eval(self, input: Value, path: Option<Value>) -> Result<Value> {
+    pub fn ty(self, path: Option<&Expr>) -> Type {
+        if matches!(path, Some(Expr::Literal(Value::List(_)))) {
+            Type::List(self.scalar_type())
+        } else {
+            *self.scalar_type()
+        }
+    }
+
+    pub fn eval(self, input: Value, path: Option<&Expr>, row: &[Value]) -> Result<Value> {
+        let ty = self.ty(path);
+        let path = path.map(|p| p.eval(row)).transpose()?;
+        if matches!(path, Some(Value::List(_))) && !matches!(ty, Type::List(_)) {
+            return Err("JSON path list must be constant".into());
+        }
         if input == Value::Null || path == Some(Value::Null) {
             return Ok(Value::Null);
         }
@@ -87,9 +126,37 @@ impl Function {
         }
         let root = parsed?;
         let node = match path {
+            Some(Value::List(paths)) => {
+                let values = self.project_many(&root, paths.as_slice())?;
+                return Ok(Value::List(List { ty, values }.into()));
+            }
             Some(p) => root.lookup(&p)?,
             None => Some(&root),
         };
+        self.project(node)
+    }
+
+    fn project_many(self, root: &Node, paths: &[Value]) -> Result<Vec<Value>> {
+        // Repeated paths can expand a small input into a very large list.
+        let mut bytes = 0;
+        paths
+            .iter()
+            .map(|p| {
+                let value = self.project(root.lookup(p)?)?;
+                bytes += size_of::<Value>()
+                    + match &value {
+                        Value::Text(s) | Value::Json(s) => s.len(),
+                        _ => 0,
+                    };
+                if bytes > 32 * 1024 * 1024 {
+                    return Err("JSON list materialization limit".into());
+                }
+                Ok(value)
+            })
+            .collect()
+    }
+
+    fn project(self, node: Option<&Node>) -> Result<Value> {
         if self == Self::Exists {
             return Ok(Value::Bool(node.is_some()));
         }
