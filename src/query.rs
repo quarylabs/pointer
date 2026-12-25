@@ -1060,6 +1060,7 @@ impl Session {
             } = match term {
                 Term::Values(rows) => {
                     let width = rows[0].len();
+                    let mut non_literals = vec![Type::Null; width];
                     inputs.resize_with(width, Inputs::default);
                     let mut types = vec![Type::Null; width];
                     let mut data = Output {
@@ -1076,8 +1077,18 @@ impl Session {
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
-                            inputs[i].include(expr.ty(&[]));
-                            *ty = ty.common(expr.ty(&[]));
+                            let t = expr.ty(&[]);
+                            if !matches!(expr, Expr::Literal(Value::Text(_))) {
+                                non_literals[i] = non_literals[i].common(t);
+                            }
+                            inputs[i].include(t);
+                            *ty = ty.common(t);
+                        }
+                    }
+                    // Bare strings can adopt TIMESTAMP, unlike explicit VARCHAR.
+                    for (ty, inferred) in types.iter_mut().zip(non_literals) {
+                        if inferred == Type::Timestamp {
+                            *ty = inferred;
                         }
                     }
                     Table { types, data }

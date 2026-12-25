@@ -167,3 +167,21 @@ fn sorting_does_not_change_direct_insert_casts() {
     assert_eq!(out.rows[0][0].to_string(), "1970-01-01");
     assert_eq!(out.rows[0][1].to_string(), "2");
 }
+
+#[test]
+fn values_adopt_timestamp_only_for_bare_strings() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("values ('2001-02-01'),(timestamp 'epoch'),(null) order by 1")
+        .unwrap();
+    assert_eq!(out.rows[0][0].to_string(), "1970-01-01 00:00:00");
+    assert_eq!(out.rows[1][0].to_string(), "2001-02-01 00:00:00");
+    assert!(
+        db.execute_one("values (timestamp 'epoch'), ('bad')")
+            .is_err()
+    );
+    assert!(
+        db.execute_one("values (timestamp 'epoch'), ('epoch'::varchar) order by 1")
+            .is_err()
+    );
+}
