@@ -165,6 +165,19 @@ impl Expr {
                 if *not { "NOT " } else { "" }
             ),
             Self::Threads(_) => "current_setting('threads')".into(),
+            Self::Not(x) => format!("(NOT {})", x.default_sql()?),
+            Self::Between(args) => {
+                let [x, low, high] = args.as_ref();
+                format!(
+                    "({} BETWEEN {} AND {})",
+                    x.default_sql()?,
+                    low.default_sql()?,
+                    high.default_sql()?
+                )
+            }
+            Self::Parameter(slot) => {
+                Self::Literal(slot.get().ok_or("unbound parameter")?.1.clone()).default_sql()?
+            }
             Self::Column(..) | Self::Slot(_) => return Err("invalid column default".into()),
         })
     }
