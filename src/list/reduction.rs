@@ -219,7 +219,9 @@ impl Reduction {
                 };
                 let mut out = String::new();
                 for (i, v) in all.enumerate() {
-                    let part = v.to_string();
+                    let Value::Text(part) = v.clone().cast(Type::Text)? else {
+                        unreachable!()
+                    };
                     let prefix = if i == 0 { "" } else { sep };
                     if out.len() + prefix.len() + part.len() > 16 * 1024 * 1024 {
                         return Err("string too large".into());

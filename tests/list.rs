@@ -375,3 +375,11 @@ fn wide_decimal_interpolation_uses_positive_delta() {
         ["-2", "1"]
     );
 }
+
+#[test]
+fn string_aggregate_uses_sql_cast() {
+    assert_eq!(
+        row("select list_string_agg([0.12,-0.34]::decimal(2,2)[])"),
+        [".12,-.34"]
+    );
+}
