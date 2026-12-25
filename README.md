@@ -41,6 +41,15 @@ COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
 of the group key or constants when grouped. Range values, counts and integer
 sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
 
+Fixed-size arrays use a positive width up to 100,000 per dimension:
+`SELECT [[1, NULL], [3, 4]]::INT[2][2]`. `array_value(1, 2)` constructs
+an array; `[1, 2]` and `ARRAY[1, 2]` construct variable-length lists.
+Casts between lists, arrays and bracketed text check each fixed dimension
+and use the pilot's scalar casts for children. TRY_CAST to a list or array
+nulls failed children or the whole value for an outer size mismatch.
+Nesting is limited to 64 levels and projected sequence payloads to 32 MiB.
+No general list functions or UNNEST.
+
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL

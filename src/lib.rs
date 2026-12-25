@@ -1,3 +1,6 @@
+mod array;
+pub use array::Sequence;
+use array::Shape;
 mod query;
 mod threads;
 mod transaction;
@@ -69,16 +72,66 @@ impl Parser {
         }
     }
     fn ty(&mut self) -> Result<Type> {
-        match self.tokens.next() {
-            Some(Token::Word(w)) => Type::parse(&w.value),
-            _ => Err("expected type".into()),
+        let mut ty = match self.tokens.next() {
+            Some(Token::Word(w)) => Type::parse(&w.value)?,
+            _ => return Err("expected type".into()),
+        };
+        while self.eat(Token::LBracket) {
+            let shape = if self.eat(Token::RBracket) {
+                Shape::List
+            } else {
+                let Some(Token::Number(n, false)) = self.tokens.next() else {
+                    return Err("expected array size".into());
+                };
+                self.expect(Token::RBracket)?;
+                Shape::Array(n.parse().map_err(|_| "invalid array size")?)
+            };
+            ty = ty.sequence(shape);
+            if ty == Type::Mixed {
+                return Err("invalid array size or nesting depth".into());
+            }
         }
+        Ok(ty)
+    }
+    fn pack(&mut self, depth: u8, fixed: bool) -> Result<Expr> {
+        let end = if fixed {
+            Token::RParen
+        } else {
+            Token::RBracket
+        };
+        let mut args = vec![];
+        if !self.eat(end.clone()) {
+            loop {
+                args.push(self.expr(0, depth + 1)?);
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(end)?;
+        }
+        if fixed && !(1..=100_000).contains(&args.len()) {
+            return Err("invalid array size".into());
+        }
+        let shape = if fixed {
+            Shape::Array(args.len())
+        } else {
+            Shape::List
+        };
+        Ok(Expr::Pack(args, shape))
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
         if depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if self.eat(Token::LParen) {
+        let mut left = if self.function("array_value") {
+            self.pack(depth, true)?
+        } else if self.eat(Token::LBracket)
+            || (self.tokens.as_slice().get(1) == Some(&Token::LBracket)
+                && self.keyword("array")
+                && self.eat(Token::LBracket))
+        {
+            self.pack(depth, false)?
+        } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             x
@@ -96,7 +149,12 @@ impl Parser {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))
-        } else if self.keyword("cast") {
+        } else if let Token::Word(w) = self.peek()
+            && w.quote_style.is_none()
+            && (w.value.eq_ignore_ascii_case("cast") || w.value.eq_ignore_ascii_case("try_cast"))
+        {
+            let fallible = w.value.eq_ignore_ascii_case("try_cast");
+            self.tokens.next();
             self.expect(Token::LParen)?;
             let x = self.expr(0, depth + 1)?;
             if !self.keyword("as") {
@@ -104,7 +162,10 @@ impl Parser {
             }
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+            if fallible && !matches!(ty, Type::Sequence(..)) {
+                return Err("TRY_CAST requires an array or list target".into());
+            }
+            Expr::Cast(Box::new(x), ty, fallible)
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -129,7 +190,7 @@ impl Parser {
         let mut chain = 0;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                left = Expr::Cast(Box::new(left), self.ty()?, false);
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 3 && self.keyword("is") {
@@ -159,6 +220,7 @@ impl Parser {
     }
 }
 enum Expr {
+    Pack(Vec<Expr>, Shape),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -167,17 +229,18 @@ enum Expr {
     Literal(Value),
     Neg(Box<Expr>),
     Abs(Box<Expr>),
-    Cast(Box<Expr>, Type),
+    Cast(Box<Expr>, Type, bool),
     Binary(Box<Expr>, Token, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
 }
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
+            Self::Pack(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
                 x.depends_only_on(slot)
             }
             Self::Binary(l, _, r) | Self::And(l, r) => {
@@ -187,6 +250,11 @@ impl Expr {
     }
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
         match self {
+            Self::Pack(args, _) => {
+                for x in args {
+                    x.bind(names)?;
+                }
+            }
             Self::Column(qualifier, name) => {
                 let mut slots = names
                     .iter()
@@ -201,7 +269,9 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
+                x.bind(names)?
+            }
             Self::Binary(l, _, r) | Self::And(l, r) => {
                 l.bind(names)?;
                 r.bind(names)?;
@@ -213,11 +283,16 @@ impl Expr {
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
-            Self::Slot(i) => columns[*i],
+            Self::Pack(args, shape) => args
+                .iter()
+                .map(|x| x.ty(columns))
+                .fold(Type::Null, Type::common)
+                .sequence(*shape),
+            Self::Slot(i) => columns[*i].clone(),
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::IsNull(..) | Self::And(..) => Type::Bool,
-            Self::Cast(_, t) => *t,
+            Self::Cast(_, t, _) => t.clone(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -246,6 +321,18 @@ impl Expr {
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::Pack(args, shape) => {
+                let values = args
+                    .iter()
+                    .map(|x| x.eval(row))
+                    .collect::<Result<Vec<_>>>()?;
+                let ty = values
+                    .iter()
+                    .map(Value::ty)
+                    .fold(Type::Null, Type::common)
+                    .sequence(*shape);
+                Sequence::build(ty, values, false)
+            }
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
@@ -253,7 +340,8 @@ impl Expr {
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Abs(x) => x.eval(row)?.unary(true),
-            Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Cast(x, t, true) => x.eval(row)?.try_cast(t.clone()),
+            Self::Cast(x, t, false) => x.eval(row)?.cast(t.clone()),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
             Self::And(l, r) => match (l.eval(row)?, r.eval(row)?) {
                 (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),

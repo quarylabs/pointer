@@ -1,9 +1,12 @@
 use super::{Result, Token};
+use super::{Sequence, array::Shape};
 use std::fmt;
-#[derive(Clone, Copy, Debug, PartialEq)]
+use std::sync::Arc;
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Type {
     Null,
     Mixed,
+    Sequence(Arc<Type>, Shape),
     Bool,
     Int,
     Float,
@@ -18,6 +21,11 @@ impl Type {
             (Self::Int | Self::Float | Self::Double, Self::Int | Self::Float | Self::Double) => {
                 Self::Double
             }
+            (Self::Sequence(a, sa), Self::Sequence(b, sb)) => a
+                .as_ref()
+                .clone()
+                .common(b.as_ref().clone())
+                .sequence(if sa == sb { sa } else { Shape::List }),
             _ => Self::Mixed,
         }
     }
@@ -40,6 +48,7 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
+    Sequence(Arc<Sequence>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -49,6 +58,7 @@ impl fmt::Display for Value {
             Self::Int(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
+            Self::Sequence(v) => v.fmt(f),
             Self::Text(s) => write!(f, "{s}"),
         }
     }
@@ -62,6 +72,7 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
+            Self::Sequence(v) => v.ty(),
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {
@@ -81,9 +92,18 @@ impl Value {
             _ => Err("expected number".into()),
         }
     }
+    pub(crate) fn try_cast(self, t: Type) -> Result<Self> {
+        if matches!(t, Type::Sequence(..)) {
+            return Sequence::cast(self, t, true);
+        }
+        Ok(self.cast(t).unwrap_or(Self::Null))
+    }
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
+        }
+        if matches!(t, Type::Sequence(..)) {
+            return Sequence::cast(self, t, false);
         }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
@@ -131,6 +151,7 @@ impl Value {
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
         match (self, other) {
+            (Self::Sequence(a), Self::Sequence(b)) => a.compare(b),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {

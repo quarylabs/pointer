@@ -11,11 +11,15 @@ enum GroupKey {
     Bool(bool),
     Text(String),
     Number(u64),
+    Sequence(Box<[GroupKey]>),
 }
 
 impl GroupKey {
     fn new(value: &Value) -> Self {
         let n = match value {
+            Value::Sequence(v) => {
+                return Self::Sequence(v.as_slice().iter().map(Self::new).collect());
+            }
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
@@ -304,7 +308,7 @@ impl Table {
     fn cast_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
-                *v = v.clone().cast(*t)?;
+                *v = v.clone().cast(t.clone())?;
             }
         }
         Ok(())
@@ -683,7 +687,7 @@ impl Catalog {
                 let defaults = defaults
                     .into_iter()
                     .zip(&types)
-                    .map(|(expr, ty)| mutation::default_value(expr, *ty))
+                    .map(|(expr, ty)| mutation::default_value(expr, ty.clone()))
                     .collect::<Result<_>>()?;
                 let table = Table {
                     types,
@@ -731,7 +735,7 @@ impl Catalog {
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                            *ty = ty.clone().common(expr.ty(&[]));
                         }
                     }
                     Table { types, data }
@@ -756,7 +760,7 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
+                    *ty = ty.clone().common(other);
                 }
             }
             branches.push(data.names);
@@ -940,7 +944,7 @@ impl Catalog {
                     for (i, (_, n)) in names.iter().enumerate() {
                         out.names.push(n.clone());
                         exprs.push(Expr::Slot(i));
-                        types.push(columns[i]);
+                        types.push(columns[i].clone());
                     }
                 }
                 Item::Expression(mut x, alias) => {
@@ -954,10 +958,20 @@ impl Catalog {
                 }
             }
         }
+        let sequence_bytes = std::sync::atomic::AtomicUsize::new(0);
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::with_capacity(exprs.len());
             for expr in &exprs {
-                values.push(expr.eval(row)?);
+                let value = expr.eval(row)?;
+                if let Value::Sequence(v) = &value {
+                    let bytes = v.materialized_bytes();
+                    if sequence_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed)
+                        > super::array::MAX_BYTES - bytes
+                    {
+                        return Err("sequence materialization limit".into());
+                    }
+                }
+                values.push(value);
             }
             Ok(values)
         };
@@ -1040,7 +1054,7 @@ impl Catalog {
                 0
             };
             for (i, agg) in &aggregates {
-                agg.update(&mut out.rows[index][*i], &row, types[*i])?;
+                agg.update(&mut out.rows[index][*i], &row, types[*i].clone())?;
             }
         }
         if group.is_some() {

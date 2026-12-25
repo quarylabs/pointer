@@ -288,7 +288,10 @@ impl Catalog {
                 let mut values = vec![];
                 for &index in &indices {
                     for (slot, expr) in &updates {
-                        values.push(expr.eval(&rows[index])?.cast(stored.table.types[*slot])?);
+                        values.push(
+                            expr.eval(&rows[index])?
+                                .cast(stored.table.types[*slot].clone())?,
+                        );
                     }
                 }
                 let mut values = values.into_iter();
@@ -319,8 +322,8 @@ impl Catalog {
                     }
                     return Err(format!("duplicate column {column}"));
                 }
-                let default = default_value(default, ty)?;
-                let value = default.clone().cast(ty)?;
+                let default = default_value(default, ty.clone())?;
+                let value = default.clone().cast(ty.clone())?;
                 for row in &mut stored.table.data.rows {
                     row.push(value.clone());
                 }
@@ -342,17 +345,17 @@ impl Catalog {
             }
             Mutation::Default(column, expr) => {
                 let i = stored.slot(&column)?;
-                stored.defaults[i] = default_value(expr, stored.table.types[i])?;
+                stored.defaults[i] = default_value(expr, stored.table.types[i].clone())?;
             }
             Mutation::ChangeType(column, ty, using) => {
                 let i = stored.slot(&column)?;
-                stored.defaults[i].clone().cast(ty)?;
+                stored.defaults[i].clone().cast(ty.clone())?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name))?;
                 let rows = &mut stored.table.data.rows;
                 let values = rows
                     .iter()
-                    .map(|row| expr.eval(row)?.cast(ty))
+                    .map(|row| expr.eval(row)?.cast(ty.clone()))
                     .collect::<Result<Vec<_>>>()?;
                 for (row, value) in rows.iter_mut().zip(values) {
                     row[i] = value;
