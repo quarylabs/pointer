@@ -35,6 +35,13 @@ impl GroupKey {
     }
 }
 
+const VECTOR_SIZE: usize = 2048;
+
+struct Branch<'a> {
+    prior_rows: usize,
+    chunks: Option<&'a mut Vec<usize>>,
+}
+
 const MAX_PRODUCT_ROWS: usize = 1_000_000;
 
 #[derive(Clone, Default)]
@@ -660,13 +667,6 @@ impl Parser {
     }
 }
 
-const VECTOR_SIZE: usize = 2048;
-
-struct Branch<'a> {
-    prior_rows: usize,
-    chunks: Option<&'a mut Vec<usize>>,
-}
-
 impl Catalog {
     pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
@@ -720,7 +720,7 @@ impl Catalog {
             Statement::Mutate(name, change) => self.mutate(name, change)?,
             Statement::Insert(name, columns, q) => {
                 let mut ends = vec![];
-                let data = self.query_with_target(q, Some(&mut ends))?.data;
+                let data = self.query_stream(q, Some(&mut ends))?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -736,14 +736,96 @@ impl Catalog {
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
-        self.query_with_target(q, None)
-    }
-    fn query_with_target(&self, q: Query, mut chunks: Option<&mut Vec<usize>>) -> Result<Table> {
         let mut result = Output::default();
+        let (types, branches) = self.query_terms(q.terms, &mut result, None)?;
+        if !q.order.is_empty() {
+            let mut keys = vec![];
+            for key in &q.order {
+                for slot in key.resolve(&branches)? {
+                    // UNION ALL and VALUES may contain mixed types. Reject incomparable
+                    // keys before handing an infallible comparator to sort_by.
+                    let mut sample = None;
+                    for value in result
+                        .rows
+                        .iter()
+                        .map(|row| &row[slot])
+                        .filter(|v| **v != Value::Null)
+                    {
+                        value.compare(sample.get_or_insert(value))?;
+                    }
+                    keys.push((slot, key));
+                }
+            }
+            let compare = |a: &super::Row, b: &super::Row| {
+                keys.iter()
+                    .map(|(i, key)| key.compare(&a[*i], &b[*i]))
+                    .find(|ord| !ord.is_eq())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            };
+            match q.limit {
+                Some(0) => {}
+                Some(k) if k <= 64 && k < result.rows.len() => {
+                    // Keep a stable, sorted prefix; ties follow earlier rows.
+                    let (best, rest) = result.rows.split_at_mut(k);
+                    best.sort_by(&compare);
+                    for row in rest {
+                        if compare(row, &best[k - 1]).is_lt() {
+                            let pos = best.partition_point(|r| !compare(row, r).is_lt());
+                            best[pos..].rotate_right(1);
+                            std::mem::swap(row, &mut best[pos]);
+                        }
+                    }
+                }
+                _ => result.rows.sort_by(compare),
+            }
+        }
+        Ok(Self::finish_query(result, types, branches, q.limit))
+    }
+    fn finish_query(
+        mut result: Output,
+        types: Vec<Type>,
+        mut branches: Vec<Vec<String>>,
+        limit: Option<usize>,
+    ) -> Table {
+        result.names = branches.remove(0);
+        if let Some(limit) = limit {
+            result.rows.truncate(limit);
+        }
+        // A batch keeps each result alive, even after grouping or LIMIT drops most rows.
+        if result.rows.len() < result.rows.capacity() / 2 {
+            result.rows.shrink_to_fit();
+        }
+        Table {
+            types,
+            data: result,
+        }
+    }
+    fn query_stream(&self, q: Query, chunks: Option<&mut Vec<usize>>) -> Result<Table> {
+        let Some(ends) = chunks else {
+            return self.query(q);
+        };
+        // Sorting produces a new stream, independent of the input boundaries.
+        if !q.order.is_empty() {
+            let table = self.query(q)?;
+            let len = table.data.rows.len();
+            ends.extend((VECTOR_SIZE..len).step_by(VECTOR_SIZE));
+            ends.push(len);
+            return Ok(table);
+        }
+        let mut data = Output::default();
+        let (types, branches) = self.query_terms(q.terms, &mut data, Some(ends))?;
+        Ok(Self::finish_query(data, types, branches, q.limit))
+    }
+    fn query_terms(
+        &self,
+        terms: Vec<Term>,
+        result: &mut Output,
+        mut chunks: Option<&mut Vec<usize>>,
+    ) -> Result<(Vec<Type>, Vec<Vec<String>>)> {
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
-        let union = q.terms.len() > 1;
-        for term in q.terms {
+        let union = terms.len() > 1;
+        for term in terms {
             let mut source_ends = vec![];
             let branch = Branch {
                 prior_rows: result.rows.len(),
@@ -818,64 +900,7 @@ impl Catalog {
                 result.rows.extend(data.rows);
             }
         }
-        if !q.order.is_empty() {
-            if let Some(ends) = chunks {
-                ends.clear();
-                ends.extend((VECTOR_SIZE..result.rows.len()).step_by(VECTOR_SIZE));
-                ends.push(result.rows.len());
-            }
-            let mut keys = vec![];
-            for key in &q.order {
-                for slot in key.resolve(&branches)? {
-                    // UNION ALL and VALUES may contain mixed types. Reject incomparable
-                    // keys before handing an infallible comparator to sort_by.
-                    let mut sample = None;
-                    for value in result
-                        .rows
-                        .iter()
-                        .map(|row| &row[slot])
-                        .filter(|v| **v != Value::Null)
-                    {
-                        value.compare(sample.get_or_insert(value))?;
-                    }
-                    keys.push((slot, key));
-                }
-            }
-            let compare = |a: &super::Row, b: &super::Row| {
-                keys.iter()
-                    .map(|(i, key)| key.compare(&a[*i], &b[*i]))
-                    .find(|ord| !ord.is_eq())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            };
-            match q.limit {
-                Some(0) => {}
-                Some(k) if k <= 64 && k < result.rows.len() => {
-                    // Keep a stable, sorted prefix; ties follow earlier rows.
-                    let (best, rest) = result.rows.split_at_mut(k);
-                    best.sort_by(&compare);
-                    for row in rest {
-                        if compare(row, &best[k - 1]).is_lt() {
-                            let pos = best.partition_point(|r| !compare(row, r).is_lt());
-                            best[pos..].rotate_right(1);
-                            std::mem::swap(row, &mut best[pos]);
-                        }
-                    }
-                }
-                _ => result.rows.sort_by(compare),
-            }
-        }
-        if let Some(limit) = q.limit {
-            result.rows.truncate(limit);
-        }
-        // A batch keeps each result alive, even after grouping or LIMIT drops most rows.
-        if result.rows.len() < result.rows.capacity() / 2 {
-            result.rows.shrink_to_fit();
-        }
-        result.names = branches.remove(0);
-        Ok(Table {
-            types,
-            data: result,
-        })
+        Ok((types, branches))
     }
     fn scan(&self, source: Source, chunks: Option<&mut Vec<usize>>) -> Result<Input> {
         let (mut data, qualifier) = match source.relation {
@@ -887,7 +912,7 @@ impl Catalog {
                     .clone(),
                 source.alias.or(Some(n)),
             ),
-            Relation::Derived(q) => (self.query_with_target(q, chunks)?, source.alias),
+            Relation::Derived(q) => (self.query_stream(q, chunks)?, source.alias),
             Relation::Range(args) => (
                 range(args, &self.threads)?,
                 source.alias.or_else(|| Some("range".into())),
