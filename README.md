@@ -29,9 +29,10 @@ NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
 A nonnegative integer LIMIT applies after sorting the combined result.
 
 `CREATE INDEX [IF NOT EXISTS] name ON table_name(column_name)` builds a
-nonunique in-memory hash index. Single-table equality filters against literals
-(including casts and negation) can use it in SELECT, UPDATE and DELETE.
-Other predicates still scan. Duplicate keys retain row order, NULLs are omitted
+nonunique in-memory hash index. Names on the same column share postings.
+Single-table equality filters against constant expressions can use it in
+SELECT, UPDATE and DELETE. SELECT can also probe the leftmost equality in
+an AND filter, then recheck the whole predicate. Other predicates scan. Duplicate keys retain row order, NULLs are omitted
 and signed zeros share one key. Inserts extend the index; deletes, key updates
 and concurrent write merges rebuild postings from live rows. Index DDL follows
 table snapshots. Use `DROP INDEX [IF EXISTS] name` before dropping an indexed

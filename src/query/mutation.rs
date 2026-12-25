@@ -6,12 +6,12 @@ use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
 pub(crate) struct StoredTable {
-    indexes: std::collections::HashMap<String, index::Index>,
+    indexes: Vec<index::Index>,
     schema: Arc<()>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
-    versions: OnceLock<Vec<(u64, u64)>>,
+    versions: Arc<OnceLock<Vec<(u64, u64)>>>,
     next_id: u64,
-    pub(super) table: Table,
+    pub(super) table: Arc<Table>,
     pub(super) defaults: Vec<Value>,
     pub(super) constraints: Vec<Constraint>,
     pub(super) display_name: String,
@@ -133,11 +133,11 @@ impl StoredTable {
             display_name,
             column_names,
             default_sql,
-            table,
+            table: Arc::new(table),
             defaults,
             constraints: vec![],
             schema: Arc::new(()),
-            versions: OnceLock::new(),
+            versions: Default::default(),
             indexes: Default::default(),
             next_id,
         }
@@ -151,14 +151,14 @@ impl StoredTable {
 
     fn append(&mut self, rows: Vec<crate::Row>) {
         let end = self.next_id + rows.len() as u64;
-        for index in self.indexes.values_mut() {
+        for index in &mut self.indexes {
             index.extend(&rows, self.next_id..end);
         }
-        if let Some(versions) = self.versions.get_mut() {
+        if let Some(versions) = Arc::make_mut(&mut self.versions).get_mut() {
             versions.extend((self.next_id..end).map(|id| (id, 0)));
         }
         self.next_id = end;
-        self.table.data.rows.extend(rows);
+        Arc::make_mut(&mut self.table).data.rows.extend(rows);
     }
 
     // Copy-on-write can detach a table even when no rows match.
@@ -188,14 +188,17 @@ impl StoredTable {
                 .filter(|&i| self.versions()[i].1 == revision)
                 .ok_or("transaction conflict: row changed")?;
             if let Some(i) = edit {
-                self.table.data.rows[index] = local.table.data.rows[i].clone();
-                self.versions.get_mut().unwrap()[index] = local.versions()[i];
+                Arc::make_mut(&mut self.table).data.rows[index] = local.table.data.rows[i].clone();
+                Arc::make_mut(&mut self.versions).get_mut().unwrap()[index] = local.versions()[i];
             } else {
                 deleted.push(index);
             }
         }
-        self.delete(deleted);
-        self.rebuild_indexes();
+        if deleted.is_empty() {
+            self.rebuild_indexes();
+        } else {
+            self.delete(deleted);
+        }
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
         self.append(local.table.data.rows[first..].to_vec());
@@ -221,9 +224,12 @@ impl StoredTable {
             }
         };
         let mut keep = retain();
-        self.table.data.rows.retain(|_| keep());
+        Arc::make_mut(&mut self.table).data.rows.retain(|_| keep());
         let mut keep = retain();
-        self.versions.get_mut().unwrap().retain(|_| keep());
+        Arc::make_mut(&mut self.versions)
+            .get_mut()
+            .unwrap()
+            .retain(|_| keep());
         self.rebuild_indexes();
     }
 
@@ -434,7 +440,7 @@ impl Catalog {
                     return Ok(());
                 }
                 stored.versions();
-                let rows = &mut stored.table.data.rows;
+                let rows = &mut Arc::make_mut(&mut stored.table).data.rows;
                 // Swap back on failure before changing any row revisions.
                 let swap = |rows: &mut [crate::Row], values: &mut [Value]| {
                     let mut values = values.iter_mut();
@@ -454,12 +460,13 @@ impl Catalog {
                         return Err(err);
                     }
                 }
+                let versions = Arc::make_mut(&mut stored.versions).get_mut().unwrap();
                 for index in indices {
-                    stored.versions.get_mut().unwrap()[index].1 += 1;
+                    versions[index].1 += 1;
                 }
                 if updates
                     .iter()
-                    .any(|(slot, _)| stored.indexes.values().any(|index| index.slot == *slot))
+                    .any(|(slot, _)| stored.indexes.iter().any(|index| index.slot == *slot))
                 {
                     stored.rebuild_indexes();
                 }
@@ -472,7 +479,7 @@ impl Catalog {
                     return Err(format!("duplicate column {new}"));
                 }
                 stored.column_names[i] = display_name;
-                stored.table.data.names[i] = new;
+                Arc::make_mut(&mut stored.table).data.names[i] = new;
             }
             Mutation::Add {
                 column,
@@ -490,18 +497,19 @@ impl Catalog {
                 }
                 let (default, sql) = default_value(default, ty)?;
                 let value = default.clone().cast(ty)?;
-                for row in &mut stored.table.data.rows {
+                let table = Arc::make_mut(&mut stored.table);
+                for row in &mut table.data.rows {
                     row.push(value.clone());
                 }
-                stored.table.data.names.push(column);
-                stored.table.types.push(ty);
+                table.data.names.push(column);
+                table.types.push(ty);
                 stored.defaults.push(default);
                 stored.column_names.push(display_name);
                 stored.default_sql.push(sql);
             }
             Mutation::DropColumn(column) => {
                 let i = stored.slot(&column)?;
-                if stored.indexes.values().any(|index| index.slot == i) {
+                if stored.indexes.iter().any(|index| index.slot == i) {
                     return Err("cannot drop indexed column".into());
                 }
                 if stored.table.types.len() == 1 {
@@ -511,15 +519,16 @@ impl Catalog {
                     return Err("cannot drop a key column".into());
                 }
                 stored.constraints.retain_mut(|key| key.drop_column(i));
-                stored.table.data.names.remove(i);
-                stored.table.types.remove(i);
+                let table = Arc::make_mut(&mut stored.table);
+                table.data.names.remove(i);
+                table.types.remove(i);
                 stored.defaults.remove(i);
                 stored.column_names.remove(i);
                 stored.default_sql.remove(i);
-                for row in &mut stored.table.data.rows {
+                for row in &mut table.data.rows {
                     row.remove(i);
                 }
-                for index in stored.indexes.values_mut() {
+                for index in &mut stored.indexes {
                     if index.slot > i {
                         index.slot -= 1;
                     }
@@ -536,12 +545,13 @@ impl Catalog {
                     return Err("cannot change type of a key column".into());
                 }
                 stored.defaults[i].clone().cast(ty)?;
-                if stored.indexes.values().any(|index| index.slot == i) {
+                if stored.indexes.iter().any(|index| index.slot == i) {
                     return Err("cannot change indexed column type".into());
                 }
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name))?;
-                let rows = &mut stored.table.data.rows;
+                let table = Arc::make_mut(&mut stored.table);
+                let rows = &mut table.data.rows;
                 let values = rows
                     .iter()
                     .map(|row| expr.eval(row)?.cast(ty))
@@ -554,7 +564,7 @@ impl Catalog {
                 for (row, value) in rows.iter_mut().zip(values) {
                     row[i] = value;
                 }
-                stored.table.types[i] = ty;
+                table.types[i] = ty;
             }
         }
         if ddl {

@@ -7,16 +7,21 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(super) struct Index {
     pub(super) slot: usize,
+    names: HashSet<String>,
     // Stable IDs in scan order, not offsets into the compacted row buffer.
-    postings: HashMap<GroupKey, Vec<u64>>,
+    postings: Arc<HashMap<GroupKey, Vec<u64>>>,
 }
 
 impl Index {
     pub(super) fn extend(&mut self, rows: &[crate::Row], ids: impl Iterator<Item = u64>) {
+        if rows.is_empty() {
+            return;
+        }
+        let postings = Arc::make_mut(&mut self.postings);
         for (row, id) in rows.iter().zip(ids) {
             let value = &row[self.slot];
             if !matches!(value, Value::Null) {
-                self.postings.entry(key(value)).or_default().push(id);
+                postings.entry(key(value)).or_default().push(id);
             }
         }
     }
@@ -57,7 +62,11 @@ impl Catalog {
             .ok_or_else(|| format!("unknown table {table}"))?;
         let slot = stored.slot(&column)?;
 
-        if self.tables.values().any(|t| t.indexes.contains_key(&name)) {
+        if self
+            .tables
+            .values()
+            .any(|t| t.indexes.iter().any(|i| i.names.contains(&name)))
+        {
             return if optional {
                 Ok(())
             } else {
@@ -65,15 +74,20 @@ impl Catalog {
             };
         }
         let stored = Arc::make_mut(self.tables.get_mut(&table).unwrap());
-        let mut index = Index {
-            slot,
-            postings: HashMap::new(),
-        };
-        index.extend(
-            &stored.table.data.rows,
-            stored.versions().iter().map(|v| v.0),
-        );
-        stored.indexes.insert(name, index);
+        if let Some(index) = stored.indexes.iter_mut().find(|i| i.slot == slot) {
+            index.names.insert(name);
+        } else {
+            let mut index = Index {
+                slot,
+                names: HashSet::from([name]),
+                postings: Default::default(),
+            };
+            index.extend(
+                &stored.table.data.rows,
+                stored.versions().iter().map(|v| v.0),
+            );
+            stored.indexes.push(index);
+        }
         stored.schema = Arc::new(());
         Ok(())
     }
@@ -82,10 +96,13 @@ impl Catalog {
         if let Some(table) = self
             .tables
             .values_mut()
-            .find(|t| t.indexes.contains_key(&name))
+            .find(|t| t.indexes.iter().any(|i| i.names.contains(&name)))
         {
             let stored = Arc::make_mut(table);
-            stored.indexes.remove(&name);
+            stored.indexes.retain_mut(|i| {
+                i.names.remove(&name);
+                !i.names.is_empty()
+            });
             stored.schema = Arc::new(());
         } else if !optional {
             return Err(format!("unknown index {name}"));
@@ -96,7 +113,12 @@ impl Catalog {
     // Concurrent transactions may create the same name on different tables.
     pub(crate) fn validate_index_names(&self) -> Result<()> {
         let mut seen = HashSet::new();
-        for name in self.tables.values().flat_map(|t| t.indexes.keys()) {
+        for name in self
+            .tables
+            .values()
+            .flat_map(|t| &t.indexes)
+            .flat_map(|i| &i.names)
+        {
             if !seen.insert(name) {
                 return Err("transaction conflict: duplicate index name".into());
             }
@@ -108,6 +130,7 @@ impl Catalog {
 fn constant(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) => true,
+        Expr::Binary(l, _, r) => constant(l) && constant(r),
         Expr::Neg(x) | Expr::Cast(x, ..) => constant(x),
         _ => false,
     }
@@ -115,13 +138,21 @@ fn constant(expr: &Expr) -> bool {
 
 impl StoredTable {
     pub(super) fn rebuild_indexes(&mut self) {
-        for index in self.indexes.values_mut() {
-            index.postings.clear();
+        for index in &mut self.indexes {
+            index.postings = Default::default();
             index.extend(
                 &self.table.data.rows,
                 self.versions.get().unwrap().iter().map(|v| v.0),
             );
         }
+    }
+
+    pub(in crate::query) fn scan_candidates(&self, mut filter: &Expr) -> Option<Vec<usize>> {
+        // matches_filter short-circuits left to right. Recheck the full predicate on candidates.
+        while let Expr::And(left, _) = filter {
+            filter = left;
+        }
+        self.lookup(filter)
     }
 
     // None means scan, including when evaluation might otherwise hide a type error.
@@ -133,7 +164,7 @@ impl StoredTable {
             (Expr::Slot(slot), expr) | (expr, Expr::Slot(slot)) if constant(expr) => (*slot, expr),
             _ => return None,
         };
-        let index = self.indexes.values().find(|i| i.slot == slot)?;
+        let index = self.indexes.iter().find(|i| i.slot == slot)?;
         let value = expr.eval(&[]).ok()?;
         if self.table.types[slot].common(value.ty()) == Type::Mixed {
             return None;
@@ -182,6 +213,56 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_index_names_share_rows_and_postings_until_a_write() {
+        use std::sync::Arc;
+        let mut db = Session::default();
+        db.execute("create table t(k int); insert into t values (7),(7); create index a on t(k)")
+            .unwrap();
+        let before = db.committed.lock().unwrap().tables["t"].clone();
+        let mut reader = db.connect();
+        reader.execute("begin").unwrap();
+        db.execute("create index b on t(k)").unwrap();
+        {
+            let catalog = db.committed.lock().unwrap();
+            let after = &catalog.tables["t"];
+            assert_eq!(after.indexes.len(), 1);
+            assert_eq!(after.indexes[0].names.len(), 2);
+            assert!(Arc::ptr_eq(&before.table, &after.table));
+            assert!(Arc::ptr_eq(&before.versions, &after.versions));
+            assert!(Arc::ptr_eq(
+                &before.indexes[0].postings,
+                &after.indexes[0].postings
+            ));
+        }
+        db.execute("drop index a; insert into t values (7)")
+            .unwrap();
+        compare(&mut db, 7, 3);
+        compare(&mut reader, 7, 2);
+        db.execute("drop index b").unwrap();
+        assert_eq!(check(&mut db, "select * from t where k=7", None).len(), 3);
+        compare(&mut reader, 7, 2);
+    }
+
+    #[test]
+    fn leading_equality_probes_and_rechecks_remaining_filters() {
+        let mut db = Session::default();
+        db.execute("create table t(k int, v int); insert into t values (7,14),(7,1),(8,16); create index a on t(k)").unwrap();
+        let sql = "select * from t where k=2*3+1 and v=2*k";
+        let rows = check(&mut db, sql, Some(2));
+        assert_eq!(rows, [vec![Value::Int(7), Value::Int(14)]]);
+        assert_eq!(
+            rows,
+            check(&mut db, "select * from t where k+0=7 and v=2*k", None)
+        );
+        assert!(
+            db.execute("select * from t where cast('bad' as int)=0 and k=9")
+                .is_err()
+        );
+        db.execute("delete from t where k=7 and v=1").unwrap();
+        compare(&mut db, 7, 1);
+    }
+
+    #[test]
     fn live_ids_duplicates_and_failed_writes() {
         let mut db = Session::default();
         db.execute(
@@ -191,7 +272,7 @@ mod tests {
         .unwrap();
         compare(&mut db, 2, 2);
         assert_eq!(
-            db.committed.lock().unwrap().tables["t"].indexes["idx"].postings[&key(&Value::Int(2))],
+            db.committed.lock().unwrap().tables["t"].indexes[0].postings[&key(&Value::Int(2))],
             [1, 4]
         );
         db.execute(
@@ -284,7 +365,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             check(&mut db, "select * from u a where a.label='a'", Some(2)),
-            check(&mut db, "select * from u where label='a' and true", None)
+            check(&mut db, "select * from u where true and label='a'", None)
         );
         check(&mut db, "select * from u where b=false", Some(1));
         assert!(db.execute("alter table u alter label type int").is_err());

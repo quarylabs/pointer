@@ -1038,7 +1038,7 @@ impl Catalog {
             .collect();
         let candidates = if let Some(predicate) = filter {
             predicate.bind(&names)?;
-            stored.and_then(|table| table.lookup(predicate))
+            stored.and_then(|table| table.scan_candidates(predicate))
         } else {
             None
         };
