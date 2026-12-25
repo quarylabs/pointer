@@ -195,3 +195,21 @@ fn zone_names_preserve_local_time_and_offsets_require_two_digits() {
         ["2001-02-03 04:05:06", "2001-02-03 04:05:06", "NULL"]
     );
 }
+
+#[test]
+fn union_promotes_dates_before_destination_casts() {
+    let mut db = Session::default();
+    db.execute_one("create table t(s varchar)").unwrap();
+    for order in ["", " order by 1"] {
+        db.execute_one(&format!(
+            "insert into t select date 'epoch' union all select timestamp 'epoch'{order}"
+        ))
+        .unwrap();
+    }
+    let out = db
+        .execute_one("select s,count(*) from t group by s")
+        .unwrap();
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.rows[0][0].to_string(), "1970-01-01 00:00:00");
+    assert_eq!(out.rows[0][1].to_string(), "4");
+}

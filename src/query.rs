@@ -1147,7 +1147,7 @@ impl Session {
                 }
                 let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
-                    || (ty == Type::Timestamp && !insert_target)
+                    || (ty == Type::Timestamp && (!insert_target || !single))
                     || (!insert_target && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!insert_target
                         && ty == Type::Double
