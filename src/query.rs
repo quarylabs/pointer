@@ -20,7 +20,9 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
-            Value::Int(n) if ty == Type::Double => f64::from(*n),
+            Value::Int(_) | Value::BigInt(_) | Value::HugeInt(_) if ty == Type::Double => {
+                value.real().unwrap()
+            }
             Value::Int(n) => return Self::Integer(i128::from(*n).to_ne_bytes()),
             Value::BigInt(n) => return Self::Integer(i128::from(*n).to_ne_bytes()),
             Value::HugeInt(n) => return Self::Integer(n.to_ne_bytes()),
@@ -110,7 +112,7 @@ impl SortKey {
         Ok(index..index + 1)
     }
 
-    fn compare(&self, a: &Value, b: &Value) -> std::cmp::Ordering {
+    fn compare(&self, a: &Value, b: &Value, ty: Type) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
             return if self.nulls_first {
@@ -119,7 +121,14 @@ impl SortKey {
                 a_null.cmp(&b_null)
             };
         }
-        let order = a.compare(b).expect("validated sort column");
+        // Compare mixed numeric keys at a single width without rounding stored values.
+        let order = if ty == Type::Double
+            && let (Some(a), Some(b)) = (a.integer(), b.integer())
+        {
+            (a as f64).partial_cmp(&(b as f64)).unwrap()
+        } else {
+            a.compare(b).expect("validated sort column")
+        };
         if self.descending {
             order.reverse()
         } else {
@@ -787,19 +796,14 @@ impl Session {
                 result.rows.extend(data.rows);
             }
         }
-        // Promote before arithmetic and sorting: two distinct wide integers can
-        // compare equal to the same DOUBLE, breaking sort transitivity.
+        // Widen integer inputs before downstream arithmetic. Leave mixed
+        // floating columns intact until a consumer chooses a destination type.
         if branches.len() > 1 || has_values {
             for (i, &ty) in types.iter().enumerate() {
-                if matches!(ty, Type::BigInt | Type::HugeInt | Type::Double) {
+                if matches!(ty, Type::BigInt | Type::HugeInt) {
                     for row in &mut result.rows {
-                        match (&row[i], ty) {
-                            (Value::Int(_), Type::BigInt | Type::HugeInt)
-                            | (Value::BigInt(_), Type::HugeInt | Type::Double)
-                            | (Value::HugeInt(_), Type::Double) => {
-                                row[i] = row[i].clone().cast(ty)?
-                            }
-                            _ => {}
+                        if row[i].ty() != ty {
+                            row[i] = row[i].clone().cast(ty)?;
                         }
                     }
                 }
@@ -825,7 +829,7 @@ impl Session {
             }
             let compare = |a: &super::Row, b: &super::Row| {
                 keys.iter()
-                    .map(|(i, key)| key.compare(&a[*i], &b[*i]))
+                    .map(|(i, key)| key.compare(&a[*i], &b[*i], types[*i]))
                     .find(|ord| !ord.is_eq())
                     .unwrap_or(std::cmp::Ordering::Equal)
             };
