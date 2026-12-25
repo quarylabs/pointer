@@ -98,7 +98,7 @@ impl Reduction {
         let numeric = child.integer()
             || matches!(
                 child,
-                Type::Null | Type::Double | Type::Float | Type::Decimal(..)
+                Type::Null | Type::BigNum | Type::Double | Type::Float | Type::Decimal(..)
             );
         Ok(match self {
             Count => Type::BigInt,
@@ -108,6 +108,7 @@ impl Reduction {
             BoolAnd | BoolOr if matches!(child, Type::Bool | Type::Null) => Type::Bool,
             BitAnd | BitOr | BitXor if child.integer() || child == Type::Null => child,
             StringAgg => Type::Text,
+            Median if child == Type::BigNum => child,
             Median | Mad if matches!(child, Type::Decimal(..)) => child,
             Median | Mad if child == Type::Float => Type::Float,
             Avg | FAvg | FSum | Product | VarPop | VarSamp | StddevPop | StddevSamp | Sem
@@ -153,6 +154,8 @@ impl Reduction {
             Sum | Avg => {
                 let sum_ty = if self == Sum {
                     ty
+                } else if first.ty() == Type::BigNum {
+                    Type::Double
                 } else {
                     query::sum_type(first.ty())?
                 };
@@ -254,6 +257,12 @@ impl Reduction {
 }
 
 fn median<'a>(values: impl Iterator<Item = &'a Value>, ty: Type, mad: bool) -> Result<Value> {
+    if ty == Type::BigNum {
+        let mut data = values.map(|v| v.scaled(0)).collect::<Result<Vec<_>>>()?;
+        let index = (data.len() - 1) / 2;
+        data.select_nth_unstable(index);
+        return Ok(Value::BigNum(Box::new(data.swap_remove(index))));
+    }
     let mut values = values.peekable();
     let integer = values.peek().is_some_and(|v| v.ty().integer());
     if integer || matches!(ty, Type::Decimal(..)) {

@@ -357,3 +357,13 @@ fn compensated_reductions_keep_cancelled_terms() {
         ["1.0", "1.0"]
     );
 }
+
+#[test]
+fn bignum_uses_discrete_median() {
+    assert_eq!(
+        row(
+            "select list_avg([1,2]::bignum[]),list_product([2,3]::bignum[]), list_median([4,1,2,3]::bignum[]), typeof(list_median([1]::bignum[]))"
+        ),
+        ["1.5", "6.0", "2", "BIGNUM"]
+    );
+}
