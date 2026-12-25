@@ -1,5 +1,6 @@
 mod prepared;
 mod query;
+mod regexp;
 mod threads;
 mod transaction;
 mod value;
@@ -92,6 +93,8 @@ impl Parser {
             x
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+        } else if let Some(call) = self.regexp(depth)? {
+            call
         } else if self.function("current_setting") {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
@@ -192,6 +195,7 @@ enum Expr {
 
     Literal(Value),
     Neg(Box<Expr>),
+    Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -203,6 +207,7 @@ enum Expr {
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
+            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
@@ -217,6 +222,12 @@ impl Expr {
     }
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
         match self {
+            Self::Regex(call) => {
+                call.bind_pattern()?;
+                for arg in &mut call.args {
+                    arg.bind(names)?;
+                }
+            }
             Self::Column(qualifier, name) => {
                 let mut slots = names
                     .iter()
@@ -258,6 +269,7 @@ impl Expr {
                 Type::Bool
             }
             Self::Cast(_, t) => *t,
+            Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -296,6 +308,7 @@ impl Expr {
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
+            Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),

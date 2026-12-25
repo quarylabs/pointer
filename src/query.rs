@@ -13,7 +13,8 @@ use window::Window;
 enum GroupKey {
     Null,
     Bool(bool),
-    Text(String),
+    Text(Box<str>),
+    TextList(Box<[Option<String>]>),
     Number(u64),
 }
 
@@ -22,7 +23,8 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
-            Value::Text(s) => return Self::Text(s.clone()),
+            Value::Text(s) => return Self::Text(s.as_str().into()),
+            Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::Int(n) => f64::from(*n),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
@@ -1258,6 +1260,9 @@ impl Catalog {
             out.rows = rows;
             if let Some(slot) = group {
                 let mut seen = HashSet::new();
+                // Avoid holding both old and new key tables at peak worker memory.
+                seen.try_reserve(out.rows.len())
+                    .map_err(|_| "GROUP BY allocation failed")?;
                 out.rows
                     .retain(|row| seen.insert(GroupKey::new(&row[slot])));
             }
