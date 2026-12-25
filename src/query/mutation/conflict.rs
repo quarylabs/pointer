@@ -1,0 +1,172 @@
+use super::{Expr, Parser, Result, StoredTable};
+use crate::{Row, Token};
+use std::collections::{HashMap, HashSet};
+
+pub(crate) struct ConflictClause {
+    target: Vec<String>,
+    update: Option<ConflictUpdate>,
+}
+
+impl ConflictClause {
+    pub(super) fn ignore_all_keys(&self) -> bool {
+        self.target.is_empty() && self.update.is_none()
+    }
+}
+
+struct ConflictUpdate {
+    name: String,
+    assignments: Vec<(String, Option<Expr>)>,
+    filter: Option<Expr>,
+}
+
+impl Parser {
+    pub(in crate::query) fn conflict_clause(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<Box<ConflictClause>>> {
+        if !self.keyword("on") {
+            return Ok(None);
+        }
+        self.require("conflict")?;
+        let mut target = vec![];
+        if self.eat(Token::LParen) {
+            loop {
+                target.push(self.ident()?);
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(Token::RParen)?;
+        }
+        if self.keyword("where") {
+            return Err(
+                "ON CONFLICT WHERE clause is only supported in DO UPDATE SET ... WHERE ...".into(),
+            );
+        }
+        self.require("do")?;
+        let update = if self.keyword("nothing") {
+            None
+        } else {
+            self.require("update")?;
+            self.require("set")?;
+            let mut assignments = vec![];
+            loop {
+                let column = self.ident()?;
+                self.expect(Token::Eq)?;
+                let value = if self.keyword("default") {
+                    None
+                } else {
+                    Some(self.expr(0, 0)?)
+                };
+                assignments.push((column, value));
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+            Some(ConflictUpdate {
+                name: name.to_owned(),
+                assignments,
+                filter: self.filter()?,
+            })
+        };
+        Ok(Some(Box::new(ConflictClause { target, update })))
+    }
+}
+
+impl StoredTable {
+    pub(super) fn upsert(&mut self, clause: ConflictClause, rows: Vec<Row>) -> Result<()> {
+        let mut slots = vec![];
+        for col in clause.target {
+            let slot = self.slot(&col)?;
+            if slots.contains(&slot) {
+                return Err(format!("duplicate conflict column {col}"));
+            }
+            slots.push(slot);
+        }
+        let target = crate::query::constraint::conflict_target(&self.constraints, &slots)?;
+        let mut assignments = vec![];
+        let mut filter = None;
+        if let Some(update) = clause.update {
+            let mut bindings = self.bindings(&update.name);
+            let width = bindings.len();
+            bindings.extend(self.bindings("excluded"));
+            let bind = |expr: &mut Expr| expr.bind_visible(&bindings, width);
+            for (col, expr) in update.assignments {
+                let slot = self.slot(&col)?;
+                if assignments.iter().any(|(i, _)| *i == slot) {
+                    return Err(format!("duplicate assignment to {col}"));
+                }
+                let mut expr = expr.unwrap_or_else(|| Expr::Literal(self.defaults[slot].clone()));
+                bind(&mut expr)?;
+                assignments.push((slot, expr));
+            }
+            filter = update.filter;
+            if let Some(expr) = &mut filter {
+                bind(expr)?;
+            }
+        }
+
+        let stored = &self.table.data.rows;
+        let mut inserts = vec![];
+        let mut updates = HashMap::new();
+        {
+            // Match against the statement snapshot, never against earlier SET results.
+            let existing: HashMap<_, _> = stored
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| !target.has_null(row))
+                .map(|(i, row)| (target.key(row), i))
+                .collect();
+            let mut seen = HashSet::new();
+            for row in rows {
+                if target.has_null(&row) {
+                    inserts.push(row);
+                    continue;
+                }
+                let key = target.key(&row);
+                let index = existing.get(&key).copied();
+                // Keep one complete input row per key before testing WHERE.
+                if !seen.insert(key) {
+                    continue;
+                }
+                let Some(i) = index else {
+                    inserts.push(row);
+                    continue;
+                };
+                if assignments.is_empty() {
+                    continue;
+                }
+                let mut input = stored[i].clone();
+                input.extend(row);
+                if let Some(expr) = &filter
+                    && !expr.matches_filter(&input)?
+                {
+                    continue;
+                }
+                let mut updated = stored[i].clone();
+                for (slot, expr) in &assignments {
+                    updated[*slot] = expr.eval(&input)?.cast(self.table.types[*slot])?;
+                }
+                updates.insert(i, updated);
+            }
+        }
+        // Validate all keys (including non-target keys) before publishing any writes.
+        let result = stored
+            .iter()
+            .enumerate()
+            .map(|(i, row)| updates.get(&i).unwrap_or(row))
+            .chain(&inserts);
+        for key in &self.constraints {
+            key.check(result.clone())?;
+        }
+        if !updates.is_empty() {
+            self.versions();
+            for (i, row) in updates {
+                self.table.data.rows[i] = row;
+                self.versions.get_mut().unwrap()[i].1 += 1;
+            }
+        }
+        self.append(inserts);
+        Ok(())
+    }
+}

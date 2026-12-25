@@ -186,12 +186,21 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
+        self.bind_visible(names, names.len())
+    }
+
+    // Qualified references can also access slots hidden from bare names.
+    fn bind_visible(&mut self, names: &[(Option<String>, String)], visible: usize) -> Result<()> {
         match self {
             Self::Column(qualifier, name) => {
-                let mut slots = names
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (q, n))| n == name && (qualifier.is_none() || q == qualifier));
+                let mut slots = names.iter().enumerate().filter(|(i, (q, n))| {
+                    n == name
+                        && if qualifier.is_none() {
+                            *i < visible
+                        } else {
+                            q == qualifier
+                        }
+                });
                 let slot = slots
                     .next()
                     .ok_or_else(|| format!("unknown column {name}"))?
@@ -201,10 +210,12 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+                x.bind_visible(names, visible)?
+            }
             Self::Binary(l, _, r) | Self::And(l, r) => {
-                l.bind(names)?;
-                r.bind(names)?;
+                l.bind_visible(names, visible)?;
+                r.bind_visible(names, visible)?;
             }
             _ => {}
         }

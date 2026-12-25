@@ -1,5 +1,7 @@
+mod conflict;
 use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Type, Value};
+pub(crate) use conflict::ConflictClause;
 
 use std::sync::{Arc, OnceLock};
 
@@ -221,7 +223,7 @@ impl StoredTable {
         &mut self,
         columns: Option<Vec<String>>,
         mut data: Output,
-        skip_conflicts: bool,
+        conflict: Option<Box<ConflictClause>>,
     ) -> Result<()> {
         if let Some(columns) = columns {
             if columns.len() != data.names.len() {
@@ -245,7 +247,10 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
-        if skip_conflicts {
+        if let Some(clause) = conflict {
+            if !clause.ignore_all_keys() {
+                return self.upsert(*clause, data.rows);
+            }
             super::constraint::skip_conflicts(
                 &self.constraints,
                 &self.table.data.rows,

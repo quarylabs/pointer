@@ -53,7 +53,12 @@ pub(super) enum Statement {
         Vec<constraint::Definition>,
     ),
     CreateAs(String, Query),
-    Insert(String, Option<Vec<String>>, Query, bool),
+    Insert(
+        String,
+        Option<Vec<String>>,
+        Query,
+        Option<Box<mutation::ConflictClause>>,
+    ),
     Mutate(String, Mutation),
     Read(Query),
 }
@@ -399,6 +404,7 @@ impl Parser {
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
+            let alias = self.keyword("as").then(|| self.ident()).transpose()?;
             let columns = if self.eat(Token::LParen) {
                 let mut list = vec![self.ident()?];
                 while self.eat(Token::Comma) {
@@ -410,13 +416,8 @@ impl Parser {
                 None
             };
             let query = self.query(0)?;
-            let skip_conflicts = self.keyword("on");
-            if skip_conflicts {
-                self.require("conflict")?;
-                self.require("do")?;
-                self.require("nothing")?;
-            }
-            Ok(Statement::Insert(name, columns, query, skip_conflicts))
+            let conflict = self.conflict_clause(alias.as_deref().unwrap_or(&name))?;
+            Ok(Statement::Insert(name, columns, query, conflict))
         } else if self.keyword("update") {
             let name = self.ident()?;
             self.require("set")?;
@@ -795,13 +796,13 @@ impl Catalog {
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
-            Statement::Insert(name, columns, q, skip_conflicts) => {
+            Statement::Insert(name, columns, q, conflict) => {
                 let data = self.query(q)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data, skip_conflicts)?;
+                Arc::make_mut(table).insert(columns, data, conflict)?;
             }
         }
         Ok(Output::default())

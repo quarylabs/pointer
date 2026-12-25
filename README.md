@@ -63,7 +63,15 @@ Concurrent writes that would create duplicate keys fail at commit.
 INSERT ... ON CONFLICT DO NOTHING skips rows conflicting with stored keys or
 earlier accepted rows in input order. It requires a PRIMARY KEY or UNIQUE
 constraint. Cast and NOT NULL failures still reject the whole statement.
-Explicit conflict targets and DO UPDATE are not supported.
+
+`ON CONFLICT (key, ...) DO UPDATE SET x = x + excluded.x WHERE ...`
+matches a complete PRIMARY KEY or UNIQUE constraint. Omit the target only
+when there is a single key. Bare names and the target table (or its AS alias)
+refer to the original row; excluded contains the proposed values after casts
+and defaults. The first input per non-null key wins, before WHERE. A false
+or NULL condition skips the update, never a new insert. All assignments see
+the same original row. All constraints are checked before publishing changes.
+Explicit targets also work with DO NOTHING; partial indexes are unsupported.
 
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
