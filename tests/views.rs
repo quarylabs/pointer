@@ -296,3 +296,56 @@ fn prepared_reads_recompute_view_ranks_without_caller_shadowing() {
             .is_err()
     );
 }
+
+#[test]
+fn inspection_keeps_declared_view_names_and_transaction_visibility() {
+    use pointer::Value::{Null, Text};
+    let mut db = Session::default();
+    let mut other = db.connect();
+    db.execute("create table SourceTable(KeyCol int primary key, Flag bool default 2 between 1 and 3);
+        insert into SourceTable(KeyCol) values (2);
+        begin;
+        create view LiveView(Item) as select KeyCol, Flag as Active from SourceTable where KeyCol between 1 and 3").unwrap();
+    assert_eq!(
+        other.execute_one("show tables").unwrap().rows,
+        [vec![Text("SourceTable".into())]]
+    );
+    assert_eq!(
+        db.execute_one("describe LIVEVIEW").unwrap().rows[0],
+        [
+            Text("Item".into()),
+            Text("INTEGER".into()),
+            Text("YES".into()),
+            Null,
+            Null,
+            Null
+        ]
+    );
+    assert_eq!(
+        db.execute_one("describe LIVEVIEW").unwrap().rows[1][0],
+        Text("Active".into())
+    );
+    db.execute("alter table liveview rename to NewView; commit")
+        .unwrap();
+    assert_eq!(
+        other.execute_one("show tables").unwrap().rows,
+        [
+            vec![Text("NewView".into())],
+            vec![Text("SourceTable".into())]
+        ]
+    );
+    assert_eq!(
+        other
+            .execute_one("select item from newview where active")
+            .unwrap()
+            .rows,
+        [vec![Int(2)]]
+    );
+    for sql in [
+        "create table NEWVIEW as select 1",
+        "alter table SourceTable rename to NEWVIEW",
+        "create or replace view NewView as describe newview",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}

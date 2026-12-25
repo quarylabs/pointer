@@ -52,6 +52,9 @@ impl Query {
     fn source_names(terms: &[Term]) -> HashSet<String> {
         let mut names = HashSet::new();
         for term in terms {
+            if let Term::Describe(name, _) = term {
+                names.insert(name.clone());
+            }
             if let Term::Select { sources, .. } = term {
                 for chain in sources {
                     for source in

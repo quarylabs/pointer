@@ -3,7 +3,9 @@ use std::sync::{Arc, atomic::Ordering};
 
 const MAX_VIEW_EXPANSIONS: usize = 1024;
 
+#[derive(Clone)]
 pub(crate) struct View {
+    pub(super) display_name: String,
     tokens: Vec<Token>,
     aliases: Vec<String>,
 }
@@ -18,8 +20,8 @@ impl Parser {
                 return Err("cannot combine OR REPLACE and IF NOT EXISTS".into());
             }
         }
-        let name = self.ident()?;
-        let aliases = self.column_aliases()?;
+        let display_name = self.declared_name()?;
+        let aliases = self.declared_columns()?;
         self.require("as")?;
         let wrapped = self.eat(Token::LParen);
         let mut tokens: Vec<_> = self
@@ -35,8 +37,12 @@ impl Parser {
             tokens.pop();
         }
         Ok(Statement::CreateView(
-            name,
-            View { tokens, aliases },
+            display_name.to_ascii_lowercase(),
+            View {
+                display_name,
+                tokens,
+                aliases,
+            },
             replace,
             if_missing,
         ))
@@ -73,7 +79,8 @@ impl Catalog {
         Ok(())
     }
 
-    pub(super) fn rename_view(&mut self, name: String, new: String) -> Result<()> {
+    pub(super) fn rename_view(&mut self, name: String, display_name: String) -> Result<()> {
+        let new = display_name.to_ascii_lowercase();
         if !self.views.contains_key(&name) {
             return Err(format!(
                 "Catalog Error: View with name {name} does not exist"
@@ -83,7 +90,8 @@ impl Catalog {
             return Err("Catalog Error: Could not rename view: name already exists".into());
         }
         self.check_view_cycle(&new, &self.views[&name])?;
-        let view = self.views.remove(&name).unwrap();
+        let mut view = self.views.remove(&name).unwrap();
+        Arc::make_mut(&mut view).display_name = display_name;
         self.views.insert(new, view);
         Ok(())
     }
@@ -132,6 +140,21 @@ impl Catalog {
         Ok(())
     }
 
+    pub(super) fn view_schema(&self, name: &str, view: &View, depth: u8) -> Result<Table> {
+        let mut scope = self.clone();
+        scope.schema_only = true;
+        let mut table = scope.expand_view(name, view, depth)?;
+        let aliases = self.view_query(view, depth)?.declared_aliases(self);
+        for (i, column) in table.data.names.iter_mut().enumerate() {
+            if let Some(alias) = view.aliases.get(i).or_else(|| aliases.get(column))
+                && alias.eq_ignore_ascii_case(column)
+            {
+                column.clone_from(alias);
+            }
+        }
+        Ok(table)
+    }
+
     pub(super) fn expand_view(&self, name: &str, view: &View, depth: u8) -> Result<Table> {
         if self.view_expansions.fetch_add(1, Ordering::Relaxed) >= MAX_VIEW_EXPANSIONS {
             return Err("view expansion limit exceeded".into());
@@ -148,7 +171,9 @@ impl Catalog {
         if view.aliases.len() > names.len() {
             return Err("too many column aliases".into());
         }
-        names[..view.aliases.len()].clone_from_slice(&view.aliases);
+        for (name, alias) in names.iter_mut().zip(&view.aliases) {
+            *name = alias.to_ascii_lowercase();
+        }
         let mut seen = HashSet::new();
         for column in names {
             if !seen.insert(column.clone()) {
