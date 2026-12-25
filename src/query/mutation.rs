@@ -356,13 +356,13 @@ impl Catalog {
                 stored.table.data.names.remove(i);
                 stored.table.types.remove(i);
                 stored.defaults.remove(i);
+                for row in &mut stored.table.data.rows {
+                    row.remove(i);
+                }
                 for index in stored.indexes.values_mut() {
                     if index.slot > i {
                         index.slot -= 1;
                     }
-                }
-                for row in &mut stored.table.data.rows {
-                    row.remove(i);
                 }
             }
             Mutation::Default(column, expr) => {

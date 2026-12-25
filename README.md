@@ -28,6 +28,16 @@ positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
 A nonnegative integer LIMIT applies after sorting the combined result.
 
+`CREATE INDEX [IF NOT EXISTS] name ON table_name(column_name)` builds a
+nonunique in-memory hash index. Single-table equality filters against literals
+(including casts and negation) can use it in SELECT, UPDATE and DELETE.
+Other predicates still scan. Duplicate keys retain row order, NULLs are omitted
+and signed zeros share one key. Inserts extend the index; deletes, key updates
+and concurrent write merges rebuild postings from live rows. Index DDL follows
+table snapshots. Use `DROP INDEX [IF EXISTS] name` before dropping an indexed
+column or changing its type. Unique, expression and composite indexes are not
+supported.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
@@ -45,16 +55,6 @@ CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
 columns default to INT.
-
-`CREATE INDEX [IF NOT EXISTS] name ON table_name(column_name)` builds a
-nonunique in-memory hash index. Single-table equality filters against literals
-(including casts and negation) can use it in SELECT, UPDATE and DELETE.
-Other predicates still scan. Duplicate keys retain row order, NULLs are omitted
-and signed zeros share one key. Inserts extend the index; deletes, key updates
-and concurrent write merges rebuild postings from live rows. Index DDL follows
-table snapshots. Use `DROP INDEX [IF EXISTS] name` before dropping an indexed
-column or changing its type. Unique, expression and composite indexes are not
-supported.
 
 ALTER TABLE can rename tables or columns, add or drop columns, change a
 column type (optionally USING an expression), and set or drop constant
