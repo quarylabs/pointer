@@ -60,6 +60,11 @@ defaults. Added columns backfill existing rows. INSERT with a column list
 uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE accepts IF EXISTS.
+UPDATE ... FROM uses the same sources and joins as SELECT. Alias the source
+for a self join. SET and WHERE see the original target and source rows.
+The target/source product is limited to one million pairs. For duplicate
+matches, all assignments are evaluated but only the last matching source
+row supplies values. Do not rely on a particular order in DuckDB.
 
 CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
 and column NOT NULL. Any NULL component is invalid for primary keys and
