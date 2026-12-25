@@ -92,6 +92,13 @@ impl Parser {
             )
         {
             self.conditional_call(depth + 1)?
+        } else if self.function("concat") {
+            let mut args = vec![self.expr(0, depth + 1)?];
+            while self.eat(Token::Comma) {
+                args.push(self.expr(0, depth + 1)?);
+            }
+            self.expect(Token::RParen)?;
+            Expr::Concat(args)
         } else if self.keyword("abs") {
             self.expect(Token::LParen)?;
             let x = self.expr(0, depth + 1)?;
@@ -170,6 +177,7 @@ enum Expr {
     Literal(Value),
     Neg(Box<Expr>),
     Abs(Box<Expr>),
+    Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
@@ -178,7 +186,9 @@ impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
+            Self::Concat(args) | Self::Coalesce(args, _) => {
+                args.iter().all(|x| x.depends_only_on(slot))
+            }
             Self::Slot(i) => *i == slot,
             Self::Literal(_) => true,
             Self::Column(..) => false,
@@ -193,6 +203,11 @@ impl Expr {
     fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
         match self {
             Self::Case(case) => case.bind(names, columns)?,
+            Self::Concat(args) => {
+                for arg in args {
+                    arg.bind(names, columns)?;
+                }
+            }
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
                     arg.bind(names, columns)?;
@@ -229,6 +244,7 @@ impl Expr {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
+            Self::Concat(_) => Type::Text,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
@@ -266,6 +282,17 @@ impl Expr {
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
             Self::Case(case) => case.eval(row),
+            Self::Concat(args) => {
+                use std::fmt::Write;
+                let mut text = String::with_capacity(24);
+                for arg in args {
+                    let value = arg.eval(row)?;
+                    if value != Value::Null {
+                        write!(text, "{value}").unwrap();
+                    }
+                }
+                Ok(Value::Text(text))
+            }
             Self::Coalesce(args, ty) => {
                 for arg in args {
                     let value = arg.eval(row)?;

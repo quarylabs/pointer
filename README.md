@@ -43,11 +43,15 @@ FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
-COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
-of the group key or constants when grouped. Range values and counts use BIGINT.
+COUNT(expr), COUNT(DISTINCT expr), MIN(expr), MAX(expr) and numeric SUM(expr)
+can project alongside expressions of the group key or constants when grouped.
+Range values and counts use BIGINT.
 Integer and boolean sums accumulate in checked HUGEINT, floating sums in DOUBLE.
-SUM and MIN return NULL for empty or all-NULL inputs. Integer literals use the
-smallest supported signed width that fits. Integer arithmetic checks overflow
+SUM, MIN and MAX return NULL for empty or all-NULL inputs. COUNT(DISTINCT expr)
+counts unique non-NULL keys separately in each group. CONCAT accepts one or
+more scalar arguments, skips NULLs and returns text (empty for all NULLs).
+Integer literals use the smallest supported signed width that fits.
+Integer arithmetic checks overflow
 at the wider operand width; integer comparisons and grouping stay exact.
 
 CREATE TABLE AS SELECT materializes the query with its output names and
@@ -113,7 +117,14 @@ See LICENSE.duckdb for upstream attribution.
 | Wider integers and aggregate types | 38/6173 | 1/905 | 39/7078 |
 | Conditional expressions | 41/6173 | 1/905 | 42/7078 |
 
-The empty repository had no measured baseline. These 42 files cover
+The default debug build still passes 42 files: the million-row
+`insert_from_many_groups.test_slow` exceeds the worker CPU limit locally.
+Using `cargo run --release --locked --bin score` on both revisions with the same
+worker limits, the conditional baseline passes 42 files and the grouped insert
+build passes 43 (41 regular and 2 slow, 251 records), including all 14 records
+in that file.
+
+The empty repository had no measured baseline. The 42 debug passes cover
 237 records, not a representative percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
 case_insensitive_caps) check only statement success, not query results.
