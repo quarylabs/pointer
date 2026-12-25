@@ -136,7 +136,11 @@ impl Session {
     ) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
-            Action::Statement(stmt) => return Ok(self.run_statement(stmt)?.data),
+            Action::Statement(stmt) => {
+                return self.with_catalog(matches!(stmt, Statement::Read(_)), |catalog| {
+                    catalog.run(stmt)
+                });
+            }
             Action::Reset(name) => {
                 self.variables.remove(&name);
             }
@@ -145,7 +149,7 @@ impl Session {
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self.run_statement(Statement::Read(query))?;
+                let mut table = self.with_catalog(true, |catalog| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());

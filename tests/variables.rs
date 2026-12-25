@@ -4,6 +4,21 @@ use pointer::{
 };
 
 #[test]
+fn returning_and_qualify_use_statement_variables() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "create table t(i int); set variable n=2;
+             insert into t values (1), (2) returning i + $n;
+             set variable picked = (select i from t qualify row_number() over (order by i) = getvariable('n'));
+             select $picked",
+        )
+        .unwrap();
+    assert_eq!(out[2].rows, [[Int(3)], [Int(4)]]);
+    assert_eq!(out[4].rows, [[Int(2)]]);
+}
+
+#[test]
 fn variable_patterns_work_in_like_operators_and_functions() {
     let mut db = Session::default();
     let out = db

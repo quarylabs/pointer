@@ -1,5 +1,5 @@
 use super::variables::{Action, Lookup};
-use super::{Catalog, Output, Parser, Result, Session, query::Statement};
+use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
@@ -141,15 +141,19 @@ impl Session {
         Ok(Output::default())
     }
 
-    pub(super) fn run_statement(&mut self, stmt: Statement) -> Result<super::query::Table> {
+    pub(super) fn with_catalog<T>(
+        &mut self,
+        read_only: bool,
+        run: impl FnOnce(&mut Catalog) -> Result<T>,
+    ) -> Result<T> {
         let Some(tx) = &mut self.transaction else {
-            if matches!(stmt, Statement::Read(_)) && Arc::strong_count(&self.committed) > 1 {
+            if read_only && Arc::strong_count(&self.committed) > 1 {
                 // Keep a consistent view without locking out other connections during evaluation.
                 let mut snapshot = self.committed.lock().unwrap().clone();
-                return snapshot.run(stmt);
+                return run(&mut snapshot);
             }
-            return self.committed.lock().unwrap().run(stmt);
+            return run(&mut self.committed.lock().unwrap());
         };
-        tx.working.run(stmt)
+        run(&mut tx.working)
     }
 }

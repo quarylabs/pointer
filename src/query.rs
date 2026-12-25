@@ -7,7 +7,14 @@ use mutation::Mutation;
 pub(super) use mutation::StoredTable;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
-use window::Window;
+use window::Qualify;
+pub(super) use window::Window;
+
+pub(super) struct SelectAlias {
+    pub(super) name: String,
+    pub(super) slot: usize,
+    pub(super) used: bool,
+}
 
 #[derive(Hash, PartialEq, Eq)]
 enum GroupKey {
@@ -58,7 +65,13 @@ pub(super) enum Statement {
         Vec<constraint::Definition>,
     ),
     CreateAs(String, Query),
-    Insert(String, Option<Vec<String>>, Query, bool),
+    Insert(
+        String,
+        Option<Vec<String>>,
+        Query,
+        bool,
+        Vec<mutation::Returning>,
+    ),
     Mutate(String, Mutation),
     Read(Query),
 }
@@ -146,6 +159,7 @@ pub(super) enum Term {
         sources: Vec<FromItem>,
         filter: Option<Expr>,
         group: Option<Expr>,
+        qualify: Option<Box<Qualify>>,
     },
 }
 pub(super) enum Item {
@@ -551,10 +565,16 @@ impl Parser {
                 self.require("do")?;
                 self.require("nothing")?;
             }
-            Ok(Statement::Insert(name, columns, query, skip_conflicts))
+            Ok(Statement::Insert(
+                name,
+                columns,
+                query,
+                skip_conflicts,
+                self.returning()?,
+            ))
         } else if self.keyword("update") {
             let name = self.ident()?;
-            let alias = self.alias()?;
+            let alias = self.alias()?.map(|a| a.to_ascii_lowercase());
             self.require("set")?;
             let mut assignments = vec![];
             loop {
@@ -587,13 +607,14 @@ impl Parser {
                     alias,
                     sources,
                     filter: self.filter()?,
+                    returning: self.returning()?,
                 },
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
             Ok(Statement::Mutate(
                 self.ident()?,
-                Mutation::Delete(self.filter()?),
+                Mutation::Delete(self.filter()?, self.returning()?),
             ))
         } else if self.keyword("alter") {
             self.require("table")?;
@@ -659,6 +680,7 @@ impl Parser {
                     sources,
                     filter,
                     group,
+                    qualify: self.qualify()?,
                 });
             }
             if !self.keyword("union") {
@@ -898,6 +920,7 @@ impl Query {
                 sources,
                 filter: None,
                 group: None,
+                qualify: None,
             },
         ] = self.terms.as_slice()
             && matches!(items.as_slice(), [Item::Star])
@@ -914,10 +937,10 @@ impl Query {
 }
 
 impl Catalog {
-    pub(super) fn run(&mut self, stmt: Statement) -> Result<Table> {
+    pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
-            Statement::Read(q) => return self.query(q),
+            Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q) => {
                 let name = display_name.to_ascii_lowercase();
                 if self.tables.contains_key(&name) {
@@ -973,19 +996,25 @@ impl Catalog {
                 }
                 self.tables.insert(name, Arc::new(stored));
             }
-            Statement::Mutate(name, change) => self.mutate(name, change)?,
-            Statement::Insert(name, columns, q, skip_conflicts) => {
+            Statement::Mutate(name, change) => return self.mutate(name, change),
+            Statement::Insert(name, columns, q, skip_conflicts, returning) => {
                 let data = self.query(q)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data, skip_conflicts)?;
+                return Arc::make_mut(table).insert(
+                    &name,
+                    columns,
+                    data,
+                    skip_conflicts,
+                    returning,
+                );
             }
         }
-        Ok(Table::default())
+        Ok(Output::default())
     }
-    fn query(&self, q: Query) -> Result<Table> {
+    pub(super) fn query(&self, q: Query) -> Result<Table> {
         let limit = q.limit.as_ref().map(Limit::count).transpose()?;
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
@@ -1046,7 +1075,8 @@ impl Catalog {
                     sources,
                     filter,
                     group,
-                } => self.select(items, sources, filter, group, result.rows.len())?,
+                    qualify,
+                } => self.select(items, sources, filter, group, qualify, result.rows.len())?,
             };
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
@@ -1153,6 +1183,7 @@ impl Catalog {
         sources: Vec<FromItem>,
         mut filter: Option<Expr>,
         group: Option<Expr>,
+        mut qualify: Option<Box<Qualify>>,
         prior_rows: usize,
     ) -> Result<Table> {
         let mut types = vec![];
@@ -1177,7 +1208,17 @@ impl Catalog {
         let mut exprs = vec![];
         let mut aggregates = vec![];
         let mut windows = vec![];
+        let mut aliases = vec![];
         for item in items {
+            if qualify.is_some()
+                && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
+            {
+                aliases.push(SelectAlias {
+                    slot: exprs.len(),
+                    name: alias.clone(),
+                    used: false,
+                });
+            }
             match item {
                 Item::Window(mut window, alias) => {
                     for key in &mut window.keys {
@@ -1241,6 +1282,16 @@ impl Catalog {
             }
             Ok(values)
         };
+        let hidden = qualify.as_ref().map_or(0, |q| q.windows.len());
+        if let Some(q) = &mut qualify {
+            if windows.is_empty() && q.windows.is_empty() {
+                return Err("QUALIFY requires a window function".into());
+            }
+            q.bind(&names, &mut aliases)?;
+            for (i, window) in q.windows.drain(..).enumerate() {
+                windows.push((exprs.len() + i, window));
+            }
+        }
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
             return Err("ranking over grouped results requires a derived table".into());
         }
@@ -1258,7 +1309,7 @@ impl Catalog {
             out.rows.push(project(&[])?);
         }
         // Reject a known oversized UNION before widening its next branch.
-        if filter.is_none() && group.is_none() && aggregates.is_empty() {
+        if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
         }
         if !windows.is_empty() {
@@ -1271,12 +1322,23 @@ impl Catalog {
                 }
                 selected.push(row);
             }
-            check_union_size(prior_rows, selected.len())?;
-            for row in &selected {
-                out.rows.push(project(row)?);
+            let mut ranks = vec![];
+            if qualify.is_some() {
+                ranks.extend(windows.iter().map(|(i, _)| *i).filter(|i| *i < exprs.len()));
+                out.rows
+                    .resize_with(selected.len(), || vec![Value::Null; exprs.len() + hidden]);
+            } else {
+                check_union_size(prior_rows, selected.len())?;
+                for row in &selected {
+                    out.rows.push(project(row)?);
+                }
             }
             for (slot, window) in windows {
                 window.apply(&selected, &mut out.rows, slot)?;
+            }
+            if let Some(q) = qualify {
+                q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
+                check_union_size(prior_rows, out.rows.len())?;
             }
             return Ok(Table { types, data: out });
         }
