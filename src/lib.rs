@@ -158,6 +158,50 @@ impl Parser {
         Ok(left)
     }
 }
+struct Binding {
+    table: Option<String>,
+    name: String,
+    slot: usize,
+    // USING keeps the qualified slot, but redirects or hides the bare name and *.
+    visible: Option<usize>,
+}
+
+impl Binding {
+    fn new(table: Option<String>, name: String, slot: usize) -> Self {
+        Self {
+            table,
+            name,
+            slot,
+            visible: Some(slot),
+        }
+    }
+
+    fn lookup(names: &[Self], qualifier: &Option<String>, name: &str) -> Result<(usize, usize)> {
+        let mut matches = names
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.name == name)
+            .filter_map(|(i, b)| b.resolve(qualifier).map(|slot| (i, slot)));
+        let found = matches
+            .next()
+            .ok_or_else(|| format!("unknown column {name}"))?;
+        if matches.next().is_some() {
+            return Err(format!("ambiguous column {name}"));
+        }
+        Ok(found)
+    }
+
+    fn resolve(&self, qualifier: &Option<String>) -> Option<usize> {
+        if qualifier.is_none() {
+            self.visible
+        } else if qualifier == &self.table {
+            Some(self.slot)
+        } else {
+            None
+        }
+    }
+}
+
 enum Expr {
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
@@ -185,20 +229,10 @@ impl Expr {
             }
         }
     }
-    fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
+    fn bind(&mut self, names: &[Binding]) -> Result<()> {
         match self {
             Self::Column(qualifier, name) => {
-                let mut slots = names
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (q, n))| n == name && (qualifier.is_none() || q == qualifier));
-                let slot = slots
-                    .next()
-                    .ok_or_else(|| format!("unknown column {name}"))?
-                    .0;
-                if slots.next().is_some() {
-                    return Err(format!("ambiguous column {name}"));
-                }
+                let (_, slot) = Binding::lookup(names, qualifier, name)?;
                 *self = Self::Slot(slot);
             }
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,

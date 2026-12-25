@@ -5,7 +5,7 @@ pub(super) fn check_name(name: &str) -> Result<()> {
     if name.eq_ignore_ascii_case("threads") || name.eq_ignore_ascii_case("worker_threads") {
         Ok(())
     } else {
-        Err(format!("unsupported setting {name}"))
+        Err(format!("unsupported setting {name}").into())
     }
 }
 
@@ -45,7 +45,10 @@ impl Threads {
     ) -> Result<()> {
         const GRAIN: usize = 16_384;
         let partitions = rows.len() / GRAIN;
-        if partitions < 2 {
+        // Large materializations allocate a separate buffer per row. Keep them
+        // on one allocator arena to avoid contention and stranded capacity.
+        const PARALLEL_ROW_BYTES: usize = 8 * 1024 * 1024;
+        if partitions < 2 || std::mem::size_of_val(rows) > PARALLEL_ROW_BYTES {
             return work(0, rows);
         }
         let reservation = {
@@ -91,7 +94,13 @@ impl Threads {
     }
 
     pub(super) fn set(&self, value: Option<Expr>) -> Result<()> {
-        let n = match value.map(|x| x.eval(&[])).transpose()? {
+        let n = match value
+            .map(|mut x| {
+                x.bind(&[], &[])?;
+                x.eval(&[])
+            })
+            .transpose()?
+        {
             None => self.default,
             Some(Value::Int(n)) => n,
             Some(Value::Text(s)) => s
@@ -107,7 +116,7 @@ impl Threads {
             return Err("Syntax Error: Must have at least 1 thread!".into());
         }
         if n > MAX_THREADS {
-            return Err(format!("thread limit is {MAX_THREADS}"));
+            return Err(format!("thread limit is {MAX_THREADS}").into());
         }
         self.state.lock().unwrap().limit = n;
         Ok(())
@@ -130,6 +139,21 @@ mod tests {
     use super::*;
     use crate::Session;
     use std::collections::HashSet;
+
+    #[test]
+    fn large_row_buffers_stay_on_the_calling_thread() {
+        let threads = Threads::default();
+        threads.set(Some(Expr::Literal(Value::Int(16)))).unwrap();
+        let caller = thread::current().id();
+        let mut rows = vec![vec![]; 1_000_000];
+        threads
+            .for_rows(&mut rows, |offset, chunk| {
+                assert_eq!(thread::current().id(), caller);
+                assert_eq!((offset, chunk.len()), (0, 1_000_000));
+                Ok(())
+            })
+            .unwrap();
+    }
 
     #[test]
     fn sql_controls_actual_workers_and_shares_reservations() {

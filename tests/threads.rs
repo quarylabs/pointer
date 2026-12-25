@@ -64,7 +64,7 @@ fn parallel_range_and_projection_keep_order_and_fail_atomically() {
     assert_eq!(db.execute_one(sql).unwrap().rows, serial.rows);
     db.execute_one("create table t(i int)").unwrap();
     let err = db
-        .execute_one("insert into t select i + 2147423647 from range(70000) t(i)")
+        .execute_one("insert into t select i::int + 2147423647 from range(70000) t(i)")
         .unwrap_err();
     assert!(err.contains("overflow"), "{err}");
     assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
@@ -72,7 +72,7 @@ fn parallel_range_and_projection_keep_order_and_fail_atomically() {
         db.execute_one("select count(*) from range(70000)")
             .unwrap()
             .rows,
-        [[Value::Int(70000)]]
+        [[Value::BigInt(70000)]]
     );
 }
 

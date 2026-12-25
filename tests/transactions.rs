@@ -1,5 +1,24 @@
 use pointer::{Session, Value};
 
+#[test]
+fn snapshots_preserve_dates_and_decimals_but_not_connection_settings() {
+    let mut a = Session::default();
+    a.execute("create table t(d date, n decimal(6,2)); insert into t values (date 'epoch',1.25), (null,0); set null_order=first").unwrap();
+    let mut b = a.connect();
+    let query = "select d,n from t order by d";
+    b.execute_one("begin").unwrap();
+    a.execute("begin; update t set d=d+1,n=n+0.10; commit")
+        .unwrap();
+    assert_eq!(a.execute_one(query).unwrap().rows[0][0], Value::Null);
+    let before = b.execute_one(query).unwrap();
+    assert_eq!(before.rows[0][0].to_string(), "1970-01-01");
+    assert_eq!(before.rows[0][1].to_string(), "1.25");
+    b.execute_one("commit").unwrap();
+    let after = b.execute_one(query).unwrap();
+    assert_eq!(after.rows[0][0].to_string(), "1970-01-02");
+    assert_eq!(after.rows[0][1].to_string(), "1.35");
+}
+
 fn rows(db: &mut Session) -> Vec<Vec<Value>> {
     db.execute_one("select * from t").unwrap().rows
 }
@@ -45,17 +64,17 @@ fn concurrent_changes_follow_row_identity_and_rebase_private_appends() {
     assert_eq!(
         rows(&mut b),
         [
-            vec![Value::Int(1)],
-            vec![Value::Int(2)],
-            vec![Value::Int(4)]
+            vec![Value::BigInt(1)],
+            vec![Value::BigInt(2)],
+            vec![Value::BigInt(4)]
         ]
     );
     b.execute_one("commit").unwrap();
-    assert_eq!(rows(&mut a), [10, 2, 5, 4].map(|i| vec![Value::Int(i)]));
+    assert_eq!(rows(&mut a), [10, 2, 5, 4].map(|i| vec![Value::BigInt(i)]));
     a.execute("begin; delete from t where i=5").unwrap();
     b.execute("update t set i=9 where i=4").unwrap();
     a.execute_one("commit").unwrap();
-    assert_eq!(rows(&mut b), [10, 2, 9].map(|i| vec![Value::Int(i)]));
+    assert_eq!(rows(&mut b), [10, 2, 9].map(|i| vec![Value::BigInt(i)]));
 }
 
 #[test]

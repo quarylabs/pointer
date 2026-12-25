@@ -1,5 +1,5 @@
 mod mutation;
-use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
+use super::{Binding, Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -115,7 +115,7 @@ pub(super) enum Term {
     },
 }
 pub(super) enum Item {
-    Star,
+    Star(Option<String>),
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
 }
@@ -159,7 +159,13 @@ impl Aggregate {
 }
 pub(super) struct FromItem {
     first: Source,
-    joins: Vec<(Join, Source, Option<Expr>)>,
+    joins: Vec<(Join, Source, Condition)>,
+}
+
+enum Condition {
+    Cross,
+    On(Expr),
+    Using(Vec<String>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -174,24 +180,59 @@ enum Join {
 }
 
 struct Input {
-    names: Vec<(Option<String>, String)>,
+    names: Vec<Binding>,
     columns: Vec<Type>,
     rows: Vec<super::Row>,
 }
 
 impl Input {
-    fn join(&mut self, kind: Join, right: Input, mut on: Option<Expr>) -> Result<()> {
-        let left_width = self.names.len();
-        let right_width = right.names.len();
-        self.names.extend(right.names);
-        if let Some(expr) = &mut on {
+    fn join(&mut self, kind: Join, mut right: Input, condition: Condition) -> Result<()> {
+        let left_width = self.columns.len();
+        let right_width = right.columns.len();
+        let left_names = self.names.len();
+        let existence = matches!(kind, Join::Semi | Join::Anti);
+        let mut predicates = vec![];
+        let mut coalesce = vec![];
+        self.columns.extend_from_slice(&right.columns);
+        match condition {
+            Condition::Cross => (),
+            Condition::On(expr) => predicates.push(expr),
+            Condition::Using(keys) => {
+                for key in keys {
+                    let (li, l) = Binding::lookup(&self.names, &None, &key)?;
+                    let (ri, r) = Binding::lookup(&right.names, &None, &key)?;
+                    let r = left_width + r;
+                    predicates.push(Expr::Binary(
+                        Box::new(Expr::Slot(l)),
+                        Token::Eq,
+                        Box::new(Expr::Slot(r)),
+                    ));
+                    right.names[ri].visible = None;
+                    if kind == Join::Right {
+                        self.names[li].visible = Some(r);
+                    } else if kind == Join::Full {
+                        let ty = self.columns[l].common(self.columns[r]);
+                        if ty == Type::Mixed {
+                            return Err(format!("incompatible USING types for {key}"));
+                        }
+                        self.names[li].visible = Some(self.columns.len());
+                        coalesce.push((l, r));
+                        self.columns.push(ty);
+                    }
+                }
+            }
+        }
+        for mut binding in right.names {
+            binding.slot += left_width;
+            binding.visible = binding.visible.map(|slot| slot + left_width);
+            self.names.push(binding);
+        }
+        for expr in &mut predicates {
             expr.bind(&self.names)?;
         }
-        let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
-            self.names.truncate(left_width);
-        } else {
-            self.columns.extend(right.columns);
+            self.names.truncate(left_names);
+            self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
@@ -202,10 +243,13 @@ impl Input {
             let mut matched = false;
             for (i, r) in right.rows.iter().enumerate() {
                 left.extend_from_slice(r);
-                let hit = match &on {
-                    Some(expr) => expr.matches_filter(&left)?,
-                    None => true,
-                };
+                let mut hit = true;
+                for expr in &predicates {
+                    if !expr.matches_filter(&left)? {
+                        hit = false;
+                        break;
+                    }
+                }
                 if hit && !existence {
                     rows.push(left.clone());
                 }
@@ -236,6 +280,18 @@ impl Input {
         }
         if rows.len() > MAX_PRODUCT_ROWS {
             return Err("join result limit".into());
+        }
+        if !coalesce.is_empty() {
+            for row in &mut rows {
+                for &(l, r) in &coalesce {
+                    let value = if row[l] == Value::Null {
+                        &row[r]
+                    } else {
+                        &row[l]
+                    };
+                    row.push(value.clone().cast(self.columns[row.len()])?);
+                }
+            }
         }
         self.rows = rows;
         Ok(())
@@ -453,7 +509,15 @@ impl Parser {
                 let mut items = vec![];
                 loop {
                     if self.eat(Token::Mul) {
-                        items.push(Item::Star)
+                        items.push(Item::Star(None))
+                    } else if matches!(
+                        self.tokens.as_slice(),
+                        [Token::Word(_), Token::Period, Token::Mul, ..]
+                    ) {
+                        let table = self.ident()?;
+                        self.expect(Token::Period)?;
+                        self.expect(Token::Mul)?;
+                        items.push(Item::Star(Some(table)))
                     } else if self.function("count") {
                         let arg = if self.eat(Token::Mul) || self.peek() == &Token::RParen {
                             None
@@ -484,13 +548,8 @@ impl Parser {
                         let mut joins = vec![];
                         while let Some(kind) = self.join_kind()? {
                             let right = self.source(depth)?;
-                            let on = if kind == Join::Cross {
-                                None
-                            } else {
-                                self.require("on")?;
-                                Some(self.expr(0, 0)?)
-                            };
-                            joins.push((kind, right, on));
+                            let condition = self.join_condition(kind)?;
+                            joins.push((kind, right, condition));
                         }
                         sources.push(FromItem { first, joins });
                         if !self.eat(Token::Comma) {
@@ -585,6 +644,29 @@ impl Parser {
             self.tokens.next();
         }
         Ok(Term::Values(rows))
+    }
+    fn join_condition(&mut self, kind: Join) -> Result<Condition> {
+        Ok(if kind == Join::Cross {
+            Condition::Cross
+        } else if self.keyword("using") {
+            self.expect(Token::LParen)?;
+            let mut keys = vec![];
+            let mut seen = HashSet::new();
+            loop {
+                let key = self.ident()?;
+                if seen.insert(key.clone()) {
+                    keys.push(key);
+                }
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(Token::RParen)?;
+            Condition::Using(keys)
+        } else {
+            self.require("on")?;
+            Condition::On(self.expr(0, 0)?)
+        })
     }
     fn join_kind(&mut self) -> Result<Option<Join>> {
         if self.keyword("join") {
@@ -852,7 +934,8 @@ impl Catalog {
                 .data
                 .names
                 .into_iter()
-                .map(|n| (qualifier.clone(), n))
+                .enumerate()
+                .map(|(i, n)| Binding::new(qualifier.clone(), n, i))
                 .collect(),
             columns: data.types,
             rows: data.data.rows,
@@ -870,11 +953,11 @@ impl Catalog {
         let mut input: Option<Input> = None;
         for source in sources {
             let mut chain = self.scan(source.first)?;
-            for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right)?, on)?;
+            for (kind, right, condition) in source.joins {
+                chain.join(kind, self.scan(right)?, condition)?;
             }
             if let Some(left) = &mut input {
-                left.join(Join::Cross, chain, None)?;
+                left.join(Join::Cross, chain, Condition::Cross)?;
             } else {
                 input = Some(chain);
             }
@@ -933,14 +1016,17 @@ impl Catalog {
                     }
                     aggregates.push((exprs.len() - 1, agg));
                 }
-                Item::Star => {
-                    if names.is_empty() {
-                        return Err("star requires a source".into());
+                Item::Star(qualifier) => {
+                    let start = exprs.len();
+                    for binding in &names {
+                        if let Some(i) = binding.resolve(&qualifier) {
+                            out.names.push(binding.name.clone());
+                            exprs.push(Expr::Slot(i));
+                            types.push(columns[i]);
+                        }
                     }
-                    for (i, (_, n)) in names.iter().enumerate() {
-                        out.names.push(n.clone());
-                        exprs.push(Expr::Slot(i));
-                        types.push(columns[i]);
+                    if exprs.len() == start {
+                        return Err("star requires a source".into());
                     }
                 }
                 Item::Expression(mut x, alias) => {

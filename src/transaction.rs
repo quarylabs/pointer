@@ -50,7 +50,7 @@ impl Transaction {
                     next.tables.remove(name);
                 }
             } else if let Some(table) = local {
-                Arc::make_mut(current).merge(base, table)?;
+                Arc::make_mut(current).merge(name, base, table)?;
             } else {
                 return Err("transaction conflict: table changed".into());
             }
@@ -58,6 +58,49 @@ impl Transaction {
         for (name, table) in self.working.tables {
             if !self.base.tables.contains_key(&name) && next.tables.insert(name, table).is_some() {
                 return Err("transaction conflict: table created".into());
+            }
+        }
+        for (name, base) in &self.base.views {
+            if self
+                .working
+                .views
+                .get(name)
+                .is_some_and(|v| Arc::ptr_eq(v, base))
+            {
+                continue;
+            }
+            if !next
+                .views
+                .remove(name)
+                .is_some_and(|v| Arc::ptr_eq(&v, base))
+            {
+                return Err("transaction conflict: view changed".into());
+            }
+        }
+        for (name, view) in self.working.views {
+            if self
+                .base
+                .views
+                .get(&name)
+                .is_some_and(|v| Arc::ptr_eq(v, &view))
+            {
+                continue;
+            }
+            if next.views.insert(name, view).is_some() {
+                return Err("transaction conflict: view created".into());
+            }
+        }
+        if next.views.keys().any(|name| next.tables.contains_key(name)) {
+            return Err("transaction conflict: relation created".into());
+        }
+        // Disjoint replacements can each bind in isolation but form a cycle together.
+        for (name, view) in &next.views {
+            if !committed
+                .views
+                .get(name)
+                .is_some_and(|old| Arc::ptr_eq(old, view))
+            {
+                next.check_view_cycle(name, view)?;
             }
         }
         *committed = next;
@@ -71,6 +114,7 @@ impl Session {
         Self {
             committed: self.committed.clone(),
             transaction: None,
+            default_null_order: Default::default(),
         }
     }
 
@@ -114,14 +158,21 @@ impl Session {
                     {
                         // Keep a consistent view without locking out other connections during evaluation.
                         let mut snapshot = self.committed.lock().unwrap().clone();
-                        return snapshot.run(stmt);
+                        return snapshot.run(stmt, &mut self.default_null_order);
                     }
-                    return self.committed.lock().unwrap().run(stmt);
+                    return self
+                        .committed
+                        .lock()
+                        .unwrap()
+                        .run(stmt, &mut self.default_null_order);
                 };
                 if tx.aborted {
                     return Err("transaction is aborted".into());
                 }
-                return tx.working.run(stmt).inspect_err(|_| self.abort());
+                return tx
+                    .working
+                    .run(stmt, &mut self.default_null_order)
+                    .inspect_err(|_| self.abort());
             }
         }
         Ok(Output::default())

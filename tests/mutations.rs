@@ -98,8 +98,8 @@ fn writes_read_old_rows_and_keep_column_types() {
     assert_eq!(
         db.execute_one("select * from t order by j").unwrap().rows,
         [
-            vec![Text("12".into()), Int(1)],
-            vec![Text("16".into()), Int(3)]
+            vec![Text("12".into()), BigInt(1)],
+            vec![Text("16".into()), BigInt(3)]
         ]
     );
     db.execute("update t set i=7; delete from t where i='7'")
@@ -108,7 +108,7 @@ fn writes_read_old_rows_and_keep_column_types() {
         db.execute_one("select count(*), sum(j) from t")
             .unwrap()
             .rows,
-        [vec![Int(0), Null]]
+        [vec![BigInt(0), Null]]
     );
 }
 
@@ -116,12 +116,14 @@ fn writes_read_old_rows_and_keep_column_types() {
 fn sum_uses_the_inferred_width_from_the_first_row() {
     let mut db = Session::default();
     let out = db
-        .execute_one("select sum(v) from (values (2147483647),(1),(0.5)) t(v)")
+        .execute_one("select sum(v) from (values (2147483647),(1),(0.5::double)) t(v)")
         .unwrap();
     assert_eq!(out.rows, [vec![Real(2147483648.5)]]);
-    assert!(
+    assert_eq!(
         db.execute_one("select sum(v) from (values (2147483647),(1)) t(v)")
-            .is_err()
+            .unwrap()
+            .rows,
+        [vec![HugeInt(2147483648)]]
     );
 }
 
@@ -129,7 +131,7 @@ fn sum_uses_the_inferred_width_from_the_first_row() {
 fn sum_and_remainder_handle_nulls_and_signs() {
     let mut db = Session::default();
     assert_eq!(
-        db.execute_one("select -5%2, 2+5%3, 1%0, null%2, 5.5%2")
+        db.execute_one("select -5%2, 2+5%3, 1%0, null%2, 5.5::double%2")
             .unwrap()
             .rows,
         [vec![Int(-1), Int(4), Null, Null, Real(1.5)]]
@@ -141,6 +143,6 @@ fn sum_and_remainder_handle_nulls_and_signs() {
         )
         .unwrap()
         .rows,
-        [vec![Int(1), Int(6), Real(6.)], vec![Int(2), Null, Null]]
+        [vec![Int(1), HugeInt(6), Real(6.)], vec![Int(2), Null, Null]]
     );
 }

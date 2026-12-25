@@ -1,11 +1,91 @@
 //! Run each file in a fresh, resource-limited copy of this executable.
-use pointer::{Output, Session, Value};
+#[path = "score/constraint.rs"]
+mod constraint;
+#[path = "score/fixtures.rs"]
+mod fixtures;
+use pointer::{Error, Output, Session, Value};
 use std::{
     collections::HashMap,
     env, fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
+
+// DuckDB also uses <REGEX> with literal phrases separated by .*. Accept only
+// that subset, anchored to a class and a detail, or the complete detail.
+fn diagnostic_pattern(pattern: &str, class: &str, detail: &str) -> bool {
+    let body = pattern.strip_prefix(".*").unwrap_or(pattern);
+    let Some((prefix, rest)) = body.split_once(".*") else {
+        return pattern.starts_with(".*") && body == detail && literal(body);
+    };
+    if prefix == detail && pattern.starts_with(".*") && rest.is_empty() && literal(prefix) {
+        return true;
+    }
+    if prefix != class {
+        return false;
+    }
+    let phrase = rest.strip_suffix(".*").unwrap_or(rest);
+    if !literal(phrase) || phrase.split_whitespace().count() < 2 {
+        return false;
+    }
+    detail.match_indices(phrase).any(|(i, _)| {
+        let end = i + phrase.len();
+        (i == 0 || detail[..i].ends_with(' '))
+            && (end == detail.len() || (rest.ends_with(".*") && detail[end..].starts_with(' ')))
+    })
+}
+
+fn literal(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ')
+}
+
+fn verified_error(error: &Error, expected: &str) -> bool {
+    if let Error::Constraint(v) = error {
+        return constraint::verified(v, expected);
+    }
+    let Some((class, detail)) = error.numeric_diagnostic() else {
+        return false;
+    };
+    if matches!(error, Error::Overflow(_))
+        && matches!(expected, "Overflow" | "Out of Range Error: Overflow")
+    {
+        return true;
+    }
+    if matches!(error, Error::InvalidNumericText) && expected == "invalid numeric cast" {
+        return true;
+    }
+    if matches!(error, Error::DecimalConversion(_)) {
+        if expected == "Could not cast value" && detail.starts_with("Could not cast value ") {
+            return true;
+        }
+        if let Some(body) = expected
+            .strip_prefix("<REGEX>:Conversion Error.*")
+            .and_then(|s| s.strip_suffix(".*"))
+            && let Some((first, last)) = body.split_once(".*")
+            && literal(first)
+            && first.split_whitespace().count() >= 2
+            && literal(last)
+            && last
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.len() >= 2)
+            && let Some(rest) = detail.strip_prefix(first)
+        {
+            return rest.starts_with(' ')
+                && rest.match_indices(last).any(|(i, _)| {
+                    rest[..i].ends_with(' ')
+                        && rest[i + last.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !c.is_ascii_alphanumeric())
+                });
+        }
+    }
+    match expected.strip_prefix("<REGEX>:") {
+        Some(pattern) => diagnostic_pattern(pattern, class, detail),
+        None => expected == detail || expected == class || expected == error.to_string(),
+    }
+}
 
 fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), String> {
     let ["query", types, order @ ..] = header else {
@@ -25,6 +105,10 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
         ));
     }
     let mut wanted: Vec<Vec<_>> = expected.iter().map(|s| s.split('\t').collect()).collect();
+    // SQLLogicTest also permits one value per line in row-major order.
+    if width > 1 && wanted.iter().all(|r| r.len() == 1) && expected.len().is_multiple_of(width) {
+        wanted = expected.chunks_exact(width).map(<[_]>::to_vec).collect();
+    }
     if wanted.iter().any(|r| r.len() != width) {
         return Err("unsupported expected row width".into());
     }
@@ -61,11 +145,38 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
                             && n.is_finite()
                             && (x - n).abs() <= n.abs() * 0.01 + 1e-8)
                 }),
+                Value::Decimal(d) => {
+                    // Compare exact decimal values, ignoring only fractional padding.
+                    fn normalized(s: &str) -> &str {
+                        if let Some((whole, frac)) = s.split_once('.')
+                            && !frac.is_empty()
+                            && frac.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            let trimmed = s.trim_end_matches('0');
+                            return if trimmed.ends_with('.') {
+                                whole
+                            } else {
+                                trimmed
+                            };
+                        }
+                        s
+                    }
+                    normalized(&d.to_string()) == normalized(s)
+                }
                 Value::Bool(b) => {
                     s.eq_ignore_ascii_case(if *b { "true" } else { "false" })
                         || s == if *b { "1" } else { "0" }
                 }
+                Value::TinyInt(n) => s.parse::<i8>() == Ok(*n),
+                Value::SmallInt(n) => s.parse::<i16>() == Ok(*n),
                 Value::Int(n) => s.parse::<i32>() == Ok(*n),
+                Value::BigInt(n) => s.parse::<i64>() == Ok(*n),
+                Value::HugeInt(n) => s.parse::<i128>() == Ok(*n),
+                Value::UTinyInt(n) => s.parse::<u8>() == Ok(*n),
+                Value::USmallInt(n) => s.parse::<u16>() == Ok(*n),
+                Value::UInt(n) => s.parse::<u32>() == Ok(*n),
+                Value::UBigInt(n) => s.parse::<u64>() == Ok(*n),
+                Value::UHugeInt(n) => s.parse::<u128>() == Ok(*n),
                 Value::Text(t) if t.is_empty() => s == "(empty)",
                 _ => v.to_string() == s,
             };
@@ -249,9 +360,12 @@ fn record(
         ["statement", "ok"] if expected.is_none() => db.execute_one(&sql).map(|_| ()),
         ["statement", "error"] => {
             // Only accept explicitly checked execution errors, never parse/feature failures.
-            let err = db.execute_one(&sql).err().ok_or("expected error")?;
-            if matches!(err.as_str(), "integer overflow" | "invalid numeric cast")
-                && expected == Some(&[err.as_str()][..])
+            let err = db
+                .execute_one_detailed(&sql)
+                .err()
+                .ok_or("expected error")?;
+            if let Some([wanted]) = expected
+                && verified_error(&err, wanted)
             {
                 Ok(())
             } else {
@@ -264,13 +378,14 @@ fn record(
 
 fn require(name: &str) -> Result<(), String> {
     let present = match name.to_ascii_lowercase().as_str() {
+        "json" => true,
         "64bit" => cfg!(target_pointer_width = "64"),
         "linux" => cfg!(target_os = "linux"),
         "windows" => cfg!(windows),
         "notwindows" => !cfg!(windows),
         "notmingw" => !cfg!(all(windows, target_env = "gnu")),
         "notmusl" => !cfg!(target_env = "musl"),
-        // run owns one shared in-memory database for the entire file. There is
+        // run owns one in-memory Session for the entire file. There is
         // neither forced disk storage nor a between-query reload to disable.
         "skip_reload" | "noforcestorage" | "no_force_storage" => return Ok(()),
         _ => return Err(format!("unsupported requirement: {name}")),
@@ -282,7 +397,12 @@ fn require(name: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 fn run(input: &str) -> (usize, usize, String) {
+    run_with(input, Session::default())
+}
+
+fn run_with(input: &str, default: Session) -> (usize, usize, String) {
     let lines: Vec<_> = input.lines().collect();
     let mut records = vec![];
     for mut block in lines.split(|s| s.trim().is_empty()) {
@@ -306,7 +426,11 @@ fn run(input: &str) -> (usize, usize, String) {
     if records.is_empty() {
         return (0, 0, "empty".into());
     }
-    match execute(&records, 0..records.len(), Connections::default(), vec![]) {
+    let connections = Connections {
+        default,
+        ..Connections::default()
+    };
+    match execute(&records, 0..records.len(), connections, vec![]) {
         Ok(()) => (records.len(), records.len(), "PASS".into()),
         Err((i, message)) if i == records.len() => (i, i, message),
         Err((i, message)) => (i, records.len(), format!("record {}: {message}", i + 1)),
@@ -493,7 +617,11 @@ fn main() -> io::Result<()> {
                 return Ok(());
             }
         };
-        let (passed, total, status) = run(&input);
+        let session = match args.next() {
+            Some(dir) => fixtures::session(Path::new(&dir))?,
+            None => Session::default(),
+        };
+        let (passed, total, status) = run_with(&input, session);
         println!(
             "{passed}\t{total}\t{}",
             status
@@ -505,6 +633,14 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     let root = Path::new(&root);
+    let fixtures = match (args.next(), args.next(), args.next()) {
+        (None, None, None) => None,
+        (Some(flag), Some(dir), None) if flag == "--fixture-root" => {
+            fixtures::session(Path::new(&dir))?;
+            Some(dir)
+        }
+        _ => return Err(io::Error::other("score TEST_SQL [--fixture-root DATA_CSV]")),
+    };
     let mut files = vec![];
     inventory(root, &mut files)?;
     files.sort();
@@ -530,6 +666,7 @@ fn main() -> io::Result<()> {
             .arg(&exe)
             .arg("--worker")
             .arg(&path)
+            .args(&fixtures)
             .output()?;
         let line = if out.status.success() {
             String::from_utf8_lossy(&out.stdout).trim_end().to_string()
@@ -775,6 +912,21 @@ select n from t
     }
 
     #[test]
+    fn json_requirement_still_checks_every_record() {
+        let sql = "require json\n\nquery I\nselect json_valid('[]')\n----\ntrue";
+        assert_eq!(run(sql).2, "PASS");
+        assert_ne!(run("require json").2, "PASS");
+        assert_ne!(run(&sql.replace("true", "false")).2, "PASS");
+        for tail in [
+            "statement ok\nselect json_unknown('[]')",
+            "statement error\nselect 'bad'::json\n----\nMalformed JSON",
+            "require parquet",
+        ] {
+            assert_ne!(run(&format!("{sql}\n\n{tail}")).2, "PASS");
+        }
+    }
+
+    #[test]
     fn checks_the_worker_target() {
         for (name, present) in [
             ("64bit", size_of::<usize>() == 8),
@@ -809,6 +961,29 @@ select n from t
     }
 
     #[test]
+    fn exact_decimal_and_flat_row_checks() {
+        assert_eq!(run("query II\nselect 1.20,2.00\n----\n1.2\n2").2, "PASS");
+        for expected in ["1.2", "1.2\n2\n3", "1.200000000000000001\n2", "2\n1.2"] {
+            assert_ne!(
+                run(&format!("query II\nselect 1.20,2.00\n----\n{expected}")).2,
+                "PASS"
+            );
+        }
+        let pattern = "<REGEX>:Conversion Error.*Casting value.*is out of range.*";
+        for (sql, pass) in [
+            ("9.99::decimal(2,1)", true),
+            ("'9.99'::decimal(2,1)", false),
+            ("1::decimal(0)", false),
+            ("1::unsupported", false),
+        ] {
+            assert_eq!(
+                run(&format!("statement error\nselect {sql}\n----\n{pattern}")).2 == "PASS",
+                pass
+            );
+        }
+    }
+
+    #[test]
     fn checks_order_and_values() {
         assert_eq!(run("query I rowsort\nvalues (2),(1)\n----\n1\n2").2, "PASS");
         assert_eq!(
@@ -820,6 +995,128 @@ select n from t
             "PASS"
         );
     }
+    #[test]
+    fn numeric_errors_require_the_right_runtime_diagnostic() {
+        for (sql, wanted) in [
+            (
+                "select factorial(-4)",
+                "factorial of a negative number is undefined",
+            ),
+            ("select 34!", "<REGEX>:.*Out of Range Error.*out of range.*"),
+            ("select binom(140,70)", "Value out of range"),
+            (
+                "select binom(4,-2)",
+                "binom with negative input is undefined",
+            ),
+            (
+                "select lcm(9223372036854775807,2)",
+                "lcm value is out of range",
+            ),
+            ("select 128::tinyint", "Conversion Error"),
+            ("select '255.5'::utinyint", "Conversion Error"),
+            (
+                "select 256::bigint::utinyint",
+                "Conversion Error: Type INT64 with value 256 can't be cast because the value is out of range for the destination type UINT8",
+            ),
+            (
+                "select 255::utinyint + 1",
+                "Out of Range Error: Overflow in addition of UINT8 (255 + 1)!",
+            ),
+            (
+                "select 'hello'::int",
+                "<REGEX>:.*Conversion Error.*Could not convert string.*",
+            ),
+            (
+                "select gcd(-9223372036854775808,0)",
+                "Overflow on abs(-9223372036854775808)",
+            ),
+            (
+                "select sum(170141183460469231731687303715884105727) from range(2)",
+                "Overflow in HUGEINT addition",
+            ),
+            (
+                "select 127::tinyint + 1",
+                "Out of Range Error: Overflow in addition of INT8 (127 + 1)!",
+            ),
+            ("select 1//0", "<REGEX>:.*Division by zero.*"),
+            (
+                "select (-32768)::smallint // -1",
+                "<REGEX>:Out of Range Error.*Overflow in division.*",
+            ),
+        ] {
+            let input =
+                format!("statement error\n{sql}\n----\n{wanted}\n\nquery I\nselect 42\n----\n42");
+            assert_eq!(run(&input).2, "PASS", "{input}");
+        }
+    }
+
+    #[test]
+    fn insert_target_binds_before_numeric_source() {
+        for target in ["missing", "t(unknown)", "t(i,i)"] {
+            let input = format!(
+                "statement ok\ncreate table t(i int)\n\nstatement error\ninsert into {target} values (35!)\n----\nValue out of range"
+            );
+            assert_ne!(run(&input).2, "PASS", "{target}");
+        }
+    }
+
+    #[test]
+    fn unrelated_failures_and_weak_patterns_never_count() {
+        for (sql, wanted) in [
+            ("select factorial(-3)", "Value out of range"),
+            ("select factorial(-3)", "factorial"),
+            ("select factorial(-3)", "<REGEX>:.*"),
+            ("select factorial(-3)", "<REGEX>:.*Error.*"),
+            (
+                "select factorial(-3)",
+                "<REGEX>:.*Out of Range Error.*out of range.*",
+            ),
+            ("select 35!", "<REGEX>:.*Out of Range Error.*[.*"),
+            ("select 35!", "Value out of range\nignored"),
+            ("select 35!", ""),
+            (
+                "select 170141183460469231731687303715884105727 + 1",
+                "Overflow in HUGEINT addition",
+            ),
+            ("select '0xFF'::int", "Conversion Error"),
+            ("select '0xFF'::utinyint", "Conversion Error"),
+            ("select '1_0'::uhugeint", "Conversion Error"),
+            (
+                "select 255::utinyint + 1",
+                "Out of Range Error: Overflow in addition of INT8 (255 + 1)!",
+            ),
+            ("select '1_000'::int", "Conversion Error"),
+            ("select '1e-9999999999'::int", "Conversion Error"),
+            ("select 'true'::boolean", "Conversion Error"),
+            ("select '1e100'::float", "Conversion Error"),
+            ("select 35!; select 2", "Value out of range"),
+            ("select 35!; unsupported", "Value out of range"),
+            ("select factorial(3.5)", "invalid argument to Factorial"),
+            (
+                "select missing(42)",
+                "<REGEX>:.*Out of Range Error.*out of range.*",
+            ),
+            (
+                "select 127::tinyint + 1",
+                "<REGEX>:Out of Range Error.*Overflow in division.*",
+            ),
+            (
+                "select 127::tinyint + 1",
+                "Out of Range Error: Overflow in addition of INT8 (127 + 2)!",
+            ),
+            ("select 127::tinyint + 1", "Conversion Error"),
+            ("select 1//0", "Out of Range Error"),
+            ("select null", "Value out of range"),
+        ] {
+            let input = format!("statement error\n{sql}\n----\n{wanted}");
+            assert_ne!(run(&input).2, "PASS", "{input}");
+        }
+        assert!(!verified_error(
+            &Error::Other("Value out of range".into()),
+            "Value out of range"
+        ));
+    }
+
     #[test]
     fn names_select_independent_transactions_across_records() {
         let input = "statement ok

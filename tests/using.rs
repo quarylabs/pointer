@@ -1,0 +1,105 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn using_matches_all_keys_and_keeps_left_order() {
+    let out = Session::default()
+        .execute_one(
+            r#"select * from (values (9,1,2),(8,null,2)) a(v,x,y)
+           join (values (2,1,5),(2,1,5),(3,1,6),(2,null,7)) b(y,x,w)
+           using (y,"X",x)"#,
+        )
+        .unwrap();
+    assert_eq!(out.names, ["v", "x", "y", "w"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(9), Int(1), Int(2), Int(5)],
+            vec![Int(9), Int(1), Int(2), Int(5)]
+        ]
+    );
+}
+
+#[test]
+fn full_join_coalesces_only_the_unqualified_key() {
+    let out = Session::default()
+        .execute_one(
+            "select *, a.*, b.k from (values (1),(2),(null)) a(k)
+         full outer join (values (2),(3),(null)) b(k) using(k) order by 1",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), Int(1), Null],
+            vec![Int(2), Int(2), Int(2)],
+            vec![Int(3), Null, Int(3)],
+            vec![Null, Null, Null],
+            vec![Null, Null, Null],
+        ]
+    );
+}
+
+#[test]
+fn chained_joins_match_previously_merged_slots() {
+    let out = Session::default()
+        .execute_one(
+            "select k, a.k, b.k, c.k, d.v from (values (1)) a(k)
+         full join (values (2)) b(k) using(k)
+         right join (values (2),(3)) c(k) using(k)
+         join (values (2,8),(3,9)) d(k,v) using(k)
+         join (values (3)) e(z) on k=e.z where k=3",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(3), Null, Null, Int(3), Int(9)]]);
+}
+
+#[test]
+fn comma_chain_offsets_and_grouping_use_merged_columns() {
+    let out = Session::default()
+        .execute_one(
+            "select k, count(b.k) from (values (9)) d(z),
+         (values (1)) a(k) full join (values (2),(2)) b(k) using(k)
+         group by k order by 1",
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 2);
+    assert_eq!(out.rows[0][0], Int(1));
+    assert_eq!(out.rows[1][0], Int(2));
+    assert_eq!(out.rows[1][1].to_string(), "2");
+}
+
+#[test]
+fn left_semi_and_anti_preserve_left_keys() {
+    let mut db = Session::default();
+    for (kind, expected) in [
+        ("left", vec![vec![Int(1)], vec![Int(1)], vec![Null]]),
+        ("semi", vec![vec![Int(1)]]),
+        ("anti", vec![vec![Null]]),
+    ] {
+        let sql = format!(
+            "select * from (values (1),(null)) a(k) {kind} join (values (1),(1),(null)) b(k) using(k)"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, expected);
+    }
+}
+
+#[test]
+fn rejects_missing_ambiguous_and_invalid_keys_even_without_rows() {
+    let mut db = Session::default();
+    db.execute("create table a(k int,v int); create table b(k int,w int)")
+        .unwrap();
+    for sql in [
+        "select * from a join b using(v)",
+        "select * from a join b using(w)",
+        "select * from a cross join b join a c using(k)",
+        "select * from a join b using(k) join a c using(v) where k=1",
+        "select * from a join b using()",
+        "select * from a join b using(a.k)",
+        "select * from a join b using(k+1)",
+        "select * from a cross join b using(k)",
+        "select b.k from a semi join b using(k)",
+        "select k from a join b on a.k=b.k",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}

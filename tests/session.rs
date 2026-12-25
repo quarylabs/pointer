@@ -14,6 +14,63 @@ fn order_by_all_distinguishes_quoted_alias() {
 }
 
 #[test]
+fn null_order_is_session_local_and_resolved_when_each_statement_runs() {
+    let mut db = Session::default();
+    let query = "values (1),(null) order by all desc limit 1";
+    let batch = db
+        .execute(&format!(
+            "{query}; set session DEFAULT_NULL_ORDER to 'NuLlS FiRsT'; {query};
+        reset null_order; {query}; pragma null_order = first"
+        ))
+        .unwrap();
+    assert_eq!(batch[0].rows, [vec![Int(1)]]);
+    assert_eq!(batch[2].rows, [vec![Null]]);
+    assert_eq!(batch[4].rows, [vec![Int(1)]]);
+    for invalid in [
+        "set default_null_order='unknown'",
+        "set default_null_order=last extra",
+        "set null_order=last; select 1",
+        "set global null_order=last",
+        "reset unknown",
+    ] {
+        assert!(db.execute_one(invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(db.execute_one(query).unwrap().rows, [vec![Null]]);
+    assert_eq!(
+        Session::default().execute_one(query).unwrap().rows,
+        [vec![Int(1)]]
+    );
+}
+
+#[test]
+fn null_order_modes_follow_each_keys_direction_unless_explicit() {
+    let mut db = Session::default();
+    for (mode, asc_first, desc_first) in [
+        ("nulls_first", true, true),
+        ("null last", false, false),
+        ("sqlite", true, false),
+        ("mysql", true, false),
+        ("nulls_first_on_asc_last_on_desc", true, false),
+        ("postgres", false, true),
+        ("nulls_last_on_asc_first_on_desc", false, true),
+    ] {
+        db.execute_one(&format!("set default_null_order='{mode}'"))
+            .unwrap();
+        let rows = db
+            .execute_one("values (1,1),(null,1),(1,null),(null,null) order by 1 asc, 2 desc")
+            .unwrap()
+            .rows;
+        assert_eq!(rows[0][0] == Null, asc_first, "{mode}");
+        assert_eq!(rows[0][1] == Null, desc_first, "{mode}");
+        let rows = db.execute_one(
+            "select * from (select null as i union all select 1 order by i nulls last limit 1) t
+             union all select null order by 1 desc nulls first"
+        ).unwrap().rows;
+        assert_eq!(rows, [vec![Null], vec![Int(1)]], "{mode}");
+    }
+}
+
+#[test]
 fn full_join_preserves_unmatched_rows_and_duplicates() {
     let mut db = Session::default();
     let out = db
@@ -38,7 +95,7 @@ fn full_join_preserves_unmatched_rows_and_duplicates() {
         db.execute_one("select * from range(0) a(x) right join range(1) b(y) on true")
             .unwrap()
             .rows,
-        [vec![Null, Int(0)]]
+        [vec![Null, BigInt(0)]]
     );
 }
 
@@ -52,7 +109,7 @@ fn join_filters_before_padding_and_where_after() {
         cross join range(2) c(z) where y is null group by x",
         )
         .unwrap();
-    assert_eq!(out.rows, [vec![Int(0), Int(0)]]);
+    assert_eq!(out.rows, [vec![BigInt(0), BigInt(0)]]);
     assert_eq!(
         db.execute_one(
             "select * from range(1) a(x) left join range(0) b(y) on true
@@ -60,7 +117,7 @@ fn join_filters_before_padding_and_where_after() {
         )
         .unwrap()
         .rows,
-        [vec![Int(0), Null, Int(0)]]
+        [vec![BigInt(0), Null, BigInt(0)]]
     );
 }
 
@@ -124,14 +181,14 @@ fn grouping_normalizes_numeric_width_before_projection() {
         let sql = format!("select x//2,count(*) from (values {rows}) r(x) group by x");
         assert_eq!(
             Session::default().execute_one(&sql).unwrap().rows,
-            [vec![Real(1.5), Int(2)]]
+            [vec![Real(1.5), BigInt(2)]]
         );
         let filtered = format!(
             "select x//2,min(x//2),count(*) from (values {rows}) r(x) where x//2=1 group by x"
         );
         assert_eq!(
             Session::default().execute_one(&filtered).unwrap().rows,
-            [vec![Real(1.5), Real(1.0), Int(1)]]
+            [vec![Real(1.5), Real(1.0), BigInt(1)]]
         );
         let derived = format!(
             "select k//2,m//2 from (select x as k,min(x) as m from (values {rows}) r(x) group by x) q"
@@ -150,13 +207,13 @@ fn stepped_ranges_and_conjunctions() {
         db.execute_one("select i from range(7,-2,-3) t(i) where i > 1 and i < 7")
             .unwrap()
             .rows,
-        [vec![Int(4)]]
+        [vec![BigInt(4)]]
     );
     assert_eq!(
         db.execute_one("select * from range(-2147483647,2147483647,2147483647)")
             .unwrap()
             .rows,
-        [vec![Int(-2147483647)], vec![Int(0)]]
+        [vec![BigInt(-2147483647)], vec![BigInt(0)]]
     );
     assert_eq!(
         db.execute_one("select null and false, true and null, 1=1 and 2>1 and true")
@@ -192,7 +249,7 @@ fn create_as_preserves_empty_and_nullable_types_atomically() {
     .unwrap();
     assert_eq!(
         db.execute_one("select * from t").unwrap().rows,
-        [vec![Int(3), Text("4".into())]]
+        [vec![BigInt(3), Text("4".into())]]
     );
     assert_eq!(
         db.execute_one("select * from u").unwrap().rows,
@@ -216,15 +273,18 @@ fn grouped_states_follow_filters_and_projection_order() {
                 where v is null group by t.k").unwrap();
     assert_eq!(
         db.execute_one("select * from g").unwrap().rows,
-        [vec![Int(0), Int(1), Null, Int(1), Int(2)]]
+        [vec![BigInt(0), Int(1), Null, BigInt(1), Int(2)]]
     );
     assert_eq!(
         db.execute_one("select k,count(*),min(v) from t where v>0 group by k order by k")
             .unwrap()
             .rows,
-        [vec![Int(1), Int(1), Int(4)], vec![Null, Int(2), Int(2)]]
+        [
+            vec![Int(1), BigInt(1), Int(4)],
+            vec![Null, BigInt(2), Int(2)]
+        ]
     );
-    assert_eq!(db.execute_one("select count(*) from (select k from t group by k union all select k from t group by k) q limit 9223372036854775807").unwrap().rows,[vec![Int(4)]]);
+    assert_eq!(db.execute_one("select count(*) from (select k from t group by k union all select k from t group by k) q limit 9223372036854775807").unwrap().rows,[vec![BigInt(4)]]);
     assert!(
         db.execute_one("select count(*) from t where false group by k")
             .unwrap()
@@ -243,7 +303,7 @@ fn grouped_states_follow_filters_and_projection_order() {
 #[test]
 fn numeric_group_equality_matches_sorting() {
     let mut db = Session::default();
-    assert_eq!(db.execute_one("select count() from (values (0),(-0.0),(0//1),(0/0),(-0.0/0)) t(x) group by x order by 1").unwrap().rows,[vec![Int(2)],vec![Int(3)]]);
+    assert_eq!(db.execute_one("select count() from (values (0),(-0.0),(0//1),(0/0),(-0.0/0)) t(x) group by x order by 1").unwrap().rows,[vec![BigInt(2)],vec![BigInt(3)]]);
 }
 
 #[test]
@@ -274,7 +334,7 @@ fn range_and_filtered_aggregates() {
         )
         .unwrap();
     assert_eq!(out.names[0], "n");
-    assert_eq!(out.rows, [vec![Int(6), Int(4), Int(3), Int(-3)]]);
+    assert_eq!(out.rows, [vec![BigInt(6), BigInt(4), Int(3), BigInt(-3)]]);
     for source in [
         "range(0)",
         "range(-3)",
@@ -285,7 +345,7 @@ fn range_and_filtered_aggregates() {
             db.execute_one(&format!("select count(), min(1) from {source}"))
                 .unwrap()
                 .rows,
-            [vec![Int(0), Null]]
+            [vec![BigInt(0), Null]]
         );
     }
     assert_eq!(
@@ -295,13 +355,13 @@ fn range_and_filtered_aggregates() {
         )
         .unwrap()
         .rows,
-        [vec![Int(3), Int(2)]]
+        [vec![BigInt(3), BigInt(2)]]
     );
     assert_eq!(
         db.execute_one("select count(null), min(null), min('b') from range(2)")
             .unwrap()
             .rows,
-        [vec![Int(0), Null, Text("b".into())]]
+        [vec![BigInt(0), Null, Text("b".into())]]
     );
     for sql in [
         "select min(missing) from range(0)",
@@ -467,6 +527,30 @@ fn float_operations_keep_single_precision() {
 }
 
 #[test]
+fn stored_top_n_preserves_ties_and_does_not_change_the_table() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select * from (values (2,'a'),(2,'b'),(null,'c'),(1,'d'),(2,'e')) v(x,y)").unwrap();
+    let original = db.execute_one("select * from t").unwrap();
+    for order in ["x desc nulls first", "1", "all desc", "x, y desc"] {
+        let sql = format!("select * from t order by {order}");
+        let full = db.execute_one(&sql).unwrap();
+        for k in [0, 1, 2, 4, 5, 64, 65] {
+            let result = db.execute_one(&format!("{sql} limit {k}")).unwrap();
+            assert_eq!(result.names, full.names);
+            assert_eq!(result.rows, full.rows[..k.min(full.rows.len())]);
+        }
+    }
+    assert!(
+        db.execute_one("select * from t order by missing limit 0")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        original.rows
+    );
+}
+
+#[test]
 fn limited_sort_matches_stable_full_sort() {
     let mut db = Session::default();
     for order in ["a desc nulls first", "a, b desc", "a desc, b"] {
@@ -495,7 +579,7 @@ fn identity_grouping_keeps_first_occurrence_without_mutating_source() {
     assert_eq!(grouped.rows, [vec![Int(2)], vec![Null], vec![Int(1)]]);
     assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 5);
     let widened = db
-        .execute_one("select * from (values (1),(1.0),(2)) v(x) group by x")
+        .execute_one("select * from (values (1),(1.0::double),(2)) v(x) group by x")
         .unwrap();
     assert_eq!(widened.rows, [vec![Real(1.0)], vec![Real(2.0)]]);
 }
