@@ -142,9 +142,7 @@ impl Date {
 // A DATE cast validates the clock but retains the original calendar day,
 // even at 24:00:00. Do not treat unsupported zones as conversion faults.
 fn validate_time(time: &str) -> Result<()> {
-    if time.contains(['+', '-', 'Z']) {
-        return Err("unsupported DATE time zone".into());
-    }
+    let (time, zone) = time.split_at(time.find(['+', '-', 'Z']).unwrap_or(time.len()));
     let field = |s: &str| {
         if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
             return Err(FORMAT);
@@ -164,6 +162,20 @@ fn validate_time(time: &str) -> Result<()> {
         || s >= 60
         || (h == 24 && (m != 0 || s != 0 || fraction.contains(|c| c != '0')))
     {
+        return Err(FORMAT);
+    }
+    if !zone.is_empty() {
+        let offset = zone.strip_prefix(['+', '-']).unwrap_or("");
+        let digits = offset.replace(':', "");
+        if zone == "Z"
+            || (matches!(digits.len(), 2 | 4 | 6)
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && offset
+                    .split(':')
+                    .all(|part| part.len() == 2 || !offset.contains(':')))
+        {
+            return Err("unsupported DATE time zone".into());
+        }
         return Err(FORMAT);
     }
     Ok(())
