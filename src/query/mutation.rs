@@ -1,6 +1,13 @@
-use super::{Expr, Output, Parser, Result, Session, Table, Type, Value};
+use super::{Catalog, Expr, Output, Parser, Result, Table, Type, Value};
 
+use std::sync::Arc;
+
+#[derive(Clone)]
 pub(crate) struct StoredTable {
+    schema: Arc<()>,
+    // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
+    versions: Vec<(u64, u64)>,
+    next_id: u64,
     pub(super) table: Table,
     pub(super) defaults: Vec<Value>,
 }
@@ -91,6 +98,74 @@ pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<Value> {
 }
 
 impl StoredTable {
+    pub(super) fn new(table: Table, defaults: Vec<Value>) -> Self {
+        let next_id = table.data.rows.len() as u64;
+        Self {
+            table,
+            defaults,
+            schema: Arc::new(()),
+            versions: (0..next_id).map(|id| (id, 0)).collect(),
+            next_id,
+        }
+    }
+
+    fn append(&mut self, rows: Vec<crate::Row>) {
+        let end = self.next_id + rows.len() as u64;
+        self.versions.extend((self.next_id..end).map(|id| (id, 0)));
+        self.next_id = end;
+        self.table.data.rows.extend(rows);
+    }
+
+    // Rebase local edits onto the latest committed rows, never rerunning predicates.
+    pub(crate) fn merge(&mut self, base: &Self, local: &Self) -> Result<()> {
+        if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
+            return Err("transaction conflict: schema changed".into());
+        }
+        let mut deleted = vec![];
+        for &(id, revision) in &base.versions {
+            let edit = local.versions.binary_search_by_key(&id, |v| v.0).ok();
+            if edit.is_some_and(|i| local.versions[i].1 == revision) {
+                continue;
+            }
+            let index = self
+                .versions
+                .binary_search_by_key(&id, |v| v.0)
+                .ok()
+                .filter(|&i| self.versions[i].1 == revision)
+                .ok_or("transaction conflict: row changed")?;
+            if let Some(i) = edit {
+                self.table.data.rows[index] = local.table.data.rows[i].clone();
+                self.versions[index] = local.versions[i];
+            } else {
+                deleted.push(index);
+            }
+        }
+        self.delete(deleted);
+        // Both writers may have allocated the same private IDs.
+        let first = local.versions.partition_point(|v| v.0 < base.next_id);
+        self.append(local.table.data.rows[first..].to_vec());
+        Ok(())
+    }
+
+    fn delete(&mut self, indices: Vec<usize>) {
+        if indices.is_empty() {
+            return;
+        }
+        let retain = || {
+            let mut deleted = indices.iter().copied().peekable();
+            let mut index = 0;
+            move || {
+                let keep = deleted.next_if_eq(&index).is_none();
+                index += 1;
+                keep
+            }
+        };
+        let mut keep = retain();
+        self.table.data.rows.retain(|_| keep());
+        let mut keep = retain();
+        self.versions.retain(|_| keep());
+    }
+
     fn slot(&self, column: &str) -> Result<usize> {
         self.table
             .data
@@ -123,7 +198,7 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
-        self.table.data.rows.extend(data.rows);
+        self.append(data.rows);
         Ok(())
     }
 
@@ -152,7 +227,7 @@ impl StoredTable {
     }
 }
 
-impl Session {
+impl Catalog {
     pub(super) fn mutate(&mut self, name: String, change: Mutation) -> Result<()> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
@@ -169,16 +244,11 @@ impl Session {
             self.tables.insert(new, table);
             return Ok(());
         }
-        let stored = self.tables.get_mut(&name).ok_or_else(missing)?;
+        let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
+        let ddl = !matches!(change, Mutation::Delete(_) | Mutation::Update(..));
         match change {
             Mutation::Delete(filter) => {
-                let mut deleted = stored.matching_rows(&name, filter)?.into_iter().peekable();
-                let mut index = 0;
-                stored.table.data.rows.retain(|_| {
-                    let keep = deleted.next_if_eq(&index).is_none();
-                    index += 1;
-                    keep
-                });
+                stored.delete(stored.matching_rows(&name, filter)?);
             }
             Mutation::Update(assignments, filter) => {
                 let bindings = stored.bindings(&name);
@@ -202,6 +272,7 @@ impl Session {
                 }
                 let mut values = values.into_iter();
                 for index in indices {
+                    stored.versions[index].1 += 1;
                     for (slot, _) in &updates {
                         rows[index][*slot] = values.next().unwrap();
                     }
@@ -267,6 +338,9 @@ impl Session {
                 }
                 stored.table.types[i] = ty;
             }
+        }
+        if ddl {
+            stored.schema = Arc::new(());
         }
         Ok(())
     }

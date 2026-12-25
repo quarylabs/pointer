@@ -1,0 +1,119 @@
+use super::{Catalog, Output, Parser, Result, Session, query::Statement};
+use std::sync::Arc;
+
+pub(super) enum Command {
+    Begin,
+    Commit,
+    Rollback,
+    Sql(Statement),
+}
+
+impl Parser {
+    pub(super) fn command(&mut self) -> Result<Command> {
+        let command = if self.keyword("begin") {
+            Command::Begin
+        } else if self.keyword("commit") {
+            Command::Commit
+        } else if self.keyword("rollback") {
+            Command::Rollback
+        } else {
+            return self.statement().map(Command::Sql);
+        };
+        self.keyword("transaction");
+        Ok(command)
+    }
+}
+
+pub(super) struct Transaction {
+    base: Catalog,
+    working: Catalog,
+    aborted: bool,
+}
+
+impl Transaction {
+    fn publish(self, committed: &mut Catalog) -> Result<()> {
+        // Stage all changes before publishing any, including both sides of a rename.
+        let mut next = committed.clone();
+        for (name, base) in &self.base.tables {
+            let local = self.working.tables.get(name);
+            if local.is_some_and(|t| Arc::ptr_eq(t, base)) {
+                continue;
+            }
+            let current = next
+                .tables
+                .get_mut(name)
+                .ok_or("transaction conflict: table dropped")?;
+            if Arc::ptr_eq(current, base) {
+                if let Some(table) = local {
+                    *current = table.clone();
+                } else {
+                    next.tables.remove(name);
+                }
+            } else if let Some(table) = local {
+                Arc::make_mut(current).merge(base, table)?;
+            } else {
+                return Err("transaction conflict: table changed".into());
+            }
+        }
+        for (name, table) in self.working.tables {
+            if !self.base.tables.contains_key(&name) && next.tables.insert(name, table).is_some() {
+                return Err("transaction conflict: table created".into());
+            }
+        }
+        *committed = next;
+        Ok(())
+    }
+}
+
+impl Session {
+    /// Open an independent connection to the same in-memory database.
+    pub fn connect(&self) -> Self {
+        Self {
+            committed: self.committed.clone(),
+            transaction: None,
+        }
+    }
+
+    pub(super) fn commands(&mut self, sql: &str) -> Result<Vec<Command>> {
+        Self::parse(sql).inspect_err(|_| self.abort())
+    }
+
+    fn abort(&mut self) {
+        if let Some(tx) = &mut self.transaction {
+            tx.aborted = true;
+        }
+    }
+
+    pub(super) fn run(&mut self, command: Command) -> Result<Output> {
+        match command {
+            Command::Begin => {
+                if self.transaction.is_some() {
+                    self.abort();
+                    return Err("transaction already active".into());
+                }
+                let base = self.committed.lock().unwrap().clone();
+                self.transaction = Some(Transaction {
+                    working: base.clone(),
+                    base,
+                    aborted: false,
+                });
+            }
+            Command::Commit | Command::Rollback => {
+                let tx = self.transaction.take().ok_or("no active transaction")?;
+                if matches!(command, Command::Commit) && !tx.aborted {
+                    tx.publish(&mut self.committed.lock().unwrap())?;
+                }
+            }
+            Command::Sql(stmt) => {
+                let Some(tx) = &mut self.transaction else {
+                    return self.committed.lock().unwrap().run(stmt);
+                };
+                if tx.aborted {
+                    return Err("transaction is aborted".into());
+                }
+                return tx.working.run(stmt).inspect_err(|_| self.abort());
+            }
+        }
+        Ok(Output::default())
+    }
+}
