@@ -26,9 +26,12 @@ comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
-A nonnegative integer LIMIT applies after sorting the combined result.
+After sorting the combined result, OFFSET skips rows and LIMIT caps the
+remaining rows. Both accept nonnegative integers, alone or in either order.
 
 range(end), range(start, end) and range(start, end, step) exclude the end.
+The generate_series table function takes the same integer arguments but includes
+the end when reached exactly. NULL bounds or steps produce no rows.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND

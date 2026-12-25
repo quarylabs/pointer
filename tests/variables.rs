@@ -4,6 +4,26 @@ use pointer::{
 };
 
 #[test]
+fn page_counts_resolve_variables_before_sorting_and_slicing() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (3),(1),(4),(2); set variable n=1")
+        .unwrap();
+    for clause in ["limit $n+1 offset getvariable('n')", "offset $n limit 2"] {
+        for projection in ["*", "i"] {
+            let sql = format!("select {projection} from t order by i {clause}");
+            assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(2)], [Int(3)]]);
+        }
+    }
+    assert_eq!(
+        db.execute_one("select 1 offset getvariable('missing')")
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+    assert!(db.execute_one("select 1 offset -$n").is_err());
+}
+
+#[test]
 fn query_assignments_see_pending_transaction_edits() {
     let mut db = Session::default();
     db.execute(

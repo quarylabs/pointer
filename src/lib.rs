@@ -118,8 +118,7 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
-        } else if self.keyword("abs") {
-            self.expect(Token::LParen)?;
+        } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))
@@ -338,7 +337,22 @@ impl Expr {
             },
         }
     }
+    fn integer_equality(&self) -> Option<(usize, i32)> {
+        if let Self::Binary(l, Token::Eq, r) = self
+            && let (Self::Slot(i), Self::Literal(Value::Int(key)))
+            | (Self::Literal(Value::Int(key)), Self::Slot(i)) = (&**l, &**r)
+        {
+            Some((*i, *key))
+        } else {
+            None
+        }
+    }
     fn matches_filter(&self, row: &[Value]) -> Result<bool> {
+        if let Some((slot, key)) = self.integer_equality()
+            && let Value::Int(value) = row[slot]
+        {
+            return Ok(value == key);
+        }
         if let Self::Or(l, r) = self {
             return Ok(l.matches_filter(row)? || r.matches_filter(row)?);
         }
