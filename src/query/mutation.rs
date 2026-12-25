@@ -1,3 +1,4 @@
+use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
 
 use std::sync::{Arc, OnceLock};
@@ -10,6 +11,7 @@ pub(crate) struct StoredTable {
     next_id: u64,
     pub(super) table: Table,
     pub(super) defaults: Vec<Value>,
+    constraints: Vec<Constraint>,
 }
 
 pub(crate) enum Returning {
@@ -89,6 +91,7 @@ impl Projection {
 }
 
 pub(crate) enum Mutation {
+    AddPrimary(Definition),
     Update(Vec<(String, Expr)>, Option<Expr>, Vec<Returning>),
     Delete(Option<Expr>, Vec<Returning>),
     DropTable {
@@ -123,6 +126,12 @@ impl Parser {
             return Ok(Mutation::RenameColumn(old, self.ident()?));
         }
         if self.keyword("add") {
+            if let Some(key) = self.table_key()? {
+                if !key.primary() {
+                    return Err("only ADD PRIMARY KEY is supported".into());
+                }
+                return Ok(Mutation::AddPrimary(key));
+            }
             self.keyword("column");
             let if_missing = self.keyword("if");
             if if_missing {
@@ -179,6 +188,7 @@ impl StoredTable {
         Self {
             table,
             defaults,
+            constraints: vec![],
             schema: Arc::new(()),
             versions: OnceLock::new(),
             next_id,
@@ -237,6 +247,10 @@ impl StoredTable {
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
         self.append(local.table.data.rows[first..].to_vec());
+        // This is still the staged catalog: disjoint edits can collide on a key.
+        for key in &self.constraints {
+            key.check(self.table.data.rows.iter())?;
+        }
         Ok(())
     }
 
@@ -258,6 +272,16 @@ impl StoredTable {
         self.table.data.rows.retain(|_| keep());
         let mut keep = retain();
         self.versions.get_mut().unwrap().retain(|_| keep());
+    }
+
+    pub(super) fn add_constraint(&mut self, def: Definition) -> Result<()> {
+        if def.primary() && self.constraints.iter().any(Constraint::primary) {
+            return Err("multiple primary keys".into());
+        }
+        let key = def.bind(&self.table.data.names)?;
+        key.check(self.table.data.rows.iter())?;
+        self.constraints.push(key);
+        Ok(())
     }
 
     fn slot(&self, column: &str) -> Result<usize> {
@@ -298,6 +322,9 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
+        for key in &self.constraints {
+            key.check(self.table.data.rows.iter().chain(&data.rows))?;
+        }
         let mut projection = Projection::bind(self, name, returning)?;
         if !projection.exprs.is_empty() {
             for row in &data.rows {
@@ -352,6 +379,7 @@ impl Catalog {
         }
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
         match change {
+            Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
                 let mut projection = Projection::bind(stored, &name, returning)?;
                 let indices = stored.matching_rows(&name, filter)?;
@@ -376,9 +404,10 @@ impl Catalog {
                     updates.push((slot, expr));
                 }
                 let indices = stored.matching_rows(&name, filter)?;
-                if !indices.is_empty() {
-                    stored.versions();
+                if indices.is_empty() {
+                    return Ok(projection.result);
                 }
+                stored.versions();
                 let rows = &mut stored.table.data.rows;
                 // All expressions see the original row, even when swapping columns.
                 let mut values = vec![];
@@ -387,22 +416,35 @@ impl Catalog {
                         values.push(expr.eval(&rows[index])?.cast(stored.table.types[*slot])?);
                     }
                 }
-                // Project staged post-images before publishing any writes or revisions.
-                if !projection.exprs.is_empty() {
-                    for (&index, staged) in indices.iter().zip(values.chunks_exact(updates.len())) {
-                        let mut row = rows[index].clone();
-                        for ((slot, _), value) in updates.iter().zip(staged) {
-                            row[*slot] = value.clone();
+                // Swap back on failure before changing any row revisions.
+                let swap = |rows: &mut [crate::Row], values: &mut [Value]| {
+                    let mut values = values.iter_mut();
+                    for &index in &indices {
+                        for (slot, _) in &updates {
+                            std::mem::swap(&mut rows[index][*slot], values.next().unwrap());
                         }
-                        projection.push(&row)?;
+                    }
+                };
+                swap(rows, &mut values);
+                for key in &stored.constraints {
+                    if !updates.iter().any(|(slot, _)| key.includes(*slot)) {
+                        continue;
+                    }
+                    if let Err(err) = key.check(rows.iter()) {
+                        swap(rows, &mut values);
+                        return Err(err);
                     }
                 }
-                let mut values = values.into_iter();
+                if !projection.exprs.is_empty() {
+                    for &index in &indices {
+                        if let Err(err) = projection.push(&rows[index]) {
+                            swap(rows, &mut values);
+                            return Err(err);
+                        }
+                    }
+                }
                 for index in indices {
                     stored.versions.get_mut().unwrap()[index].1 += 1;
-                    for (slot, _) in &updates {
-                        rows[index][*slot] = values.next().unwrap();
-                    }
                 }
                 return Ok(projection.result);
             }
@@ -440,6 +482,10 @@ impl Catalog {
                 if stored.table.types.len() == 1 {
                     return Err("cannot drop last column".into());
                 }
+                if stored.constraints.iter().any(|key| key.indexes(i)) {
+                    return Err("cannot drop a key column".into());
+                }
+                stored.constraints.retain_mut(|key| key.drop_column(i));
                 stored.table.data.names.remove(i);
                 stored.table.types.remove(i);
                 stored.defaults.remove(i);
@@ -453,6 +499,9 @@ impl Catalog {
             }
             Mutation::ChangeType(column, ty, using) => {
                 let i = stored.slot(&column)?;
+                if stored.constraints.iter().any(|key| key.indexes(i)) {
+                    return Err("cannot change type of a key column".into());
+                }
                 stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name))?;
@@ -461,6 +510,11 @@ impl Catalog {
                     .iter()
                     .map(|row| expr.eval(row)?.cast(ty))
                     .collect::<Result<Vec<_>>>()?;
+                if stored.constraints.iter().any(|key| key.requires_value(i))
+                    && values.contains(&Value::Null)
+                {
+                    return Err("Constraint Error: NOT NULL constraint failed".into());
+                }
                 for (row, value) in rows.iter_mut().zip(values) {
                     row[i] = value;
                 }
