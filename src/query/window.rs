@@ -70,7 +70,7 @@ impl Window {
             let values = rows
                 .iter()
                 .map(|row| key.column.eval(row))
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<crate::ScalarResult<Vec<_>>>()?;
             let mut sample = None;
             for value in values.iter().filter(|v| **v != Value::Null) {
                 value.compare(sample.get_or_insert(value))?;

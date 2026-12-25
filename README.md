@@ -22,7 +22,10 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support INT (i32), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
-comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
+comma products, VALUES, derived queries and UNION ALL.
+Scalar TRY(expr) returns NULL for the current row on numeric cast failures,
+checked arithmetic overflow or division-by-zero errors. Parse, binding,
+unsupported operation and resource errors still fail the statement. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.

@@ -115,7 +115,7 @@ impl Parser {
 fn constant_group(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) => true,
-        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => constant_group(x),
+        Expr::Cast(x, ..) | Expr::Try(x) | Expr::Neg(x) | Expr::Abs(x) => constant_group(x),
         Expr::Binary(l, _, r) => constant_group(l) && constant_group(r),
         _ => false,
     }
@@ -177,7 +177,7 @@ impl Call {
             .map_err(|e| e.to_string())
     }
 
-    pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
+    pub(super) fn eval(&self, row: &[Value]) -> super::ScalarResult<Value> {
         // VALUES and defaults can evaluate expressions without a binding pass.
         let unbound = if self.compiled.is_none() {
             self.literal_pattern()?
@@ -232,10 +232,12 @@ impl Call {
                     Some(Value::Int(n)) => n,
                     _ => return Err("expected integer group".into()),
                 };
-                extract_all(re, &input, group)
+                Ok(extract_all(re, &input, group)?)
             }
             Kind::Replace => match third {
-                Some(Value::Text(template)) => replace(re, &input, &template, self.options.global),
+                Some(Value::Text(template)) => {
+                    Ok(replace(re, &input, &template, self.options.global)?)
+                }
                 _ => Err("expected regex replacement string".into()),
             },
             Kind::Escape => unreachable!(),

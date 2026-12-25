@@ -14,8 +14,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use transaction::{Command, Transaction};
-use value::Type;
 pub use value::Value;
+use value::{ScalarError, ScalarResult, Type};
 
 type Result<T> = std::result::Result<T, String>;
 pub type Row = Vec<Value>;
@@ -102,6 +102,10 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
+        } else if self.function("try") {
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Try(Box::new(x))
         } else if self.keyword("abs") {
             self.expect(Token::LParen)?;
             let x = self.expr(0, depth + 1)?;
@@ -197,6 +201,7 @@ enum Expr {
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
+    Try(Box<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
     Between(Box<[Expr; 3]>),
@@ -211,9 +216,12 @@ impl Expr {
             Self::Slot(i) => *i == slot,
             Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(slot)
-            }
+            Self::Not(x)
+            | Self::IsNull(x, _)
+            | Self::Try(x)
+            | Self::Neg(x)
+            | Self::Abs(x)
+            | Self::Cast(x, _) => x.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
@@ -242,9 +250,12 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.bind(names)?
-            }
+            Self::Not(x)
+            | Self::IsNull(x, _)
+            | Self::Try(x)
+            | Self::Neg(x)
+            | Self::Abs(x)
+            | Self::Cast(x, _) => x.bind(names)?,
             Self::Between(args) => {
                 for x in args.iter_mut() {
                     x.bind(names)?;
@@ -270,7 +281,7 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
-            Self::Neg(x) | Self::Abs(x) => x.ty(columns),
+            Self::Try(x) | Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
                     Type::Bool
@@ -299,10 +310,14 @@ impl Expr {
             _ => Err("expected boolean filter".into()),
         }
     }
-    fn eval(&self, row: &[Value]) -> Result<Value> {
+    fn eval(&self, row: &[Value]) -> ScalarResult<Value> {
         match self {
+            Self::Try(x) => match x.eval(row) {
+                Err(ScalarError::Recoverable(_)) => Ok(Value::Null),
+                result => result,
+            },
             Self::Slot(i) => Ok(row[*i].clone()),
-            Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::Column(_, name) => Err(format!("unbound column {name}").into()),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").1.clone()),
             Self::Literal(v) => Ok(v.clone()),
@@ -317,12 +332,12 @@ impl Expr {
                 let value = input.eval(row)?;
                 let ge = value.clone().binary(&Token::GtEq, lower.eval(row)?)?;
                 let le = value.binary(&Token::LtEq, upper.eval(row)?)?;
-                and(ge, le)
+                Ok(and(ge, le)?)
             }
             Self::Not(x) => match x.eval(row)? {
                 Value::Null => Ok(Value::Null),
                 Value::Bool(b) => Ok(Value::Bool(!b)),
-                _ => Err("expected boolean NOT operand".into()),
+                _ => Err(ScalarError::Other("expected boolean NOT operand".into())),
             },
             Self::Or(l, r) => match (l.eval(row)?, r.eval(row)?) {
                 (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a || b)),
@@ -333,7 +348,7 @@ impl Expr {
                 | (Value::Bool(false), Value::Null) => Ok(Value::Null),
                 _ => Err("expected boolean OR operands".into()),
             },
-            Self::And(l, r) => and(l.eval(row)?, r.eval(row)?),
+            Self::And(l, r) => Ok(and(l.eval(row)?, r.eval(row)?)?),
         }
     }
 }

@@ -1001,8 +1001,11 @@ impl Catalog {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        data.rows
-                            .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        data.rows.push(
+                            row.iter()
+                                .map(|x| x.eval(&[]))
+                                .collect::<super::ScalarResult<_>>()?,
+                        );
                         for (ty, expr) in types.iter_mut().zip(row) {
                             *ty = ty.common(expr.ty(&[]));
                         }
