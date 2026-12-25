@@ -11,7 +11,7 @@ pub(crate) struct Input {
 
 impl Input {
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
-        let table = catalog.query_with_types(self.query, input_type)?;
+        let table = catalog.query_input(self.query, true)?;
         let [ty] = table.types.as_slice() else {
             return Err("IN query must return one column".into());
         };
@@ -83,7 +83,7 @@ impl Parser {
     }
 }
 
-fn input_type(left: Type, right: Type) -> Type {
+pub(super) fn input_type(left: Type, right: Type) -> Type {
     use Type::*;
     match (left, right) {
         (Bool, t) | (t, Bool) if matches!(t, Int | Float | Double) => t,
@@ -105,7 +105,7 @@ fn comparison_type(left: Type, right: Type) -> Result<Type> {
     Ok(ty)
 }
 
-fn coerce(value: Value, ty: Type) -> Result<Value> {
+pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
     match value {
         Value::Bool(b) if ty != Type::Bool => Value::Int(i32::from(b)).cast(ty),
         Value::Text(s) if ty == Type::Bool => match s.trim().to_ascii_lowercase().as_str() {
