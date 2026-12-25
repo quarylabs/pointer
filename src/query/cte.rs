@@ -75,7 +75,11 @@ impl Query {
     }
 
     fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
-        let mut names = Self::source_names(&self.terms);
+        self.dependencies_for(&self.terms)
+    }
+
+    fn dependencies_for(&self, terms: &[Term]) -> (HashSet<String>, Vec<usize>) {
+        let mut names = Self::source_names(terms);
         let mut used = vec![];
         for (index, cte) in self.ctes.iter().enumerate().rev() {
             if names.remove(&cte.name) {
@@ -121,7 +125,11 @@ impl Cte {
     fn evaluate(mut self, scope: &Catalog) -> Result<Table> {
         let recursive = self.recursive
             && self.query.terms.len() > 1
-            && Query::source_names(&self.query.terms[1..]).contains(&self.name);
+            && self
+                .query
+                .dependencies_for(&self.query.terms[1..])
+                .0
+                .contains(&self.name);
         let step = if recursive {
             if self.query.terms.len() != 2
                 || !self.query.ctes.is_empty()

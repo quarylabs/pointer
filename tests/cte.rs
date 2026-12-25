@@ -1,6 +1,27 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn recursive_member_resolves_local_definitions_first() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "with recursive t as (with t(x) as (values (2))
+         select 1 union all select x from t) select * from t",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1)], vec![Int(2)]]);
+
+    db.execute_one("create table t as select 9 as x").unwrap();
+    assert!(
+        db.execute_one(
+            "with recursive t as (with local_rows as (select * from t)
+         select 1 union all select x from local_rows) select * from t"
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn recursive_anchor_can_read_an_outer_binding() {
     let out = Session::default().execute_one("with t(n) as (values (1)) select * from (with recursive t(n) as (select n from t union all select n+1 from t where n<2) select * from t) order by n").unwrap();
     assert_eq!(out.rows, [vec![Int(1)], vec![Int(2)]]);
