@@ -65,7 +65,7 @@ impl Query {
                                 names.insert(name.clone());
                             }
                             Relation::Derived(q) => names.extend(q.dependencies().0),
-                            Relation::Range(_) => {}
+                            Relation::Range(..) => {}
                         }
                     }
                 }
