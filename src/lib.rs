@@ -45,6 +45,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    projection: Option<Vec<query::Aggregate>>,
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
@@ -91,7 +92,9 @@ impl Parser {
         if depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if let Some(slot) = self.qualify_window()? {
+        let mut left = if let Some(slot) = self.aggregate_slot(depth)? {
+            Expr::Slot(slot)
+        } else if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
@@ -102,10 +105,12 @@ impl Parser {
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(7, depth + 1)?))
         } else if self.function("getvariable") {
-            // Resolve names before rows exist, never against QUALIFY window slots.
+            // Variable names resolve before aggregate or window slots exist.
+            let projection = self.projection.take();
             let windows = self.qualify_windows.take();
             let name = self.expr(0, depth + 1)?;
             self.qualify_windows = windows;
+            self.projection = projection;
             self.expect(Token::RParen)?;
             self.lookup(name, false)
         } else if let Some(expr) = self.like_function(depth)? {
@@ -231,11 +236,11 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    fn depends_only_on(&self, slot: usize) -> bool {
+    fn depends_only_on(&self, slot: Option<usize>) -> bool {
         match self {
             Self::Like(_, args) => args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
-            Self::Slot(i) => *i == slot,
+            Self::Slot(i) => Some(*i) == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
@@ -248,19 +253,19 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0)
+        self.bind_scope(names, &mut [], &Ok)
     }
     fn bind_scope(
         &mut self,
         names: &[(Option<String>, String)],
         aliases: &mut [query::SelectAlias],
-        offset: usize,
+        map: &dyn Fn(usize) -> Result<usize>,
     ) -> Result<()> {
         match self {
             Self::Regex(call) => {
                 call.bind_pattern()?;
                 for arg in &mut call.args {
-                    arg.bind_scope(names, aliases, offset)?;
+                    arg.bind_scope(names, aliases, map)?;
                 }
             }
             Self::Column(qualifier, name) => {
@@ -286,24 +291,24 @@ impl Expr {
                 if slots.next().is_some() {
                     return Err(format!("ambiguous column {name}"));
                 }
-                *self = Self::Slot(offset + slot);
+                *self = Self::Slot(map(slot)?);
             }
             Self::Like(_, args) => {
                 for arg in args {
-                    arg.bind_scope(names, aliases, offset)?;
+                    arg.bind_scope(names, aliases, map)?;
                 }
             }
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.bind_scope(names, aliases, offset)?
+                x.bind_scope(names, aliases, map)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_scope(names, aliases, offset)?;
+                    x.bind_scope(names, aliases, map)?;
                 }
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
-                l.bind_scope(names, aliases, offset)?;
-                r.bind_scope(names, aliases, offset)?;
+                l.bind_scope(names, aliases, map)?;
+                r.bind_scope(names, aliases, map)?;
             }
             _ => {}
         }

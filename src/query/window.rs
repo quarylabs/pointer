@@ -35,7 +35,7 @@ impl Predicate {
                 r.bind(names, aliases, offset)
             }
             Self::Leaf(expr, slots) => {
-                expr.bind_scope(names, aliases, offset)?;
+                expr.bind_scope(names, aliases, &|slot| Ok(offset + slot))?;
                 for alias in aliases {
                     if std::mem::take(&mut alias.used) {
                         slots.push(alias.slot);
