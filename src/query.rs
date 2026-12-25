@@ -10,6 +10,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Date(super::Date),
+    Timestamp(super::Timestamp),
     Text(String),
     // Keep exact keys without imposing i128 alignment on the entire hash table.
     Integer([u8; 16]),
@@ -24,6 +25,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Date(d) => return Self::Date(*d),
+            Value::Timestamp(t) => return Self::Timestamp(*t),
             Value::Text(s) => return Self::Text(s.clone()),
             Value::Decimal(d) if ty != Type::Double => {
                 return Self::Decimal(Box::new(d.coefficient.clone()), d.scale);
@@ -1130,6 +1132,7 @@ impl Session {
                 }
                 let ty = types[i];
                 if (ty.integer() && ty != Type::TinyInt)
+                    || (ty == Type::Timestamp && (!insert_target || !q.order.is_empty()))
                     || (!insert_target && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!insert_target
                         && ty == Type::Double

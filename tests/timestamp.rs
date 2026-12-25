@@ -1,0 +1,152 @@
+use pointer::Session;
+
+fn row(sql: &str) -> Vec<String> {
+    let out = Session::default().execute_one(sql).unwrap();
+    assert_eq!(out.rows.len(), 1);
+    out.rows[0].iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn parse_round_and_format_local_clock() {
+    assert_eq!(
+        row(
+            "select timestamp 'epoch', '1969-12-31T23:59:59.999999Z'::timestamp::varchar,
+        '2020-02-29 24:00'::datetime, timestamp '2000-12-31 23:59:59.9999995',
+        timestamp '2000-01-01 01:02:03.1234565000+05:30',
+        timestamp '2000-01-01 01:02:03.1234565001',
+        timestamp '2000-01-01 01:02:03.1234575',
+        timestamp '-1000-01-01 00:00:00.001000'"
+        ),
+        [
+            "1970-01-01 00:00:00",
+            "1969-12-31 23:59:59.999999",
+            "2020-03-01 00:00:00",
+            "2001-01-01 00:00:00",
+            "2000-01-01 01:02:03.123456",
+            "2000-01-01 01:02:03.123457",
+            "2000-01-01 01:02:03.123458",
+            "1001-01-01 (BC) 00:00:00.001"
+        ]
+    );
+}
+
+#[test]
+fn finite_limits_do_not_alias_infinities() {
+    let min = "290309-12-21 (BC) 19:59:05.224192";
+    let max = "294247-01-10 04:00:54.775806";
+    assert_eq!(row(&format!("select timestamp '{min}'::varchar::timestamp, timestamp '{max}',
+        isfinite(timestamp '{min}'), isinf(date '-infinity'::timestamp),
+        timestamp 'infinity'::date, year(timestamp 'inf'), try_cast(date '300000-01-01' as timestamp)")),
+        [min,max,"true","true","infinity","NULL","NULL"]);
+    for bad in [
+        "290309-12-21 (BC) 19:59:05.224191",
+        "290309-12-21 (BC) 19:59:05.224193",
+        "294247-01-10 04:00:54.7758069",
+        "1900-02-29",
+        "2020-01-01 24:01",
+        "2020-01-01 10:00:00+05:",
+        "2020-01-01 10:00:00+24",
+        "2020-01-01 10:00:00.é",
+    ] {
+        assert_eq!(
+            row(&format!("select try_cast('{bad}' as timestamp)")),
+            ["NULL"]
+        );
+        assert!(
+            Session::default()
+                .execute_one(&format!("select timestamp '{bad}'"))
+                .is_err()
+        );
+    }
+    assert!(
+        Session::default()
+            .execute_one(&format!(
+                "select date_diff('microsecond', timestamp '{min}',timestamp '{max}')"
+            ))
+            .is_err()
+    );
+}
+
+#[test]
+fn calendar_boundaries_before_epoch() {
+    assert_eq!(
+        row(
+            "select t::date, hour(t), minute(t), second(t), extract(milliseconds from t),
+        microsecond(t), epoch(t), date_diff('second',t,timestamp 'epoch'),
+        datediff('microsecond',date 'epoch',t),last_day(t)
+        from (select timestamp '1969-12-31 23:59:59.999999' as t) a"
+        ),
+        [
+            "1969-12-31",
+            "23",
+            "59",
+            "59",
+            "59999",
+            "59999999",
+            "-1e-6",
+            "1",
+            "-1",
+            "1969-12-31"
+        ]
+    );
+}
+
+#[test]
+fn mixed_temporal_types_and_atomic_inserts() {
+    assert_eq!(
+        row("select ifnull(date 'epoch',timestamp 'infinity'),
+        coalesce(null::timestamp,'epoch'), timestamp 'epoch'=date 'epoch',
+        '1970-01-01' < timestamp '1970-01-01 00:00:00.000001',
+        typeof(case when true then timestamp 'epoch' else 'bad' end)"),
+        [
+            "1970-01-01 00:00:00",
+            "1970-01-01 00:00:00",
+            "true",
+            "true",
+            "TIMESTAMP"
+        ]
+    );
+    let mut db = Session::default();
+    db.execute(
+        "create table events(t timestamp);
+        insert into events values (date 'epoch'),('1970-01-01'),(null),('1969-12-31 23:59:59.9')",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("insert into events values ('epoch'),('bad')")
+            .is_err()
+    );
+    let out = db
+        .execute_one("select t,count(*) from events group by t order by t")
+        .unwrap();
+    assert_eq!(out.rows.len(), 3);
+    assert_eq!(out.rows[0][0].to_string(), "1969-12-31 23:59:59.9");
+    assert_eq!(out.rows[1][1].to_string(), "2");
+    assert_eq!(out.rows[2][0].to_string(), "NULL");
+}
+
+#[test]
+fn ordered_mixed_values_promote_before_comparing() {
+    let mut db = Session::default();
+    db.execute_one("create table t(a timestamp)").unwrap();
+    db.execute_one(
+        "insert into t values (timestamp 'epoch'),(date '1969-01-01') order by 1 limit 1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select a from t").unwrap().rows[0][0].to_string(),
+        "1969-01-01 00:00:00"
+    );
+    assert!(db.execute_one("insert into t values (date 'epoch'),(date '300000-01-01'),(timestamp 'epoch') order by 1").is_err());
+    assert_eq!(
+        row("select count(*) from (values (date 'epoch'),(timestamp 'epoch')) a(t) group by t"),
+        ["2"]
+    );
+    for sql in [
+        "select timestamp 'epoch' + 1",
+        "select try_cast(1 as timestamp)",
+        "select timestamp 'epoch' = 1",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}

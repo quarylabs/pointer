@@ -1,5 +1,5 @@
 mod date;
-pub use date::Date;
+pub use date::{Date, Timestamp};
 mod decimal;
 pub use decimal::Decimal;
 mod conditional;
@@ -201,7 +201,7 @@ impl Parser {
         } else if let [Token::Word(w), Token::SingleQuotedString(_), ..] = self.tokens.as_slice()
             && matches!(
                 w.value.to_ascii_lowercase().as_str(),
-                "decimal" | "numeric" | "dec" | "date"
+                "decimal" | "numeric" | "dec" | "date" | "timestamp" | "datetime"
             )
         {
             let ty = self.ty()?;
@@ -382,16 +382,15 @@ impl Expr {
                 l.bind(names, columns)?;
                 r.bind(names, columns)?;
                 let (a, b) = (l.ty(columns), r.ty(columns));
-                if a == Type::Date || b == Type::Date {
+                if a.temporal() || b.temporal() {
                     if matches!(
                         op,
                         Token::Eq | Token::Neq | Token::Gt | Token::Lt | Token::GtEq | Token::LtEq
                     ) {
-                        if ![a, b]
-                            .iter()
-                            .all(|t| matches!(t, Type::Null | Type::Date | Type::Text))
-                        {
-                            return Err("incompatible DATE comparison".into());
+                        if ![a, b].iter().all(|t| {
+                            matches!(t, Type::Null | Type::Date | Type::Timestamp | Type::Text)
+                        }) {
+                            return Err("incompatible temporal comparison".into());
                         }
                     } else {
                         Date::result_type(a, op, b)?;
@@ -467,7 +466,7 @@ impl Expr {
                     Type::Bool
                 }
                 _ => match (l.ty(columns), r.ty(columns)) {
-                    (a, b) if a == Type::Date || b == Type::Date => {
+                    (a, b) if a.temporal() || b.temporal() => {
                         Date::result_type(a, op, b).unwrap_or(Type::Mixed)
                     }
                     (Type::Float, Type::Float) => Type::Float,
