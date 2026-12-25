@@ -151,14 +151,13 @@ impl Cte {
         let mut frontier = result.clone();
         for _ in 0..10_000 {
             // Each reference reads only the preceding iteration, never the
-            // accumulated output. Bind the member even for an empty anchor.
-            let empty = frontier.data.rows.is_empty();
+            // accumulated output. An anti join can emit rows even on an empty anchor.
             local.bind_cte(self.name.clone(), frontier);
             let mut next = local.query(step.clone())?;
             if next.types.len() != result.types.len() {
                 return Err("UNION width mismatch".into());
             }
-            if empty || next.data.rows.is_empty() {
+            if next.data.rows.is_empty() {
                 return Ok(result);
             }
             if result.data.rows.len() + next.data.rows.len() > MAX_PRODUCT_ROWS {

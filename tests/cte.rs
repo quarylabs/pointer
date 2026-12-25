@@ -1,6 +1,12 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn empty_anchor_can_seed_an_anti_join() {
+    let out = Session::default().execute_one("with recursive r(x) as (select 1 where false union all select a.i from (values(1)) a(i) anti join r on a.i=r.x) select * from r").unwrap();
+    assert_eq!(out.rows, [vec![Int(1)]]);
+}
+
+#[test]
 fn chains_reuse_and_per_reference_aliases() {
     let out = Session::default()
         .execute_one(
