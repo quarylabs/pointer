@@ -1,6 +1,124 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn from_first_distinct_requires_explicit_select() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); insert into t values (1),(1),(2)")
+        .unwrap();
+    for sql in [
+        "from t distinct",
+        "from t s distinct",
+        "from t distinct order by x limit 2",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("from t order by x limit 2").unwrap().rows,
+        [vec![Int(1)], vec![Int(1)]]
+    );
+    assert_eq!(
+        db.execute_one("from t s select distinct x order by x limit 2")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)]]
+    );
+}
+
+#[test]
+fn distinct_compares_complete_projected_rows() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select distinct x % 2 as k, y from
+         (values (1,null),(3,null),(1,2),(3,2),(2,2),(null,null),(null,null)) t(x,y)
+         order by all",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(0), Int(2)],
+            vec![Int(1), Int(2)],
+            vec![Int(1), Null],
+            vec![Null, Null]
+        ]
+    );
+}
+
+#[test]
+fn distinct_precedes_top_n_and_stays_local_to_each_select() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); insert into t values (2),(1),(2),(1),(3)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select distinct * from t order by x limit 2")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one("select distinct count(*) from t group by x union all select 2 order by 1")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)], vec![Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one("select distinct x from t order by x limit 1 offset 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2)]]
+    );
+    assert!(db.execute_one("select distinct on (x) x from t").is_err());
+}
+
+#[test]
+fn offset_slices_each_query_after_ordering() {
+    let mut db = Session::default();
+    for clause in ["limit 2 offset 1", "offset 1 limit 2"] {
+        let sql = format!(
+            "select x,k from (values (3,1),(2,2),(1,2),(4,3),(5,1)) t(x,k)
+             order by k desc {clause}"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [vec![Int(2), Int(2)], vec![Int(1), Int(2)]]
+        );
+    }
+    let out = db
+        .execute_one(
+            "select * from (select 1 union all select 3 union all select 2 offset 1) t
+         order by 1 offset 1",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(3)]]);
+}
+
+#[test]
+fn offset_bounds_and_invalid_modifiers() {
+    let mut db = Session::default();
+    for clause in [
+        "offset 2",
+        "limit 0 offset 1",
+        "order by 1 limit 2 offset 9223372036854775807",
+    ] {
+        let sql = format!("values (2),(1) {clause}");
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+    }
+    let out = db
+        .execute_one("values (2),(1) order by 1 limit 9223372036854775807 offset 1")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(2)]]);
+    for clause in [
+        "offset",
+        "offset -1",
+        "offset 1 offset 2",
+        "offset 9223372036854775808",
+    ] {
+        assert!(db.execute_one(&format!("select 1 {clause}")).is_err());
+    }
+}
+
+#[test]
 fn order_by_all_distinguishes_quoted_alias() {
     let mut db = Session::default();
     let select = r#"select x, y as "all" from (values (1,2),(2,1)) t(x,y)"#;
@@ -141,6 +259,91 @@ fn grouping_normalizes_numeric_width_before_projection() {
             [vec![Real(1.5), Real(1.5)]]
         );
     }
+}
+
+#[test]
+fn inclusive_integer_series() {
+    let mut db = Session::default();
+    for (args, expected) in [
+        ("2", vec![0, 1, 2]),
+        ("4, 19, 5", vec![4, 9, 14, 19]),
+        ("4, 18, 5", vec![4, 9, 14]),
+        ("3, -3, -2", vec![3, 1, -1, -3]),
+        ("3, -2, -2", vec![3, 1, -1]),
+        ("7, 7, -3", vec![7]),
+        ("5, 1", vec![]),
+        ("1, 5, -2", vec![]),
+        ("null", vec![]),
+    ] {
+        let out = db
+            .execute_one(&format!(
+                "select generate_series.generate_series from GENERATE_SERIES({args})"
+            ))
+            .unwrap();
+        assert_eq!(out.names, ["generate_series"]);
+        assert_eq!(
+            out.rows,
+            expected
+                .into_iter()
+                .map(|n| vec![Int(n)])
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        db.execute_one("select t.x from generate_series(1, 2) t(x) where x > 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2)]]
+    );
+    assert!(
+        db.execute_one("select * from range(7, 7, -3)")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn series_bounds_and_materialization_limit() {
+    let mut db = Session::default();
+    for args in [
+        "",
+        "1,2,3,4",
+        "1,1,0",
+        "1.5",
+        "0,1000000",
+        "1000000,0,-1",
+        "-2147483647,2147483647",
+    ] {
+        assert!(
+            db.execute_one(&format!("select * from generate_series({args}) limit 1"))
+                .is_err(),
+            "{args}"
+        );
+    }
+    for (args, expected) in [
+        (
+            "-2147483647,2147483647,2147483647",
+            vec![-2147483647, 0, 2147483647],
+        ),
+        ("0,-2147483647-1,-2147483647-1", vec![0, i32::MIN]),
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("select * from generate_series({args})"))
+                .unwrap()
+                .rows,
+            expected
+                .into_iter()
+                .map(|n| vec![Int(n)])
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        db.execute_one("select count(*) from generate_series(1,1000000)")
+            .unwrap()
+            .rows,
+        [vec![Int(1000000)]]
+    );
 }
 
 #[test]
@@ -467,6 +670,67 @@ fn float_operations_keep_single_precision() {
 }
 
 #[test]
+fn projected_page_rejects_list_sort_keys() {
+    let mut db = Session::default();
+    db.execute_one("create table lists as select regexp_extract_all('ab','.') as xs from range(2)")
+        .unwrap();
+    let sql = "select xs from lists order by xs";
+    let error = db.execute_one(sql).unwrap_err();
+    assert_eq!(
+        db.execute_one(&format!("{sql} limit 1 offset 1"))
+            .unwrap_err(),
+        error
+    );
+}
+
+#[test]
+fn projected_page_rejects_ambiguous_columns() {
+    let mut db = Session::default();
+    db.execute_one("create table dup as select row_number() over () as X, 2 as x")
+        .unwrap();
+    let sql = "select x from dup order by x";
+    let error = db.execute_one(sql).unwrap_err();
+    assert_eq!(error, "ambiguous column x");
+    assert_eq!(
+        db.execute_one(&format!("{sql} limit 1")).unwrap_err(),
+        error
+    );
+}
+
+#[test]
+fn ordered_column_pages_match_full_sort_across_ties() {
+    let mut db = Session::default();
+    db.execute(
+        "create table pages(k int, id int, unused int);
+        insert into pages select i%4, i, 0 from range(128) t(i);
+        insert into pages values (null,128,0),(null,129,0)",
+    )
+    .unwrap();
+    for order in ["k nulls first", "2 desc", "k desc, id desc", "all"] {
+        let sql = format!("select id, k from pages order by {order}");
+        let full = db.execute_one(&sql).unwrap();
+        for skip in [0, 1, 31, 64, 125, 129, 130, 131] {
+            let out = db
+                .execute_one(&format!("{sql} limit 5 offset {skip}"))
+                .unwrap();
+            assert_eq!(out.names, full.names);
+            assert_eq!(out.rows, full.rows[skip.min(130)..(skip + 5).min(130)]);
+        }
+    }
+    assert!(
+        db.execute_one("select id from pages order by 2 limit 1 offset 1")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select id from pages order by id limit 1 offset 9223372036854775807")
+            .unwrap()
+            .rows
+            .len(),
+        0
+    );
+}
+
+#[test]
 fn stored_top_n_preserves_ties_and_does_not_change_the_table() {
     let mut db = Session::default();
     db.execute_one("create table t as select * from (values (2,'a'),(2,'b'),(null,'c'),(1,'d'),(2,'e')) v(x,y)").unwrap();
@@ -478,6 +742,16 @@ fn stored_top_n_preserves_ties_and_does_not_change_the_table() {
             let result = db.execute_one(&format!("{sql} limit {k}")).unwrap();
             assert_eq!(result.names, full.names);
             assert_eq!(result.rows, full.rows[..k.min(full.rows.len())]);
+            for offset in [1, 2, 5, 64, 65] {
+                let page = db
+                    .execute_one(&format!("{sql} limit {k} offset {offset}"))
+                    .unwrap();
+                let start = offset.min(full.rows.len());
+                assert_eq!(
+                    page.rows,
+                    full.rows[start..(start + k).min(full.rows.len())]
+                );
+            }
         }
     }
     assert!(
@@ -536,4 +810,179 @@ fn small_results_release_scan_capacity() {
         assert_eq!(output.rows.len(), 2);
         assert!(output.rows.capacity() < 4096);
     }
+}
+
+#[test]
+fn distinct_aggregates_keep_separate_inputs_and_groups() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select k, count(distinct x), min(distinct x), max(distinct x),
+         sum(distinct x), product(distinct x), sum(x), product(x),
+         sum(distinct y), sum(distinct x%2), sum(distinct x)
+         from (values (1,2,3),(2,2,4),(1,2,4),(1,3,3),(2,null,4),(3,null,null)) t(k,x,y)
+         group by k order by k",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![
+                Int(1),
+                Int(2),
+                Int(2),
+                Int(3),
+                Int(5),
+                Real(6.),
+                Int(7),
+                Real(12.),
+                Int(7),
+                Int(1),
+                Int(5)
+            ],
+            vec![
+                Int(2),
+                Int(1),
+                Int(2),
+                Int(2),
+                Int(2),
+                Real(2.),
+                Int(2),
+                Real(2.),
+                Int(4),
+                Int(0),
+                Int(2)
+            ],
+            vec![
+                Int(3),
+                Int(0),
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null,
+                Null
+            ],
+        ]
+    );
+}
+
+#[test]
+fn distinct_aggregates_use_input_equality_and_declared_types() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select count(distinct x), min(distinct x), max(distinct x),
+         sum(distinct x), product(distinct x), min(distinct s), max(distinct s)
+         from (values (2,'b'),(2.0,'a'),(3,'b'),(null,null)) t(x,s)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Int(2),
+            Real(2.),
+            Real(3.),
+            Real(5.),
+            Real(6.),
+            Text("a".into()),
+            Text("b".into())
+        ]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x), sum(distinct x), product(distinct x)
+         from (values (0),(-0.0),(3),(null)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(2), Real(3.), Real(0.)]]
+    );
+    assert_eq!(
+        db.execute_one("select sum(distinct x) from (values (2147483647),(2147483647)) t(x)")
+            .unwrap()
+            .rows,
+        [vec![Int(i32::MAX)]]
+    );
+}
+
+#[test]
+fn distinct_aggregates_bind_even_on_empty_inputs() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x), min(distinct x), max(distinct x),
+         sum(distinct x), product(distinct x) from range(1) t(x) where false"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(0), Null, Null, Null, Null]]
+    );
+    for expr in [
+        "product(distinct 'a')",
+        "sum(distinct true)",
+        "min(distinct missing)",
+        "count(distinct *)",
+        "max(distinct)",
+        "sum(distinct x,x)",
+    ] {
+        assert!(
+            db.execute_one(&format!("select {expr} from range(0) t(x)"))
+                .is_err(),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn distinct_keys_span_small_integers_and_other_values() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x),sum(distinct x),product(distinct x)
+         from (values (-1),(63),(64),(63.0),(64.0),(-1.0),(0.5),(0.5)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(4), Real(126.5), Real(-2016.)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select count(distinct x) from (values (0/0),(-0.0/0),('NaN'::double)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(1)]]
+    );
+}
+
+#[test]
+fn integer_scan_filters_keep_aliases_duplicates_nulls_and_join_scope() {
+    let mut db = Session::default();
+    db.execute(
+        "create table items(k int, v int);
+        insert into items values (null,1),(2,2),(3,0),(2,4)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select 8 // y from items t(x,y) where 2=t.x")
+            .unwrap()
+            .rows,
+        [vec![Int(4)], vec![Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one("select count(*) from items where k=9")
+            .unwrap()
+            .rows,
+        [vec![Int(0)]]
+    );
+    assert_eq!(
+        db.execute_one("select a.v from items a join items b on a.v=b.v where b.k=2 order by 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2)], vec![Int(4)]]
+    );
 }

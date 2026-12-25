@@ -1,4 +1,5 @@
-use super::{Catalog, Output, Parser, Result, Session, query::Statement};
+use super::variables::{Action, Lookup};
+use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
@@ -7,7 +8,7 @@ pub(super) enum Command {
     Checkpoint,
     Commit,
     Rollback,
-    Sql(Statement, Option<Arc<std::sync::OnceLock<i32>>>),
+    Sql(Action, Option<Arc<std::sync::OnceLock<i32>>>, Vec<Lookup>),
 }
 
 impl Parser {
@@ -32,13 +33,18 @@ impl Parser {
     }
 
     pub(super) fn sql_command(&mut self) -> Result<Command> {
-        Ok(Command::Sql(self.statement()?, self.current_threads.take()))
+        Ok(Command::Sql(
+            self.action()?,
+            self.current_threads.take(),
+            std::mem::take(&mut self.lookups),
+        ))
     }
 }
 
 pub(super) struct Transaction {
     base: Catalog,
     working: Catalog,
+    pending: Option<super::query::PendingAppend>,
     aborted: bool,
 }
 
@@ -84,6 +90,7 @@ impl Session {
             committed: self.committed.clone(),
             temporary_owner: false,
             transaction: None,
+            variables: Default::default(),
             prepared: Default::default(),
         }
     }
@@ -122,35 +129,194 @@ impl Session {
                 self.transaction = Some(Transaction {
                     working: base.clone(),
                     base,
+                    pending: None,
                     aborted: false,
                 });
             }
             Command::Commit | Command::Rollback => {
-                let tx = self.transaction.take().ok_or("no active transaction")?;
+                let mut tx = self.transaction.take().ok_or("no active transaction")?;
                 if matches!(command, Command::Commit) && !tx.aborted {
+                    if let Some(batch) = tx.pending.take() {
+                        batch.flush(&mut tx.working);
+                    }
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(stmt, current_threads) => {
+            Command::Sql(action, current_threads, lookups) => {
+                if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
+                    return Err("transaction is aborted".into());
+                }
                 // Batches parse up front, but settings are stable only within a statement.
                 if let Some(value) = current_threads {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());
                 }
-                let Some(tx) = &mut self.transaction else {
-                    if matches!(stmt, Statement::Read(_)) && Arc::strong_count(&self.committed) > 1
-                    {
-                        // Keep a consistent view without locking out other connections during evaluation.
-                        let mut snapshot = self.committed.lock().unwrap().clone();
-                        return snapshot.run(stmt);
-                    }
-                    return self.committed.lock().unwrap().run(stmt);
-                };
-                if tx.aborted {
-                    return Err("transaction is aborted".into());
-                }
-                return tx.working.run(stmt).inspect_err(|_| self.abort());
+                return self
+                    .execute_action(action, lookups)
+                    .inspect_err(|_| self.abort());
             }
         }
         Ok(Output::default())
+    }
+
+    pub(super) fn with_catalog<T>(
+        &mut self,
+        read_only: bool,
+        run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
+    ) -> Result<T> {
+        let Some(tx) = &mut self.transaction else {
+            if read_only && Arc::strong_count(&self.committed) > 1 {
+                // Keep a consistent view without locking out other connections during evaluation.
+                let mut snapshot = self.committed.lock().unwrap().clone();
+                return run(&mut snapshot, None);
+            }
+            return run(&mut self.committed.lock().unwrap(), None);
+        };
+        if read_only && let Some(batch) = tx.pending.take() {
+            batch.flush(&mut tx.working);
+        }
+        run(&mut tx.working, Some(&mut tx.pending))
+    }
+}
+
+#[cfg(test)]
+mod append_tests {
+    use super::*;
+    use crate::Value::Int;
+
+    fn start() -> Session {
+        let mut db = Session::default();
+        db.execute("create table t(a int, b int); insert into t values (1,2); begin; insert into t values (3,4)").unwrap();
+        db
+    }
+
+    #[test]
+    fn rollback_keeps_the_snapshot_shared_through_private_edits() {
+        for sql in [
+            "delete from t where a=3",
+            "update t set a=b,b=a",
+            "alter table t drop column b",
+        ] {
+            let mut db = start();
+            db.execute_one(sql).unwrap();
+            let tx = db.transaction.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&tx.base.tables["t"], &tx.working.tables["t"]));
+            db.execute_one("rollback").unwrap();
+            assert_eq!(
+                db.execute_one("select * from t").unwrap().rows,
+                [vec![Int(1), Int(2)]]
+            );
+        }
+    }
+
+    #[test]
+    fn edits_see_both_slices_and_flush_before_dependent_statements() {
+        let mut db = start();
+        let mut other = db.connect();
+        db.execute_one("update t set a=b,b=a").unwrap();
+        assert_eq!(
+            other.execute_one("select * from t").unwrap().rows,
+            [vec![Int(1), Int(2)]]
+        );
+        assert_eq!(
+            db.execute_one("select * from t").unwrap().rows,
+            [vec![Int(2), Int(1)], vec![Int(4), Int(3)]]
+        );
+        db.execute("delete from t where a=2; commit; begin; insert into t values (5,6); alter table t drop column b; commit").unwrap();
+        assert_eq!(
+            other.execute_one("select * from t").unwrap().rows,
+            [vec![Int(4)], vec![Int(5)]]
+        );
+    }
+
+    #[test]
+    fn buffered_appends_preserve_update_sources_and_catalog_metadata() {
+        let mut db = start();
+        db.execute_one("update t dst set b=src.b from t src where dst.a=1 and src.a=3")
+            .unwrap();
+        assert_eq!(
+            db.execute_one("select b from t").unwrap().rows,
+            [vec![Int(4)], vec![Int(4)]]
+        );
+        db.execute("rollback; begin; insert into t values (3,4); alter table t drop column a")
+            .unwrap();
+        let columns = db.execute_one("describe t").unwrap();
+        assert_eq!(columns.rows.len(), 1);
+        assert_eq!(columns.rows[0][0], crate::Value::Text("b".into()));
+    }
+
+    #[test]
+    fn returning_projects_pending_rows_and_flushes_before_edits() {
+        let mut db = start();
+        assert_eq!(
+            db.execute_one("update t set b=5 where a=3 returning b")
+                .unwrap()
+                .rows,
+            [vec![Int(5)]]
+        );
+        db.execute("rollback; begin").unwrap();
+        assert_eq!(
+            db.execute_one("insert into t values (6,7) returning a")
+                .unwrap()
+                .rows,
+            [vec![Int(6)]]
+        );
+        assert_eq!(
+            db.execute_one("delete from t where a=6 returning b")
+                .unwrap()
+                .rows,
+            [vec![Int(7)]]
+        );
+    }
+
+    #[test]
+    fn buffered_edits_report_affected_rows() {
+        for (sql, count) in [
+            ("update t set a=a", 2),
+            ("delete from t where a=3", 1),
+            ("delete from t where a=9", 0),
+        ] {
+            let result = start().execute_one(sql).unwrap();
+            assert_eq!(result.names, ["Count"]);
+            assert_eq!(result.rows, [vec![crate::Value::BigInt(count)]]);
+        }
+    }
+
+    #[test]
+    fn staged_edits_validate_now_and_preserve_conflict_detection() {
+        for sql in [
+            "update t set a='bad' where a=3",
+            "delete from t where missing=1",
+            "alter table t drop column missing",
+        ] {
+            let mut db = start();
+            assert!(db.execute_one(sql).is_err());
+            db.execute_one("commit").unwrap();
+            assert_eq!(
+                db.execute_one("select * from t").unwrap().rows,
+                [vec![Int(1), Int(2)]]
+            );
+        }
+        let mut db = start();
+        let mut other = db.connect();
+        db.execute_one("update t set a=a").unwrap();
+        other.execute_one("update t set a=9").unwrap();
+        assert!(db.execute_one("commit").is_err());
+        assert_eq!(
+            other.execute_one("select * from t").unwrap().rows,
+            [vec![Int(9), Int(2)]]
+        );
+    }
+
+    #[test]
+    fn private_deletes_merge_without_replaying_on_concurrent_inserts() {
+        let mut db = start();
+        let mut other = db.connect();
+        db.execute_one("delete from t where a=1").unwrap();
+        other.execute_one("insert into t values (1,5)").unwrap();
+        db.execute_one("commit").unwrap();
+        assert_eq!(
+            other.execute_one("select * from t").unwrap().rows,
+            [vec![Int(1), Int(5)], vec![Int(3), Int(4)]]
+        );
     }
 }
