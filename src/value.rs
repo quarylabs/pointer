@@ -136,11 +136,8 @@ impl Value {
                 return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
             }
             if let Self::Text(s) = &self {
-                let s = s.trim();
-                if !s.contains(['.', 'e', 'E']) {
-                    let n = s.parse().map_err(|_| "invalid numeric cast")?;
-                    return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
-                }
+                let n = parse_integer(s.trim())?;
+                return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
             }
         }
         let n = match &self {
@@ -150,11 +147,7 @@ impl Value {
                 .map_err(|_| "invalid numeric cast")?,
             _ => self.real()?,
         };
-        let rounded = if matches!(self, Self::Text(_)) {
-            n.round()
-        } else {
-            n.round_ties_even()
-        };
+        let rounded = n.round_ties_even();
         match t {
             _ if t.integer() && (i128::MIN as f64..-(i128::MIN as f64)).contains(&rounded) => {
                 Self::from_integer(rounded as i128, t).ok_or_else(|| "integer out of range".into())
@@ -259,4 +252,45 @@ impl Value {
             _ => unreachable!(),
         }))
     }
+}
+
+// Text rounds half away from zero. Shift the decimal point before rounding
+// so BIGINT and HUGEINT never lose significant digits to binary floating point.
+fn parse_integer(s: &str) -> Result<i128> {
+    const INVALID: &str = "invalid numeric cast";
+    const RANGE: &str = "integer out of range";
+    if !s.contains(['.', 'e', 'E']) {
+        return s.parse().map_err(|_| INVALID.into());
+    }
+    let sign = if s.starts_with('-') { -1 } else { 1 };
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().map_err(|_| INVALID)?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = whole.bytes().chain(fraction.bytes());
+    if mantissa.is_empty() || mantissa == "." || !digits.clone().all(|d| d.is_ascii_digit()) {
+        return Err(INVALID.into());
+    }
+    let point = whole.len() as i64 + i64::from(exponent);
+    if point < 0 {
+        return Ok(0);
+    }
+    let mut value = 0i128;
+    for d in digits.by_ref().take(point as usize) {
+        value = value
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(sign * i128::from(d - b'0')))
+            .ok_or(RANGE)?;
+    }
+    let padding = point - (whole.len() + fraction.len()) as i64;
+    if padding > 0 && value != 0 {
+        let scale = 10i128.checked_pow(padding as u32).ok_or(RANGE)?;
+        value = value.checked_mul(scale).ok_or(RANGE)?;
+    }
+    if digits.next().is_some_and(|d| d >= b'5') {
+        value = value.checked_add(sign).ok_or(RANGE)?;
+    }
+    Ok(value)
 }
