@@ -4,6 +4,21 @@ use pointer::{
 };
 
 #[test]
+fn query_assignments_see_pending_transaction_edits() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); insert into t values (1); begin;
+         insert into t values (2); update t set i=3 where i=2;
+         set variable saved = (select i from t where i>1); rollback",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select i, $saved from t").unwrap().rows,
+        [[Int(1), Int(3)]]
+    );
+}
+
+#[test]
 fn returning_and_qualify_use_statement_variables() {
     let mut db = Session::default();
     let out = db
