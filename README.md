@@ -27,13 +27,20 @@ output names (including names from other UNION ALL branches) and one-based
 positions, with ASC/DESC and NULLS FIRST/LAST (default last). A nonnegative
 integer LIMIT applies after sorting the combined result.
 
-One-argument range(n) produces 0 through n-1. Ranges and intermediate comma
-products are capped at one million rows. Ungrouped aggregate projections
-support COUNT(*), COUNT(), COUNT(expr) and MIN(expr), but cannot mix with
-scalar projections. Range values and counts use the pilot's INT, not BIGINT.
+range(end), range(start, end) and range(start, end, step) exclude the end.
+Step defaults to one and can be negative but not zero. Ranges and intermediate
+comma products are capped at one million rows. WHERE supports three-valued AND.
+Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
+COUNT(expr) and MIN(expr) can project alongside expressions of the group key
+or constants when grouped. Range values and counts use INT, not BIGINT.
+
+CREATE TABLE AS SELECT materializes the query with its output names and
+inferred column types, even for empty results. Use AS to name computed columns;
+duplicate names and incompatible mixed types are rejected. Untyped NULL
+columns default to INT.
 
 This is a materializing prototype for small trusted inputs. No persistence,
-transactions, optimizer, grouping, explicit JOIN or extensions.
+transactions, optimizer, multi-key grouping, explicit JOIN or extensions.
 Types are checked mostly at evaluation, not planned statically. Decimal literals
 use f64, FLOAT casts round through f32, UNION ALL checks width but does not
 infer a common type, and identifier, cast and error behavior are incomplete.
@@ -76,6 +83,8 @@ See LICENSE.duckdb for upstream attribution.
 | Arithmetic | 2/6173 | 0/905 | 2/7078 |
 | In-memory pilot | 7/6173 | 0/905 | 7/7078 |
 | Ordering, limits, range and aggregates | 12/6173 | 0/905 | 12/7078 |
+| Table creation from queries and grouping | 19/6173 | 0/905 | 19/7078 |
 
-The empty repository had no measured baseline. These twelve small files cover
-38 records, not a representative percentage of DuckDB functionality.
+The empty repository had no measured baseline. These nineteen small files cover
+70 records, not a representative percentage of DuckDB functionality. One file
+(test_filter_pushdown_duplicate) checks setup statements only, not query results.

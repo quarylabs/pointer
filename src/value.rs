@@ -2,12 +2,25 @@ use super::{Result, Token};
 use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Type {
+    Null,
+    Mixed,
+    Bool,
     Int,
     Float,
     Double,
     Text,
 }
 impl Type {
+    pub fn common(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Null, t) | (t, Self::Null) => t,
+            (a, b) if a == b => a,
+            (Self::Int | Self::Float | Self::Double, Self::Int | Self::Float | Self::Double) => {
+                Self::Double
+            }
+            _ => Self::Mixed,
+        }
+    }
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "integer" | "int" => Ok(Self::Int),
@@ -40,6 +53,16 @@ impl fmt::Display for Value {
     }
 }
 impl Value {
+    pub(crate) fn ty(&self) -> Type {
+        match self {
+            Self::Null => Type::Null,
+            Self::Bool(_) => Type::Bool,
+            Self::Int(_) => Type::Int,
+            Self::Float(_) => Type::Float,
+            Self::Real(_) => Type::Double,
+            Self::Text(_) => Type::Text,
+        }
+    }
     pub(crate) fn number(n: &str) -> Result<Self> {
         if n.contains(['.', 'e', 'E']) {
             n.parse().map(Self::Real).map_err(|_| "invalid real".into())
@@ -49,7 +72,7 @@ impl Value {
                 .map_err(|_| "invalid or out of range integer".into())
         }
     }
-    fn real(&self) -> Result<f64> {
+    pub(crate) fn real(&self) -> Result<f64> {
         match self {
             Self::Int(n) => Ok((*n).into()),
             Self::Float(n) => Ok((*n).into()),
@@ -58,7 +81,7 @@ impl Value {
         }
     }
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
-        if self == Self::Null {
+        if self == Self::Null || self.ty() == t {
             return Ok(self);
         }
         if t == Type::Text {

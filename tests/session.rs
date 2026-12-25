@@ -1,6 +1,109 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn stepped_ranges_and_conjunctions() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select i from range(7,-2,-3) t(i) where i > 1 and i < 7")
+            .unwrap()
+            .rows,
+        [vec![Int(4)]]
+    );
+    assert_eq!(
+        db.execute_one("select * from range(-2147483647,2147483647,2147483647)")
+            .unwrap()
+            .rows,
+        [vec![Int(-2147483647)], vec![Int(0)]]
+    );
+    assert_eq!(
+        db.execute_one("select null and false, true and null, 1=1 and 2>1 and true")
+            .unwrap()
+            .rows,
+        [vec![Bool(false), Null, Bool(true)]]
+    );
+    for args in ["5,1", "1,5,-1", "4,4,2", "null,5,1"] {
+        assert!(
+            db.execute_one(&format!("select * from range({args})"))
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+    }
+    for args in ["1,2,0", "0,2000001,2", "1,2,3,4", "null,missing"] {
+        assert!(
+            db.execute_one(&format!("select * from range({args})"))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn create_as_preserves_empty_and_nullable_types_atomically() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select i, 'x' as s from range(1,4) r(i) limit 0;
+                insert into t values ('3',4);
+                create table u as select null::double as d union all select i from t;
+                insert into u values (1.5)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(3), Text("4".into())]]
+    );
+    assert_eq!(
+        db.execute_one("select * from u").unwrap().rows,
+        [vec![Null], vec![Real(3.)], vec![Real(1.5)]]
+    );
+    for sql in [
+        "create table t as select 1",
+        "create table bad as select 1 as a,2 as a",
+        "create table bad as select 1//0",
+        "select * from bad",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn grouped_states_follow_filters_and_projection_order() {
+    let mut db = Session::default();
+    db.execute("create table t as select * from (values (1,4),(1,null),(1,0),(null,3),(null,2)) r(k,v);
+                create table g as select count(v) as n,k,min(v) as m,count() as total,k+1 as next_k from t
+                where v is null group by t.k").unwrap();
+    assert_eq!(
+        db.execute_one("select * from g").unwrap().rows,
+        [vec![Int(0), Int(1), Null, Int(1), Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one("select k,count(*),min(v) from t where v>0 group by k order by k")
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(1), Int(4)], vec![Null, Int(2), Int(2)]]
+    );
+    assert_eq!(db.execute_one("select count(*) from (select k from t group by k union all select k from t group by k) q limit 9223372036854775807").unwrap().rows,[vec![Int(4)]]);
+    assert!(
+        db.execute_one("select count(*) from t where false group by k")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    for sql in [
+        "select v from t where false group by k",
+        "select * from t group by k",
+        "select k from t group by missing",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn numeric_group_equality_matches_sorting() {
+    let mut db = Session::default();
+    assert_eq!(db.execute_one("select count() from (values (0),(-0.0),(0//1),(0/0),(-0.0/0)) t(x) group by x order by 1").unwrap().rows,[vec![Int(2)],vec![Int(3)]]);
+}
+
+#[test]
 fn nan_sorts_above_infinity_and_compares_equal() {
     let mut db = Session::default();
     let out = db
