@@ -106,6 +106,12 @@ impl Session {
             }
             Command::Sql(stmt) => {
                 let Some(tx) = &mut self.transaction else {
+                    if matches!(stmt, Statement::Read(_)) && Arc::strong_count(&self.committed) > 1
+                    {
+                        // Keep a consistent view without locking out other connections during evaluation.
+                        let mut snapshot = self.committed.lock().unwrap().clone();
+                        return snapshot.run(stmt);
+                    }
                     return self.committed.lock().unwrap().run(stmt);
                 };
                 if tx.aborted {
