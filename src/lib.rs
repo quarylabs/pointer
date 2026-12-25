@@ -504,7 +504,15 @@ impl Expr {
                 *self = Self::Slot(slot);
             }
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
-                x.bind(names, columns)?
+                x.bind(names, columns)?;
+                // Canonical DATE text is lossless, including BC and both infinities.
+                if let Self::Cast(inner, Type::Date, _) = self
+                    && let Self::Cast(source, Type::Text, _) = inner.as_ref()
+                    && let Self::Slot(i) = source.as_ref()
+                    && columns[*i] == Type::Date
+                {
+                    *self = Self::Slot(*i);
+                }
             }
             Self::Binary(l, op, r) => {
                 l.bind(names, columns)?;
@@ -535,6 +543,13 @@ impl Expr {
                         )
                     {
                         return Err("incompatible nested operands".into());
+                    }
+                    if a == b
+                        && a == ty
+                        && let Some(expr) = date::Calendar::comparison(l, op, r, columns)
+                    {
+                        *self = expr;
+                        return Ok(());
                     }
                     if a != ty {
                         l.coerce(ty.clone())

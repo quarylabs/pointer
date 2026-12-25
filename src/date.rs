@@ -1,5 +1,6 @@
+use super::structs::{Schema, Struct};
 use super::{Error, Expr, Parser, Result, Token, Type, Value};
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 /// Signed days since 1970-01-01. DuckDB reserves ±INT_MAX, not INT_MIN.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -34,6 +35,25 @@ fn civil(day: i64) -> (i64, i64, i64) {
 }
 
 impl Date {
+    pub(crate) fn text(self) -> String {
+        if !self.finite() {
+            return self.to_string();
+        }
+        let (y, m, d) = civil(self.0.into());
+        if !(1..=9999).contains(&y) {
+            return self.to_string();
+        }
+        // Emit fixed-width ISO fields directly into the VARCHAR allocation.
+        fn pair(n: i64) -> [u8; 2] {
+            [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8]
+        }
+        let [y1, y2] = pair(y / 100);
+        let [y3, y4] = pair(y % 100);
+        let [m1, m2] = pair(m);
+        let [d1, d2] = pair(d);
+        String::from_utf8(vec![y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2]).unwrap()
+    }
+
     fn finite(self) -> bool {
         self.0.unsigned_abs() != i32::MAX as u32
     }
@@ -43,11 +63,27 @@ impl Date {
             return None;
         }
         let n = days(y, m, d);
+        if d > 28 && civil(n) != (y, m, d) {
+            return None;
+        }
         let date = Self(i32::try_from(n).ok()?);
-        (date.finite() && civil(n) == (y, m, d)).then_some(date)
+        date.finite().then_some(date)
     }
 
     pub(crate) fn parse(s: &str) -> Result<Self> {
+        // The usual ISO layout needs neither separator searches nor suffix parsing.
+        if let [a, b, c, d, b'-', e, f, b'-', g, h] = *s.trim_ascii().as_bytes()
+            && a.is_ascii_digit()
+        {
+            fn pair(a: u8, b: u8) -> Result<i64> {
+                if !a.is_ascii_digit() || !b.is_ascii_digit() {
+                    return Err(Error::Conversion("invalid date field format"));
+                }
+                Ok(i64::from((a - b'0') * 10 + (b - b'0')))
+            }
+            return Self::new(pair(a, b)? * 100 + pair(c, d)?, pair(e, f)?, pair(g, h)?)
+                .ok_or(Error::Conversion("date field value out of range"));
+        }
         Self::parse_datetime(s, false)
             .map(|(date, _)| date)
             .map_err(|e| match e {
@@ -129,12 +165,14 @@ impl Date {
     }
 
     pub(crate) fn binary(l: &Value, op: &Token, r: &Value) -> Result<Value> {
-        Self::result_type(l.ty(), op, r.ty())?;
-        let (date, offset) = match (l, r) {
-            (Value::Date(a), Value::Date(b)) => {
+        let (date, offset) = match (l, op, r) {
+            (Value::Date(a), Token::Minus, Value::Date(b)) => {
                 return Ok(Value::BigInt(i64::from(a.0) - i64::from(b.0)));
             }
-            (Value::Date(d), n) | (n, Value::Date(d)) => {
+            (Value::Date(d), Token::Plus | Token::Minus, Value::Int(n))
+            | (Value::Int(n), Token::Plus, Value::Date(d)) => (*d, i64::from(*n)),
+            (Value::Date(d), _, n) | (n, _, Value::Date(d)) => {
+                Self::result_type(l.ty(), op, r.ty())?;
                 (*d, n.integer().ok_or("expected day count")? as i64)
             }
             _ => unreachable!(),
@@ -147,12 +185,10 @@ impl Date {
             return Err(Error::Range("Date out of range"));
         }
         let n = i64::from(date.0) + if *op == Token::Minus { -offset } else { offset };
-        i32::try_from(n)
-            .ok()
-            .map(Self)
-            .filter(|d| d.finite() && d.0 != i32::MIN)
-            .map(Value::Date)
-            .ok_or(Error::Range("Date out of range"))
+        if n <= -i64::from(i32::MAX) || n >= i64::from(i32::MAX) {
+            return Err(Error::Range("Date out of range"));
+        }
+        Ok(Value::Date(Self(n as i32)))
     }
 }
 
@@ -317,12 +353,98 @@ impl fmt::Display for Date {
     }
 }
 
-#[derive(Clone, Copy)]
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+impl Date {
+    fn weekday(self) -> i64 {
+        (i64::from(self.0) + 4).rem_euclid(7)
+    }
+
+    fn iso_week(self) -> (i64, i64) {
+        // The week's Thursday determines the ISO year, even across DATE limits.
+        let n = i64::from(self.0);
+        let thursday = n + 3 - (n + 3).rem_euclid(7);
+        let year = civil(thursday).0;
+        (year, (thursday - days(year, 1, 1)) / 7 + 1)
+    }
+
+    fn strftime(self, clock: i64, pattern: &str) -> Result<String> {
+        use fmt::Write;
+        let (y, m, d) = civil(self.0.into());
+        let doy = i64::from(self.0) - days(y, 1, 1);
+        let mut out = String::new();
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            match chars.next().ok_or("incomplete strftime format")? {
+                '%' => out.push('%'),
+                unit @ ('Y' | 'G') => {
+                    let year = if unit == 'Y' { y } else { self.iso_week().0 };
+                    if year < 0 {
+                        write!(out, "{year}").unwrap()
+                    } else {
+                        write!(out, "{year:04}").unwrap()
+                    }
+                }
+                'A' => out.push_str(WEEKDAYS[self.weekday() as usize]),
+                'B' => out.push_str(MONTHS[(m - 1) as usize]),
+                'j' => write!(out, "{:03}", doy + 1).unwrap(),
+                unit => {
+                    let n = match unit {
+                        'm' => m,
+                        'd' => d,
+                        'H' => clock / (3600 * SECOND),
+                        'M' => clock / (60 * SECOND) % 60,
+                        'S' => clock / SECOND % 60,
+                        'V' => self.iso_week().1,
+                        'U' => (doy + 7 - self.weekday()) / 7,
+                        'W' => (doy + 7 - (self.weekday() + 6) % 7) / 7,
+                        _ => return Err("unsupported strftime format".into()),
+                    };
+                    write!(out, "{n:02}").unwrap();
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone)]
 pub(super) enum Calendar {
     Make,
     Finite,
     Infinite,
     LastDay,
+    Parts(Vec<Part>, Arc<Schema>),
+    Compare(Box<[Projection; 2]>, bool),
+    MonthName,
+    DayName,
+    Strftime(Option<String>),
     Part(Part),
     Diff(Part),
 }
@@ -353,6 +475,13 @@ pub(super) enum Part {
 }
 
 impl Part {
+    fn ty(self) -> Type {
+        match self {
+            Self::Epoch | Self::Julian => Type::Double,
+            _ => Type::BigInt,
+        }
+    }
+
     fn parse(name: &str) -> Option<Self> {
         use Part::*;
         Some(match name {
@@ -382,9 +511,12 @@ impl Part {
     }
 
     fn extract(self, date: Date, clock: i64) -> Value {
+        self.extract_fields(date, clock, civil(date.0.into()))
+    }
+
+    fn extract_fields(self, date: Date, clock: i64, (y, m, d): (i64, i64, i64)) -> Value {
         use Part::*;
         let n = i64::from(date.0);
-        let (y, m, d) = civil(n);
         let weekday = (n + 3).rem_euclid(7) + 1;
         let period = |size: i64| {
             if y > 0 {
@@ -419,9 +551,7 @@ impl Part {
             Julian => return Value::Real((n + 2440588) as f64 + clock as f64 / DAY as f64),
             Week | IsoYear | YearWeek => {
                 // ISO years are named for the year containing the week's Thursday.
-                let thursday = n + 4 - weekday;
-                let year = civil(thursday).0;
-                let week = (thursday - days(year, 1, 1)) / 7 + 1;
+                let (year, week) = date.iso_week();
                 match self {
                     IsoYear => year,
                     Week => week,
@@ -466,6 +596,27 @@ impl Part {
 }
 
 impl Parser {
+    fn calendar_parts(&mut self) -> Result<Calendar> {
+        let mut fields = Vec::new();
+        let mut parts = Vec::new();
+        loop {
+            let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
+                return Err("expected nonempty list of constant date parts".into());
+            };
+            let part = Part::parse(&name.to_ascii_lowercase()).ok_or("unsupported date part")?;
+            fields.push((Some(name), part.ty()));
+            parts.push(part);
+            if !self.eat(Token::Comma) || self.peek() == &Token::RBracket {
+                break;
+            }
+        }
+        self.expect(Token::RBracket)?;
+        let Type::Struct(schema) = Schema::checked(true, fields)? else {
+            unreachable!()
+        };
+        Ok(Calendar::Parts(parts, schema))
+    }
+
     pub(super) fn calendar(&mut self, depth: u8) -> Result<Option<Expr>> {
         use Calendar::*;
         let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice() else {
@@ -475,12 +626,60 @@ impl Parser {
             return Ok(None);
         }
         let name = w.value.to_ascii_lowercase();
+        if matches!(name.as_str(), "date_part" | "datepart" | "strftime") {
+            self.tokens.next();
+            self.tokens.next();
+            let (function, date) = if name == "strftime" {
+                let first = self.expr(0, depth + 1)?;
+                self.expect(Token::Comma)?;
+                let second = self.expr(0, depth + 1)?;
+                fn text_literal(expr: Expr) -> Expr {
+                    match expr {
+                        Expr::Cast(inner, Type::Text, trying) => match text_literal(*inner) {
+                            literal @ Expr::Literal(Value::Text(_) | Value::Null) => literal,
+                            other => Expr::Cast(Box::new(other), Type::Text, trying),
+                        },
+                        other => other,
+                    }
+                }
+                let (pattern, date) = match (text_literal(first), text_literal(second)) {
+                    (date, Expr::Literal(Value::Text(pattern)))
+                    | (Expr::Literal(Value::Text(pattern)), date) => (Some(pattern), date),
+                    (date, Expr::Literal(Value::Null)) | (Expr::Literal(Value::Null), date) => {
+                        (None, date)
+                    }
+                    _ => return Err("expected constant strftime format".into()),
+                };
+                // Validate even when the source has no finite rows.
+                if let Some(pattern) = &pattern {
+                    Date(0).strftime(0, pattern)?;
+                }
+                (Strftime(pattern), date)
+            } else {
+                let function = if self.eat(Token::LBracket) {
+                    self.calendar_parts()?
+                } else if let Some(Token::SingleQuotedString(unit)) = self.tokens.next() {
+                    Part(
+                        self::Part::parse(&unit.to_ascii_lowercase())
+                            .ok_or("unsupported date part")?,
+                    )
+                } else {
+                    return Err("expected constant date part".into());
+                };
+                self.expect(Token::Comma)?;
+                (function, self.expr(0, depth + 1)?)
+            };
+            self.expect(Token::RParen)?;
+            return Ok(Some(Expr::Calendar(function, vec![date])));
+        }
         let function = match name.as_str() {
             "make_date" => Make,
             "isfinite" => Finite,
             "isinf" => Infinite,
             "last_day" => LastDay,
-            "extract" | "date_part" | "datepart" | "date_diff" | "datediff" => {
+            "monthname" => MonthName,
+            "dayname" => DayName,
+            "extract" | "date_diff" | "datediff" => {
                 let part = match self.tokens.as_slice().get(2) {
                     Some(Token::Word(w)) if name == "extract" => &w.value,
                     Some(Token::SingleQuotedString(s)) => s,
@@ -519,10 +718,7 @@ impl Parser {
         if name == "extract" {
             self.tokens.next();
             self.require("from")?;
-        } else if matches!(
-            name.as_str(),
-            "date_part" | "datepart" | "date_diff" | "datediff"
-        ) {
+        } else if matches!(name.as_str(), "date_diff" | "datediff") {
             self.tokens.next();
             self.expect(Token::Comma)?;
         }
@@ -540,17 +736,105 @@ impl Parser {
     }
 }
 
+// A bound projection reads a single temporal column. A packed row of
+// scalar parts has NULL fields on NULL input; DATE_PART itself returns NULL.
+#[derive(Clone)]
+pub(super) struct Projection {
+    parts: Vec<Part>,
+    packed: bool,
+}
+
+impl Projection {
+    fn bind(expr: &Expr, columns: &[Type]) -> Option<(Self, Expr)> {
+        let (parts, slot, packed) = match expr {
+            Expr::Calendar(Calendar::Parts(parts, _), args) => {
+                let Expr::Slot(i) = args[0] else { return None };
+                (parts.clone(), i, false)
+            }
+            Expr::StructCall(super::StructFn::Pack(..), args, _) => {
+                let mut slot = None;
+                let mut parts = Vec::with_capacity(args.len());
+                for arg in args {
+                    let Expr::Calendar(Calendar::Part(part), inputs) = arg else {
+                        return None;
+                    };
+                    let Expr::Slot(i) = inputs[0] else {
+                        return None;
+                    };
+                    if *slot.get_or_insert(i) != i {
+                        return None;
+                    }
+                    parts.push(*part);
+                }
+                (parts, slot?, true)
+            }
+            _ => return None,
+        };
+        if !matches!(columns[slot], Type::Date | Type::Timestamp) {
+            return None;
+        }
+        Some((Self { parts, packed }, Expr::Slot(slot)))
+    }
+
+    fn fields(&self, input: &Value) -> Result<Option<Fields>> {
+        let (date, clock) = match input {
+            Value::Date(d) => (*d, 0),
+            Value::Timestamp(t) => (t.date(), t.clock()),
+            Value::Null if self.packed => return Ok(Some(Fields::Nulls)),
+            Value::Null => return Ok(None),
+            _ => return Err("expected DATE or TIMESTAMP".into()),
+        };
+        Ok(Some(Fields::new(date, clock)))
+    }
+}
+
+enum Fields {
+    Nulls,
+    Finite(Date, i64, (i64, i64, i64)),
+}
+
+impl Fields {
+    fn new(date: Date, clock: i64) -> Self {
+        if date.finite() {
+            Self::Finite(date, clock, civil(date.0.into()))
+        } else {
+            Self::Nulls
+        }
+    }
+
+    fn extract(&self, part: Part) -> Value {
+        match *self {
+            Self::Finite(date, clock, civil) => part.extract_fields(date, clock, civil),
+            Self::Nulls => Value::Null,
+        }
+    }
+}
+
 impl Calendar {
-    pub(super) fn ty(self) -> Type {
+    pub(super) fn comparison(l: &Expr, op: &Token, r: &Expr, columns: &[Type]) -> Option<Expr> {
+        if !matches!(op, Token::Eq | Token::Neq) {
+            return None;
+        }
+        let (a, x) = Projection::bind(l, columns)?;
+        let (b, y) = Projection::bind(r, columns)?;
+        Some(Expr::Calendar(
+            Self::Compare(Box::new([a, b]), *op == Token::Neq),
+            vec![x, y],
+        ))
+    }
+
+    pub(super) fn ty(&self) -> Type {
         match self {
-            Self::Finite | Self::Infinite => Type::Bool,
+            Self::Finite | Self::Infinite | Self::Compare(..) => Type::Bool,
             Self::Make | Self::LastDay => Type::Date,
-            Self::Part(Part::Epoch | Part::Julian) => Type::Double,
+            Self::Parts(_, schema) => Type::Struct(schema.clone()),
+            Self::Part(part) => part.ty(),
+            Self::MonthName | Self::DayName | Self::Strftime(_) => Type::Text,
             _ => Type::BigInt,
         }
     }
 
-    pub(super) fn check(self, t: Type) -> Result<()> {
+    pub(super) fn check(&self, t: Type) -> Result<()> {
         let valid = match self {
             Self::Make => t.integer(),
             _ => t.temporal(),
@@ -562,7 +846,62 @@ impl Calendar {
         }
     }
 
-    pub(super) fn eval(self, args: &[Expr], row: &[Value]) -> Result<Value> {
+    pub(super) fn eval(&self, args: &[Expr], row: &[Value]) -> Result<Value> {
+        if let Self::Compare(pair, negated) = self {
+            let [a, b] = pair.as_ref();
+            let [Expr::Slot(i), Expr::Slot(j)] = args else {
+                unreachable!()
+            };
+            let (Some(x), Some(y)) = (a.fields(&row[*i])?, b.fields(&row[*j])?) else {
+                return Ok(Value::Null);
+            };
+            for (&left, &right) in a.parts.iter().zip(&b.parts) {
+                if x.extract(left) != y.extract(right) {
+                    return Ok(Value::Bool(*negated));
+                }
+            }
+            return Ok(Value::Bool(!negated));
+        }
+        if let Self::Part(part) = self
+            && let Expr::Slot(i) = args[0]
+            && let Value::Date(date) = row[i]
+        {
+            return Ok(if date.finite() {
+                part.extract(date, 0)
+            } else {
+                Value::Null
+            });
+        }
+        if let (Self::Make, [year, month, day]) = (self, args) {
+            // Read simple components without recursively materializing each operand.
+            // Leave NULLs, errors and wider integers to the normal evaluator.
+            let component = |arg: &Expr| match arg {
+                Expr::Literal(Value::Int(n)) => Some(i64::from(*n)),
+                Expr::Literal(Value::BigInt(n)) => Some(*n),
+                Expr::Calendar(Self::Part(part), input) => {
+                    let Expr::Slot(i) = input[0] else { return None };
+                    let Value::Date(date) = row[i] else {
+                        return None;
+                    };
+                    if !date.finite() {
+                        return None;
+                    }
+                    match part.extract(date, 0) {
+                        Value::BigInt(n) => Some(n),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(y) = component(year)
+                && let Some(m) = component(month)
+                && let Some(d) = component(day)
+            {
+                return Date::new(y, m, d)
+                    .map(Value::Date)
+                    .ok_or(Error::Range("Date out of range"));
+            }
+        }
         let first = args[0].eval(row)?;
         if first == Value::Null {
             return Ok(Value::Null);
@@ -598,7 +937,20 @@ impl Calendar {
         Ok(match self {
             Self::Finite => Value::Bool(date.finite()),
             Self::Infinite => Value::Bool(!date.finite()),
+            Self::Parts(parts, schema) => {
+                let fields = Fields::new(date, clock);
+                let values = parts.iter().map(|&part| fields.extract(part)).collect();
+                Value::Struct(Arc::new(Struct {
+                    schema: schema.clone(),
+                    values,
+                }))
+            }
+            Self::Strftime(None) => Value::Null,
+            Self::Strftime(Some(_)) if !date.finite() => Value::Text(date.to_string()),
+            Self::Strftime(Some(pattern)) => Value::Text(date.strftime(clock, pattern)?),
             _ if !date.finite() => Value::Null,
+            Self::MonthName => Value::Text(MONTHS[(civil(date.0.into()).1 - 1) as usize].into()),
+            Self::DayName => Value::Text(WEEKDAYS[date.weekday() as usize].into()),
             Self::Part(part) => part.extract(date, clock),
             Self::Diff(part) => {
                 let end = args[1].eval(row)?;
@@ -617,7 +969,7 @@ impl Calendar {
                 let (y, m, d) = civil(end);
                 Value::Date(Date::new(y, m, d).ok_or(Error::Range("Date out of range"))?)
             }
-            Self::Make => unreachable!(),
+            Self::Make | Self::Compare(..) => unreachable!(),
         })
     }
 }
