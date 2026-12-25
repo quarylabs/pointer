@@ -81,6 +81,27 @@ fn optional_clause_keyword_round_trips_as_index_name() {
 }
 
 #[test]
+fn case_only_column_rename_refreshes_every_shared_name() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(keycol int); create index a on t(keycol);
+        create index b on t(KEYCOL); alter table t rename column keycol to KeyCol",
+    )
+    .unwrap();
+    let rows = db
+        .execute_one("select expressions, sql from duckdb_indexes() order by sql")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        ["a", "b"].map(|name| vec![
+            Value::Text("[KeyCol]".into()),
+            Value::Text(format!("CREATE INDEX {name} ON t(KeyCol);")),
+        ])
+    );
+}
+
+#[test]
 fn shared_keys_have_independent_snapshot_identities() {
     let mut a = Session::default();
     let mut b = a.connect();

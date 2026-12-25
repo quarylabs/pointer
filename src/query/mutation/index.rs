@@ -106,13 +106,8 @@ impl Catalog {
         let mut rows = Vec::new();
         for table in self.tables.values() {
             for index in &table.indexes {
-                let current = &table.column_names[index.slot];
                 for entry in index.names.values() {
-                    let column = identifier(if current.eq_ignore_ascii_case(&entry.column) {
-                        &entry.column
-                    } else {
-                        current
-                    });
+                    let column = identifier(&entry.column);
                     let sql = format!(
                         "CREATE INDEX {} ON {}({column});",
                         identifier(&entry.name),
@@ -237,6 +232,16 @@ fn constant(expr: &Expr) -> bool {
 }
 
 impl StoredTable {
+    pub(super) fn rename_index_column(&mut self, slot: usize, name: &str) {
+        for index in &mut self.indexes {
+            if index.slot == slot {
+                for entry in index.names.values_mut() {
+                    name.clone_into(&mut entry.column);
+                }
+            }
+        }
+    }
+
     pub(super) fn rebuild_indexes(&mut self) {
         for index in &mut self.indexes {
             index.postings = Default::default();

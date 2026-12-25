@@ -480,6 +480,7 @@ impl Catalog {
                 if new != old && stored.table.data.names.contains(&new) {
                     return Err(format!("duplicate column {new}"));
                 }
+                stored.rename_index_column(i, &display_name);
                 stored.column_names[i] = display_name;
                 Arc::make_mut(&mut stored.table).data.names[i] = new;
             }
