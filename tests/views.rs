@@ -1,0 +1,370 @@
+use pointer::{Session, Value::Int};
+
+#[test]
+fn views_rebind_live_sources_but_do_not_capture_caller_ctes() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select 1 as x;
+        create view a(y) as (with t as (select x+1 as x from t) select * from t);
+        create view b as select y+1 as z from a;
+        insert into t values (2)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one(
+            "with t(x) as (values (99)), a(y) as (values (7))
+        select b.z, a.y, t.x from b, a, t order by all",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Int(3), Int(7), Int(99)], vec![Int(4), Int(7), Int(99)]]
+    );
+    let out = db
+        .execute_one("with b as (select z+1 as z from b) select * from b")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(4)], vec![Int(5)]]);
+    db.execute("drop table t").unwrap();
+    assert!(
+        db.execute_one("with t(x) as (values (1)) select * from b")
+            .is_err()
+    );
+    db.execute("create table t as select 8 as x").unwrap();
+    assert_eq!(
+        db.execute_one("select * from b").unwrap().rows,
+        [vec![Int(10)]]
+    );
+}
+
+#[test]
+fn creation_binds_without_materializing_and_replacements_are_atomic() {
+    let mut db = Session::default();
+    db.execute(
+        "create view v as select 1 as x;
+                create view w as select x from v;
+                create view if not exists v as select 2 as x;
+                create view big as select * from range(1000001)",
+    )
+    .unwrap();
+    assert!(db.execute_one("select * from big").is_err());
+    for sql in [
+        "create view v as select 0",
+        "create or replace view if not exists v as select 0",
+        "create or replace view v as select * from w",
+        "create or replace view v as select * from v",
+        "create or replace view v as select * from missing",
+        "create or replace view v as select missing from w",
+        "create or replace view v as values (missing)",
+        "create or replace view v as select * from range(missing)",
+        "create or replace view v(a,b) as select 1",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("select * from w").unwrap().rows,
+        [vec![Int(1)]]
+    );
+    db.execute("create or replace view v as select 3 as x")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from w").unwrap().rows,
+        [vec![Int(3)]]
+    );
+}
+
+#[test]
+fn alias_lists_duplicate_names_and_recursive_ctes() {
+    let mut db = Session::default();
+    db.execute(
+        "create view v(first_col) as with recursive t(i) as
+        (values (1) union all select i+1 from t where i<3)
+        select i,i,i from t",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from v").unwrap().names,
+        ["first_col", "i", "i_1"]
+    );
+    let out = db
+        .execute_one("select a.z, b.i_1 from v a(z) join v b on a.z=b.i order by all")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), Int(1)],
+            vec![Int(2), Int(2)],
+            vec![Int(3), Int(3)]
+        ]
+    );
+}
+
+#[test]
+fn views_share_the_table_namespace_but_are_read_only() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); create view v as select 2 as i")
+        .unwrap();
+    for sql in [
+        "create table v(i int)",
+        "create table v as select 1",
+        "create or replace view t as select 1",
+        "alter table t rename to v",
+        "alter view v rename to t",
+        "drop table if exists v",
+        "drop view if exists t",
+        "delete from v",
+        "update v set i=1",
+        "insert into v values (1)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    db.execute(
+        "insert into t select * from v; alter table v rename to w;
+        drop view w; drop view if exists w",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(2)]]
+    );
+}
+
+#[test]
+fn view_ddl_obeys_transaction_visibility_and_conflicts() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("create view v as select 1; begin; alter view v rename to x")
+        .unwrap();
+    assert!(b.execute_one("select * from v").is_ok());
+    assert!(b.execute_one("select * from x").is_err());
+    a.execute("rollback; begin; alter view v rename to x; commit")
+        .unwrap();
+    assert!(b.execute_one("select * from x").is_ok());
+    a.execute("begin; drop view x; create table t(i int)")
+        .unwrap();
+    b.execute("create or replace view x as select 9").unwrap();
+    assert!(a.execute("commit").is_err());
+    assert!(b.execute_one("select * from t").is_err());
+    assert_eq!(
+        a.execute_one("select * from x").unwrap().rows,
+        [vec![Int(9)]]
+    );
+    a.execute("begin; create view y as select 2").unwrap();
+    b.execute("create table y(i int)").unwrap();
+    assert!(a.execute("commit").is_err());
+}
+
+#[test]
+fn current_setting_is_not_frozen_at_create_time() {
+    let mut db = Session::default();
+    db.execute("set threads=1; create view v as select current_setting('threads'); set threads=2")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from v").unwrap().rows,
+        [vec![Int(2)]]
+    );
+}
+
+#[test]
+fn nested_views_share_the_query_depth_limit() {
+    let mut db = Session::default();
+    db.execute("create view v1 as select 1").unwrap();
+    for i in 2..=24 {
+        db.execute_one(&format!("create view v{i} as select * from v{}", i - 1))
+            .unwrap();
+    }
+    assert!(db.execute_one("select * from v24").is_ok());
+    assert!(db.execute_one("select * from (select * from v24)").is_err());
+}
+
+#[test]
+fn concurrent_replacements_cannot_publish_a_cycle() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("create view x as select 1; create view y as select 2; begin")
+        .unwrap();
+    b.execute("begin; create or replace view y as select * from x")
+        .unwrap();
+    a.execute("create or replace view x as select * from y; commit")
+        .unwrap();
+    assert!(b.execute("commit").is_err());
+    assert_eq!(
+        a.execute_one("select * from x").unwrap().rows,
+        [vec![Int(2)]]
+    );
+}
+
+#[test]
+fn renaming_a_dangling_view_does_not_require_its_source_at_commit() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); create view v as select * from t;
+        drop table t; begin; alter view v rename to w; commit",
+    )
+    .unwrap();
+    assert!(db.execute_one("alter view w rename to t").is_err());
+    db.execute("create table t as select 3 as i").unwrap();
+    assert_eq!(
+        db.execute_one("select * from w").unwrap().rows,
+        [vec![Int(3)]]
+    );
+}
+
+#[test]
+fn view_expansion_limit_is_shared_by_siblings_and_resets_per_statement() {
+    let mut db = Session::default();
+    db.execute("create view v1 as select 1 as i").unwrap();
+    for i in 2..=10 {
+        let prev = i - 1;
+        db.execute_one(&format!(
+            "create view v{i} as select a.i from v{prev} a, v{prev} b"
+        ))
+        .unwrap();
+    }
+    // v10 requires 1023 expansions. A single extra leaf fits, but a second does not.
+    let fits = "select a.i from v10 a, v1 b";
+    assert_eq!(db.execute_one(fits).unwrap().rows, [vec![Int(1)]]);
+    for sql in [
+        "with a as (select * from v10) select * from a, v1 b, v1 c",
+        "create view v11 as select a.i from v10 a, v10 b",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap_err().to_string(),
+            "view expansion limit exceeded"
+        );
+    }
+    assert!(db.execute_one("select * from v11").is_err());
+    assert_eq!(db.execute_one(fits).unwrap().rows, [vec![Int(1)]]);
+}
+
+#[test]
+fn direct_sort_respects_view_scope_and_constrained_insert_targets() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int primary key);
+        insert into t values (4), (2);
+        create view top_row as select * from t order by i limit 1;
+        create view local_row as with t(i) as (values (7),(6))
+            select * from t order by i limit 1",
+    )
+    .unwrap();
+    let out = db
+        .execute_one(
+            "with t(i) as (values (9),(8))
+        select * from t order by i limit 1",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(8)]]);
+    let out = db
+        .execute_one(
+            "with t(i) as (values (9),(8))
+        select * from top_row, local_row",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(2), Int(6)]]);
+    assert!(
+        db.execute_one("create table top_row(i int primary key)")
+            .is_err()
+    );
+    assert!(
+        db.execute_one("insert into t select * from top_row")
+            .unwrap_err()
+            .contains("primary key")
+    );
+    db.execute_one("insert into t select * from local_row")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by i").unwrap().rows,
+        [vec![Int(2)], vec![Int(4)], vec![Int(6)]]
+    );
+}
+
+#[test]
+fn prepared_reads_recompute_view_ranks_without_caller_shadowing() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select 4 as i;
+         create view ranked as select i, rank() over (order by i) as r from t;
+         prepare p as select i from (with t(i) as (values (99)) select * from ranked) s where r = ?",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute p(1)").unwrap().rows, [vec![Int(4)]]);
+    db.execute_one("insert into t values (2)").unwrap();
+    assert_eq!(db.execute_one("execute p(1)").unwrap().rows, [vec![Int(2)]]);
+    assert_eq!(db.execute_one("execute p(2)").unwrap().rows, [vec![Int(4)]]);
+    assert!(
+        db.execute_one("create view bad as select rank() over (order by missing) from t")
+            .is_err()
+    );
+}
+
+#[test]
+fn inspection_keeps_declared_view_names_and_transaction_visibility() {
+    use pointer::Value::{Null, Text};
+    let mut db = Session::default();
+    let mut other = db.connect();
+    db.execute("create table SourceTable(KeyCol int primary key, Flag bool default 2 between 1 and 3);
+        insert into SourceTable(KeyCol) values (2);
+        begin;
+        create view LiveView(Item) as select KeyCol, Flag as Active from SourceTable where KeyCol between 1 and 3").unwrap();
+    assert_eq!(
+        other.execute_one("show tables").unwrap().rows,
+        [vec![Text("SourceTable".into())]]
+    );
+    assert_eq!(
+        db.execute_one("describe LIVEVIEW").unwrap().rows[0],
+        [
+            Text("Item".into()),
+            Text("INTEGER".into()),
+            Text("YES".into()),
+            Null,
+            Null,
+            Null
+        ]
+    );
+    assert_eq!(
+        db.execute_one("describe LIVEVIEW").unwrap().rows[1][0],
+        Text("Active".into())
+    );
+    db.execute("alter table liveview rename to NewView; commit")
+        .unwrap();
+    assert_eq!(
+        other.execute_one("show tables").unwrap().rows,
+        [
+            vec![Text("NewView".into())],
+            vec![Text("SourceTable".into())]
+        ]
+    );
+    assert_eq!(
+        other
+            .execute_one("select item from newview where active")
+            .unwrap()
+            .rows,
+        [vec![Int(2)]]
+    );
+    for sql in [
+        "create table NEWVIEW as select 1",
+        "alter table SourceTable rename to NEWVIEW",
+        "create or replace view NewView as describe newview",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn describe_view_does_not_bind_a_shadowing_cte() {
+    let mut db = Session::default();
+    db.execute(
+        "create view v as select 1 as Stored;
+        create view info as with v as (select * from missing)
+        select column_name from (describe main.v)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from info").unwrap().rows,
+        [vec![pointer::Value::Text("Stored".into())]]
+    );
+    assert!(
+        db.execute_one("create or replace view v as select * from info")
+            .is_err()
+    );
+}

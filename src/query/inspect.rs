@@ -36,7 +36,10 @@ impl Query {
                 }
             }
             for item in items {
-                if let Item::Expression(_, Some(name)) | Item::Aggregate(_, Some(name)) = item {
+                if let Item::Expression(_, Some(name))
+                | Item::Aggregate(_, Some(name))
+                | Item::Window(_, Some(name)) = item
+                {
                     aliases.insert(name.to_ascii_lowercase(), name.clone());
                 }
             }
@@ -45,7 +48,7 @@ impl Query {
     }
 }
 impl Parser {
-    pub(super) fn inspection(&mut self) -> Result<Term> {
+    pub(super) fn inspection(&mut self, depth: u8) -> Result<Term> {
         if self.keyword("tables") {
             return Ok(Term::ShowTables);
         }
@@ -56,7 +59,7 @@ impl Parser {
             }
             name = self.ident()?;
         }
-        Ok(Term::Describe(name))
+        Ok(Term::Describe(name, depth))
     }
 }
 
@@ -66,6 +69,8 @@ impl Catalog {
             .tables
             .values()
             .map(|t| t.display_name.clone())
+            .chain(self.views.values().map(|v| v.display_name.clone()))
+            .take_while(|_| !self.schema_only)
             .collect();
         names.sort_unstable();
         Table {
@@ -77,7 +82,7 @@ impl Catalog {
         }
     }
 
-    pub(super) fn describe(&self, name: &str) -> Result<Table> {
+    pub(super) fn describe(&self, name: &str, depth: u8) -> Result<Table> {
         let mut data = Output {
             names: [
                 "column_name",
@@ -91,6 +96,36 @@ impl Catalog {
             .into(),
             rows: vec![],
         };
+        if self.schema_only {
+            if let Some(view) = self.views.get(name) {
+                self.expand_view(name, view, depth + 1)?;
+            } else if !self.tables.contains_key(name) {
+                return Err(format!(
+                    "Catalog Error: Table with name {name} does not exist!"
+                ));
+            }
+            return Ok(Table {
+                types: vec![Type::Text; data.names.len()],
+                data,
+            });
+        }
+        if let Some(view) = self.views.get(name) {
+            let schema = self.view_schema(name, view, depth + 1)?;
+            for (column, ty) in schema.data.names.into_iter().zip(schema.types) {
+                data.rows.push(vec![
+                    Value::Text(column),
+                    Value::Text(ty.sql_name()?),
+                    Value::Text("YES".into()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ]);
+            }
+            return Ok(Table {
+                types: vec![Type::Text; data.names.len()],
+                data,
+            });
+        }
         let stored = self
             .tables
             .get(name)
