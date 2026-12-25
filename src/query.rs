@@ -1,4 +1,5 @@
 mod constraint;
+mod inspect;
 mod mutation;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
@@ -116,6 +117,8 @@ impl<C> SortKey<C> {
     }
 }
 pub(super) enum Term {
+    ShowTables,
+    Describe(String),
     Values(Vec<Vec<Expr>>),
     Select {
         items: Vec<Item>,
@@ -336,8 +339,11 @@ impl Parser {
         }
     }
     pub(super) fn ident(&mut self) -> Result<String> {
+        Ok(self.declared_name()?.to_ascii_lowercase())
+    }
+    fn declared_name(&mut self) -> Result<String> {
         match self.tokens.next() {
-            Some(Token::Word(w)) => Ok(w.value.to_ascii_lowercase()),
+            Some(Token::Word(w)) => Ok(w.value),
             _ => Err("expected identifier".into()),
         }
     }
@@ -345,7 +351,7 @@ impl Parser {
         if self.keyword("as")
             || matches!(self.peek(),Token::Word(w) if w.quote_style.is_some() || w.keyword==sqlparser::keywords::Keyword::NoKeyword)
         {
-            Ok(Some(self.ident()?))
+            Ok(Some(self.declared_name()?))
         } else {
             Ok(None)
         }
@@ -373,7 +379,7 @@ impl Parser {
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
             self.require("table")?;
-            let name = self.ident()?;
+            let name = self.declared_name()?;
             if self.keyword("as") {
                 return Ok(Statement::CreateAs(name, self.query(0)?));
             }
@@ -386,12 +392,14 @@ impl Parser {
                 if let Some(key) = self.table_key()? {
                     constraints.push(key);
                 } else {
-                    let col = self.ident()?;
-                    if names.contains(&col) {
+                    let col = self.declared_name()?;
+                    if names.iter().any(|n: &String| n.eq_ignore_ascii_case(&col)) {
                         return Err(format!("duplicate column {col}"));
                     }
                     types.push(self.ty()?);
-                    defaults.push(self.column_constraints(&col, &mut constraints)?);
+                    defaults.push(
+                        self.column_constraints(&col.to_ascii_lowercase(), &mut constraints)?,
+                    );
                     names.push(col);
                 }
                 if !self.eat(Token::Comma) {
@@ -459,6 +467,12 @@ impl Parser {
     fn query(&mut self, depth: u8) -> Result<Query> {
         if depth > 24 {
             return Err("query depth limit".into());
+        }
+        if self.keyword("show") || self.keyword("describe") || self.keyword("desc") {
+            return Ok(Query {
+                terms: vec![self.inspection()?],
+                ..Query::default()
+            });
         }
         let mut terms = vec![];
         loop {
@@ -650,7 +664,7 @@ impl Parser {
         } else {
             Relation::Table(self.ident()?)
         };
-        let alias = self.alias()?;
+        let alias = self.alias()?.map(|a| a.to_ascii_lowercase());
         let mut columns = vec![];
         if alias.is_some() && self.eat(Token::LParen) {
             loop {
@@ -751,10 +765,12 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(name, q) => {
+            Statement::CreateAs(display_name, q) => {
+                let name = display_name.to_ascii_lowercase();
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
+                let aliases = q.declared_aliases(self);
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
@@ -769,12 +785,20 @@ impl Catalog {
                         _ => {}
                     }
                 }
+                for name in &mut table.data.names {
+                    if let Some(alias) = aliases.get(name) {
+                        name.clone_from(alias);
+                    }
+                }
                 Table::cast_rows(&table.types, &mut table.data.rows)?;
-                let defaults = vec![Value::Null; table.types.len()];
-                self.tables
-                    .insert(name, Arc::new(StoredTable::new(table, defaults)));
+                let defaults = vec![(Value::Null, None); table.types.len()];
+                self.tables.insert(
+                    name,
+                    Arc::new(StoredTable::new(display_name, table, defaults)),
+                );
             }
-            Statement::Create(name, names, types, defaults, constraints) => {
+            Statement::Create(display_name, names, types, defaults, constraints) => {
+                let name = display_name.to_ascii_lowercase();
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
@@ -790,7 +814,7 @@ impl Catalog {
                         rows: vec![],
                     },
                 };
-                let mut stored = StoredTable::new(table, defaults);
+                let mut stored = StoredTable::new(display_name, table, defaults);
                 for def in constraints {
                     stored.add_constraint(def)?;
                 }
@@ -842,6 +866,8 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
+                Term::ShowTables => self.show_tables(),
+                Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     let mut types = vec![Type::Null; width];
@@ -1011,8 +1037,11 @@ impl Catalog {
                     types.push(Type::Int);
                 }
                 Item::Aggregate(mut agg, alias) => {
-                    out.names
-                        .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
+                    out.names.push(
+                        alias
+                            .map(|a| a.to_ascii_lowercase())
+                            .unwrap_or_else(|| format!("expr{}", exprs.len())),
+                    );
                     match &mut agg {
                         Aggregate::Count(arg) => {
                             if let Some(x) = arg {
@@ -1049,10 +1078,15 @@ impl Catalog {
                     }
                 }
                 Item::Expression(mut x, alias) => {
-                    out.names.push(alias.unwrap_or_else(|| match &x {
-                        Expr::Column(_, n) => n.clone(),
-                        _ => format!("expr{}", exprs.len()),
-                    }));
+                    out.names
+                        .push(
+                            alias
+                                .map(|a| a.to_ascii_lowercase())
+                                .unwrap_or_else(|| match &x {
+                                    Expr::Column(_, n) => n.clone(),
+                                    _ => format!("expr{}", exprs.len()),
+                                }),
+                        );
                     x.bind(&names)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
