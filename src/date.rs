@@ -35,6 +35,25 @@ fn civil(day: i64) -> (i64, i64, i64) {
 }
 
 impl Date {
+    pub(crate) fn text(self) -> String {
+        if !self.finite() {
+            return self.to_string();
+        }
+        let (y, m, d) = civil(self.0.into());
+        if !(1..=9999).contains(&y) {
+            return self.to_string();
+        }
+        // Emit fixed-width ISO fields directly into the VARCHAR allocation.
+        fn pair(n: i64) -> [u8; 2] {
+            [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8]
+        }
+        let [y1, y2] = pair(y / 100);
+        let [y3, y4] = pair(y % 100);
+        let [m1, m2] = pair(m);
+        let [d1, d2] = pair(d);
+        String::from_utf8(vec![y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2]).unwrap()
+    }
+
     fn finite(self) -> bool {
         self.0.unsigned_abs() != i32::MAX as u32
     }
@@ -44,8 +63,11 @@ impl Date {
             return None;
         }
         let n = days(y, m, d);
+        if d > 28 && civil(n) != (y, m, d) {
+            return None;
+        }
         let date = Self(i32::try_from(n).ok()?);
-        (date.finite() && civil(n) == (y, m, d)).then_some(date)
+        date.finite().then_some(date)
     }
 
     pub(crate) fn parse(s: &str) -> Result<Self> {
@@ -143,12 +165,14 @@ impl Date {
     }
 
     pub(crate) fn binary(l: &Value, op: &Token, r: &Value) -> Result<Value> {
-        Self::result_type(l.ty(), op, r.ty())?;
-        let (date, offset) = match (l, r) {
-            (Value::Date(a), Value::Date(b)) => {
+        let (date, offset) = match (l, op, r) {
+            (Value::Date(a), Token::Minus, Value::Date(b)) => {
                 return Ok(Value::BigInt(i64::from(a.0) - i64::from(b.0)));
             }
-            (Value::Date(d), n) | (n, Value::Date(d)) => {
+            (Value::Date(d), Token::Plus | Token::Minus, Value::Int(n))
+            | (Value::Int(n), Token::Plus, Value::Date(d)) => (*d, i64::from(*n)),
+            (Value::Date(d), _, n) | (n, _, Value::Date(d)) => {
+                Self::result_type(l.ty(), op, r.ty())?;
                 (*d, n.integer().ok_or("expected day count")? as i64)
             }
             _ => unreachable!(),
@@ -161,12 +185,10 @@ impl Date {
             return Err(Error::Range("Date out of range"));
         }
         let n = i64::from(date.0) + if *op == Token::Minus { -offset } else { offset };
-        i32::try_from(n)
-            .ok()
-            .map(Self)
-            .filter(|d| d.finite() && d.0 != i32::MIN)
-            .map(Value::Date)
-            .ok_or(Error::Range("Date out of range"))
+        if n <= -i64::from(i32::MAX) || n >= i64::from(i32::MAX) {
+            return Err(Error::Range("Date out of range"));
+        }
+        Ok(Value::Date(Self(n as i32)))
     }
 }
 
@@ -786,10 +808,11 @@ impl Calendar {
             Self::Parts(parts, schema) => {
                 let values = if date.finite() {
                     let fields = civil(date.0.into());
-                    parts
-                        .iter()
-                        .map(|part| part.extract_fields(date, clock, fields))
-                        .collect()
+                    let mut values = Vec::with_capacity(parts.len());
+                    for part in parts {
+                        values.push(part.extract_fields(date, clock, fields));
+                    }
+                    values
                 } else {
                     vec![Value::Null; parts.len()]
                 };

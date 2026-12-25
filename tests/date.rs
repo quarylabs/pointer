@@ -74,6 +74,21 @@ fn week_formats_and_names() {
 
 #[test]
 fn iso_date_input_still_validates_fields() {
+    for date in [
+        "0001-01-01",
+        "1970-01-01",
+        "9999-12-31",
+        "12345-01-02",
+        "infinity",
+        "0044-03-15 (BC)",
+    ] {
+        assert_eq!(
+            row(&format!(
+                "select date '{date}'::varchar, date '{date}'::varchar::date"
+            )),
+            [date, date]
+        );
+    }
     assert_eq!(row("select date '2021-02-3 '"), ["2021-02-03"]);
     assert_eq!(
         row(

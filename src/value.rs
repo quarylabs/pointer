@@ -425,6 +425,9 @@ impl Value {
         }
     }
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
+        if let (Self::Date(d), Type::Text) = (&self, &t) {
+            return Ok(Self::Text(d.text()));
+        }
         if self == Self::Null || self.ty() == t {
             return Ok(self);
         }
@@ -704,6 +707,7 @@ impl Value {
     }
     pub(crate) fn compare_promoted(&self, other: &Self) -> Result<std::cmp::Ordering> {
         match (self, other) {
+            (Self::Date(a), Self::Date(b)) => Ok(a.cmp(b)),
             (Self::Timestamp(a), Self::Date(b)) => Ok(a.cmp(&super::Timestamp::new(*b, 0)?)),
             (Self::Date(a), Self::Timestamp(b)) => Ok(super::Timestamp::new(*a, 0)?.cmp(b)),
             _ => self.compare(other),
