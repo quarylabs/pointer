@@ -41,6 +41,14 @@ COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
 of the group key or constants when grouped. Range values, counts and integer
 sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
 
+Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
+inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
+runs after WHERE and before outer ordering and LIMIT. NULL keys group together
+and sort last by default in either direction. ROW_NUMBER breaks ties in input
+order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
+in this pilot. Use a derived table to rank grouped results or filter ranks.
+Named windows, frames and QUALIFY are not supported.
+
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
@@ -49,6 +57,12 @@ columns default to INT.
 CREATE OR REPLACE TABLE accepts either a typed definition or AS SELECT.
 The query can read the old table. Only a fully validated replacement
 overwrites its schema, defaults and rows, subject to transaction rollback.
+
+SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
+table_name (also DESC or SHOW) returns column_name, column_type, null, key,
+default and extra in declaration order. Use a parenthesized inspection as a
+source, e.g. SELECT column_name FROM (DESCRIBE items). Only named tables in
+the default schema are supported, not DESCRIBE SELECT or file paths.
 
 ALTER TABLE can rename tables or columns, add or drop columns, change a
 column type (optionally USING an expression), and set or drop constant
@@ -71,6 +85,15 @@ state. Statements autocommit individually unless enclosed in BEGIN and COMMIT
 or ROLLBACK (each optionally followed by TRANSACTION). BEGIN snapshots the
 catalog and rows. Writes copy affected tables on demand. Parse and execution
 errors abort the transaction; COMMIT then rolls back, as does disconnecting.
+
+Prepared statements are private to each connection. For example:
+`PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.
+SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:
+`?` in occurrence order, one-based `$1` or `?1`, or named `$x` with
+`EXECUTE p(x := 42)`. Do not mix named and positional parameters.
+PREPARE validates syntax and stores tokens, not a cached query plan.
+EXECUTE binds scalar arguments as typed values and resolves tables and
+columns against the current transaction. Preparing the same name replaces it.
 
 Commits merge concurrent appends and changes to disjoint rows. Conflicting
 row or schema writes are checked optimistically at commit, not necessarily at
