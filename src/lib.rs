@@ -130,13 +130,13 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
-            } else if min <= 2 && self.keyword("and") {
-                left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
-            } else if min <= 3 && self.keyword("is") {
+            } else if min <= 1 && self.keyword("and") {
+                left = Expr::And(Box::new(left), Box::new(self.expr(2, depth + 1)?));
+            } else if min <= 2 && self.keyword("is") {
                 let negated = self.keyword("not");
                 left = if self.keyword("distinct") {
                     self.require("from")?;
-                    Expr::Distinct(Box::new(left), Box::new(self.expr(4, depth + 1)?), negated)
+                    Expr::Distinct(Box::new(left), Box::new(self.expr(3, depth + 1)?), negated)
                 } else if self.keyword("null") || self.keyword("unknown") {
                     Expr::IsNull(Box::new(left), negated)
                 } else {

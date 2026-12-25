@@ -23,6 +23,10 @@ fn distinct_is_two_valued_without_changing_equality() {
         .execute_one("select 3 is not distinct from 1 + 2.0 and 'x' is distinct from 'X'")
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(true)]]);
+    let out = db
+        .execute_one("select false is not distinct from 2 > 3, 2 > 3 is distinct from 1 = 1")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(true)]]);
 }
 
 #[test]
