@@ -998,10 +998,13 @@ impl Catalog {
         {
             out.rows = rows;
             if let Some(slot) = group {
-                // Avoid holding both old and new hash tables during high-cardinality grouping.
-                let mut seen = HashSet::with_capacity(out.rows.len());
-                out.rows
-                    .retain(|row| seen.insert(GroupKey::new(&row[slot])));
+                // Keep integer keys compact without reserving for duplicate rows.
+                let mut integers = HashSet::new();
+                let mut seen = HashSet::new();
+                out.rows.retain(|row| match &row[slot] {
+                    Value::Int(n) if columns[slot] == Type::Int => integers.insert(*n),
+                    value => seen.insert(GroupKey::new(value)),
+                });
             }
             return Ok(Table { types, data: out });
         }
