@@ -171,3 +171,15 @@ fn boolean_and_integer_values_share_a_membership_key() {
     ).unwrap();
     assert_eq!(out.rows, [vec![Bool(true), Bool(false), Null]]);
 }
+
+#[test]
+fn typed_nulls_participate_in_values_comparison_types() {
+    let out = Session::default()
+        .execute_one(
+            "select '1.4' in (values (true), (1), (null::double)),
+                '1.4' not in (values (null::float), (false), (1)),
+                1 in (values (true), (null::double), (2))",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Null, Null, Bool(true)]]);
+}

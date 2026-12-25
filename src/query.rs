@@ -742,6 +742,7 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
+                    let mut promote_bools = false;
                     for mut row in rows {
                         for expr in &mut row {
                             expr.bind(&[], &[])?;
@@ -752,7 +753,26 @@ impl Catalog {
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                            *ty = match (*ty, expr.ty(&[])) {
+                                (Type::Bool, t) | (t, Type::Bool)
+                                    if matches!(t, Type::Int | Type::Float | Type::Double) =>
+                                {
+                                    promote_bools = true;
+                                    t
+                                }
+                                (a, b) => a.common(b),
+                            };
+                        }
+                    }
+                    if promote_bools {
+                        for row in &mut data.rows {
+                            for (value, ty) in row.iter_mut().zip(&types) {
+                                if let Value::Bool(b) = value
+                                    && !matches!(ty, Type::Bool | Type::Mixed)
+                                {
+                                    *value = Value::Int(i32::from(*b)).cast(*ty)?;
+                                }
+                            }
                         }
                     }
                     Table { types, data }
