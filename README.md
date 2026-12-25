@@ -20,7 +20,14 @@ Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The librar
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support INT (i32), FLOAT, DOUBLE,
-VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+VARCHAR, BLOB (BYTEA), BOOLEAN and NULL; inserts cast all rows before appending.
+BLOB literals and casts accept ASCII with `\xHH` byte escapes. Casting back to
+VARCHAR escapes nonprintable bytes, quotes and backslashes. OCTET_LENGTH counts
+bytes (checked INT). `||` preserves two BLOB inputs and propagates NULL;
+mixed text concatenation and CONCAT return VARCHAR, with CONCAT skipping NULLs.
+TYPEOF reports the bound type. SELECT projections and filters can use a
+single level of uncorrelated scalar SELECTs (one column, at most one row).
+Queries support
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based

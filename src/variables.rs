@@ -114,7 +114,8 @@ impl Parser {
 
 impl Session {
     pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
-        for lookup in lookups {
+        for mut lookup in lookups {
+            lookup.name.bind(&[], &[], None)?;
             let value = match lookup.name.eval(&[])? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
@@ -147,7 +148,8 @@ impl Session {
             Action::Reset(name) => {
                 self.variables.remove(&name);
             }
-            Action::Set(name, expr) => {
+            Action::Set(name, mut expr) => {
+                expr.bind(&[], &[], None)?;
                 let value = expr.eval(&[])?;
                 self.variables.insert(name, (expr.ty(&[]), value));
             }

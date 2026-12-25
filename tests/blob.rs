@@ -1,0 +1,217 @@
+use Value::{Blob, Int, Null, Text};
+use pointer::{Session, Value};
+
+#[test]
+fn binary_session_variables_preserve_bytes_and_bind_lengths() {
+    let mut db = Session::default();
+    db.execute(r"set variable payload = bytea '\x80\xff'; set variable n = octet_length(getvariable('payload'))").unwrap();
+    let out = db.execute_one("select distinct getvariable('payload'), getvariable('n') from range(octet_length(getvariable('payload')))").unwrap();
+    assert_eq!(out.rows, [vec![Blob(vec![128, 255].into()), Int(2)]]);
+}
+
+#[test]
+fn typeof_does_not_evaluate_a_discarded_qualify_alias() {
+    let rows = Session::default()
+        .execute_one(
+            "select cast(v as int) as n from (values (1,'1'),(2,'bad')) t(i,v)
+         qualify typeof(n) = 'INTEGER' and row_number() over (order by i) = 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1)]]);
+}
+
+#[test]
+fn byte_length_binds_returning_columns_and_qualify_aliases() {
+    let mut db = Session::default();
+    db.execute_one("create table t (b bytea)").unwrap();
+    let inserted = db
+        .execute_one(r"insert into t values (blob '\x80') returning octet_length(b)")
+        .unwrap();
+    assert_eq!(inserted.rows[0], [Int(1)]);
+    let selected = db.execute_one("select b || b as payload from t qualify row_number() over () = 1 and octet_length(payload) = 2").unwrap();
+    assert_eq!(selected.rows, [vec![Blob(vec![128, 128].into())]]);
+}
+
+#[test]
+fn mixed_non_binary_concatenation_still_has_a_text_schema() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select b||b as x from (values (1), ('a')) t(b)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t order by x").unwrap().rows,
+        [vec![Text("11".into())], vec![Text("aa".into())]]
+    );
+}
+
+#[test]
+fn mixed_binary_results_are_not_silently_stored_as_text() {
+    let mut db = Session::default();
+    assert!(
+        db.execute_one(
+            r"create table t as select b||b as x from (values (blob '\x80'),('a')) t(b)"
+        )
+        .unwrap_err()
+        .contains("mixed column types")
+    );
+}
+
+#[test]
+fn concatenation_in_both_between_bounds() {
+    let rows = Session::default()
+        .execute_one(
+            r"select blob 'ab' between blob 'a'||blob 'a' and blob 'a'||blob 'c', 'x'||1+2",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0], [Value::Bool(true), Text("x3".into())]);
+}
+
+#[test]
+fn described_blob_defaults_can_be_reused() {
+    let mut db = Session::default();
+    db.execute_one(r"create table t(i int default octet_length('a''\xff'))")
+        .unwrap();
+    let info = db.execute_one("describe t").unwrap();
+    let Text(default) = &info.rows[0][4] else {
+        panic!("missing default")
+    };
+    assert_eq!(
+        db.execute_one(&format!("select {default}")).unwrap().rows[0],
+        [Int(3)]
+    );
+}
+
+#[test]
+fn every_byte_round_trips_through_storage_and_text() {
+    let mut db = Session::default();
+    let bytes: Vec<u8> = (0..=255).collect();
+    let escapes: String = bytes.iter().map(|b| format!("\\x{b:02x}")).collect();
+    db.execute(&format!(
+        "create table t(b bytea); insert into t values (null); update t set b=blob'{escapes}'"
+    ))
+    .unwrap();
+    let result = db
+        .execute_one("select b, b::varchar::bytea, octet_length(b) from t")
+        .unwrap();
+    let expected = Blob(bytes.into());
+    assert_eq!(result.rows[0], [expected.clone(), expected, Int(256)]);
+    let result = db
+        .execute_one(r"select blob '\x00\x22\x27\x41\x5c\x7f\x80\xff'::varchar")
+        .unwrap();
+    assert_eq!(
+        result.rows[0],
+        [Text(r"\x00\x22\x27A\x5C\x7F\x80\xFF".into())]
+    );
+}
+
+#[test]
+fn bytes_and_rendered_text_have_different_concat_semantics() {
+    let mut db = Session::default();
+    db.execute(r"create table t(b blob); insert into t values ('\xff'), (null)")
+        .unwrap();
+    let rows = db
+        .execute_one(
+            r"select b || bytea '\x00', typeof(b||b), b||'!'::varchar,
+        concat(b,null,b), typeof(concat(b,b)), octet_length(b) from t order by 6 nulls last",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows[0],
+        [
+            Blob(Box::new([255, 0])),
+            Text("BLOB".into()),
+            Text(r"\xFF!".into()),
+            Text(r"\xFF\xFF".into()),
+            Text("VARCHAR".into()),
+            Int(1)
+        ]
+    );
+    assert_eq!(
+        rows[1],
+        [
+            Null,
+            Text("BLOB".into()),
+            Null,
+            Text(String::new()),
+            Text("VARCHAR".into()),
+            Null
+        ]
+    );
+}
+
+#[test]
+fn length_counts_decoded_literal_bytes_and_checks_input_types() {
+    let mut db = Session::default();
+    let row = db
+        .execute_one(
+            r"select octet_length('\xFF'), octet_length(blob ''), octet_length(null::blob)",
+        )
+        .unwrap();
+    assert_eq!(row.rows[0], [Int(1), Int(0), Null]);
+    db.execute_one("create table empty_t(i int)").unwrap();
+    assert!(
+        db.execute_one("select octet_length(i) from empty_t")
+            .is_err()
+    );
+}
+
+#[test]
+fn malformed_escapes_do_not_partially_insert() {
+    let mut db = Session::default();
+    db.execute_one("create table t(b blob)").unwrap();
+    for invalid in [r"\", r"\x", r"\x1", r"\xg2", r"\x0Z", r"\X22", "é"] {
+        assert!(
+            db.execute_one(&format!("insert into t values ('ok'), ('{invalid}')"))
+                .is_err()
+        );
+    }
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+}
+
+#[test]
+fn self_insert_uses_maximum_byte_length_before_append() {
+    let mut db = Session::default();
+    db.execute(r"create table t(b bytea); insert into t values (''), ('\x80')")
+        .unwrap();
+    for _ in 0..3 {
+        db.execute_one("insert into t select b||b from t where octet_length(b)=(select max(octet_length(b)) from t)").unwrap();
+    }
+    let rows = db
+        .execute_one("select octet_length(b) from t order by 1")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [0, 1, 2, 4, 8].map(|n| vec![Int(n)]));
+    assert!(db.execute_one("select (select b from t)").is_err());
+    assert!(
+        db.execute_one("select (select b,b from t limit 1)")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select (select b from t where false)")
+            .unwrap()
+            .rows[0],
+        [Null]
+    );
+}
+
+#[test]
+fn grouping_and_order_use_unsigned_bytes() {
+    let rows = Session::default()
+        .execute_one(
+            r"select b, count(*) from
+        (values (blob '\xff'), (blob 'z'), (blob '\x7a'), (blob '\x00')) t(b)
+        group by b order by b",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![Blob(Box::new([0])), Int(1)],
+            vec![Blob(Box::new([122])), Int(2)],
+            vec![Blob(Box::new([255])), Int(1)]
+        ]
+    );
+}

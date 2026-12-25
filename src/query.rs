@@ -10,6 +10,7 @@ use std::sync::Arc;
 use window::Qualify;
 pub(super) use window::Window;
 
+#[derive(Clone)]
 pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
@@ -21,6 +22,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Text(Box<str>),
+    Blob(Box<[u8]>),
     TextList(Box<[Option<String>]>),
     Number(u64),
     BigInt(i64),
@@ -32,6 +34,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
+            Value::Blob(b) => return Self::Blob(b.clone()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::Int(n) => f64::from(*n),
             Value::BigInt(n) => return Self::BigInt(*n),
@@ -94,15 +97,17 @@ impl RowCount {
     fn count(self, null_value: usize, schema_only: bool) -> Result<usize> {
         match self {
             Self::Literal(n) => Ok(n),
-            Self::Expression(mut expr) if schema_only => {
-                expr.bind(&[])?;
-                Ok(null_value)
+            Self::Expression(mut expr) => {
+                expr.bind(&[], &[], None)?;
+                if schema_only {
+                    return Ok(null_value);
+                }
+                match expr.eval(&[])?.cast(Type::Int)? {
+                    Value::Int(n) if n >= 0 => Ok(n as usize),
+                    Value::Null => Ok(null_value),
+                    _ => Err("expected nonnegative row count".into()),
+                }
             }
-            Self::Expression(expr) => match expr.eval(&[])?.cast(Type::Int)? {
-                Value::Int(n) if n >= 0 => Ok(n as usize),
-                Value::Null => Ok(null_value),
-                _ => Err("expected nonnegative row count".into()),
-            },
         }
     }
 }
@@ -229,7 +234,7 @@ impl Distinct {
 impl Aggregate {
     fn result_type(&self, input: Type) -> Result<Type> {
         use AggregateKind::*;
-        if self.distinct && input == Type::Mixed {
+        if self.distinct && input.is_mixed() {
             return Err("unsupported mixed DISTINCT types".into());
         }
         match self.kind {
@@ -302,14 +307,14 @@ impl Input {
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
+        self.columns.extend(right.columns);
         if let Some(expr) = &mut on {
-            expr.bind(&self.names)?;
+            expr.bind(&self.names, &self.columns, None)?;
         }
         let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
             self.names.truncate(left_width);
-        } else {
-            self.columns.extend(right.columns);
+            self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
@@ -398,7 +403,8 @@ impl RangeKind {
 fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
-    for arg in args {
+    for mut arg in args {
+        arg.bind(&[], &[], None)?;
         match arg.eval(&[])? {
             Value::Int(n) => bounds.push(i64::from(n)),
             Value::Null => empty = true,
@@ -1122,7 +1128,7 @@ impl Catalog {
                 .enumerate()
                 .filter(|(_, n)| *n == column);
             let (slot, _) = matches.next()?;
-            if matches.next().is_some() || table.types[slot] == Type::Mixed {
+            if matches.next().is_some() || table.types[slot].is_mixed() {
                 return None;
             }
             names.push(column.clone());
@@ -1204,7 +1210,7 @@ impl Catalog {
                 for ty in &mut table.types {
                     match ty {
                         Type::Null => *ty = Type::Int,
-                        Type::Mixed => return Err("unsupported mixed column types".into()),
+                        t if t.is_mixed() => return Err("unsupported mixed column types".into()),
                         _ => {}
                     }
                 }
@@ -1271,6 +1277,18 @@ impl Catalog {
             }
         }
         Ok(Output::default())
+    }
+    pub(super) fn scalar(&self, q: Query) -> Result<Expr> {
+        let mut table = self.query(q)?;
+        if table.types.len() != 1 || table.data.rows.len() > 1 {
+            return Err("scalar subquery requires one column and at most one row".into());
+        }
+        let value = table
+            .data
+            .rows
+            .pop()
+            .map_or(Value::Null, |mut row| row.remove(0));
+        Ok(Expr::Cast(Box::new(Expr::Literal(value)), table.types[0]))
     }
     pub(super) fn query(&self, mut q: Query) -> Result<Table> {
         let limit = q
@@ -1339,11 +1357,10 @@ impl Catalog {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        if self.schema_only {
-                            for expr in &mut row {
-                                expr.bind(&[])?;
-                            }
-                        } else {
+                        for expr in &mut row {
+                            expr.bind(&[], &[], None)?;
+                        }
+                        if !self.schema_only {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
@@ -1435,7 +1452,7 @@ impl Catalog {
             Relation::Derived(q) => Cow::Owned(self.query(q)?),
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
-                    arg.bind(&[])?;
+                    arg.bind(&[], &[], None)?;
                 }
                 Cow::Owned(Table::range(kind, vec![]))
             }
@@ -1460,7 +1477,7 @@ impl Catalog {
             })
             .collect();
         if let Some(predicate) = filter {
-            predicate.bind(&names)?;
+            predicate.bind(&names, &table.types, Some(self))?;
         }
         if self.schema_only {
             return Ok(Input {
@@ -1536,12 +1553,12 @@ impl Catalog {
         } else {
             let input = self.scan_sources(sources)?;
             if let Some(x) = &mut filter {
-                x.bind(&input.names)?;
+                x.bind(&input.names, &input.columns, Some(self))?;
             }
             input
         };
         let group = if let Some(mut key) = group {
-            key.bind(&names)?;
+            key.bind(&names, &columns, Some(self))?;
             let Expr::Slot(slot) = key else {
                 return Err("expected GROUP BY column".into());
             };
@@ -1567,7 +1584,7 @@ impl Catalog {
             match item {
                 Item::Window(mut window, alias) => {
                     for key in &mut window.keys {
-                        key.column.bind(&names)?;
+                        key.column.bind(&names, &columns, Some(self))?;
                     }
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
@@ -1581,7 +1598,7 @@ impl Catalog {
                             .map(|a| a.to_ascii_lowercase())
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
-                    agg.arg.bind(&names)?;
+                    agg.arg.bind(&names, &columns, Some(self))?;
                     types.push(agg.result_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
                         Value::Int(0)
@@ -1614,7 +1631,7 @@ impl Catalog {
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
-                    x.bind(&names)?;
+                    x.bind(&names, &columns, Some(self))?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -1632,7 +1649,7 @@ impl Catalog {
             if windows.is_empty() && q.windows.is_empty() {
                 return Err("QUALIFY requires a window function".into());
             }
-            q.bind(&names, &mut aliases)?;
+            q.bind(&names, &columns, &types, &mut aliases, self)?;
             for (i, window) in q.windows.drain(..).enumerate() {
                 windows.push((exprs.len() + i, window));
             }
@@ -1641,7 +1658,7 @@ impl Catalog {
             return Err("ranking over grouped results requires a derived table".into());
         }
         if let Some(slot) = group {
-            if columns[slot] == Type::Mixed {
+            if columns[slot].is_mixed() {
                 return Err("unsupported mixed GROUP BY types".into());
             }
             if !exprs.iter().all(|x| x.depends_only_on(slot)) {

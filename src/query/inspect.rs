@@ -131,16 +131,18 @@ impl Catalog {
 }
 
 impl Type {
-    fn sql_name(&self) -> Result<String> {
+    pub(crate) fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Bool => "BOOLEAN",
             Self::Int => "INTEGER",
             Self::BigInt => "BIGINT",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
+            Self::Blob => "BLOB",
             Self::Text => "VARCHAR",
             Self::TextList => "VARCHAR[]",
-            Self::Null | Self::Mixed => return Err("invalid stored type".into()),
+            Self::Null => r#""NULL""#,
+            Self::Mixed | Self::MixedWithBlob => return Err("invalid stored type".into()),
         }
         .into())
     }
@@ -152,6 +154,7 @@ impl Expr {
         Ok(match self {
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            Self::Literal(v @ Value::Blob(_)) => format!("BLOB '{v}'"),
             Self::Literal(v) => v.to_string(),
             Self::Like(op, args) => {
                 let input = args[0].default_sql()?;
@@ -179,6 +182,14 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Concat(args) => format!(
+                "concat({})",
+                args.iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ")
+            ),
+            Self::OctetLength(x) => format!("octet_length({})", x.default_sql()?),
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
@@ -207,7 +218,11 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
+            Self::Scalar(_)
+            | Self::TypeOf(_)
+            | Self::Column(..)
+            | Self::Slot(_)
+            | Self::Parameter(_) => {
                 return Err("invalid column default".into());
             }
         })

@@ -1,5 +1,5 @@
 use super::{Expr, Parser, Result, SortKey, Token, Value};
-use crate::Row;
+use crate::{Catalog, Row, Type};
 use std::cmp::Ordering;
 
 pub(crate) struct Qualify {
@@ -26,16 +26,18 @@ impl Predicate {
     fn bind(
         &mut self,
         names: &[(Option<String>, String)],
+        columns: &[Type],
+        catalog: &Catalog,
         aliases: &mut [super::SelectAlias],
         offset: usize,
     ) -> Result<()> {
         match self {
             Self::And(l, r) | Self::Or(l, r) => {
-                l.bind(names, aliases, offset)?;
-                r.bind(names, aliases, offset)
+                l.bind(names, columns, catalog, aliases, offset)?;
+                r.bind(names, columns, catalog, aliases, offset)
             }
             Self::Leaf(expr, slots) => {
-                expr.bind_scope(names, aliases, offset)?;
+                expr.bind_scope(names, columns, Some(catalog), aliases, offset)?;
                 for alias in aliases {
                     if std::mem::take(&mut alias.used) {
                         slots.push(alias.slot);
@@ -87,14 +89,21 @@ impl Qualify {
     pub(super) fn bind(
         &mut self,
         names: &[(Option<String>, String)],
+        columns: &[Type],
+        projected: &[Type],
         aliases: &mut [super::SelectAlias],
+        catalog: &Catalog,
     ) -> Result<()> {
         for window in &mut self.windows {
             for key in &mut window.keys {
-                key.column.bind(names)?;
+                key.column.bind(names, columns, Some(catalog))?;
             }
         }
-        self.predicate.bind(names, aliases, self.windows.len())
+        let mut scope = vec![Type::Int; self.windows.len()];
+        scope.extend_from_slice(columns);
+        scope.extend_from_slice(projected);
+        self.predicate
+            .bind(names, &scope, catalog, aliases, self.windows.len())
     }
 
     pub(super) fn filter(
