@@ -168,3 +168,21 @@ fn missing_relations_are_errors_not_empty_results() {
     assert!(db.execute_one("show tables limit 1").is_err());
     assert!(db.execute_one("describe").is_err());
 }
+
+#[test]
+fn copied_columns_preserve_spelling_without_changing_bindings() {
+    let mut db = Session::default();
+    db.execute(
+        "create table src(Mixed int, Other text);
+                create table dst as select * from src;
+                create table projected as select mixed, other as Renamed from dst;
+                select MIXED, renamed from projected",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select column_name from (describe projected)")
+            .unwrap()
+            .rows,
+        [vec![text("Mixed")], vec![text("Renamed")]]
+    );
+}

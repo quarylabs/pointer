@@ -684,7 +684,7 @@ impl Catalog {
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
-                let aliases = q.declared_aliases();
+                let aliases = q.declared_aliases(self);
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {

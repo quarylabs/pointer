@@ -2,9 +2,39 @@ use super::{Catalog, Expr, Item, Output, Parser, Query, Result, Table, Term, Tok
 
 impl Query {
     // CTAS binds folded aliases but stores their declared spelling.
-    pub(super) fn declared_aliases(&self) -> std::collections::HashMap<String, String> {
+    pub(super) fn declared_aliases(
+        &self,
+        catalog: &Catalog,
+    ) -> std::collections::HashMap<String, String> {
         let mut aliases = std::collections::HashMap::new();
-        if let Some(Term::Select { items, .. }) = self.terms.first() {
+        if let Some(Term::Select { items, sources, .. }) = self.terms.first() {
+            if let [source] = sources.as_slice()
+                && source.joins.is_empty()
+                && let super::Relation::Table(name, ..) = &source.first.relation
+                && let Some(table) = catalog.tables.get(name)
+            {
+                for item in items {
+                    match item {
+                        Item::Star => {
+                            for column in table.column_names.iter().skip(source.first.columns.len())
+                            {
+                                aliases.insert(column.to_ascii_lowercase(), column.clone());
+                            }
+                        }
+                        Item::Expression(Expr::Column(_, name), None) => {
+                            if let Some(column) = table
+                                .column_names
+                                .iter()
+                                .skip(source.first.columns.len())
+                                .find(|n| n.eq_ignore_ascii_case(name))
+                            {
+                                aliases.insert(name.clone(), column.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             for item in items {
                 if let Item::Expression(_, Some(name)) | Item::Aggregate(_, Some(name)) = item {
                     aliases.insert(name.to_ascii_lowercase(), name.clone());
