@@ -293,6 +293,17 @@ fn qualified_view_remains_available_when_shadowed() {
         [vec![types(&["INTEGER"])]]
     );
     assert!(db.execute_one("execute p").is_err());
+    db.execute_one(r#"prepare scan as select * from "pg_prepared_statements""#)
+        .unwrap();
+    assert_eq!(db.execute_one("execute scan").unwrap().names, ["i"]);
+    assert_eq!(
+        db.execute_one(
+            "select result_types from pg_catalog.pg_prepared_statements where name = 'scan'"
+        )
+        .unwrap()
+        .rows,
+        [vec![Null]]
+    );
 }
 
 #[test]

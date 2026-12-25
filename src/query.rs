@@ -866,6 +866,10 @@ impl Catalog {
                         "duckdb_prepared_statements",
                         prepared_table(snapshot, false),
                     ),
+                    // Unqualified lookup can rebind to a session-visible user table.
+                    MetadataSource::PgView if self.schema_only => {
+                        return Err("unqualified view requires catalog binding".into());
+                    }
                     MetadataSource::PgView
                         if self.tables.contains_key("pg_prepared_statements") =>
                     {
