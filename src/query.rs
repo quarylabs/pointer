@@ -1285,12 +1285,10 @@ impl Session {
             Cow::Borrowed(input) => input.iter().try_for_each(|row| consume(row))?,
             Cow::Owned(input) => input.into_iter().try_for_each(|row| consume(&row))?,
         }
-        if group.is_some() {
-            for (i, _) in aggregates {
-                if types[i] == Type::Double {
-                    for row in &mut out.rows {
-                        row[i] = row[i].clone().cast(Type::Double)?;
-                    }
+        for (i, agg) in aggregates {
+            if types[i] == Type::Double && (group.is_some() || matches!(agg, Aggregate::Max(_))) {
+                for row in &mut out.rows {
+                    row[i] = row[i].clone().cast(Type::Double)?;
                 }
             }
         }

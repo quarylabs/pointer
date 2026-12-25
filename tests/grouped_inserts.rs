@@ -149,3 +149,14 @@ fn direct_reductions_match_row_evaluation() {
         );
     }
 }
+
+#[test]
+fn maximum_keeps_the_bound_double_width_for_downstream_arithmetic() {
+    let mut db = Session::default();
+    for group in ["", "group by k"] {
+        let sql = format!(
+            "select x // 2 from (select max(v) as x from (values (0,1.5),(0,5)) t(k,v) {group})"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Real(2.5)]]);
+    }
+}
