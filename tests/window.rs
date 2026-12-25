@@ -289,3 +289,28 @@ fn reject_invalid_or_unsupported_forms_even_on_empty_input() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn prepared_qualify_rebinds_parameters_before_limited_table_sort() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select i from range(5) t(i);
+         prepare p as select * from t qualify row_number() over (order by i desc) <= $1
+         order by i limit 1;
+         prepare q as select i, rank() over (order by i) as r from t qualify r = ?",
+    )
+    .unwrap();
+    for (sql, expected) in [
+        ("execute p(2)", vec![3]),
+        ("execute p(1)", vec![4]),
+        ("execute q(3)", vec![2, 3]),
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            [expected
+                .into_iter()
+                .map(pointer::Value::Int)
+                .collect::<Vec<_>>()]
+        );
+    }
+}
