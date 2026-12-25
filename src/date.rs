@@ -521,8 +521,10 @@ impl Parser {
                     Some(Token::SingleQuotedString(s)) => s,
                     _ => return Err("expected constant date part".into()),
                 };
-                let unit =
-                    self::Part::parse(&part.to_ascii_lowercase()).ok_or("unsupported date part")?;
+                let part = part.to_ascii_lowercase();
+                let unit = self::Part::parse(&part)
+                    .or_else(|| Interval::unit(&part))
+                    .ok_or("unsupported date part")?;
                 if name.ends_with("diff") {
                     use self::Part::*;
                     if !matches!(

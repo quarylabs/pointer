@@ -43,7 +43,7 @@ impl Interval {
         Self::default().combine(self, -1)
     }
 
-    fn unit(name: &str) -> Option<Part> {
+    pub(super) fn unit(name: &str) -> Option<Part> {
         use Part::*;
         Some(match name {
             "y" | "yr" | "yrs" => Year,

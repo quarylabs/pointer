@@ -171,3 +171,13 @@ fn ordered_insert_uses_duration_but_preserves_text() {
         );
     }
 }
+
+#[test]
+fn date_part_accepts_plural_interval_units() {
+    assert_eq!(
+        row(
+            "select date_part('seconds',interval '26 seconds'), extract(months from interval '14 months'), datepart('centuries', interval '300 years')"
+        ),
+        ["26", "2", "3"]
+    );
+}
