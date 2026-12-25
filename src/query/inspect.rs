@@ -179,6 +179,18 @@ impl Expr {
                 )
             }
             Self::Not(x) => format!("(NOT {})", x.default_sql()?),
+            Self::IsTruth(x, expected, not) => format!(
+                "({} IS {}{})",
+                x.default_sql()?,
+                if *not { "NOT " } else { "" },
+                if *expected { "TRUE" } else { "FALSE" }
+            ),
+            Self::Distinct(l, r, not) => format!(
+                "({} IS {}DISTINCT FROM {})",
+                l.default_sql()?,
+                if *not { "NOT " } else { "" },
+                r.default_sql()?
+            ),
             Self::IsNull(x, not) => format!(
                 "({} IS {}NULL)",
                 x.default_sql()?,
