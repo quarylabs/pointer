@@ -32,6 +32,10 @@ range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. WHERE supports three-valued AND.
+Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
+and optional ESCAPE. Patterns match the entire value: `_` consumes one
+Unicode scalar, `%` any sequence. ESCAPE takes one byte or an empty string
+to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
