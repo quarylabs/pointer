@@ -32,7 +32,7 @@ impl List {
                 (Value::Null, Value::Null) => Ordering::Equal,
                 (Value::Null, _) => Ordering::Greater,
                 (_, Value::Null) => Ordering::Less,
-                _ => a.compare(b)?,
+                _ => a.compare_promoted(b)?,
             };
             if !order.is_eq() {
                 return Ok(order);

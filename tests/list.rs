@@ -195,3 +195,15 @@ fn conditional_list_comparison_promotes_dates_to_midnight() {
         ["NULL", "1"]
     );
 }
+
+#[test]
+fn temporal_promotion_is_not_used_to_validate_mixed_sort_keys() {
+    assert!(
+        Session::default()
+            .execute_one(
+                "values (date 'epoch'), (date '300000-01-01'),
+        (timestamp 'epoch'), (null::int) order by 1"
+            )
+            .is_err()
+    );
+}

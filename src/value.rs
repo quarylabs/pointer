@@ -615,8 +615,6 @@ impl Value {
             return Ok(self.integer().is_none().cmp(&other.integer().is_none()));
         }
         match (self, other) {
-            (Self::Timestamp(a), Self::Date(b)) => Ok(a.cmp(&super::Timestamp::new(*b, 0)?)),
-            (Self::Date(a), Self::Timestamp(b)) => Ok(super::Timestamp::new(*a, 0)?.cmp(b)),
             (Self::List(a), Self::List(b)) => a.compare(b),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
@@ -628,6 +626,13 @@ impl Value {
                 Ok(a.partial_cmp(&b)
                     .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())))
             }
+        }
+    }
+    pub(crate) fn compare_promoted(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::Timestamp(a), Self::Date(b)) => Ok(a.cmp(&super::Timestamp::new(*b, 0)?)),
+            (Self::Date(a), Self::Timestamp(b)) => Ok(super::Timestamp::new(*a, 0)?.cmp(b)),
+            _ => self.compare(other),
         }
     }
     pub(crate) fn binary(&self, op: &Token, r: &Self) -> Result<Self> {
@@ -643,7 +648,7 @@ impl Value {
                 (Self::Text(s), Self::Timestamp(b)) => super::Timestamp::parse(s)?.cmp(b),
                 (Self::Date(a), Self::Text(s)) => a.cmp(&super::Date::parse(s)?),
                 (Self::Text(s), Self::Date(b)) => super::Date::parse(s)?.cmp(b),
-                _ => self.compare(r)?,
+                _ => self.compare_promoted(r)?,
             };
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
