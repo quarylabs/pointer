@@ -114,6 +114,10 @@ mod tests {
             query("select count(*),count(j) from t where i >= 2047"),
             vec![vec![Value::Int(2052), Value::Int(2050)]]
         );
+        assert_eq!(
+            query("select count(distinct i % 2048) from t where i < 3 or i >= 4096"),
+            vec![vec![Value::Int(3)]]
+        );
         assert!(query("select i from t where i < 0").is_empty());
     }
 
