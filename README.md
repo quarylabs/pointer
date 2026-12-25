@@ -54,6 +54,12 @@ inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
 columns default to INT.
 
+SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
+table_name (also DESC or SHOW) returns column_name, column_type, null, key,
+default and extra in declaration order. Use a parenthesized inspection as a
+source, e.g. SELECT column_name FROM (DESCRIBE items). Only named tables in
+the default schema are supported, not DESCRIBE SELECT or file paths.
+
 ALTER TABLE can rename tables or columns, add or drop columns, change a
 column type (optionally USING an expression), and set or drop constant
 defaults. Added columns backfill existing rows. INSERT with a column list
@@ -148,9 +154,10 @@ all connections with a fresh database, even for a repeated name. The label
 is never a host path: after loop expansion, only dot-separated nonempty
 alphanumeric, underscore or hyphen components ending in `.db` or `.duckdb`
 are accepted. Storage is a private anonymous temporary file.
-`restart` requires such a load. It disconnects named sessions, clears prepared statements, discards open
-transactions, writes committed tables (names, types, defaults, constraints and rows), then
-rebuilds a new catalog from the file and restores the thread limit. Clean
+`restart` requires such a load. It disconnects named sessions, clears prepared
+statements, discards open transactions and writes committed tables (including
+declared names, types, default values and expressions, constraints and rows).
+It rebuilds a new catalog from the file and restores the thread limit. Clean
 completion also flushes before disposal. This is a private paged snapshot
 (MessagePack metadata and typed values, packed INT and all-NULL pages),
 not a DuckDB file, WAL or crash recovery. No existing files, modes, storage
@@ -198,7 +205,8 @@ See LICENSE.duckdb for upstream attribution.
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
 | Primary keys and uniqueness | 59/6173 | 2/905 | 61/7078 |
 | Ranking and prepared statements | 62/6173 | 2/905 | 64/7078 |
-| Private temporary loads and restarts | 79/6173 | 3/905 | 82/7078 |
+| Catalog inspection and BETWEEN | 66/6173 | 2/905 | 68/7078 |
+| Private temporary loads and restarts | 83/6173 | 4/905 | 87/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and

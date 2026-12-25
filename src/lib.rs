@@ -57,9 +57,11 @@ impl Parser {
             false
         }
     }
+    fn at_keyword(&self, offset: usize, k: &str) -> bool {
+        matches!(self.tokens.as_slice().get(offset), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(k))
+    }
     fn keyword(&mut self, k: &str) -> bool {
-        if matches!(self.peek(), Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(k))
-        {
+        if self.at_keyword(0, k) {
             self.tokens.next();
             true
         } else {
@@ -83,7 +85,9 @@ impl Parser {
         if depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if self.eat(Token::LParen) {
+        let mut left = if self.keyword("not") {
+            Expr::Not(Box::new(self.expr(3, depth + 1)?))
+        } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             x
@@ -138,6 +142,20 @@ impl Parser {
                 left = Expr::Cast(Box::new(left), self.ty()?);
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
+            } else if min <= 4
+                && (self.at_keyword(0, "between")
+                    || self.at_keyword(0, "not") && self.at_keyword(1, "between"))
+            {
+                let negated = self.keyword("not");
+                self.require("between")?;
+                self.keyword("asymmetric");
+                let lower = self.expr(5, depth + 1)?;
+                self.require("and")?;
+                let upper = self.expr(5, depth + 1)?;
+                left = Expr::Between(Box::new([left, lower, upper]));
+                if negated {
+                    left = Expr::Not(Box::new(left));
+                }
             } else if min <= 3 && self.keyword("is") {
                 let negated = self.keyword("not");
                 self.require("null")?;
@@ -176,6 +194,8 @@ enum Expr {
     Abs(Box<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
+    Between(Box<[Expr; 3]>),
+    Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
 }
 impl Expr {
@@ -184,9 +204,10 @@ impl Expr {
             Self::Slot(i) => *i == slot,
             Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
+            Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Binary(l, _, r) | Self::And(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
             }
@@ -208,7 +229,14 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
+            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+                x.bind(names)?
+            }
+            Self::Between(args) => {
+                for x in args.iter_mut() {
+                    x.bind(names)?;
+                }
+            }
             Self::Binary(l, _, r) | Self::And(l, r) => {
                 l.bind(names)?;
                 r.bind(names)?;
@@ -224,7 +252,7 @@ impl Expr {
             Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::IsNull(..) | Self::And(..) => Type::Bool,
+            Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) => Type::Bool,
             Self::Cast(_, t) => *t,
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
@@ -264,16 +292,33 @@ impl Expr {
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
-            Self::And(l, r) => match (l.eval(row)?, r.eval(row)?) {
-                (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
-                (Value::Null, Value::Bool(false)) | (Value::Bool(false), Value::Null) => {
-                    Ok(Value::Bool(false))
-                }
-                (Value::Null, Value::Null | Value::Bool(true))
-                | (Value::Bool(true), Value::Null) => Ok(Value::Null),
-                _ => Err("expected boolean AND operands".into()),
+            Self::Between(args) => {
+                let [input, lower, upper] = args.as_ref();
+                let value = input.eval(row)?;
+                let ge = value.clone().binary(&Token::GtEq, lower.eval(row)?)?;
+                let le = value.binary(&Token::LtEq, upper.eval(row)?)?;
+                and(ge, le)
+            }
+            Self::Not(x) => match x.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Bool(b) => Ok(Value::Bool(!b)),
+                _ => Err("expected boolean NOT operand".into()),
             },
+            Self::And(l, r) => and(l.eval(row)?, r.eval(row)?),
         }
+    }
+}
+
+fn and(left: Value, right: Value) -> Result<Value> {
+    match (left, right) {
+        (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
+        (Value::Null, Value::Bool(false)) | (Value::Bool(false), Value::Null) => {
+            Ok(Value::Bool(false))
+        }
+        (Value::Null, Value::Null | Value::Bool(true)) | (Value::Bool(true), Value::Null) => {
+            Ok(Value::Null)
+        }
+        _ => Err("expected boolean AND operands".into()),
     }
 }
 impl Session {

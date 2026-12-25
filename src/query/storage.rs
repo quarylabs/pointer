@@ -14,9 +14,10 @@ struct Snapshot {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Schema {
     name: String,
+    display_name: String,
     names: Vec<String>,
     types: Vec<Type>,
-    defaults: Vec<Value>,
+    defaults: Vec<(Value, Option<String>)>,
     constraints: Vec<super::constraint::Definition>,
     count: usize,
 }
@@ -158,14 +159,19 @@ impl Session {
             let Output { names, rows } = stored.table.data;
             let schema = Schema {
                 name,
+                display_name: stored.display_name,
                 constraints: stored
                     .constraints
                     .iter()
                     .map(|key| key.definition(&names))
                     .collect(),
-                names,
+                names: stored.column_names,
                 types: stored.table.types,
-                defaults: stored.defaults,
+                defaults: stored
+                    .defaults
+                    .into_iter()
+                    .zip(stored.default_sql)
+                    .collect(),
                 count: rows.len(),
             };
             rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
@@ -189,6 +195,7 @@ impl Snapshot {
         for _ in 0..tables {
             let Schema {
                 name,
+                display_name,
                 names,
                 types,
                 defaults,
@@ -200,7 +207,7 @@ impl Snapshot {
                 types,
                 data: Output { names, rows },
             };
-            let mut stored = StoredTable::new(table, defaults);
+            let mut stored = StoredTable::new(display_name, table, defaults);
             for constraint in constraints {
                 stored.add_constraint(constraint).map_err(storage_error)?;
             }
