@@ -348,19 +348,20 @@ impl Catalog {
                 stored.defaults[i] = default_value(expr, stored.table.types[i].clone())?;
             }
             Mutation::ChangeType(column, ty, using) => {
+                let target = ty.clone();
                 let i = stored.slot(&column)?;
-                stored.defaults[i].clone().cast(ty.clone())?;
+                stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;
                 let values = rows
                     .iter()
-                    .map(|row| expr.eval(row)?.cast(ty.clone()))
+                    .map(|row| expr.eval(row)?.cast(target.clone()))
                     .collect::<Result<Vec<_>>>()?;
                 for (row, value) in rows.iter_mut().zip(values) {
                     row[i] = value;
                 }
-                stored.table.types[i] = ty;
+                stored.table.types[i] = target;
             }
         }
         if ddl {
