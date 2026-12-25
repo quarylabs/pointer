@@ -328,6 +328,14 @@ impl Expr {
         }
     }
     fn matches_filter(&self, row: &[Value]) -> Result<bool> {
+        // Compare bound integer keys in place during scans and mutations.
+        if let Self::Binary(l, Token::Eq, r) = self
+            && let (Self::Slot(i), Self::Literal(Value::Int(key)))
+            | (Self::Literal(Value::Int(key)), Self::Slot(i)) = (&**l, &**r)
+            && let Value::Int(value) = row[*i]
+        {
+            return Ok(value == *key);
+        }
         if let Self::Or(l, r) = self {
             return Ok(l.matches_filter(row)? || r.matches_filter(row)?);
         }
