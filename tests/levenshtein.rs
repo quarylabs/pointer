@@ -41,6 +41,14 @@ fn compares_nullable_columns_and_literals_in_both_orders() {
 }
 
 #[test]
+fn constant_distance_can_select_a_capture_group() {
+    let out = Session::default()
+        .execute_one("SELECT regexp_extract('ab', '(a)', editdist3('a','b'))")
+        .unwrap();
+    assert_eq!(out.rows, [vec![pointer::Value::Text("a".into())]]);
+}
+
+#[test]
 fn rejects_invalid_calls() {
     for sql in [
         "SELECT levenshtein('a')",
