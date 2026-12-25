@@ -30,7 +30,8 @@ A nonnegative integer LIMIT applies after sorting the combined result.
 
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
-join products are capped at one million rows. WHERE supports three-valued AND.
+join products, and materialized UNION ALL results before LIMIT, are capped at
+one million rows. WHERE supports three-valued AND.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
@@ -62,6 +63,19 @@ errors abort the transaction; COMMIT then rolls back, as does disconnecting.
 Commits merge concurrent appends and changes to disjoint rows. Conflicting
 row or schema writes are checked optimistically at commit, not necessarily at
 the statement where DuckDB reports them. No savepoints or durability.
+
+`SET threads = 4`, `SET GLOBAL worker_threads TO '4'` and `PRAGMA threads=4`
+set a database-wide limit shared by connections, independent of rollback.
+Read it with `current_setting('threads')` (INT in this pilot). RESET or SET
+to DEFAULT restores Rust's available parallelism at database creation, capped
+at 64. The pilot accepts integer counts from 1 to 64.
+
+Range generation and non-aggregate, ungrouped filtering and projection
+partition inputs of at least 32,768 rows into ordered slices. The connection
+processes one slice; all connections share up to `threads - 1` scoped helpers.
+Changes apply to new reservations, not in-flight work. At 1, no helpers run
+for new queries. Joins, aggregation and sorting remain serial. This is separate
+from the test runner's concurrent connections.
 
 This is a materializing prototype for small trusted inputs. No persistence,
 optimizer, multi-key grouping or extensions.
@@ -139,6 +153,7 @@ See LICENSE.duckdb for upstream attribution.
 | Including sequential loops and platform requirements | 37/6173 | 0/905 | 37/7078 |
 | Named connections and transactions | 51/6173 | 2/905 | 53/7078 |
 | Concurrent loops | 52/6173 | 2/905 | 54/7078 |
+| Query thread controls | 53/6173 | 2/905 | 55/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
