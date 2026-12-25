@@ -76,7 +76,9 @@ to DEFAULT restores Rust's available parallelism at database creation, capped
 at 64. The pilot accepts integer counts from 1 to 64.
 
 Range generation and non-aggregate, ungrouped filtering and projection
-partition inputs of at least 32,768 rows into ordered slices. The connection
+partition inputs of at least 32,768 rows into ordered slices when the array
+of row headers fits in 8 MiB. Larger arrays stay on the calling thread to
+avoid contention from allocating individual row buffers. The connection
 processes one slice; all connections share up to `threads - 1` scoped helpers.
 Changes apply to new reservations, not in-flight work. At 1, no helpers run
 for new queries. Joins, aggregation and sorting remain serial. This is separate
