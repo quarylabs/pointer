@@ -124,3 +124,11 @@ fn order_duplicates_large_numbers_and_scalar_casts() {
         ]
     );
 }
+
+#[test]
+fn mixed_sort_checks_every_string_against_json() {
+    for suffix in ["", " limit 1"] {
+        let sql = format!("values ('1'),(json '2'),('not-json') order by 1{suffix}");
+        assert!(Session::default().execute_one(&sql).is_err());
+    }
+}

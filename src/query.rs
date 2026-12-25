@@ -772,7 +772,16 @@ impl Catalog {
                 for slot in key.resolve(&branches)? {
                     // UNION ALL and VALUES may contain mixed types. Reject incomparable
                     // keys before handing an infallible comparator to sort_by.
-                    let mut sample = None;
+                    // A VARCHAR sample cannot validate other strings against JSON.
+                    let mut sample = if types[slot] == Type::Mixed {
+                        result
+                            .rows
+                            .iter()
+                            .map(|row| &row[slot])
+                            .find(|v| matches!(v, Value::Json(_)))
+                    } else {
+                        None
+                    };
                     for value in result
                         .rows
                         .iter()
