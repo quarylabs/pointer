@@ -351,9 +351,11 @@ impl Expr {
         Ok(())
     }
     fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
-        if let Self::Literal(Value::Int(n)) = self
-            && let ty @ (Type::TinyInt | Type::SmallInt) = other.ty(columns)
-            && let Ok(value) = Value::Int(*n).cast(ty)
+        let ty = other.ty(columns);
+        if let Self::Literal(n) = self
+            && n.ty().integer()
+            && (matches!(ty, Type::TinyInt | Type::SmallInt) || ty.unsigned())
+            && let Ok(value) = n.clone().cast(ty)
         {
             *self = Self::Literal(value);
         }

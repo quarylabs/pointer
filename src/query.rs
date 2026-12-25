@@ -24,6 +24,7 @@ impl GroupKey {
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
             _ if ty == Type::Double => value.real().unwrap(),
+            Value::UHugeInt(n) => return Self::Integer(n.to_ne_bytes()),
             _ => return Self::Integer(value.integer().unwrap().to_ne_bytes()),
         };
         // Match numeric comparison across widths, signed zero and all NaNs.
@@ -81,6 +82,7 @@ fn group_identity<'a>(
     let mut emit = |row| unique.push(row);
     let ordered = match ty {
         Type::Text => ordered_unique(&rows, slot, text_key, &mut emit),
+        Type::UHugeInt => ordered_unique(&rows, slot, Value::unsigned, &mut emit),
         ty if ty.integer() => ordered_unique(&rows, slot, Value::integer, &mut emit),
         _ => false,
     };
@@ -218,10 +220,8 @@ impl SortKey {
             };
         }
         // Compare mixed numeric keys at a single width without rounding stored values.
-        let order = if ty == Type::Double
-            && let (Some(a), Some(b)) = (a.integer(), b.integer())
-        {
-            (a as f64).partial_cmp(&(b as f64)).unwrap()
+        let order = if ty == Type::Double && a.ty().integer() && b.ty().integer() {
+            a.real().unwrap().partial_cmp(&b.real().unwrap()).unwrap()
         } else {
             a.compare(b).expect("validated sort column")
         };
@@ -271,7 +271,10 @@ impl Aggregate {
                 }
                 Value::BigInt(n)
             }
-            Self::Sum(Expr::Slot(i)) if columns[*i].integer() && columns[*i] != Type::HugeInt => {
+            Self::Sum(Expr::Slot(i))
+                if columns[*i].integer()
+                    && !matches!(columns[*i], Type::HugeInt | Type::UHugeInt) =>
+            {
                 // Even a million i64 values fit in i128.
                 let mut sum = 0i128;
                 let mut any = false;
@@ -282,6 +285,10 @@ impl Aggregate {
                         Value::SmallInt(n) => sum += i128::from(n),
                         Value::Int(n) => sum += i128::from(n),
                         Value::BigInt(n) => sum += i128::from(n),
+                        Value::UTinyInt(n) => sum += i128::from(n),
+                        Value::USmallInt(n) => sum += i128::from(n),
+                        Value::UInt(n) => sum += i128::from(n),
+                        Value::UBigInt(n) => sum += i128::from(n),
                         _ => return None,
                     }
                     any = true;
@@ -360,6 +367,12 @@ impl Aggregate {
                             let n = value.integer().ok_or("expected integer in SUM")?;
                             *total = total.checked_add(n).ok_or_else(|| {
                                 super::Error::Overflow("Overflow in HUGEINT addition".into())
+                            })?;
+                        }
+                        Value::UHugeInt(total) => {
+                            let n = value.unsigned().ok_or("expected unsigned integer in SUM")?;
+                            *total = total.checked_add(n).ok_or_else(|| {
+                                super::Error::Overflow("Overflow in UHUGEINT addition".into())
                             })?;
                         }
                         Value::Real(total) => *total += value.real()?,
@@ -490,6 +503,9 @@ fn range(args: Vec<Expr>) -> Result<Table> {
             Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),
             Value::BigInt(n) => bounds.push(i128::from(n)),
+            Value::UTinyInt(n) => bounds.push(i128::from(n)),
+            Value::USmallInt(n) => bounds.push(i128::from(n)),
+            Value::UInt(n) => bounds.push(i128::from(n)),
             Value::Null => empty = true,
             _ => return Err("expected integer range bound".into()),
         }
@@ -974,7 +990,7 @@ impl Session {
                     .get(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?
                     .insert_slots(columns)?;
-                let data = self.query(q)?.data;
+                let data = self.query_with_target(q, true)?.data;
                 self.tables
                     .get_mut(&name)
                     .expect("query cannot remove its target")
@@ -983,8 +999,13 @@ impl Session {
         }
         Ok(Output::default())
     }
-    fn query(&self, mut q: Query) -> Result<Table> {
+    fn query(&self, q: Query) -> Result<Table> {
+        self.query_with_target(q, false)
+    }
+    fn query_with_target(&self, mut q: Query, insert_target: bool) -> Result<Table> {
         let mut result = Output::default();
+        // Use declared types, not the rows surviving LIMIT or a filter.
+        let mut unsigned_columns = HashSet::new();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
@@ -1010,7 +1031,10 @@ impl Session {
                         }
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
-                        for (ty, expr) in types.iter_mut().zip(row) {
+                        for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
+                            if expr.ty(&[]).unsigned() {
+                                unsigned_columns.insert(i);
+                            }
                             *ty = ty.common(expr.ty(&[]));
                         }
                     }
@@ -1035,6 +1059,11 @@ impl Session {
             {
                 return Err("UNION width mismatch".into());
             }
+            for (i, ty) in branch_types.iter().enumerate() {
+                if ty.unsigned() {
+                    unsigned_columns.insert(i);
+                }
+            }
             if branches.is_empty() {
                 types = branch_types;
             } else {
@@ -1049,11 +1078,12 @@ impl Session {
                 result.rows.extend(data.rows);
             }
         }
-        // Widen integer inputs before downstream arithmetic. Leave mixed
-        // floating columns intact until a consumer chooses a destination type.
+        // Direct inserts cast to their destination without a DOUBLE round trip.
         if branches.len() > 1 || has_values {
             for (i, &ty) in types.iter().enumerate() {
-                if ty.integer() && ty != Type::TinyInt {
+                if (ty.integer() && ty != Type::TinyInt)
+                    || (!insert_target && ty == Type::Double && unsigned_columns.contains(&i))
+                {
                     for row in &mut result.rows {
                         if row[i].ty() != ty {
                             row[i] = row[i].clone().cast(ty)?;
@@ -1246,6 +1276,7 @@ impl Session {
                             types.push(match x.ty(&columns) {
                                 Type::Float | Type::Double => Type::Double,
                                 Type::Bool | Type::Null => Type::HugeInt,
+                                Type::UHugeInt => Type::UHugeInt,
                                 ty if ty.integer() => Type::HugeInt,
                                 _ => return Err("expected number in SUM".into()),
                             });

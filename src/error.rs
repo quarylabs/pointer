@@ -9,6 +9,7 @@ pub enum Error {
     Range(&'static str),
     Overflow(String),
     Conversion(&'static str),
+    IntegerConversion(String),
     InvalidNumericText,
     DivisionByZero,
 }
@@ -26,7 +27,20 @@ impl From<&str> for Error {
 }
 
 impl Error {
-    pub(crate) fn overflow(op: &Token, ty: Type, a: i128, b: i128) -> Self {
+    pub(crate) fn integer_conversion(from: Type, to: Type, value: &super::Value) -> Self {
+        Self::IntegerConversion(format!(
+            "Type {} with value {value} can't be cast because the value is out of range for the destination type {}",
+            from.storage_name(),
+            to.storage_name()
+        ))
+    }
+
+    pub(crate) fn overflow(
+        op: &Token,
+        ty: Type,
+        a: impl std::fmt::Display,
+        b: impl std::fmt::Display,
+    ) -> Self {
         let operation = match op {
             Token::Plus => "addition",
             Token::Minus => "subtraction",
@@ -36,16 +50,9 @@ impl Error {
             }
             _ => unreachable!(),
         };
-        let width = match ty {
-            Type::TinyInt => 8,
-            Type::SmallInt => 16,
-            Type::Int => 32,
-            Type::BigInt => 64,
-            Type::HugeInt => 128,
-            _ => unreachable!(),
-        };
         Self::Overflow(format!(
-            "Overflow in {operation} of INT{width} ({a} {op} {b})!"
+            "Overflow in {operation} of {} ({a} {op} {b})!",
+            ty.storage_name()
         ))
     }
 
@@ -56,6 +63,7 @@ impl Error {
             Self::Range(s) => ("Out of Range Error", s),
             Self::Overflow(s) => ("Out of Range Error", s),
             Self::Conversion(s) => ("Conversion Error", s),
+            Self::IntegerConversion(s) => ("Conversion Error", s),
             Self::InvalidNumericText => ("Conversion Error", "Could not convert string"),
             Self::DivisionByZero => ("Invalid Input Error", "Division by zero"),
         })
@@ -66,6 +74,7 @@ impl Error {
             Self::Other(s) => s,
             Self::Range(s) | Self::Conversion(s) => s.into(),
             Self::Overflow(_) => "integer overflow".into(),
+            Self::IntegerConversion(_) => "integer out of range".into(),
             Self::DivisionByZero => "Division by zero".into(),
             Self::InvalidNumericText => "invalid numeric cast".into(),
         }

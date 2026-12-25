@@ -5,17 +5,39 @@ pub(crate) enum Type {
     Null,
     Mixed,
     Bool,
-    // Signed types are ordered by width for common type inference.
+    // Each integer family is ordered by width for common type inference.
     TinyInt,
     SmallInt,
     Int,
     BigInt,
     HugeInt,
+    UTinyInt,
+    USmallInt,
+    UInt,
+    UBigInt,
+    UHugeInt,
     Float,
     Double,
     Text,
 }
 impl Type {
+    pub fn storage_name(self) -> &'static str {
+        match self {
+            Self::TinyInt => "INT8",
+            Self::SmallInt => "INT16",
+            Self::Int => "INT32",
+            Self::BigInt => "INT64",
+            Self::HugeInt => "INT128",
+            Self::UTinyInt => "UINT8",
+            Self::USmallInt => "UINT16",
+            Self::UInt => "UINT32",
+            Self::UBigInt => "UINT64",
+            Self::UHugeInt => "UINT128",
+            Self::Float => "FLOAT",
+            Self::Double => "DOUBLE",
+            _ => unreachable!(),
+        }
+    }
     pub fn sql_name(self) -> Result<&'static str> {
         Ok(match self {
             Self::Null => r#""NULL""#,
@@ -26,22 +48,47 @@ impl Type {
             Self::Int => "INTEGER",
             Self::BigInt => "BIGINT",
             Self::HugeInt => "HUGEINT",
+            Self::UTinyInt => "UTINYINT",
+            Self::USmallInt => "USMALLINT",
+            Self::UInt => "UINTEGER",
+            Self::UBigInt => "UBIGINT",
+            Self::UHugeInt => "UHUGEINT",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
         })
     }
-    pub fn integer(self) -> bool {
+    pub fn unsigned(self) -> bool {
         matches!(
             self,
-            Self::TinyInt | Self::SmallInt | Self::Int | Self::BigInt | Self::HugeInt
+            Self::UTinyInt | Self::USmallInt | Self::UInt | Self::UBigInt | Self::UHugeInt
         )
+    }
+    pub fn integer(self) -> bool {
+        self.unsigned()
+            || matches!(
+                self,
+                Self::TinyInt | Self::SmallInt | Self::Int | Self::BigInt | Self::HugeInt
+            )
     }
     pub fn common(self, other: Self) -> Self {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
-            (a, b) if a.integer() && b.integer() => a.max(b),
+            (a, b) if a.integer() && b.integer() => {
+                if a.unsigned() == b.unsigned() {
+                    return a.max(b);
+                }
+                let (unsigned, signed) = if a.unsigned() { (a, b) } else { (b, a) };
+                signed.max(match unsigned {
+                    Self::UTinyInt => Self::SmallInt,
+                    Self::USmallInt => Self::Int,
+                    Self::UInt => Self::BigInt,
+                    Self::UBigInt => Self::HugeInt,
+                    Self::UHugeInt => Self::Double,
+                    _ => unreachable!(),
+                })
+            }
             (a, b)
                 if (a.integer() || matches!(a, Self::Float | Self::Double))
                     && (b.integer() || matches!(b, Self::Float | Self::Double)) =>
@@ -58,6 +105,11 @@ impl Type {
             "integer" | "int" | "int4" | "int32" => Ok(Self::Int),
             "bigint" | "int8" | "int64" | "long" => Ok(Self::BigInt),
             "hugeint" | "int128" => Ok(Self::HugeInt),
+            "utinyint" | "uint8" => Ok(Self::UTinyInt),
+            "usmallint" | "uint16" => Ok(Self::USmallInt),
+            "uinteger" | "uint32" => Ok(Self::UInt),
+            "ubigint" | "uint64" => Ok(Self::UBigInt),
+            "uhugeint" | "uint128" => Ok(Self::UHugeInt),
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
             "double" | "float8" => Ok(Self::Double),
@@ -75,6 +127,11 @@ pub enum Value {
     Int(i32),
     BigInt(i64),
     HugeInt(i128),
+    UTinyInt(u8),
+    USmallInt(u16),
+    UInt(u32),
+    UBigInt(u64),
+    UHugeInt(u128),
     Float(f32),
     Real(f64),
     Text(String),
@@ -89,6 +146,11 @@ impl fmt::Display for Value {
             Self::Int(n) => write!(f, "{n}"),
             Self::BigInt(n) => write!(f, "{n}"),
             Self::HugeInt(n) => write!(f, "{n}"),
+            Self::UTinyInt(n) => write!(f, "{n}"),
+            Self::USmallInt(n) => write!(f, "{n}"),
+            Self::UInt(n) => write!(f, "{n}"),
+            Self::UBigInt(n) => write!(f, "{n}"),
+            Self::UHugeInt(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
@@ -105,6 +167,11 @@ impl Value {
             Self::Int(_) => Type::Int,
             Self::BigInt(_) => Type::BigInt,
             Self::HugeInt(_) => Type::HugeInt,
+            Self::UTinyInt(_) => Type::UTinyInt,
+            Self::USmallInt(_) => Type::USmallInt,
+            Self::UInt(_) => Type::UInt,
+            Self::UBigInt(_) => Type::UBigInt,
+            Self::UHugeInt(_) => Type::UHugeInt,
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
@@ -118,6 +185,7 @@ impl Value {
                 .map(Self::Int)
                 .or_else(|_| n.parse().map(Self::BigInt))
                 .or_else(|_| n.parse().map(Self::HugeInt))
+                .or_else(|_| n.parse().map(Self::UHugeInt))
                 .map_err(|_| "invalid or out of range integer".into())
         }
     }
@@ -128,6 +196,31 @@ impl Value {
             Self::Int(n) => Some((*n).into()),
             Self::BigInt(n) => Some((*n).into()),
             Self::HugeInt(n) => Some(*n),
+            Self::UTinyInt(n) => Some((*n).into()),
+            Self::USmallInt(n) => Some((*n).into()),
+            Self::UInt(n) => Some((*n).into()),
+            Self::UBigInt(n) => Some((*n).into()),
+            Self::UHugeInt(n) => i128::try_from(*n).ok(),
+            _ => None,
+        }
+    }
+    pub(crate) fn unsigned(&self) -> Option<u128> {
+        match self {
+            Self::UTinyInt(n) => Some((*n).into()),
+            Self::USmallInt(n) => Some((*n).into()),
+            Self::UInt(n) => Some((*n).into()),
+            Self::UBigInt(n) => Some((*n).into()),
+            Self::UHugeInt(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn from_unsigned(n: u128, t: Type) -> Option<Self> {
+        match t {
+            Type::UTinyInt => u8::try_from(n).ok().map(Self::UTinyInt),
+            Type::USmallInt => u16::try_from(n).ok().map(Self::USmallInt),
+            Type::UInt => u32::try_from(n).ok().map(Self::UInt),
+            Type::UBigInt => u64::try_from(n).ok().map(Self::UBigInt),
+            Type::UHugeInt => Some(Self::UHugeInt(n)),
             _ => None,
         }
     }
@@ -138,6 +231,7 @@ impl Value {
             Type::Int => i32::try_from(n).ok().map(Self::Int),
             Type::BigInt => i64::try_from(n).ok().map(Self::BigInt),
             Type::HugeInt => Some(Self::HugeInt(n)),
+            _ if t.unsigned() => Self::from_unsigned(n.try_into().ok()?, t),
             _ => None,
         }
     }
@@ -148,6 +242,11 @@ impl Value {
             Self::Int(n) => Ok((*n).into()),
             Self::BigInt(n) => Ok(*n as f64),
             Self::HugeInt(n) => Ok(*n as f64),
+            Self::UTinyInt(n) => Ok((*n).into()),
+            Self::USmallInt(n) => Ok((*n).into()),
+            Self::UInt(n) => Ok((*n).into()),
+            Self::UBigInt(n) => Ok(*n as f64),
+            Self::UHugeInt(n) => Ok(*n as f64),
             Self::Float(n) => Ok((*n).into()),
             Self::Real(n) => Ok(*n),
             _ => Err("expected number".into()),
@@ -182,19 +281,61 @@ impl Value {
                     .map(Self::Real)
                     .map_err(|_| Error::InvalidNumericText),
                 _ if t.integer() => {
-                    let n = parse_integer(s)?;
+                    if t.unsigned()
+                        && s.strip_prefix('-')
+                            .is_some_and(|digits| !digits.bytes().all(|d| d == b'0'))
+                    {
+                        return Err(Error::InvalidNumericText);
+                    }
+                    let magnitude = parse_magnitude(s)?;
+                    if t.unsigned() {
+                        return Self::from_unsigned(magnitude, t).ok_or(Error::InvalidNumericText);
+                    }
+                    let n = if s.starts_with('-') && magnitude == i128::MIN.unsigned_abs() {
+                        i128::MIN
+                    } else {
+                        let n = i128::try_from(magnitude)
+                            .map_err(|_| Error::Conversion("integer out of range"))?;
+                        if s.starts_with('-') { -n } else { n }
+                    };
                     Self::from_integer(n, t).ok_or(Error::Conversion("integer out of range"))
                 }
                 _ => Err("expected number".into()),
             };
         }
-        if t.integer()
-            && let Some(n) = self.integer()
+        if let Some(n) = self.unsigned() {
+            match t {
+                Type::Bool => return Ok(Self::Bool(n != 0)),
+                // Avoid rounding to DOUBLE first, even for values below 2^64.
+                Type::Float => return Ok(Self::Float(n as f32)),
+                _ if t.unsigned() => {
+                    return Self::from_unsigned(n, t)
+                        .ok_or_else(|| Error::integer_conversion(self.ty(), t, &self));
+                }
+                _ => {}
+            }
+        }
+        if t.integer() && self.ty().integer() {
+            return self
+                .integer()
+                .and_then(|n| Self::from_integer(n, t))
+                .ok_or_else(|| Error::integer_conversion(self.ty(), t, &self));
+        }
+        if let Self::Bool(b) = self
+            && t.unsigned()
         {
-            return Self::from_integer(n, t).ok_or(Error::Conversion("integer out of range"));
+            return Self::from_unsigned(u128::from(b), t).ok_or("invalid boolean cast".into());
         }
         let n = self.real()?;
         let rounded = n.round_ties_even();
+        if t.unsigned() {
+            if (0.0..(u128::MAX as f64)).contains(&rounded)
+                && let Some(value) = Self::from_unsigned(rounded as u128, t)
+            {
+                return Ok(value);
+            }
+            return Err(Error::integer_conversion(self.ty(), t, &self));
+        }
         match t {
             _ if t.integer() && (i128::MIN as f64..-(i128::MIN as f64)).contains(&rounded) => {
                 Self::from_integer(rounded as i128, t)
@@ -210,6 +351,15 @@ impl Value {
         }
     }
     pub(crate) fn unary(self, abs: bool) -> Result<Self> {
+        if let Some(n) = self.unsigned() {
+            return if abs || n == 0 {
+                Ok(self)
+            } else {
+                Err(Error::Overflow(
+                    "Overflow in negation of numeric value!".into(),
+                ))
+            };
+        }
         if let Some(n) = self.integer() {
             return if abs {
                 n.checked_abs()
@@ -235,8 +385,15 @@ impl Value {
         }
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        if let (Some(a), Some(b)) = (self.unsigned(), other.unsigned()) {
+            return Ok(a.cmp(&b));
+        }
         if let (Some(a), Some(b)) = (self.integer(), other.integer()) {
             return Ok(a.cmp(&b));
+        }
+        // Only UHUGEINT values above i128::MAX cannot use the signed comparison.
+        if self.ty().integer() && other.ty().integer() {
+            return Ok(self.integer().is_none().cmp(&other.integer().is_none()));
         }
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
@@ -266,10 +423,26 @@ impl Value {
                 _ => unreachable!(),
             }));
         }
+        let ty = self.ty().common(r.ty());
+        if *op != Div
+            && let (Some(a), Some(b)) = (self.unsigned(), r.unsigned())
+        {
+            return match op {
+                Plus => a.checked_add(b),
+                Minus => a.checked_sub(b),
+                Mul => a.checked_mul(b),
+                Mod | DuckIntDiv if b == 0 => return Err(Error::DivisionByZero),
+                Mod => Some(a % b),
+                DuckIntDiv => Some(a / b),
+                _ => unreachable!(),
+            }
+            .and_then(|n| Self::from_unsigned(n, ty))
+            .ok_or_else(|| Error::overflow(op, ty, a, b));
+        }
         if let (Some(a), Some(b)) = (self.integer(), r.integer())
             && *op != Div
+            && ty.integer()
         {
-            let ty = self.ty().max(r.ty());
             return match op {
                 Plus => a.checked_add(b),
                 Minus => a.checked_sub(b),
@@ -311,25 +484,22 @@ impl Value {
 }
 
 // Text rounds half away from zero. Shift the decimal point before rounding
-// so BIGINT and HUGEINT never lose significant digits to binary floating point.
-fn parse_integer(s: &str) -> Result<i128> {
+// so even the largest UHUGEINT never loses digits to binary floating point.
+fn parse_magnitude(s: &str) -> Result<u128> {
     const INVALID: Error = Error::InvalidNumericText;
     const RANGE: Error = Error::Conversion("integer out of range");
-    if !s.contains(['.', 'e', 'E']) {
-        return s.parse().map_err(|_| INVALID);
-    }
-    let sign = if s.starts_with('-') { -1 } else { 1 };
+
     let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
     let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-        Some((m, e)) => (
-            m,
-            e.parse::<i32>().map_err(|err| match err.kind() {
+        Some((m, e)) => {
+            let exponent = e.parse::<i32>().map_err(|err| match err.kind() {
                 std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
                     "unsupported numeric exponent".into()
                 }
                 _ => INVALID,
-            })?,
-        ),
+            })?;
+            (m, i16::try_from(exponent).map_err(|_| INVALID)?)
+        }
         None => (unsigned, 0),
     };
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -341,20 +511,20 @@ fn parse_integer(s: &str) -> Result<i128> {
     if point < 0 {
         return Ok(0);
     }
-    let mut value = 0i128;
+    let mut value = 0u128;
     for d in digits.by_ref().take(point as usize) {
         value = value
             .checked_mul(10)
-            .and_then(|v| v.checked_add(sign * i128::from(d - b'0')))
+            .and_then(|v| v.checked_add(u128::from(d - b'0')))
             .ok_or(RANGE)?;
     }
     let padding = point - (whole.len() + fraction.len()) as i64;
     if padding > 0 && value != 0 {
-        let scale = 10i128.checked_pow(padding as u32).ok_or(RANGE)?;
+        let scale = 10u128.checked_pow(padding as u32).ok_or(RANGE)?;
         value = value.checked_mul(scale).ok_or(RANGE)?;
     }
     if digits.next().is_some_and(|d| d >= b'5') {
-        value = value.checked_add(sign).ok_or(RANGE)?;
+        value = value.checked_add(1).ok_or(RANGE)?;
     }
     Ok(value)
 }

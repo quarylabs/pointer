@@ -115,6 +115,11 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
                 Value::Int(n) => s.parse::<i32>() == Ok(*n),
                 Value::BigInt(n) => s.parse::<i64>() == Ok(*n),
                 Value::HugeInt(n) => s.parse::<i128>() == Ok(*n),
+                Value::UTinyInt(n) => s.parse::<u8>() == Ok(*n),
+                Value::USmallInt(n) => s.parse::<u16>() == Ok(*n),
+                Value::UInt(n) => s.parse::<u32>() == Ok(*n),
+                Value::UBigInt(n) => s.parse::<u64>() == Ok(*n),
+                Value::UHugeInt(n) => s.parse::<u128>() == Ok(*n),
                 Value::Text(t) if t.is_empty() => s == "(empty)",
                 _ => v.to_string() == s,
             };
@@ -299,6 +304,15 @@ mod tests {
                 "lcm value is out of range",
             ),
             ("select 128::tinyint", "Conversion Error"),
+            ("select '255.5'::utinyint", "Conversion Error"),
+            (
+                "select 256::bigint::utinyint",
+                "Conversion Error: Type INT64 with value 256 can't be cast because the value is out of range for the destination type UINT8",
+            ),
+            (
+                "select 255::utinyint + 1",
+                "Out of Range Error: Overflow in addition of UINT8 (255 + 1)!",
+            ),
             (
                 "select 'hello'::int",
                 "<REGEX>:.*Conversion Error.*Could not convert string.*",
@@ -356,6 +370,12 @@ mod tests {
                 "Overflow in HUGEINT addition",
             ),
             ("select '0xFF'::int", "Conversion Error"),
+            ("select '0xFF'::utinyint", "Conversion Error"),
+            ("select '1_0'::uhugeint", "Conversion Error"),
+            (
+                "select 255::utinyint + 1",
+                "Out of Range Error: Overflow in addition of INT8 (255 + 1)!",
+            ),
             ("select '1_000'::int", "Conversion Error"),
             ("select '1e-9999999999'::int", "Conversion Error"),
             ("select 'true'::boolean", "Conversion Error"),
