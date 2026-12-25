@@ -50,7 +50,9 @@ or general list operations.
 
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
-project alongside expressions of the group key or constants when grouped.
+appear inside scalar projections, e.g. COUNT(*) - COUNT(x) AS missing.
+Constants may accompany aggregates; input columns outside aggregate calls
+must be the group key.
 Each single-expression aggregate accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
