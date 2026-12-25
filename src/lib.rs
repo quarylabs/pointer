@@ -1,6 +1,6 @@
 mod query;
 mod value;
-use query::Table;
+use query::StoredTable;
 use sqlparser::{
     dialect::DuckDbDialect,
     tokenizer::{Token, Tokenizer},
@@ -20,7 +20,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
-    tables: HashMap<String, Table>,
+    tables: HashMap<String, StoredTable>,
 }
 
 struct Parser {
@@ -119,7 +119,7 @@ impl Parser {
                 let prec = match self.peek() {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
                     Token::Plus | Token::Minus => 5,
-                    Token::Mul | Token::Div | Token::DuckIntDiv => 6,
+                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
                     _ => break,
                 };
                 if prec < min {

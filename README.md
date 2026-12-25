@@ -20,8 +20,8 @@ Expected rows: tea with 3.0 and cake with 9.0. The library exposes
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support INT (i32), FLOAT, DOUBLE,
-VARCHAR and NULL; inserts cast all rows before appending. Queries support
-arithmetic, / vs //, abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
+VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
@@ -36,13 +36,21 @@ FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
-COUNT(expr) and MIN(expr) can project alongside expressions of the group key
-or constants when grouped. Range values and counts use INT, not BIGINT.
+COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
+of the group key or constants when grouped. Range values, counts and integer
+sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
 columns default to INT.
+
+ALTER TABLE can rename tables or columns, add or drop columns, change a
+column type (optionally USING an expression), and set or drop constant
+defaults. Added columns backfill existing rows. INSERT with a column list
+uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
+optional WHERE filters. Assignments read the original row, and failed casts
+do not leave partial changes. DROP TABLE accepts IF EXISTS.
 
 This is a materializing prototype for small trusted inputs. No persistence,
 transactions, optimizer, multi-key grouping or extensions.
@@ -98,7 +106,9 @@ See LICENSE.duckdb for upstream attribution.
 | Ordering, limits, range and aggregates | 12/6173 | 0/905 | 12/7078 |
 | Table creation from queries and grouping | 19/6173 | 0/905 | 19/7078 |
 | Explicit joins and ORDER BY ALL | 25/6173 | 0/905 | 25/7078 |
+| Table changes and row mutations | 35/6173 | 0/905 | 35/7078 |
 
-The empty repository had no measured baseline. These 25 small files cover
-117 records, not a representative percentage of DuckDB functionality. One file
-(test_filter_pushdown_duplicate) checks setup statements only, not query results.
+The empty repository had no measured baseline. These 35 small files cover
+179 records, not a representative percentage of DuckDB functionality.
+Some files (including test_filter_pushdown_duplicate, test_rename_col and
+case_insensitive_caps) check only statement success, not query results.
