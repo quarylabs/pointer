@@ -18,7 +18,7 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
-            Value::Text(s) => return Self::Text(s.clone()),
+            Value::Text(s) | Value::Json(s) => return Self::Text(s.clone()),
             Value::Int(n) => f64::from(*n),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
@@ -659,7 +659,11 @@ fn order_by<'a>(
     for key in order {
         for slot in key.resolve(branches)? {
             // VALUES and UNION ALL may mix incomparable types.
-            let mut sample = None;
+            // A VARCHAR sample cannot validate other strings against JSON.
+            let mut sample = untyped
+                .iter()
+                .map(|row| &row[slot])
+                .find(|v| matches!(v, Value::Json(_)));
             for value in untyped
                 .iter()
                 .map(|row| &row[slot])
@@ -1059,9 +1063,13 @@ impl Catalog {
         {
             out.rows = rows;
             if let Some(slot) = group {
+                // Keep integer keys compact without reserving for duplicate rows.
+                let mut integers = HashSet::new();
                 let mut seen = HashSet::new();
-                out.rows
-                    .retain(|row| seen.insert(GroupKey::new(&row[slot])));
+                out.rows.retain(|row| match &row[slot] {
+                    Value::Int(n) if columns[slot] == Type::Int => integers.insert(*n),
+                    value => seen.insert(GroupKey::new(value)),
+                });
             }
             return Ok(Table { types, data: out });
         }

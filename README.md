@@ -20,7 +20,7 @@ Expected rows: tea with 3.0 and cake with 9.0. The library exposes
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support INT (i32), FLOAT, DOUBLE,
-VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+VARCHAR, JSON, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
@@ -31,7 +31,24 @@ A nonnegative integer LIMIT applies after sorting the combined result.
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
-one million rows. WHERE supports three-valued AND.
+one million rows. WHERE supports three-valued AND and NOT.
+
+JSON casts and typed literals validate but retain the input text. `json(x)`
+compacts it. `json_valid`, `json_type`, `json_array_length`, `json_exists`,
+`json_value`, `json_extract` (`->`) and `json_extract_string` (`->>`) support
+scalar results. Paths can be keys, zero-based integer indices, JSON Pointers
+or simple JSONPaths with quoted keys and reverse indices. For example:
+
+```sql
+SELECT JSON '{"items":["tea",null]}' -> 'items' ->> 0;
+```
+
+Missing paths produce SQL NULL for extraction; JSON null remains JSON
+`null` with `->` and becomes SQL NULL with `->>`. The Rust parser uses
+serde_json for strings and numbers, preserves duplicate keys and accepts
+trailing commas and nonfinite numbers. Nesting is limited to 128 levels;
+wildcards, path lists, JSON file I/O and nested SQL types are unsupported.
+Array lengths use INT and floating-point formatting can differ from DuckDB.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
@@ -135,7 +152,8 @@ flow like `continue` are nonpasses.
 Single-line `require` checks use the worker target for `64bit`, `linux`,
 `windows`, `notwindows`, `notmingw` and `notmusl`. One in-memory database per
 file satisfies `skip_reload`, `noforcestorage` and `no_force_storage`.
-Unmet or unknown requirements fail rather than skip. A file or loop body
+The built-in scalar JSON implementation satisfies `require json`; unsupported
+JSON operations still fail. Unmet or unknown requirements fail rather than skip. A file or loop body
 with only requirements cannot pass.
 Other directives including skips, labels, hashes and unsupported
 expectations are nonpasses. Comparison uses exact text, NULL, boolean forms,
@@ -156,6 +174,7 @@ See LICENSE.duckdb for upstream attribution.
 | Named connections and transactions | 51/6173 | 2/905 | 53/7078 |
 | Concurrent loops | 52/6173 | 2/905 | 54/7078 |
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
+| JSON scalars and NOT | 56/6173 | 2/905 | 58/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and

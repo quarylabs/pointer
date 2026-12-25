@@ -9,6 +9,7 @@ pub(crate) enum Type {
     Float,
     Double,
     Text,
+    Json,
 }
 impl Type {
     pub fn common(self, other: Self) -> Self {
@@ -27,6 +28,7 @@ impl Type {
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
             "double" => Ok(Self::Double),
+            "json" => Ok(Self::Json),
             "varchar" | "text" => Ok(Self::Text),
             _ => Err(format!("unsupported type {s}")),
         }
@@ -40,6 +42,7 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
+    Json(String),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -49,7 +52,7 @@ impl fmt::Display for Value {
             Self::Int(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
-            Self::Text(s) => write!(f, "{s}"),
+            Self::Text(s) | Self::Json(s) => write!(f, "{s}"),
         }
     }
 }
@@ -62,6 +65,7 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
+            Self::Json(_) => Type::Json,
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {
@@ -87,6 +91,9 @@ impl Value {
         }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
+        }
+        if t == Type::Json || matches!(self, Self::Json(_)) {
+            return super::json::cast(self, t);
         }
         let n = match &self {
             Self::Text(s) => s
@@ -131,7 +138,12 @@ impl Value {
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
         match (self, other) {
-            (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
+            (Self::Json(a), Self::Json(b)) | (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
+            (Self::Json(a), Self::Text(b)) | (Self::Text(a), Self::Json(b)) => {
+                let text = if matches!(self, Self::Text(_)) { a } else { b };
+                Self::Text(text.clone()).cast(Type::Json)?;
+                Ok(a.cmp(b))
+            }
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
                 let (a, b) = (self.real()?, other.real()?);

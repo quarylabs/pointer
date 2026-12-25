@@ -5,4 +5,5 @@ edition = "2024"
 default-run = "pointer"
 
 [dependencies]
+serde_json = { version = "1.0.140", features = ["arbitrary_precision"] }
 sqlparser = { version = "0.58", default-features = false, features = ["std"] }
