@@ -132,3 +132,13 @@ fn empty_ctas_preserves_shared_schema_to_depth_limit() {
     }
     assert!(db.execute_one("select map([m],[m]) from t64").is_err());
 }
+
+#[test]
+fn quote_delimiters_in_map_text() {
+    assert_eq!(
+        row(
+            "select map(['a=b'],['c'])::varchar, map(['a'],['b=c'])::varchar, map(['{}'],['(a:b)'])"
+        ),
+        ["{'a=b'=c}", "{a='b=c'}", "{'{}'='(a:b)'}"]
+    );
+}

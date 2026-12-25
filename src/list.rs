@@ -486,7 +486,7 @@ pub(super) fn display_child(f: &mut fmt::Formatter, v: &Value) -> fmt::Result {
         && (s.is_empty()
             || s.eq_ignore_ascii_case("NULL")
             || s.trim() != s
-            || s.contains([',', '[', ']', '\'', '"', '\\']))
+            || s.contains([',', '=', '{', '}', '(', ')', ':', '[', ']', '\'', '"', '\\']))
     {
         write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?;
     } else {
