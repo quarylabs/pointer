@@ -10,6 +10,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Text(String),
+    TextList(Vec<Option<String>>),
     Number(u64),
 }
 
@@ -19,6 +20,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
+            Value::TextList(v) => return Self::TextList(v.clone()),
             Value::Int(n) => f64::from(*n),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,

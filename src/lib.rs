@@ -1,4 +1,5 @@
 mod query;
+mod regexp;
 mod threads;
 mod transaction;
 mod value;
@@ -78,12 +79,16 @@ impl Parser {
         if depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if self.eat(Token::LParen) {
+        let mut left = if self.keyword("not") {
+            Expr::Not(Box::new(self.expr(3, depth + 1)?))
+        } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             x
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+        } else if let Some(call) = self.regexp(depth)? {
+            call
         } else if self.function("current_setting") {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
@@ -165,7 +170,9 @@ enum Expr {
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
+    Not(Box<Expr>),
     Neg(Box<Expr>),
+    Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -174,10 +181,11 @@ enum Expr {
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
+            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
             Self::Binary(l, _, r) | Self::And(l, r) => {
@@ -187,6 +195,11 @@ impl Expr {
     }
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
         match self {
+            Self::Regex(call) => {
+                for arg in &mut call.args {
+                    arg.bind(names)?;
+                }
+            }
             Self::Column(qualifier, name) => {
                 let mut slots = names
                     .iter()
@@ -201,7 +214,9 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
+            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+                x.bind(names)?
+            }
             Self::Binary(l, _, r) | Self::And(l, r) => {
                 l.bind(names)?;
                 r.bind(names)?;
@@ -216,8 +231,9 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::IsNull(..) | Self::And(..) => Type::Bool,
+            Self::Not(_) | Self::IsNull(..) | Self::And(..) => Type::Bool,
             Self::Cast(_, t) => *t,
+            Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -251,7 +267,13 @@ impl Expr {
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
+            Self::Not(x) => match x.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Bool(b) => Ok(Value::Bool(!b)),
+                _ => Err("expected boolean NOT operand".into()),
+            },
             Self::Neg(x) => x.eval(row)?.unary(false),
+            Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),

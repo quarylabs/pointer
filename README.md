@@ -36,6 +36,17 @@ Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
+String filters support NOT, regexp_matches (search) and regexp_full_match.
+regexp_extract returns one capture (default 0, constant index 0–9);
+regexp_extract_all returns a VARCHAR list, with NULL for unmatched groups.
+regexp_replace supports backslash-number captures and replaces the first
+match by default. regexp_escape quotes literal text. Patterns may be columns.
+Literal flags: i/c (case), l (literal), s or m/n/p (dot matches or excludes
+newlines), g (global replacement), k (keep input on failed single extraction).
+The Rust regex crate implements a subset of DuckDB's RE2 behavior; syntax,
+limits and diagnostics can differ. No byte-mode \C, named struct extraction,
+or general list operations.
+
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
 of the group key or constants when grouped. Range values, counts and integer
