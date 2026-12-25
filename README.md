@@ -75,7 +75,7 @@ PRAGMA change the database default. SET SESSION overrides it for one
 connection. RESET SESSION or SET SESSION to DEFAULT removes the override;
 unqualified RESET restores the global default. Neither scope rolls back.
 `current_setting('preserve_insertion_order')` returns the effective BOOLEAN.
-When false, UNION ALL without ORDER BY can append the smaller result to the
+When false, top-level UNION ALL without ORDER BY can append the smaller result to the
 larger one, including for INSERT and CREATE TABLE AS. This may change which
 rows LIMIT selects. Use ORDER BY when order matters.
 

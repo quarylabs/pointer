@@ -1,5 +1,17 @@
 use pointer::{Session, Value};
 
+#[test]
+fn nested_unions_keep_aggregate_inputs_stable() {
+    let mut db = Session::default();
+    db.execute_one("set preserve_insertion_order=false")
+        .unwrap();
+    let sum = "select sum(i) from (select -1 as i union all values (2147483647), (1)) t";
+    assert_eq!(db.execute_one(sum).unwrap().rows, [[Value::Int(i32::MAX)]]);
+    let min = "select m // 2 from (select min(i) as m from
+        (select 3.0 as i union all values (3), (4)) t) s";
+    assert_eq!(db.execute_one(min).unwrap().rows, [[Value::Real(1.5)]]);
+}
+
 fn order(db: &mut Session) -> Value {
     db.execute_one("select current_setting('PRESERVE_INSERTION_ORDER')")
         .unwrap()

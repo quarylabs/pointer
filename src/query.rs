@@ -566,7 +566,8 @@ impl Parser {
             .then(|| self.nonnegative_integer())
             .transpose()?;
         Ok(Query {
-            settings: (terms.len() > 1 && order.is_empty())
+            // Nested results can feed order-sensitive accumulators and mixed-type MIN ties.
+            settings: (depth == 0 && terms.len() > 1 && order.is_empty())
                 .then(|| self.settings.get_or_insert_default().clone()),
             terms,
             order,
