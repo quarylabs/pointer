@@ -175,6 +175,23 @@ impl Parser {
         Ok(left)
     }
 }
+#[derive(Clone)]
+struct Binding {
+    table: Option<String>,
+    name: String,
+    bare: bool,
+}
+impl Binding {
+    fn new(table: Option<String>, name: String) -> Self {
+        Self {
+            table,
+            name,
+            bare: true,
+        }
+    }
+}
+
+#[derive(Clone)]
 enum Expr {
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
@@ -182,6 +199,8 @@ enum Expr {
     IsNull(Box<Expr>, bool),
     In(Box<membership::Predicate>),
     Scalar(membership::Scalar),
+    Exists(membership::Exists),
+    Probe(Box<membership::Probe>),
 
     Literal(Value),
     Neg(Box<Expr>),
@@ -192,27 +211,32 @@ enum Expr {
     And(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    fn depends_only_on(&self, slot: usize) -> bool {
+    fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
         match self {
-            Self::Slot(i) => *i == slot,
+            Self::Slot(i) => allowed(*i),
             Self::Literal(_) | Self::Threads(_) | Self::Scalar(_) => true,
-            Self::Column(..) => false,
-            Self::In(p) => p.depends_only_on(slot),
+            Self::Column(..) | Self::Exists(_) => false,
+            Self::Probe(p) => p.slots_match(allowed),
+            Self::In(p) => p.slots_match(allowed),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(slot)
+                x.slots_match(allowed)
             }
             Self::Binary(l, _, r) | Self::And(l, r) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
+                l.slots_match(allowed) && r.slots_match(allowed)
             }
         }
     }
-    fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
+    fn bind(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<()> {
         match self {
             Self::Column(qualifier, name) => {
-                let mut slots = names
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (q, n))| n == name && (qualifier.is_none() || q == qualifier));
+                let mut slots = names.iter().enumerate().filter(|(_, b)| {
+                    &b.name == name
+                        && if qualifier.is_none() {
+                            b.bare
+                        } else {
+                            &b.table == qualifier
+                        }
+                });
                 let slot = slots
                     .next()
                     .ok_or_else(|| format!("unknown column {name}"))?
@@ -221,6 +245,12 @@ impl Expr {
                     return Err(format!("ambiguous column {name}"));
                 }
                 *self = Self::Slot(slot);
+            }
+            Self::Exists(cell) => {
+                *self = cell
+                    .get()
+                    .ok_or("unresolved EXISTS")?
+                    .bind(names, columns)?
             }
             Self::Scalar(cell) if cell.get().is_none() => {
                 return Err("unresolved scalar subquery".into());
@@ -244,7 +274,12 @@ impl Expr {
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
-            Self::Not(_) | Self::In(_) | Self::IsNull(..) | Self::And(..) => Type::Bool,
+            Self::Exists(_)
+            | Self::Probe(_)
+            | Self::Not(_)
+            | Self::In(_)
+            | Self::IsNull(..)
+            | Self::And(..) => Type::Bool,
             Self::Cast(_, t) => *t,
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
@@ -286,6 +321,8 @@ impl Expr {
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 _ => Err("expected boolean NOT operand".into()),
             },
+            Self::Exists(_) => Err("unresolved EXISTS".into()),
+            Self::Probe(p) => p.eval(row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
