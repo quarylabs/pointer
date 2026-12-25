@@ -127,3 +127,17 @@ fn validates_before_scanning_and_rejects_unsupported_modifiers() {
         );
     }
 }
+
+#[test]
+fn numeric_winners_use_the_declared_double_type() {
+    let result = Session::default()
+        .execute_one(
+            "select first(i), last(i), any_value(i), arg_min(i,i), arg_max(i,i)
+         from (values (1),(2::double),(3)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![Real(1.), Real(3.), Real(1.), Real(1.), Real(3.)]]
+    );
+}

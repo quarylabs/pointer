@@ -1083,7 +1083,9 @@ impl Catalog {
                     }
                 }
             }
-            if types[i] == Type::Double && (group.is_some() || matches!(agg, Aggregate::Max(_))) {
+            if types[i] == Type::Double
+                && (group.is_some() || matches!(agg, Aggregate::Max(_) | Aggregate::Reduction(..)))
+            {
                 for row in &mut out.rows {
                     row[i] = row[i].clone().cast(Type::Double)?;
                 }
