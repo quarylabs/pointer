@@ -1,4 +1,24 @@
-use super::{Node, Result, Value, document::quoted};
+use super::{Node, Result, Value};
+
+// DuckDB JSONPath only unescapes quotes and backslashes, not JSON string escapes.
+fn quoted_key(input: &str) -> Option<(String, &str)> {
+    let mut key = String::new();
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some((key, chars.as_str())),
+            '\\' => {
+                let next = chars.next()?;
+                if !matches!(next, '"' | '\\') {
+                    key.push('\\');
+                }
+                key.push(next);
+            }
+            _ => key.push(c),
+        }
+    }
+    None
+}
 
 impl Node {
     fn key(&self, name: &str) -> Option<&Node> {
@@ -58,15 +78,14 @@ impl Node {
         while !rest.is_empty() {
             let invalid = || format!("JSON path error near '{rest}'");
             if let Some(key) = rest.strip_prefix('.') {
-                if key.starts_with('"') {
-                    let mut tail = key;
-                    let name = quoted(&mut tail).map_err(|_| invalid())?;
+                if let Some(quoted) = key.strip_prefix('"') {
+                    let (name, tail) = quoted_key(quoted).ok_or_else(invalid)?;
                     node = node.and_then(|n| n.key(&name));
                     rest = tail;
                 } else {
                     let end = key.find(['.', '[']).unwrap_or(key.len());
                     let name = &key[..end];
-                    if name.is_empty() || name == "*" {
+                    if name.is_empty() || name.starts_with('*') {
                         return Err(invalid());
                     }
                     node = node.and_then(|n| n.key(name));

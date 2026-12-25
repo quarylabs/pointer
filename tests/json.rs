@@ -153,3 +153,11 @@ fn json_string_boolean_cast() {
             .is_err()
     );
 }
+
+#[test]
+fn path_keys_keep_non_quote_escapes_literal() {
+    assert_eq!(
+        row(r#"select '{"a\\n":1,"a\n":2}' -> '$."a\n"', '{"a\"b":3}' -> '$."a\"b"'"#),
+        [Json("1".into()), Json("3".into())]
+    );
+}

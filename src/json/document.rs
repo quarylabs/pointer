@@ -73,7 +73,7 @@ fn whitespace(s: &mut &str) {
     *s = s.trim_start_matches([' ', '\r', '\n', '\t']);
 }
 
-pub(super) fn quoted(s: &mut &str) -> Result<String> {
+fn quoted(s: &mut &str) -> Result<String> {
     let mut strings = serde_json::Deserializer::from_str(s).into_iter::<String>();
     let value = strings.next().and_then(|x| x.ok()).ok_or(MALFORMED)?;
     *s = &s[strings.byte_offset()..];
