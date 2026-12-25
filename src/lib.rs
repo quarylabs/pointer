@@ -405,9 +405,9 @@ impl Expr {
                 ty.sql_name()?;
             }
             Self::Calendar(function, args) => {
-                for arg in args {
+                for (index, arg) in args.iter_mut().enumerate() {
                     arg.bind(names, columns)?;
-                    function.check(arg.ty(columns))?;
+                    function.check(index, arg.ty(columns))?;
                 }
             }
             Self::StructCall(function, args, ty) => {

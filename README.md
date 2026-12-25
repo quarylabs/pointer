@@ -139,7 +139,10 @@ units from days through microseconds. A text cast can include a local clock
 from the Unix epoch. Excess fractional digits round to nearest, ties to even.
 The local clock is preserved for accepted zone suffixes such as Z or +05:30.
 DATE converts to midnight; converting back drops the time. Calendar functions
-also accept TIMESTAMP. TIME, TIMESTAMPTZ, other timestamp precisions and
+also accept TIMESTAMP. DATE_TRUNC(part, value) returns TIMESTAMP for both
+DATE and TIMESTAMP, including for day and larger units. The part can be a
+VARCHAR expression. Weeks start on Monday; ISO years start with the week
+containing January 4. TIME, TIMESTAMPTZ, other timestamp precisions and
 INTERVAL arithmetic aren't supported.
 
 In fixed-width integer arithmetic a

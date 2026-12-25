@@ -446,6 +446,7 @@ pub(super) enum Calendar {
     DayName,
     Strftime(Option<String>),
     Part(Part),
+    Trunc(Option<Part>),
     Diff(Part),
 }
 
@@ -508,6 +509,80 @@ impl Part {
             "julian" => Julian,
             _ => return None,
         })
+    }
+
+    fn trunc_unit(name: &str) -> Result<Self> {
+        use Part::*;
+        // Specifier aliases are not standalone scalar function names.
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "y" | "yr" | "yrs" | "years" => Year,
+            "quarters" => Quarter,
+            "mon" | "mons" | "months" => Month,
+            "w" | "weeks" => Week,
+            "d" | "days" => Day,
+            "jd" => Julian,
+            "dec" | "decs" | "decades" => Decade,
+            "c" | "cent" | "centuries" => Century,
+            "mil" | "mils" | "millennia" | "millenniums" | "millenium" => Millennium,
+            "h" | "hr" | "hrs" | "hours" => Hour,
+            "m" | "min" | "mins" | "minutes" => Minute,
+            "s" | "sec" | "secs" | "seconds" => Second,
+            "ms" | "msec" | "msecs" | "msecond" | "mseconds" => Millisecond,
+            "us" | "usec" | "usecs" | "usecond" | "useconds" => Microsecond,
+            "era" | "timezone" | "timezone_hour" | "timezone_minute" => {
+                return Err("Specifier type not implemented for DATETRUNC".into());
+            }
+            unit => Self::parse(unit).ok_or_else(|| {
+                Error::DatePartConversion(format!("extract specifier \"{name}\" not recognized"))
+            })?,
+        })
+    }
+
+    fn truncate(self, date: Date, clock: i64, timestamp: bool) -> Result<Timestamp> {
+        use Part::*;
+        if !date.finite() {
+            return Timestamp::new(date, 0);
+        }
+        let width = match self {
+            Microsecond => Some(1),
+            Millisecond => Some(1000),
+            Second | Epoch => Some(SECOND),
+            Minute => Some(60 * SECOND),
+            Hour => Some(3600 * SECOND),
+            Day | Dow | IsoDow | Doy | Julian => Some(DAY),
+            _ => None,
+        };
+        if timestamp && let Some(width) = width {
+            // The clock is nonnegative even before the epoch.
+            return Timestamp::new(date, clock - clock % width)
+                .map_err(|_| Error::Conversion("Date out of range in timestamp conversion"));
+        }
+        let n = i64::from(date.0);
+        let start = match self {
+            Week | YearWeek => n - (n + 3).rem_euclid(7),
+            IsoYear => {
+                let jan4 = days(date.iso_week().0, 1, 4);
+                jan4 - (jan4 + 3).rem_euclid(7)
+            }
+            Millennium | Century | Decade | Year | Quarter | Month => {
+                let (y, m, _) = civil(n);
+                match self {
+                    Millennium => days(y / 1000 * 1000, 1, 1),
+                    Century => days(y / 100 * 100, 1, 1),
+                    Decade => days(y / 10 * 10, 1, 1),
+                    Year => days(y, 1, 1),
+                    Quarter => days(y, (m - 1) / 3 * 3 + 1, 1),
+                    _ => days(y, m, 1),
+                }
+            }
+            Era => unreachable!(),
+            _ => n,
+        };
+        if start != n && start <= -i64::from(i32::MAX) {
+            return Err(Error::Range("Date out of range"));
+        }
+        Timestamp::new(Date(start as i32), 0)
+            .map_err(|_| Error::Conversion("Date and time not in timestamp range"))
     }
 
     fn extract(self, date: Date, clock: i64) -> Value {
@@ -626,10 +701,11 @@ impl Parser {
             return Ok(None);
         }
         let name = w.value.to_ascii_lowercase();
-        if matches!(name.as_str(), "date_part" | "datepart" | "strftime") {
+        let trunc = matches!(name.as_str(), "date_trunc" | "datetrunc");
+        if trunc || matches!(name.as_str(), "date_part" | "datepart" | "strftime") {
             self.tokens.next();
             self.tokens.next();
-            let (function, date) = if name == "strftime" {
+            let (function, date) = if trunc || name == "strftime" {
                 let first = self.expr(0, depth + 1)?;
                 self.expect(Token::Comma)?;
                 let second = self.expr(0, depth + 1)?;
@@ -642,7 +718,17 @@ impl Parser {
                         other => other,
                     }
                 }
-                let (pattern, date) = match (text_literal(first), text_literal(second)) {
+                let first = text_literal(first);
+                if trunc {
+                    self.expect(Token::RParen)?;
+                    return Ok(Some(match first {
+                        Expr::Literal(Value::Text(s)) => {
+                            Expr::Calendar(Trunc(Some(self::Part::trunc_unit(&s)?)), vec![second])
+                        }
+                        unit => Expr::Calendar(Trunc(None), vec![second, unit]),
+                    }));
+                }
+                let (pattern, date) = match (first, text_literal(second)) {
                     (date, Expr::Literal(Value::Text(pattern)))
                     | (Expr::Literal(Value::Text(pattern)), date) => (Some(pattern), date),
                     (date, Expr::Literal(Value::Null)) | (Expr::Literal(Value::Null), date) => {
@@ -827,6 +913,7 @@ impl Calendar {
         match self {
             Self::Finite | Self::Infinite | Self::Compare(..) => Type::Bool,
             Self::Make | Self::LastDay => Type::Date,
+            Self::Trunc(_) => Type::Timestamp,
             Self::Parts(_, schema) => Type::Struct(schema.clone()),
             Self::Part(part) => part.ty(),
             Self::MonthName | Self::DayName | Self::Strftime(_) => Type::Text,
@@ -834,8 +921,9 @@ impl Calendar {
         }
     }
 
-    pub(super) fn check(&self, t: Type) -> Result<()> {
+    pub(super) fn check(&self, index: usize, t: Type) -> Result<()> {
         let valid = match self {
+            Self::Trunc(_) if index == 1 => t == Type::Text,
             Self::Make => t.integer(),
             _ => t.temporal(),
         };
@@ -933,8 +1021,20 @@ impl Calendar {
                 _ => Err("expected DATE or TIMESTAMP".into()),
             }
         };
+        let timestamp = matches!(first, Value::Timestamp(_));
         let (date, clock) = parts(first)?;
         Ok(match self {
+            Self::Trunc(unit) => {
+                let part = match unit {
+                    Some(part) => *part,
+                    None => match args[1].eval(row)? {
+                        Value::Null => return Ok(Value::Null),
+                        Value::Text(s) => Part::trunc_unit(&s)?,
+                        _ => return Err("expected VARCHAR date part".into()),
+                    },
+                };
+                Value::Timestamp(part.truncate(date, clock, timestamp)?)
+            }
             Self::Finite => Value::Bool(date.finite()),
             Self::Infinite => Value::Bool(!date.finite()),
             Self::Parts(parts, schema) => {

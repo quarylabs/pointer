@@ -1,6 +1,80 @@
 use pointer::Session;
 
 #[test]
+fn truncation_calendar_boundaries() {
+    assert_eq!(
+        row("select typeof(date_trunc('year', date 'epoch')),
+        typeof(date_trunc('day', null::timestamp)),
+        date_trunc('week', date '2021-01-03'), date_trunc('isoyear', date '2021-01-03'),
+        date_trunc('isoyear', date '2021-01-04'), date_trunc('quarter', date '2020-02-29'),
+        date_trunc('month', date '2020-02-29'), date_trunc('DOW', timestamp '2020-02-29 23:59:59'),
+        date_trunc('century', date '1999-12-31'), date_trunc('millennium', date '2000-01-01')"),
+        [
+            "TIMESTAMP",
+            "TIMESTAMP",
+            "2020-12-28 00:00:00",
+            "2019-12-30 00:00:00",
+            "2021-01-04 00:00:00",
+            "2020-01-01 00:00:00",
+            "2020-02-01 00:00:00",
+            "2020-02-29 00:00:00",
+            "1900-01-01 00:00:00",
+            "2000-01-01 00:00:00"
+        ]
+    );
+}
+
+#[test]
+fn truncation_clock_and_nulls() {
+    assert_eq!(
+        row("select date_trunc('hour', t), date_trunc('minute', t),
+        date_trunc('epoch', t), date_trunc('ms', t), date_trunc('microseconds', t),
+        date_trunc(p, t), date_trunc(NULL::varchar, t), date_trunc(p, null::date),
+        date_trunc('week', date '-infinity'), date_trunc(p, timestamp 'infinity')
+        from (values (timestamp '1969-12-31 23:59:59.999987','day')) v(t,p)"),
+        [
+            "1969-12-31 23:00:00",
+            "1969-12-31 23:59:00",
+            "1969-12-31 23:59:59",
+            "1969-12-31 23:59:59.999",
+            "1969-12-31 23:59:59.999987",
+            "1969-12-31 00:00:00",
+            "NULL",
+            "NULL",
+            "-infinity",
+            "infinity"
+        ]
+    );
+}
+
+#[test]
+fn truncation_errors() {
+    for sql in [
+        "select date_trunc('duck'::varchar, date 'epoch') where false",
+        "select date_trunc(p, date 'epoch') from (values ('duck')) v(p)",
+    ] {
+        let err = Session::default().execute_one_detailed(sql).unwrap_err();
+        assert_eq!(
+            err.numeric_diagnostic(),
+            Some((
+                "Conversion Error",
+                "extract specifier \"duck\" not recognized"
+            ))
+        );
+    }
+    for sql in [
+        "select date_trunc('era',date 'epoch')",
+        "select date_trunc(1,date 'epoch')",
+        "select date_trunc('day',1)",
+        "select date_trunc('week',date '-5877641-06-25')",
+        "select date_trunc('hour',timestamp '290309-12-21 (BC) 19:59:05.224194')",
+        "select date_trunc('day',date '300000-01-01')",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn ordered_calendar_fields() {
     assert_eq!(
         row("select date_part(['year',],date 'epoch')"),
