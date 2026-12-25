@@ -296,7 +296,8 @@ fn parse(mut input: &str, pattern: &[Item]) -> Option<Timestamp> {
                 name(&mut input, &WEEKDAYS, c == 'a')?;
             }
             Item::Field(c @ ('h' | 'b' | 'B')) => {
-                date.set('m', name(&mut input, &MONTHS, c != 'B')? + 1)?;
+                // Unlike numeric %m, a name does not override an ordinal or week date.
+                date.month = Some(name(&mut input, &MONTHS, c != 'B')? + 1);
             }
             Item::Field('p') => meridiem = Some(name(&mut input, &["AM", "PM"], false)?),
             Item::Field(c) => {
