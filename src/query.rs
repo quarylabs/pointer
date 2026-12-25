@@ -176,26 +176,63 @@ enum Join {
 }
 
 struct AsofKey<'a> {
+    left: &'a Expr,
     right: &'a Expr,
+    op: Token,
     prefer: std::cmp::Ordering,
+    before: Vec<&'a Expr>,
+    after: Vec<&'a Expr>,
 }
 
 impl<'a> AsofKey<'a> {
-    fn find(expr: &'a Expr, width: usize) -> Result<Option<Self>> {
-        use std::cmp::Ordering::{Greater, Less};
-        if let Expr::And(l, r) = expr {
-            return match (Self::find(l, width)?, Self::find(r, width)?) {
-                (Some(_), Some(_)) => Err("multiple ASOF inequalities".into()),
-                (l, r) => Ok(l.or(r)),
-            };
+    fn bind(predicate: &'a Expr, width: usize) -> Result<Self> {
+        fn flatten<'a>(expr: &'a Expr, terms: &mut Vec<&'a Expr>) {
+            if let Expr::And(l, r) = expr {
+                flatten(l, terms);
+                flatten(r, terms);
+            } else {
+                terms.push(expr);
+            }
         }
-        let Expr::Binary(l, op, r) = expr else {
-            return Ok(None);
+        let mut terms = vec![];
+        flatten(predicate, &mut terms);
+        let mut key = None;
+        for (i, &term) in terms.iter().enumerate() {
+            if let Some(parts) = Self::ordering(term, width) {
+                if key.is_some() {
+                    return Err("multiple ASOF inequalities".into());
+                }
+                key = Some((i, parts));
+            }
+        }
+        let (i, (left, op, right)) = key.ok_or("missing ASOF inequality")?;
+        let after = terms.split_off(i + 1);
+        terms.pop();
+        let prefer = if matches!(op, Token::Gt | Token::GtEq) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Less
         };
-        let prefer = match op {
-            Token::Gt | Token::GtEq => Greater,
-            Token::Lt | Token::LtEq => Less,
-            _ => return Ok(None),
+        Ok(Self {
+            left,
+            right,
+            op,
+            prefer,
+            before: terms,
+            after,
+        })
+    }
+
+    fn ordering(expr: &'a Expr, width: usize) -> Option<(&'a Expr, Token, &'a Expr)> {
+        let Expr::Binary(l, op, r) = expr else {
+            return None;
+        };
+        let reversed = match op {
+            Token::Gt => Token::Lt,
+            Token::GtEq => Token::LtEq,
+            Token::Lt => Token::Gt,
+            Token::LtEq => Token::GtEq,
+            _ => return None,
         };
         // Constants satisfy both tests; only opposite, nonempty sides order matches.
         let side = |e: &Expr| {
@@ -204,34 +241,58 @@ impl<'a> AsofKey<'a> {
                 e.slots_match(&|i| i >= width),
             )
         };
-        Ok(match (side(l), side(r)) {
-            ((true, false), (false, true)) => Some(Self { right: r, prefer }),
-            ((false, true), (true, false)) => Some(Self {
-                right: l,
-                prefer: prefer.reverse(),
-            }),
+        match (side(l), side(r)) {
+            ((true, false), (false, true)) => Some((l, op.clone(), r)),
+            ((false, true), (true, false)) => Some((r, reversed, l)),
             _ => None,
-        })
+        }
+    }
+
+    fn matches(terms: &[&Expr], row: &[Value]) -> Result<bool> {
+        for term in terms {
+            if !term.matches_filter(row)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn nearest<'r>(
         &self,
         left: &mut super::Row,
         right: &'r [super::Row],
-        predicate: &Expr,
+        keys: &mut [Option<Value>],
     ) -> Result<Option<&'r super::Row>> {
+        fn cached<'a>(
+            slot: &'a mut Option<Value>,
+            expr: &Expr,
+            row: &[Value],
+        ) -> Result<&'a Value> {
+            Ok(match slot {
+                Some(value) => value,
+                None => slot.insert(expr.eval(row)?),
+            })
+        }
+
         let width = left.len();
-        let mut best: Option<(Value, &super::Row)> = None;
-        for row in right {
+        let mut probe = None;
+        let mut best: Option<(&Value, &super::Row)> = None;
+        for (row, slot) in right.iter().zip(keys) {
             left.extend_from_slice(row);
-            if predicate.matches_filter(left)? {
-                let candidate = self.right.eval(left)?;
-                let better = match &best {
-                    None => true,
-                    Some((current, _)) => candidate.compare(current)? == self.prefer,
-                };
-                if better {
-                    best = Some((candidate, row));
+            // Cache by input row, but only once earlier conjuncts have passed.
+            if Self::matches(&self.before, left)? {
+                let bound = cached(&mut probe, self.left, left)?;
+                let candidate = cached(slot, self.right, left)?;
+                if bound.clone().binary(&self.op, candidate.clone())? == Value::Bool(true)
+                    && Self::matches(&self.after, left)?
+                {
+                    let better = match best {
+                        None => true,
+                        Some((current, _)) => candidate.compare(current)? == self.prefer,
+                    };
+                    if better {
+                        best = Some((candidate, row));
+                    }
                 }
             }
             left.truncate(width);
@@ -265,10 +326,14 @@ impl Input {
         }
         if matches!(kind, Join::AsofInner | Join::AsofLeft) {
             let predicate = on.as_ref().ok_or("ASOF requires ON")?;
-            let key = AsofKey::find(predicate, left_width)?.ok_or("missing ASOF inequality")?;
+            let key = AsofKey::bind(predicate, left_width)?;
+            if self.rows.is_empty() {
+                return Ok(());
+            }
+            let mut keys = vec![None; right.rows.len()];
             let mut rows = vec![];
             for mut left in self.rows.drain(..) {
-                if let Some(r) = key.nearest(&mut left, &right.rows, predicate)? {
+                if let Some(r) = key.nearest(&mut left, &right.rows, &mut keys)? {
                     left.extend_from_slice(r);
                 } else if kind == Join::AsofLeft {
                     left.resize(left_width + right_width, Value::Null);

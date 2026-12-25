@@ -88,6 +88,17 @@ fn empty_inputs_and_false_conditions() {
 }
 
 #[test]
+fn earlier_false_conjunct_skips_failing_key() {
+    let result = Session::default()
+        .execute_one(
+            "select y from (values (1)) l(x) asof left join (values ('bad')) r(y)
+            on false and x >= cast(y as int)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Null]]);
+}
+
+#[test]
 fn duplicate_probes_survive_chained_joins() {
     let sql = "select * from (values (3),(3)) l(x)
         asof join (values (2),(1)) r(y) on x > y

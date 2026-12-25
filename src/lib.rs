@@ -252,7 +252,11 @@ impl Expr {
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
-            Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::Abs(x) => {
+                #[cfg(test)]
+                asof_tests::ABS_CALLS.with(|calls| calls.set(calls.get() + 1));
+                x.eval(row)?.unary(true)
+            }
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
             Self::And(l, r) => match (l.eval(row)?, r.eval(row)?) {
@@ -304,5 +308,35 @@ impl Session {
             results.push(stmt);
         }
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod asof_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static ABS_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn evaluate_asof_keys_once_per_input_row() {
+        for (op, expected) in [
+            ("x >= abs(y)", 3),
+            ("abs(y) <= x", 3),
+            ("abs(x) >= y", 2),
+            ("y <= abs(x)", 2),
+        ] {
+            ABS_CALLS.with(|calls| calls.set(0));
+            let result = Session::default()
+                .execute_one(&format!(
+                    "select y from (values (5),(5)) l(x) asof join (values (3),(4),(1)) r(y)
+                     on x > 0 and {op} and y <> 4"
+                ))
+                .unwrap();
+            assert_eq!(result.rows, vec![vec![Value::Int(3)]; 2]);
+            assert_eq!(ABS_CALLS.with(Cell::get), expected, "{op}");
+        }
     }
 }
