@@ -212,6 +212,45 @@ mod tests {
     }
 
     #[test]
+    fn only_accepted_inserts_and_update_from_images_are_indexed() {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(id int primary key, k int);
+             insert into t values (1,7);
+             create index idx on t(k);
+             insert into t values (1,9),(2,7),(2,9) on conflict do nothing;
+             insert into t select * from t on conflict do nothing",
+        )
+        .unwrap();
+        compare(&mut db, 7, 2);
+        compare(&mut db, 9, 0);
+        db.execute("insert into t select id+2,k from t").unwrap();
+        compare(&mut db, 7, 4);
+        db.execute("update t set k=s.k+2 from t s where t.id=s.id+2")
+            .unwrap();
+        compare(&mut db, 7, 2);
+        compare(&mut db, 9, 2);
+        assert!(
+            db.execute("update t set id=s.id,k=5 from t s where t.id=s.id+2")
+                .is_err()
+        );
+        compare(&mut db, 5, 0);
+        compare(&mut db, 9, 2);
+    }
+
+    #[test]
+    fn self_copy_appends_duplicate_postings() {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(k int); insert into t values (7),(7),(8);
+             create index idx on t(k); insert into t select * from t",
+        )
+        .unwrap();
+        compare(&mut db, 7, 4);
+        compare(&mut db, 8, 2);
+    }
+
+    #[test]
     fn both_zero_signs_share_a_bucket() {
         for ty in ["real", "double"] {
             let mut db = Session::default();
