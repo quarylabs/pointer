@@ -109,10 +109,12 @@ impl Value {
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
-            _ => self
-                .real()?
-                .partial_cmp(&other.real()?)
-                .ok_or_else(|| "unsupported NaN comparison".into()),
+            _ => {
+                let (a, b) = (self.real()?, other.real()?);
+                // DuckDB treats all NaNs as equal and greater than +infinity.
+                Ok(a.partial_cmp(&b)
+                    .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())))
+            }
         }
     }
     pub(crate) fn binary(self, op: &Token, r: Self) -> Result<Self> {

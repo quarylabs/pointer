@@ -1,6 +1,24 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn nan_sorts_above_infinity_and_compares_equal() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("values (0/0), (null), (1/0), (2) order by 1")
+        .unwrap();
+    assert_eq!(out.rows[0], [Int(2)]);
+    assert_eq!(out.rows[1], [Real(f64::INFINITY)]);
+    assert!(matches!(out.rows[2][0], Real(v) if v.is_nan()));
+    assert_eq!(out.rows[3], [Null]);
+    assert_eq!(
+        db.execute_one("select min(x), min(x = x) from (values (0/0), (2)) t(x)")
+            .unwrap()
+            .rows,
+        [vec![Int(2), Bool(true)]]
+    );
+}
+
+#[test]
 fn range_and_filtered_aggregates() {
     let mut db = Session::default();
     let out = db
