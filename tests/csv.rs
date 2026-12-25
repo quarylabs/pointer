@@ -26,6 +26,19 @@ fn typed_first_row_is_not_a_header() {
 }
 
 #[test]
+fn leading_blanks_do_not_replace_the_header() {
+    for sql in [
+        "from read_csv('test', columns={'id':'int'}, header=true)",
+        "from read_csv('test', columns={'id':'int'})",
+    ] {
+        assert_eq!(
+            csv("\n\r\nid\n1\n\n").execute_one(sql).unwrap().rows,
+            vec![vec![Int(1)], vec![Null]]
+        );
+    }
+}
+
+#[test]
 fn explicit_single_column_preserves_blank_records() {
     let result = csv("\r\n1\n\n")
         .execute_one("from read_csv('test', columns={'id':'int'}, header=false)")

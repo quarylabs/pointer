@@ -109,7 +109,8 @@ impl Parser {
 type Record = Vec<Option<String>>;
 
 impl Scan {
-    fn records(&self, input: &str, delim: char) -> Result<Vec<Record>> {
+    fn records(&self, input: &str, delim: char) -> Result<(usize, Vec<Record>)> {
+        let mut leading_blanks = 0;
         let mut chars = input.chars().peekable();
         let mut records: Vec<Record> = Vec::new();
         let mut fields = 0;
@@ -165,10 +166,13 @@ impl Scan {
                 {
                     return Err("inconsistent CSV width".into());
                 }
+                if blank && records.len() == leading_blanks {
+                    leading_blanks += 1;
+                }
                 records.push(row);
             }
         }
-        Ok(records)
+        Ok((leading_blanks, records))
     }
 
     pub(super) fn read(&self, catalog: &Catalog) -> Result<Table> {
@@ -188,7 +192,7 @@ impl Scan {
             };
         }
         let delim = self.delimiter.unwrap_or_else(|| detect_delimiter(input));
-        let records = self.records(input, delim)?;
+        let (leading_blanks, records) = self.records(input, delim)?;
         if records.is_empty() && !self.columns.is_empty() && self.header != Some(true) {
             let (names, types) = self.columns.iter().cloned().unzip();
             return Ok(Table {
@@ -199,7 +203,11 @@ impl Scan {
                 },
             });
         }
-        let first = records.first().ok_or("empty CSV fixture")?;
+        // Leading empty lines in a one-column file are data only without a header.
+        let first = records
+            .get(leading_blanks)
+            .or_else(|| records.first())
+            .ok_or("empty CSV fixture")?;
         let width = first.len();
         let header = self.header.unwrap_or_else(|| {
             if first.iter().zip(&self.columns).all(|(cell, (name, _))| {
@@ -216,6 +224,10 @@ impl Scan {
                             .is_some_and(|s| Value::Text(s.clone()).cast(*ty).is_err())
                     }))
         });
+        let start = if header { leading_blanks + 1 } else { 0 };
+        if start > records.len() {
+            return Err("missing CSV header".into());
+        }
         let (names, types): (Vec<_>, Vec<_>) = if !self.columns.is_empty() {
             if width != self.columns.len() {
                 return Err("wrong CSV column count".into());
@@ -242,7 +254,7 @@ impl Scan {
             }
             let mut types = vec![Type::Null; width];
             if !self.all_varchar {
-                for row in &records[usize::from(header)..] {
+                for row in &records[start..] {
                     for (ty, cell) in types.iter_mut().zip(row) {
                         if let Some(s) = cell {
                             *ty = ty.common(infer(s));
@@ -258,7 +270,7 @@ impl Scan {
             (names, types)
         };
         let mut rows = vec![];
-        for record in records.into_iter().skip(usize::from(header)) {
+        for record in records.into_iter().skip(start) {
             let mut row = vec![];
             for (cell, ty) in record.into_iter().zip(&types) {
                 row.push(match cell {
