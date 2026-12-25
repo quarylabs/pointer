@@ -1,7 +1,7 @@
-mod extrema;
 mod prepared;
 mod query;
 mod regexp;
+mod scalar_extrema;
 mod threads;
 mod transaction;
 mod value;
@@ -94,7 +94,9 @@ impl Parser {
             x
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(7, depth + 1)?))
-        } else if let Some(kind) = [extrema::Kind::Least, extrema::Kind::Greatest]
+        } else if let Some(call) = self.regexp(depth)? {
+            call
+        } else if let Some(kind) = [scalar_extrema::Kind::Least, scalar_extrema::Kind::Greatest]
             .into_iter()
             .find(|kind| self.function(kind.name()))
         {
@@ -104,8 +106,6 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Expr::Extremum(kind, args)
-        } else if let Some(call) = self.regexp(depth)? {
-            call
         } else if self.function("current_setting") {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
@@ -208,7 +208,7 @@ enum Expr {
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
-    Extremum(extrema::Kind, Vec<Expr>),
+    Extremum(scalar_extrema::Kind, Vec<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
     Between(Box<[Expr; 3]>),
