@@ -1,3 +1,4 @@
+mod levenshtein;
 mod like;
 mod prepared;
 mod query;
@@ -108,6 +109,12 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
+        } else if self.function("levenshtein") || self.function("editdist3") {
+            let left = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let right = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Levenshtein(Box::new(left), Box::new(right))
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -210,6 +217,7 @@ enum Expr {
     Literal(Value),
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
+    Levenshtein(Box<Expr>, Box<Expr>),
     Abs(Box<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -230,7 +238,7 @@ impl Expr {
                 x.depends_only_on(slot)
             }
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
+            Self::Binary(l, _, r) | Self::Levenshtein(l, r) | Self::And(l, r) | Self::Or(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
             }
         }
@@ -289,7 +297,7 @@ impl Expr {
                     x.bind_scope(names, aliases, offset)?;
                 }
             }
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
+            Self::Binary(l, _, r) | Self::Levenshtein(l, r) | Self::And(l, r) | Self::Or(l, r) => {
                 l.bind_scope(names, aliases, offset)?;
                 r.bind_scope(names, aliases, offset)?;
             }
@@ -309,6 +317,7 @@ impl Expr {
                 Type::Bool
             }
             Self::Cast(_, t) => *t,
+            Self::Levenshtein(..) => Type::Int,
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
@@ -365,6 +374,7 @@ impl Expr {
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
+            Self::Levenshtein(l, r) => levenshtein::eval(l.eval(row)?, r.eval(row)?),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
