@@ -2,7 +2,7 @@ mod mutation;
 use super::{Expr, Output, Parser, Result, Session, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 #[derive(Hash, PartialEq, Eq)]
 enum GroupKey {
@@ -13,22 +13,22 @@ enum GroupKey {
 }
 
 impl GroupKey {
-    fn new(value: &Value) -> Result<Self> {
-        Ok(match value {
-            Value::Null => Self::Null,
-            Value::Bool(b) => Self::Bool(*b),
-            Value::Text(s) => Self::Text(s.clone()),
-            _ => {
-                let n = value.real()?;
-                // Match numeric comparison across widths, signed zero and all NaNs.
-                Self::Number(if n.is_nan() {
-                    f64::NAN.to_bits()
-                } else if n == 0.0 {
-                    0
-                } else {
-                    n.to_bits()
-                })
-            }
+    fn new(value: &Value) -> Self {
+        let n = match value {
+            Value::Null => return Self::Null,
+            Value::Bool(b) => return Self::Bool(*b),
+            Value::Text(s) => return Self::Text(s.clone()),
+            Value::Int(n) => f64::from(*n),
+            Value::Float(n) => f64::from(*n),
+            Value::Real(n) => *n,
+        };
+        // Match numeric comparison across widths, signed zero and all NaNs.
+        Self::Number(if n.is_nan() {
+            f64::NAN.to_bits()
+        } else if n == 0.0 {
+            0
+        } else {
+            n.to_bits()
         })
     }
 }
@@ -636,7 +636,7 @@ impl Session {
                     return Err(format!("table {name} already exists"));
                 }
                 let mut table = self.query(q)?;
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = HashSet::new();
                 for col in &table.data.names {
                     if !seen.insert(col) {
                         return Err(format!("duplicate column {col}"));
@@ -742,7 +742,11 @@ impl Session {
                 }
             }
             branches.push(data.names);
-            result.rows.extend(data.rows);
+            if result.rows.is_empty() {
+                result.rows = data.rows;
+            } else {
+                result.rows.extend(data.rows);
+            }
         }
         if !q.order.is_empty() {
             let mut keys = vec![];
@@ -762,12 +766,28 @@ impl Session {
                     keys.push((slot, key));
                 }
             }
-            result.rows.sort_by(|a, b| {
+            let compare = |a: &super::Row, b: &super::Row| {
                 keys.iter()
                     .map(|(i, key)| key.compare(&a[*i], &b[*i]))
                     .find(|ord| !ord.is_eq())
                     .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            };
+            match q.limit {
+                Some(0) => {}
+                Some(k) if k <= 64 && k < result.rows.len() => {
+                    // Keep a stable, sorted prefix; ties follow earlier rows.
+                    let (best, rest) = result.rows.split_at_mut(k);
+                    best.sort_by(&compare);
+                    for row in rest {
+                        if compare(row, &best[k - 1]).is_lt() {
+                            let pos = best.partition_point(|r| !compare(row, r).is_lt());
+                            best[pos..].rotate_right(1);
+                            std::mem::swap(row, &mut best[pos]);
+                        }
+                    }
+                }
+                _ => result.rows.sort_by(compare),
+            }
         }
         if let Some(limit) = q.limit {
             result.rows.truncate(limit);
@@ -908,11 +928,12 @@ impl Session {
                 }
             }
         }
-        let project = |row: &[Value]| {
-            exprs
-                .iter()
-                .map(|x| x.eval(row))
-                .collect::<Result<super::Row>>()
+        let project = |row: &[Value]| -> Result<super::Row> {
+            let mut values = Vec::with_capacity(exprs.len());
+            for expr in &exprs {
+                values.push(expr.eval(row)?);
+            }
+            Ok(values)
         };
         if let Some(slot) = group {
             if columns[slot] == Type::Mixed {
@@ -927,6 +948,23 @@ impl Session {
             }
             out.rows.push(project(&[])?);
         }
+        // Identity projections can reuse the scan, unless grouping must widen the key.
+        if filter.is_none()
+            && exprs.len() == columns.len()
+            && exprs
+                .iter()
+                .enumerate()
+                .all(|(i, expr)| matches!(expr, Expr::Slot(j) if *j == i))
+            && group.is_none_or(|slot| columns[slot] != Type::Double)
+        {
+            out.rows = rows;
+            if let Some(slot) = group {
+                let mut seen = HashSet::new();
+                out.rows
+                    .retain(|row| seen.insert(GroupKey::new(&row[slot])));
+            }
+            return Ok(Table { types, data: out });
+        }
         let mut groups = HashMap::new();
         for mut row in rows {
             if let Some(x) = &filter
@@ -935,7 +973,7 @@ impl Session {
                 continue;
             }
             let index = if let Some(slot) = group {
-                match groups.entry(GroupKey::new(&row[slot])?) {
+                match groups.entry(GroupKey::new(&row[slot])) {
                     Entry::Occupied(e) => *e.get(),
                     Entry::Vacant(e) => {
                         // Widen only the projected key, not filter or aggregate inputs.

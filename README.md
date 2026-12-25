@@ -99,8 +99,9 @@ See LICENSE.duckdb for upstream attribution.
 | Table creation from queries and grouping | 19/6173 | 0/905 | 19/7078 |
 | Explicit joins and ORDER BY ALL | 25/6173 | 0/905 | 25/7078 |
 | Table changes and row mutations | 35/6173 | 0/905 | 35/7078 |
+| Row reuse and bounded top-N sorting | 36/6173 | 0/905 | 36/7078 |
 
-The empty repository had no measured baseline. These 35 small files cover
-179 records, not a representative percentage of DuckDB functionality.
+The empty repository had no measured baseline. These 36 files cover
+182 records, not a representative percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
 case_insensitive_caps) check only statement success, not query results.
