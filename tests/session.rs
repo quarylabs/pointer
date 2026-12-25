@@ -769,3 +769,31 @@ fn distinct_keys_span_small_integers_and_other_values() {
         [vec![Int(1)]]
     );
 }
+
+#[test]
+fn integer_scan_filters_keep_aliases_duplicates_nulls_and_join_scope() {
+    let mut db = Session::default();
+    db.execute(
+        "create table items(k int, v int);
+        insert into items values (null,1),(2,2),(3,0),(2,4)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select 8 // y from items t(x,y) where 2=t.x")
+            .unwrap()
+            .rows,
+        [vec![Int(4)], vec![Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one("select count(*) from items where k=9")
+            .unwrap()
+            .rows,
+        [vec![Int(0)]]
+    );
+    assert_eq!(
+        db.execute_one("select a.v from items a join items b on a.v=b.v where b.k=2 order by 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2)], vec![Int(4)]]
+    );
+}

@@ -1115,46 +1115,76 @@ impl Catalog {
             data: result,
         })
     }
-    fn scan(&self, source: Source) -> Result<Input> {
+    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input> {
+        use std::borrow::Cow;
         let qualifier = source.qualifier().map(str::to_owned);
-        let mut data = match source.relation {
-            Relation::Table(n) => self
-                .tables
-                .get(&n)
-                .ok_or_else(|| format!("unknown table {n}"))?
-                .table
-                .clone(),
-            Relation::Derived(q) => self.query(q)?,
-            Relation::Range(kind, args) => range(kind, args, &self.threads)?,
+        let table = match source.relation {
+            Relation::Table(n) => Cow::Borrowed(
+                &self
+                    .tables
+                    .get(&n)
+                    .ok_or_else(|| format!("unknown table {n}"))?
+                    .table,
+            ),
+            Relation::Derived(q) => Cow::Owned(self.query(q)?),
+            Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
         };
-        if source.columns.len() > data.data.names.len() {
+        if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
         }
-        for (i, name) in data.data.names.iter_mut().enumerate() {
-            if let Some(alias) = source.columns.get(i) {
-                *name = alias.clone()
-            }
-        }
-        if data.data.rows.len() > MAX_PRODUCT_ROWS {
+        if table.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
+        let names: Vec<_> = table
+            .data
+            .names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    qualifier.clone(),
+                    source.columns.get(i).unwrap_or(name).clone(),
+                )
+            })
+            .collect();
+        if let Some(predicate) = filter {
+            predicate.bind(&names)?;
+        }
+        // Only a single source can apply WHERE before joins. For integer
+        // equality the comparison cannot fail, so copy just the matching rows.
+        let (columns, rows) = match table {
+            Cow::Owned(table) => (table.types, table.data.rows),
+            Cow::Borrowed(table) => {
+                let rows = if let Some((slot, key)) =
+                    filter.as_ref().and_then(Expr::integer_equality)
+                    && table.types[slot] == Type::Int
+                {
+                    *filter = None;
+                    table
+                        .data
+                        .rows
+                        .iter()
+                        .filter(|row| row[slot] == Value::Int(key))
+                        .cloned()
+                        .collect()
+                } else {
+                    table.data.rows.clone()
+                };
+                (table.types.clone(), rows)
+            }
+        };
         Ok(Input {
-            names: data
-                .data
-                .names
-                .into_iter()
-                .map(|n| (qualifier.clone(), n))
-                .collect(),
-            columns: data.types,
-            rows: data.data.rows,
+            names,
+            columns,
+            rows,
         })
     }
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input> {
         let mut input: Option<Input> = None;
         for source in sources {
-            let mut chain = self.scan(source.first)?;
+            let mut chain = self.scan(source.first, &mut None)?;
             for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right)?, on)?;
+                chain.join(kind, self.scan(right, &mut None)?, on)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, None)?;
@@ -1171,7 +1201,7 @@ impl Catalog {
     fn select(
         &self,
         items: Vec<Item>,
-        sources: Vec<FromItem>,
+        mut sources: Vec<FromItem>,
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
@@ -1182,10 +1212,15 @@ impl Catalog {
             names,
             columns,
             rows,
-        } = self.scan_sources(sources)?;
-        if let Some(x) = &mut filter {
-            x.bind(&names)?
-        }
+        } = if sources.len() == 1 && sources[0].joins.is_empty() {
+            self.scan(sources.pop().unwrap().first, &mut filter)?
+        } else {
+            let input = self.scan_sources(sources)?;
+            if let Some(x) = &mut filter {
+                x.bind(&input.names)?;
+            }
+            input
+        };
         let group = if let Some(mut key) = group {
             key.bind(&names)?;
             let Expr::Slot(slot) = key else {
