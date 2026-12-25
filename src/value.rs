@@ -6,16 +6,31 @@ pub(crate) enum Type {
     Mixed,
     Bool,
     Int,
+    BigInt,
+    HugeInt,
     Float,
     Double,
     Text,
 }
 impl Type {
+    pub fn integer(self) -> bool {
+        matches!(self, Self::Int | Self::BigInt | Self::HugeInt)
+    }
     pub fn common(self, other: Self) -> Self {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
-            (Self::Int | Self::Float | Self::Double, Self::Int | Self::Float | Self::Double) => {
+            (a, b) if a.integer() && b.integer() => {
+                if a == Self::HugeInt || b == Self::HugeInt {
+                    Self::HugeInt
+                } else {
+                    Self::BigInt
+                }
+            }
+            (a, b)
+                if (a.integer() || matches!(a, Self::Float | Self::Double))
+                    && (b.integer() || matches!(b, Self::Float | Self::Double)) =>
+            {
                 Self::Double
             }
             _ => Self::Mixed,
@@ -23,7 +38,9 @@ impl Type {
     }
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
-            "integer" | "int" => Ok(Self::Int),
+            "integer" | "int" | "int4" | "int32" => Ok(Self::Int),
+            "bigint" | "int8" | "int64" | "long" => Ok(Self::BigInt),
+            "hugeint" | "int128" => Ok(Self::HugeInt),
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
             "double" => Ok(Self::Double),
@@ -37,6 +54,8 @@ pub enum Value {
     Bool(bool),
     Null,
     Int(i32),
+    BigInt(i64),
+    HugeInt(i128),
     Float(f32),
     Real(f64),
     Text(String),
@@ -47,6 +66,8 @@ impl fmt::Display for Value {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Null => write!(f, "NULL"),
             Self::Int(n) => write!(f, "{n}"),
+            Self::BigInt(n) => write!(f, "{n}"),
+            Self::HugeInt(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
@@ -59,6 +80,8 @@ impl Value {
             Self::Null => Type::Null,
             Self::Bool(_) => Type::Bool,
             Self::Int(_) => Type::Int,
+            Self::BigInt(_) => Type::BigInt,
+            Self::HugeInt(_) => Type::HugeInt,
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
@@ -70,12 +93,32 @@ impl Value {
         } else {
             n.parse()
                 .map(Self::Int)
+                .or_else(|_| n.parse().map(Self::BigInt))
+                .or_else(|_| n.parse().map(Self::HugeInt))
                 .map_err(|_| "invalid or out of range integer".into())
+        }
+    }
+    pub(crate) fn integer(&self) -> Option<i128> {
+        match self {
+            Self::Int(n) => Some((*n).into()),
+            Self::BigInt(n) => Some((*n).into()),
+            Self::HugeInt(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn from_integer(n: i128, t: Type) -> Option<Self> {
+        match t {
+            Type::Int => i32::try_from(n).ok().map(Self::Int),
+            Type::BigInt => i64::try_from(n).ok().map(Self::BigInt),
+            Type::HugeInt => Some(Self::HugeInt(n)),
+            _ => None,
         }
     }
     pub(crate) fn real(&self) -> Result<f64> {
         match self {
             Self::Int(n) => Ok((*n).into()),
+            Self::BigInt(n) => Ok(*n as f64),
+            Self::HugeInt(n) => Ok(*n as f64),
             Self::Float(n) => Ok((*n).into()),
             Self::Real(n) => Ok(*n),
             _ => Err("expected number".into()),
@@ -87,6 +130,18 @@ impl Value {
         }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
+        }
+        if t.integer() {
+            if let Some(n) = self.integer() {
+                return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
+            }
+            if let Self::Text(s) = &self {
+                let s = s.trim();
+                if !s.contains(['.', 'e', 'E']) {
+                    let n = s.parse().map_err(|_| "invalid numeric cast")?;
+                    return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
+                }
+            }
         }
         let n = match &self {
             Self::Text(s) => s
@@ -101,8 +156,8 @@ impl Value {
             n.round_ties_even()
         };
         match t {
-            Type::Int if (i32::MIN as f64..=i32::MAX as f64).contains(&rounded) => {
-                Ok(Self::Int(rounded as i32))
+            _ if t.integer() && (i128::MIN as f64..-(i128::MIN as f64)).contains(&rounded) => {
+                Self::from_integer(rounded as i128, t).ok_or_else(|| "integer out of range".into())
             }
             Type::Float if n.is_finite() && !(n as f32).is_finite() => {
                 Err("float out of range".into())
@@ -113,16 +168,18 @@ impl Value {
         }
     }
     pub(crate) fn unary(self, abs: bool) -> Result<Self> {
-        match self {
-            Self::Null => Ok(self),
-            Self::Float(n) => Ok(Self::Float(if abs { n.abs() } else { -n })),
-            Self::Int(n) => if abs {
+        if let Some(n) = self.integer() {
+            return if abs {
                 n.checked_abs()
             } else {
                 n.checked_neg()
             }
-            .map(Self::Int)
-            .ok_or("integer overflow".into()),
+            .and_then(|n| Self::from_integer(n, self.ty()))
+            .ok_or("integer overflow".into());
+        }
+        match self {
+            Self::Null => Ok(self),
+            Self::Float(n) => Ok(Self::Float(if abs { n.abs() } else { -n })),
             _ => {
                 let n = self.real()?;
                 Ok(Self::Real(if abs { n.abs() } else { -n }))
@@ -130,6 +187,9 @@ impl Value {
         }
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        if let (Some(a), Some(b)) = (self.integer(), other.integer()) {
+            return Ok(a.cmp(&b));
+        }
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
@@ -158,20 +218,20 @@ impl Value {
                 _ => unreachable!(),
             }));
         }
-        if let (Self::Int(a), Self::Int(b)) = (&self, &r)
+        if let (Some(a), Some(b)) = (self.integer(), r.integer())
             && *op != Div
         {
             return match op {
-                Plus => a.checked_add(*b),
-                Minus => a.checked_sub(*b),
-                Mul => a.checked_mul(*b),
-                Mod if *b == 0 => return Ok(Self::Null),
-                Mod => Some(a.wrapping_rem(*b)),
-                DuckIntDiv if *b == 0 => return Err("Division by zero".into()),
-                DuckIntDiv => a.checked_div(*b),
+                Plus => a.checked_add(b),
+                Minus => a.checked_sub(b),
+                Mul => a.checked_mul(b),
+                Mod if b == 0 => return Ok(Self::Null),
+                Mod => Some(a.wrapping_rem(b)),
+                DuckIntDiv if b == 0 => return Err("Division by zero".into()),
+                DuckIntDiv => a.checked_div(b),
                 _ => unreachable!(),
             }
-            .map(Self::Int)
+            .and_then(|n| Self::from_integer(n, self.ty().common(r.ty())))
             .ok_or("integer overflow".into());
         }
         if let (Self::Float(a), Self::Float(b)) = (&self, &r) {

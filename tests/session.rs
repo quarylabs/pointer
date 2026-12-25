@@ -25,7 +25,7 @@ fn full_join_preserves_unmatched_rows_and_duplicates() {
         db.execute_one("select * from range(0) a(x) right join range(1) b(y) on true")
             .unwrap()
             .rows,
-        [vec![Null, Int(0)]]
+        [vec![Null, BigInt(0)]]
     );
 }
 
@@ -39,7 +39,7 @@ fn join_filters_before_padding_and_where_after() {
         cross join range(2) c(z) where y is null group by x",
         )
         .unwrap();
-    assert_eq!(out.rows, [vec![Int(0), Int(0)]]);
+    assert_eq!(out.rows, [vec![BigInt(0), BigInt(0)]]);
     assert_eq!(
         db.execute_one(
             "select * from range(1) a(x) left join range(0) b(y) on true
@@ -47,7 +47,7 @@ fn join_filters_before_padding_and_where_after() {
         )
         .unwrap()
         .rows,
-        [vec![Int(0), Null, Int(0)]]
+        [vec![BigInt(0), Null, BigInt(0)]]
     );
 }
 
@@ -111,14 +111,14 @@ fn grouping_normalizes_numeric_width_before_projection() {
         let sql = format!("select x//2,count(*) from (values {rows}) r(x) group by x");
         assert_eq!(
             Session::default().execute_one(&sql).unwrap().rows,
-            [vec![Real(1.5), Int(2)]]
+            [vec![Real(1.5), BigInt(2)]]
         );
         let filtered = format!(
             "select x//2,min(x//2),count(*) from (values {rows}) r(x) where x//2=1 group by x"
         );
         assert_eq!(
             Session::default().execute_one(&filtered).unwrap().rows,
-            [vec![Real(1.5), Real(1.0), Int(1)]]
+            [vec![Real(1.5), Real(1.0), BigInt(1)]]
         );
         let derived = format!(
             "select k//2,m//2 from (select x as k,min(x) as m from (values {rows}) r(x) group by x) q"
@@ -137,13 +137,13 @@ fn stepped_ranges_and_conjunctions() {
         db.execute_one("select i from range(7,-2,-3) t(i) where i > 1 and i < 7")
             .unwrap()
             .rows,
-        [vec![Int(4)]]
+        [vec![BigInt(4)]]
     );
     assert_eq!(
         db.execute_one("select * from range(-2147483647,2147483647,2147483647)")
             .unwrap()
             .rows,
-        [vec![Int(-2147483647)], vec![Int(0)]]
+        [vec![BigInt(-2147483647)], vec![BigInt(0)]]
     );
     assert_eq!(
         db.execute_one("select null and false, true and null, 1=1 and 2>1 and true")
@@ -179,7 +179,7 @@ fn create_as_preserves_empty_and_nullable_types_atomically() {
     .unwrap();
     assert_eq!(
         db.execute_one("select * from t").unwrap().rows,
-        [vec![Int(3), Text("4".into())]]
+        [vec![BigInt(3), Text("4".into())]]
     );
     assert_eq!(
         db.execute_one("select * from u").unwrap().rows,
@@ -203,15 +203,18 @@ fn grouped_states_follow_filters_and_projection_order() {
                 where v is null group by t.k").unwrap();
     assert_eq!(
         db.execute_one("select * from g").unwrap().rows,
-        [vec![Int(0), Int(1), Null, Int(1), Int(2)]]
+        [vec![BigInt(0), Int(1), Null, BigInt(1), Int(2)]]
     );
     assert_eq!(
         db.execute_one("select k,count(*),min(v) from t where v>0 group by k order by k")
             .unwrap()
             .rows,
-        [vec![Int(1), Int(1), Int(4)], vec![Null, Int(2), Int(2)]]
+        [
+            vec![Int(1), BigInt(1), Int(4)],
+            vec![Null, BigInt(2), Int(2)]
+        ]
     );
-    assert_eq!(db.execute_one("select count(*) from (select k from t group by k union all select k from t group by k) q limit 9223372036854775807").unwrap().rows,[vec![Int(4)]]);
+    assert_eq!(db.execute_one("select count(*) from (select k from t group by k union all select k from t group by k) q limit 9223372036854775807").unwrap().rows,[vec![BigInt(4)]]);
     assert!(
         db.execute_one("select count(*) from t where false group by k")
             .unwrap()
@@ -230,7 +233,7 @@ fn grouped_states_follow_filters_and_projection_order() {
 #[test]
 fn numeric_group_equality_matches_sorting() {
     let mut db = Session::default();
-    assert_eq!(db.execute_one("select count() from (values (0),(-0.0),(0//1),(0/0),(-0.0/0)) t(x) group by x order by 1").unwrap().rows,[vec![Int(2)],vec![Int(3)]]);
+    assert_eq!(db.execute_one("select count() from (values (0),(-0.0),(0//1),(0/0),(-0.0/0)) t(x) group by x order by 1").unwrap().rows,[vec![BigInt(2)],vec![BigInt(3)]]);
 }
 
 #[test]
@@ -261,7 +264,7 @@ fn range_and_filtered_aggregates() {
         )
         .unwrap();
     assert_eq!(out.names[0], "n");
-    assert_eq!(out.rows, [vec![Int(6), Int(4), Int(3), Int(-3)]]);
+    assert_eq!(out.rows, [vec![BigInt(6), BigInt(4), Int(3), BigInt(-3)]]);
     for source in [
         "range(0)",
         "range(-3)",
@@ -272,7 +275,7 @@ fn range_and_filtered_aggregates() {
             db.execute_one(&format!("select count(), min(1) from {source}"))
                 .unwrap()
                 .rows,
-            [vec![Int(0), Null]]
+            [vec![BigInt(0), Null]]
         );
     }
     assert_eq!(
@@ -282,13 +285,13 @@ fn range_and_filtered_aggregates() {
         )
         .unwrap()
         .rows,
-        [vec![Int(3), Int(2)]]
+        [vec![BigInt(3), BigInt(2)]]
     );
     assert_eq!(
         db.execute_one("select count(null), min(null), min('b') from range(2)")
             .unwrap()
             .rows,
-        [vec![Int(0), Null, Text("b".into())]]
+        [vec![BigInt(0), Null, Text("b".into())]]
     );
     for sql in [
         "select min(missing) from range(0)",

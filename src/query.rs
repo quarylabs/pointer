@@ -9,16 +9,21 @@ enum GroupKey {
     Null,
     Bool(bool),
     Text(String),
+    // Keep exact keys without imposing i128 alignment on the entire hash table.
+    Integer([u8; 16]),
     Number(u64),
 }
 
 impl GroupKey {
-    fn new(value: &Value) -> Self {
+    fn new(value: &Value, ty: Type) -> Self {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
-            Value::Int(n) => f64::from(*n),
+            Value::Int(n) if ty == Type::Double => f64::from(*n),
+            Value::Int(n) => return Self::Integer(i128::from(*n).to_ne_bytes()),
+            Value::BigInt(n) => return Self::Integer(i128::from(*n).to_ne_bytes()),
+            Value::HugeInt(n) => return Self::Integer(n.to_ne_bytes()),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
         };
@@ -123,7 +128,7 @@ pub(super) enum Aggregate {
     Sum(Expr),
 }
 impl Aggregate {
-    fn update(&self, state: &mut Value, row: &[Value]) -> Result<()> {
+    fn update(&self, state: &mut Value, ty: Type, row: &[Value]) -> Result<()> {
         match self {
             Self::Count(arg) => {
                 if let Some(x) = arg
@@ -131,21 +136,28 @@ impl Aggregate {
                 {
                     return Ok(());
                 }
-                *state = state.clone().binary(&Token::Plus, Value::Int(1))?;
+                let Value::BigInt(n) = state else {
+                    unreachable!()
+                };
+                *n = n.checked_add(1).ok_or("integer overflow")?;
             }
             Self::Sum(x) => {
-                let value = x.eval(row)?;
-                if value != Value::Null {
-                    let value = match value {
-                        Value::Int(_) => value,
-                        Value::Float(_) | Value::Real(_) => value.cast(Type::Double)?,
-                        _ => return Err("expected number in SUM".into()),
-                    };
-                    *state = if *state == Value::Null {
-                        value
-                    } else {
-                        state.clone().binary(&Token::Plus, value)?
-                    };
+                let value = match x.eval(row)? {
+                    Value::Null => return Ok(()),
+                    Value::Bool(b) => Value::HugeInt(i128::from(b)),
+                    value => value,
+                };
+                if *state == Value::Null {
+                    *state = value.cast(ty)?;
+                } else {
+                    match state {
+                        Value::HugeInt(total) => {
+                            let n = value.integer().ok_or("expected integer in SUM")?;
+                            *total = total.checked_add(n).ok_or("integer overflow")?;
+                        }
+                        Value::Real(total) => *total += value.real()?,
+                        _ => unreachable!(),
+                    }
                 }
             }
             Self::Min(x) => {
@@ -260,7 +272,8 @@ fn range(args: Vec<Expr>) -> Result<Table> {
     let mut empty = false;
     for arg in args {
         match arg.eval(&[])? {
-            Value::Int(n) => bounds.push(i64::from(n)),
+            Value::Int(n) => bounds.push(i128::from(n)),
+            Value::BigInt(n) => bounds.push(i128::from(n)),
             Value::Null => empty = true,
             _ => return Err("expected integer range bound".into()),
         }
@@ -279,12 +292,12 @@ fn range(args: Vec<Expr>) -> Result<Table> {
     }
     let distance = ((end - start) * step.signum()).max(0);
     let len = (distance + step.abs() - 1) / step.abs();
-    if len > MAX_PRODUCT_ROWS as i64 {
+    if len > MAX_PRODUCT_ROWS as i128 {
         return Err("range limit".into());
     }
     Ok(Table::range(
         (0..len)
-            .map(|i| vec![Value::Int((start + i * step) as i32)])
+            .map(|i| vec![Value::BigInt((start + i * step) as i64)])
             .collect(),
     ))
 }
@@ -292,7 +305,7 @@ fn range(args: Vec<Expr>) -> Result<Table> {
 impl Table {
     fn range(rows: Vec<super::Row>) -> Self {
         Self {
-            types: vec![Type::Int],
+            types: vec![Type::BigInt],
             data: Output {
                 names: vec!["range".into()],
                 rows,
@@ -303,7 +316,9 @@ impl Table {
     fn cast_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
-                *v = v.clone().cast(*t)?;
+                if v.ty() != *t {
+                    *v = v.clone().cast(*t)?;
+                }
             }
         }
         Ok(())
@@ -697,6 +712,7 @@ impl Session {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
+        let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         for term in q.terms {
             let Table {
                 types: branch_types,
@@ -746,6 +762,24 @@ impl Session {
                 result.rows = data.rows;
             } else {
                 result.rows.extend(data.rows);
+            }
+        }
+        // Promote before arithmetic and sorting: two distinct wide integers can
+        // compare equal to the same DOUBLE, breaking sort transitivity.
+        if branches.len() > 1 || has_values {
+            for (i, &ty) in types.iter().enumerate() {
+                if matches!(ty, Type::BigInt | Type::HugeInt | Type::Double) {
+                    for row in &mut result.rows {
+                        match (&row[i], ty) {
+                            (Value::Int(_), Type::BigInt | Type::HugeInt)
+                            | (Value::BigInt(_), Type::HugeInt | Type::Double)
+                            | (Value::HugeInt(_), Type::Double) => {
+                                row[i] = row[i].clone().cast(ty)?
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
         if !q.order.is_empty() {
@@ -891,15 +925,19 @@ impl Session {
                             if let Some(x) = arg {
                                 x.bind(&names)?;
                             }
-                            exprs.push(Expr::Literal(Value::Int(0)));
-                            types.push(Type::Int);
+                            exprs.push(Expr::Literal(Value::BigInt(0)));
+                            types.push(Type::BigInt);
                         }
                         Aggregate::Sum(x) => {
                             x.bind(&names)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(match x.ty(&columns) {
                                 Type::Float | Type::Double => Type::Double,
-                                Type::Int | Type::Null => Type::Int,
+                                Type::Bool
+                                | Type::Int
+                                | Type::BigInt
+                                | Type::HugeInt
+                                | Type::Null => Type::HugeInt,
                                 _ => return Err("expected number in SUM".into()),
                             });
                         }
@@ -933,7 +971,10 @@ impl Session {
             }
         }
         let project = |row: &[Value]| -> Result<super::Row> {
-            let mut values = Vec::with_capacity(exprs.len());
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(exprs.len())
+                .map_err(|_| "not enough memory for projection")?;
             for expr in &exprs {
                 values.push(expr.eval(row)?);
             }
@@ -964,8 +1005,10 @@ impl Session {
             out.rows = rows;
             if let Some(slot) = group {
                 let mut seen = HashSet::new();
+                seen.try_reserve(out.rows.len())
+                    .map_err(|_| "not enough memory for grouping")?;
                 out.rows
-                    .retain(|row| seen.insert(GroupKey::new(&row[slot])));
+                    .retain(|row| seen.insert(GroupKey::new(&row[slot], columns[slot])));
             }
             return Ok(Table { types, data: out });
         }
@@ -977,7 +1020,7 @@ impl Session {
                 continue;
             }
             let index = if let Some(slot) = group {
-                match groups.entry(GroupKey::new(&row[slot])) {
+                match groups.entry(GroupKey::new(&row[slot], columns[slot])) {
                     Entry::Occupied(e) => *e.get(),
                     Entry::Vacant(e) => {
                         // Widen only the projected key, not filter or aggregate inputs.
@@ -997,7 +1040,7 @@ impl Session {
                 0
             };
             for (i, agg) in &aggregates {
-                agg.update(&mut out.rows[index][*i], &row)?;
+                agg.update(&mut out.rows[index][*i], types[*i], &row)?;
             }
         }
         if group.is_some() {
