@@ -104,7 +104,7 @@ impl Parser {
 pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Option<String>)> {
     match expr {
         Some(mut x) => {
-            x.bind(&[])?;
+            x.bind(&[], &[], None)?;
             let value = x.eval(&[])?;
             // Validate now, but preserve the constant if the column later changes type.
             value.clone().cast(ty)?;
@@ -337,7 +337,7 @@ impl StoredTable {
         let Some(filter) = &mut filter else {
             return Ok((0..rows.len()).collect());
         };
-        filter.bind(&self.bindings(name))?;
+        filter.bind(&self.bindings(name), &self.table.types, None)?;
         let mut indices = vec![];
         for (i, row) in rows.iter().enumerate() {
             if filter.matches_filter(row)? {
@@ -391,8 +391,10 @@ impl Catalog {
             } => {
                 let target = alias.as_deref().unwrap_or(&name);
                 let mut bindings = stored.bindings(target);
+                let mut columns = stored.table.types.clone();
                 if let Some(input) = &source {
                     bindings.extend(input.names.iter().cloned());
+                    columns.extend(&input.columns);
                 }
                 let mut updates = vec![];
                 for (col, mut expr) in assignments {
@@ -400,12 +402,12 @@ impl Catalog {
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}"));
                     }
-                    expr.bind(&bindings)?;
+                    expr.bind(&bindings, &columns, None)?;
                     updates.push((slot, expr));
                 }
                 let (indices, mut values) = if let Some(input) = source {
                     if let Some(expr) = &mut filter {
-                        expr.bind(&bindings)?;
+                        expr.bind(&bindings, &columns, None)?;
                     }
                     stored.stage_from(&input.rows, filter.as_ref(), &updates)?
                 } else {
@@ -512,7 +514,7 @@ impl Catalog {
                 }
                 stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
-                expr.bind(&stored.bindings(&name))?;
+                expr.bind(&stored.bindings(&name), &stored.table.types, None)?;
                 let rows = &mut stored.table.data.rows;
                 let values = rows
                     .iter()

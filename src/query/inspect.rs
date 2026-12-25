@@ -127,15 +127,17 @@ impl Catalog {
 }
 
 impl Type {
-    fn sql_name(&self) -> Result<String> {
+    pub(crate) fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Bool => "BOOLEAN",
             Self::Int => "INTEGER",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
+            Self::Blob => "BLOB",
             Self::Text => "VARCHAR",
             Self::TextList => "VARCHAR[]",
-            Self::Null | Self::Mixed => return Err("invalid stored type".into()),
+            Self::Null => r#""NULL""#,
+            Self::Mixed => return Err("invalid stored type".into()),
         }
         .into())
     }
@@ -164,6 +166,14 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Concat(args) => format!(
+                "concat({})",
+                args.iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ")
+            ),
+            Self::OctetLength(x) => format!("octet_length({})", x.default_sql()?),
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
@@ -185,7 +195,11 @@ impl Expr {
                 if *not { "NOT " } else { "" }
             ),
             Self::Threads(_) => "current_setting('threads')".into(),
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
+            Self::Scalar(_)
+            | Self::TypeOf(_)
+            | Self::Column(..)
+            | Self::Slot(_)
+            | Self::Parameter(_) => {
                 return Err("invalid column default".into());
             }
         })

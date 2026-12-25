@@ -14,6 +14,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Text(Box<str>),
+    Blob(Box<[u8]>),
     TextList(Box<[Option<String>]>),
     Number(u64),
 }
@@ -24,6 +25,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
+            Value::Blob(b) => return Self::Blob(b.clone()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::Int(n) => f64::from(*n),
             Value::Float(n) => f64::from(*n),
@@ -261,14 +263,14 @@ impl Input {
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
+        self.columns.extend(right.columns);
         if let Some(expr) = &mut on {
-            expr.bind(&self.names)?;
+            expr.bind(&self.names, &self.columns, None)?;
         }
         let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
             self.names.truncate(left_width);
-        } else {
-            self.columns.extend(right.columns);
+            self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
@@ -596,7 +598,7 @@ impl Parser {
     fn filter(&mut self) -> Result<Option<Expr>> {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
-    fn query(&mut self, depth: u8) -> Result<Query> {
+    pub(super) fn query(&mut self, depth: u8) -> Result<Query> {
         if depth > 24 {
             return Err("query depth limit".into());
         }
@@ -954,6 +956,18 @@ impl Catalog {
         }
         Ok(Output::default())
     }
+    pub(super) fn scalar(&self, q: Query) -> Result<Expr> {
+        let mut table = self.query(q)?;
+        if table.types.len() != 1 || table.data.rows.len() > 1 {
+            return Err("scalar subquery requires one column and at most one row".into());
+        }
+        let value = table
+            .data
+            .rows
+            .pop()
+            .map_or(Value::Null, |mut row| row.remove(0));
+        Ok(Expr::Cast(Box::new(Expr::Literal(value)), table.types[0]))
+    }
     fn query(&self, q: Query) -> Result<Table> {
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
@@ -997,7 +1011,10 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for row in rows {
+                    for mut row in rows {
+                        for expr in &mut row {
+                            expr.bind(&[], &[], None)?;
+                        }
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
@@ -1130,10 +1147,10 @@ impl Catalog {
             rows,
         } = self.scan_sources(sources)?;
         if let Some(x) = &mut filter {
-            x.bind(&names)?
+            x.bind(&names, &columns, Some(self))?
         }
         let group = if let Some(mut key) = group {
-            key.bind(&names)?;
+            key.bind(&names, &columns, Some(self))?;
             let Expr::Slot(slot) = key else {
                 return Err("expected GROUP BY column".into());
             };
@@ -1149,7 +1166,7 @@ impl Catalog {
             match item {
                 Item::Window(mut window, alias) => {
                     for key in &mut window.keys {
-                        key.column.bind(&names)?;
+                        key.column.bind(&names, &columns, Some(self))?;
                     }
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
@@ -1163,7 +1180,7 @@ impl Catalog {
                             .map(|a| a.to_ascii_lowercase())
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
-                    agg.arg.bind(&names)?;
+                    agg.arg.bind(&names, &columns, Some(self))?;
                     types.push(agg.result_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
                         Value::Int(0)
@@ -1196,7 +1213,7 @@ impl Catalog {
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
-                    x.bind(&names)?;
+                    x.bind(&names, &columns, Some(self))?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
