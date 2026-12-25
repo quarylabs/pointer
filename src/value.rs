@@ -10,11 +10,13 @@ pub(crate) enum Type {
     Double,
     Text,
     TextList,
+    Collated(crate::Collation),
 }
 impl Type {
     pub fn common(self, other: Self) -> Self {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
+            (t @ Self::Collated(_), Self::Text) | (Self::Text, t @ Self::Collated(_)) => t,
             (a, b) if a == b => a,
             (Self::Int | Self::Float | Self::Double, Self::Int | Self::Float | Self::Double) => {
                 Self::Double
@@ -106,10 +108,13 @@ impl Value {
         }
     }
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
-        if self == Self::Null || self.ty() == t {
+        if self == Self::Null
+            || self.ty() == t
+            || matches!((&self, t), (Self::Text(_), Type::Collated(_)))
+        {
             return Ok(self);
         }
-        if t == Type::Text {
+        if matches!(t, Type::Text | Type::Collated(_)) {
             return Ok(Self::Text(self.to_string()));
         }
         let n = match &self {

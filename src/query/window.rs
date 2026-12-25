@@ -33,6 +33,7 @@ impl Parser {
             self.require("by")?;
             loop {
                 keys.push(SortKey {
+                    collation: None,
                     column: self.expr(0, 0)?,
                     descending: false,
                     nulls_first: false,
@@ -69,7 +70,11 @@ impl Window {
         for key in self.keys {
             let values = rows
                 .iter()
-                .map(|row| key.column.eval(row))
+                .map(|row| {
+                    key.column
+                        .eval(row)
+                        .map(|v| key.collation.unwrap_or(crate::Collation::Binary).key(v))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let mut sample = None;
             for value in values.iter().filter(|v| **v != Value::Null) {
@@ -81,7 +86,7 @@ impl Window {
         let compare = |a: usize, b: usize, count: usize| {
             keys.iter()
                 .take(count)
-                .map(|(key, values)| key.compare(&values[a], &values[b]))
+                .map(|(key, values)| key.compare(crate::Collation::Binary, &values[a], &values[b]))
                 .find(|ord| !ord.is_eq())
                 .unwrap_or(Ordering::Equal)
         };

@@ -72,7 +72,7 @@ impl Parser {
             }
             return Ok(Mutation::Add {
                 column: self.declared_name()?,
-                ty: self.ty()?,
+                ty: self.column_type()?,
                 default: self.column_default()?,
                 if_missing,
             });
@@ -95,7 +95,7 @@ impl Parser {
             self.require("data")?;
         }
         self.require("type")?;
-        let ty = self.ty()?;
+        let ty = self.column_type()?;
         let using = self.keyword("using").then(|| self.expr(0, 0)).transpose()?;
         Ok(Mutation::ChangeType(column, ty, using))
     }
@@ -104,7 +104,7 @@ impl Parser {
 pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Option<String>)> {
     match expr {
         Some(mut x) => {
-            x.bind(&[])?;
+            x.bind(&[], &[])?;
             let value = x.eval(&[])?;
             // Validate now, but preserve the constant if the column later changes type.
             value.clone().cast(ty)?;
@@ -337,7 +337,7 @@ impl StoredTable {
         let Some(filter) = &mut filter else {
             return Ok((0..rows.len()).collect());
         };
-        filter.bind(&self.bindings(name))?;
+        filter.bind(&self.bindings(name), &self.table.types)?;
         let mut indices = vec![];
         for (i, row) in rows.iter().enumerate() {
             if filter.matches_filter(row)? {
@@ -391,7 +391,9 @@ impl Catalog {
             } => {
                 let target = alias.as_deref().unwrap_or(&name);
                 let mut bindings = stored.bindings(target);
+                let mut columns = stored.table.types.clone();
                 if let Some(input) = &source {
+                    columns.extend_from_slice(&input.columns);
                     bindings.extend(input.names.iter().cloned());
                 }
                 let mut updates = vec![];
@@ -400,12 +402,12 @@ impl Catalog {
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}"));
                     }
-                    expr.bind(&bindings)?;
+                    expr.bind(&bindings, &columns)?;
                     updates.push((slot, expr));
                 }
                 let (indices, mut values) = if let Some(input) = source {
                     if let Some(expr) = &mut filter {
-                        expr.bind(&bindings)?;
+                        expr.bind(&bindings, &columns)?;
                     }
                     stored.stage_from(&input.rows, filter.as_ref(), &updates)?
                 } else {
@@ -512,7 +514,7 @@ impl Catalog {
                 }
                 stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
-                expr.bind(&stored.bindings(&name))?;
+                expr.bind(&stored.bindings(&name), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;
                 let values = rows
                     .iter()

@@ -1,9 +1,11 @@
+mod collation;
 mod prepared;
 mod query;
 mod regexp;
 mod threads;
 mod transaction;
 mod value;
+use collation::Collation;
 use query::StoredTable;
 use sqlparser::{
     dialect::DuckDbDialect,
@@ -142,6 +144,8 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if self.keyword("collate") {
+                left = Expr::Collate(Box::new(left), self.collation()?);
             } else if min <= 1 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
@@ -191,6 +195,8 @@ enum Expr {
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
+    ComparisonKey(Box<Expr>, Collation),
+    Collate(Box<Expr>, Collation),
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
@@ -209,6 +215,7 @@ impl Expr {
         match self {
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
+            Self::ComparisonKey(x, _) | Self::Collate(x, _) => x.depends_only_on(slot),
             Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
@@ -220,12 +227,12 @@ impl Expr {
             }
         }
     }
-    fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
+    fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
         match self {
             Self::Regex(call) => {
                 call.bind_pattern()?;
                 for arg in &mut call.args {
-                    arg.bind(names)?;
+                    arg.bind(names, columns)?;
                 }
             }
             Self::Column(qualifier, name) => {
@@ -243,16 +250,31 @@ impl Expr {
                 *self = Self::Slot(slot);
             }
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.bind(names)?
+                x.bind(names, columns)?
+            }
+            Self::Collate(x, c) => {
+                x.bind(names, columns)?;
+                c.apply(x.ty(columns))?;
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind(names)?;
+                    x.bind(names, columns)?;
+                }
+                Collation::bind_keys(args.each_mut(), columns)?;
+            }
+            Self::Binary(l, op, r) => {
+                l.bind(names, columns)?;
+                r.bind(names, columns)?;
+                if matches!(
+                    op,
+                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
+                ) {
+                    Collation::bind_keys([l, r], columns)?;
                 }
             }
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
-                l.bind(names)?;
-                r.bind(names)?;
+            Self::And(l, r) | Self::Or(l, r) => {
+                l.bind(names, columns)?;
+                r.bind(names, columns)?;
             }
             _ => {}
         }
@@ -262,6 +284,8 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
+            Self::ComparisonKey(..) => Type::Text,
+            Self::Collate(_, c) => Type::Collated(*c),
             Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
@@ -301,6 +325,8 @@ impl Expr {
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::ComparisonKey(x, c) => Ok(c.key(x.eval(row)?)),
+            Self::Collate(x, _) => x.eval(row),
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),

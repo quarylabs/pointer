@@ -133,7 +133,7 @@ impl Type {
             Self::Int => "INTEGER",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
-            Self::Text => "VARCHAR",
+            Self::Text | Self::Collated(_) => "VARCHAR",
             Self::TextList => "VARCHAR[]",
             Self::Null | Self::Mixed => return Err("invalid stored type".into()),
         }
@@ -164,6 +164,8 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::ComparisonKey(x, _) => x.default_sql()?,
+            Self::Collate(x, c) => format!("({} COLLATE {})", x.default_sql()?, c.name()),
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
