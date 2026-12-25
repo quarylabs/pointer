@@ -117,3 +117,18 @@ fn grouping_uses_typed_ordered_entries() {
     assert_eq!(out.rows[0][0].to_string(), "{1=NULL, 2=3}");
     assert_eq!(out.rows[1][1].to_string(), "2");
 }
+
+#[test]
+fn empty_ctas_preserves_shared_schema_to_depth_limit() {
+    let mut db = Session::default();
+    db.execute_one("create table t1(m map(int,int))").unwrap();
+    // Each constructor uses a temporary list of the same depth as the result.
+    for i in 1..64 {
+        db.execute_one(&format!(
+            "create table t{} as select map([m],[m]) as m from t{i}",
+            i + 1
+        ))
+        .unwrap();
+    }
+    assert!(db.execute_one("select map([m],[m]) from t64").is_err());
+}

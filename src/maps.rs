@@ -12,11 +12,36 @@ pub struct Map {
 }
 
 impl Type {
+    // MAP([m], [m]) can reference the same nested schema on both sides.
+    // Keep that sharing when resolving NULL children for table storage.
+    fn shared_map_child(key: &Self, value: &Self) -> bool {
+        matches!((key, value), (Self::Map(a), Self::Map(b)) if Arc::ptr_eq(a,b))
+    }
+
+    pub(super) fn map_depth(key: &Self, value: &Self) -> usize {
+        let depth = key.depth();
+        if Self::shared_map_child(key, value) {
+            depth + 1
+        } else {
+            depth.max(value.depth()) + 1
+        }
+    }
+
+    pub(super) fn stored_map(key: &Self, value: &Self) -> Self {
+        let stored_key = key.stored();
+        let stored_value = if Self::shared_map_child(key, value) {
+            stored_key.clone()
+        } else {
+            value.stored()
+        };
+        Self::Map(Arc::new((stored_key, stored_value)))
+    }
+
     pub(super) fn map(key: Type, value: Type) -> Result<Self> {
         if key == Self::Mixed || value == Self::Mixed {
             return Err("incompatible map types".into());
         }
-        if key.depth().max(value.depth()) >= 64 {
+        if Self::map_depth(&key, &value) > 64 {
             return Err("map depth limit".into());
         }
         Ok(Self::Map(Arc::new((key, value))))

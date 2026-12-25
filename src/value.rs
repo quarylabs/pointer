@@ -52,7 +52,7 @@ impl Type {
         match self {
             Self::List(t) => 1 + t.depth(),
             Self::Struct(s) => s.depth,
-            Self::Map(t) => 1 + t.0.depth().max(t.1.depth()),
+            Self::Map(t) => Self::map_depth(&t.0, &t.1),
             _ => 0,
         }
     }
@@ -61,7 +61,7 @@ impl Type {
             Self::Null => Self::Int,
             Self::List(t) => t.stored().list(),
             Self::Struct(s) => s.stored(),
-            Self::Map(t) => Self::Map(Arc::new((t.0.stored(), t.1.stored()))),
+            Self::Map(t) => Self::stored_map(&t.0, &t.1),
             _ => self.clone(),
         }
     }
