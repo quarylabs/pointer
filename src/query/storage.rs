@@ -117,9 +117,14 @@ fn storage_error(error: impl std::fmt::Display) -> String {
 
 impl Catalog {
     pub(super) fn database_size(&self) -> Result<Table, String> {
-        let metadata = self.checkpoint.as_deref();
-        let bytes = metadata.map_or(0, std::fs::Metadata::len);
-        let (block_size, blocks, free) = match metadata {
+        let metadata = self
+            .checkpoint
+            .as_deref()
+            .map(File::metadata)
+            .transpose()
+            .map_err(storage_error)?;
+        let bytes = metadata.as_ref().map_or(0, std::fs::Metadata::len);
+        let (block_size, blocks, free) = match &metadata {
             #[cfg(unix)]
             Some(file) => {
                 use std::os::unix::fs::MetadataExt;
@@ -196,16 +201,14 @@ impl Catalog {
 
 impl Session {
     pub(crate) fn flush_checkpoint(&mut self) -> Result<(), String> {
-        let current = self
-            .temporary
-            .as_mut()
-            .ok_or("checkpoint requires the temporary database owner")?;
+        if !self.temporary_owner {
+            return Err("checkpoint requires the temporary database owner".into());
+        }
         let mut catalog = self.committed.lock().map_err(storage_error)?;
         // Publish only a fully written snapshot, leaving the old one intact on error.
         let mut file = tempfile::tempfile().map_err(storage_error)?;
         catalog.write_snapshot(&mut file)?;
-        catalog.checkpoint = Some(Arc::new(file.metadata().map_err(storage_error)?));
-        *current = file;
+        catalog.checkpoint = Some(Arc::new(file));
         Ok(())
     }
 
@@ -214,12 +217,12 @@ impl Session {
         drop(self);
         let file = tempfile::tempfile().map_err(storage_error)?;
         let fresh = Catalog {
-            checkpoint: Some(Arc::new(file.metadata().map_err(storage_error)?)),
+            checkpoint: Some(Arc::new(file)),
             ..Catalog::default()
         };
         Ok(Self {
             committed: Arc::new(Mutex::new(fresh)),
-            temporary: Some(file),
+            temporary_owner: true,
             ..Self::default()
         })
     }
@@ -231,20 +234,27 @@ impl Session {
 
     /// Flush a temporary database on clean shutdown, reporting write errors.
     pub fn close(self) -> Result<(), String> {
-        if self.temporary.is_some() {
+        if self.temporary_owner {
             self.checkpoint()?;
         }
         Ok(())
     }
 
     fn checkpoint(self) -> Result<Snapshot, String> {
-        let mut file = self.temporary.ok_or("restart requires a temporary load")?;
+        if !self.temporary_owner {
+            return Err("restart requires a temporary load".into());
+        }
         drop(self.transaction);
-        let catalog = Arc::try_unwrap(self.committed)
+        let mut catalog = Arc::try_unwrap(self.committed)
             .map_err(|_| "disconnect other sessions before restart")?
             .into_inner()
             .map_err(storage_error)?;
         let threads = catalog.threads.count();
+        let snapshot = catalog
+            .checkpoint
+            .take()
+            .ok_or("missing temporary database")?;
+        let mut file = Arc::try_unwrap(snapshot).map_err(|_| "snapshot still in use")?;
         file.rewind().map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
         catalog.write_snapshot(&mut file)?;
@@ -257,10 +267,7 @@ impl Snapshot {
         self.file.rewind().map_err(storage_error)?;
         let mut reader = BufReader::new(&self.file);
         let tables: usize = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
-        let mut catalog = Catalog {
-            checkpoint: Some(Arc::new(self.file.metadata().map_err(storage_error)?)),
-            ..Catalog::default()
-        };
+        let mut catalog = Catalog::default();
         catalog
             .threads
             .set(Some(Expr::Literal(Value::Int(self.threads))))?;
@@ -281,8 +288,9 @@ impl Snapshot {
                 .tables
                 .insert(name, Arc::new(StoredTable::new(table, defaults)));
         }
+        catalog.checkpoint = Some(Arc::new(self.file));
         Ok(Session {
-            temporary: Some(self.file),
+            temporary_owner: true,
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,
         })
@@ -292,6 +300,10 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot_file(db: &Session) -> Arc<File> {
+        db.committed.lock().unwrap().checkpoint.clone().unwrap()
+    }
 
     fn sizes(db: &mut Session) -> Row {
         let result = db
@@ -344,7 +356,7 @@ mod tests {
         )
         .unwrap();
         let row = sizes(&mut db);
-        let meta = db.temporary.as_ref().unwrap().metadata().unwrap();
+        let meta = snapshot_file(&db).metadata().unwrap();
         assert_eq!(row[0], Value::Text("temporary".into()));
         assert_eq!(row[1], Value::Text(format!("{} bytes", meta.len())));
         assert!(row[6..].iter().all(|v| *v == Value::Null));
@@ -378,10 +390,23 @@ mod tests {
         db.execute_one("DROP TABLE test").unwrap();
         assert_eq!(sizes(&mut db)[1], row[1]);
         db.execute_one("CHECKPOINT").unwrap();
-        let smaller = db.temporary.as_ref().unwrap().metadata().unwrap().len();
+        let smaller = snapshot_file(&db).metadata().unwrap().len();
         assert!(smaller < meta.len());
         let mut db = db.restart().unwrap();
         assert_eq!(sizes(&mut db)[1], Value::Text(format!("{smaller} bytes")));
+    }
+
+    #[test]
+    fn snapshot_lives_until_the_last_connection_closes() {
+        let mut owner = Session::default().load_temporary().unwrap();
+        owner.execute("CREATE TABLE t(i INT); CHECKPOINT").unwrap();
+        let mut other = owner.connect();
+        let file = Arc::downgrade(&snapshot_file(&owner));
+        drop(owner);
+        let len = file.upgrade().unwrap().metadata().unwrap().len();
+        assert_eq!(sizes(&mut other)[1], Value::Text(format!("{len} bytes")));
+        drop(other);
+        assert!(file.upgrade().is_none());
     }
 
     #[test]

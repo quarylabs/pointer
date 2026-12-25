@@ -26,14 +26,14 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
-    temporary: Option<std::fs::File>,
+    temporary_owner: bool,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
 }
 
 #[derive(Clone, Default)]
 struct Catalog {
-    checkpoint: Option<Arc<std::fs::Metadata>>,
+    checkpoint: Option<Arc<std::fs::File>>,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }
