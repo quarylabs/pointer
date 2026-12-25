@@ -92,8 +92,8 @@ On Linux with stable Rust (edition 2024, 1.88+), GNU timeout and util-linux prli
 cargo test --locked
 rev=0a7e8df597f639b8e9d582962b9ae329a76e38e9
 curl -fsSL "https://codeload.github.com/duckdb/duckdb/tar.gz/$rev" |
-  tar xz "duckdb-$rev/test/sql" "duckdb-$rev/data/csv"
-cargo run --locked --bin score -- "duckdb-$rev/test/sql" --fixture-root "duckdb-$rev/data/csv" > score.tsv
+  tar xz "duckdb-$rev/test/sql" "duckdb-$rev/data/csv" "duckdb-$rev/data/parquet-testing"
+cargo run --locked --bin score -- "duckdb-$rev/test/sql" --fixture-root "duckdb-$rev/data/csv" --parquet-root "duckdb-$rev/data/parquet-testing" > score.tsv
 ```
 
 Only the scorer with an explicit fixture root enables local CSV reads (Linux
@@ -113,6 +113,24 @@ Detection is approximate: first unquoted comma, semicolon, pipe or tab
 on the first nonempty line, an all-text/null first row as header, then
 whole-column INT, DOUBLE, BOOLEAN or VARCHAR inference. Wider integers
 and dates remain text. Use explicit options for ambiguous inputs.
+
+Parquet is a separate opt-in: point `--parquet-root` at the trusted pin's
+`data/parquet-testing`. The same Linux lookup restrictions and 4 MiB file cap
+apply, with literal `{DATA_DIR}/parquet-testing/` or `data/parquet-testing/`
+paths ending in `.parquet` (case-insensitive extension). Use
+`SELECT * FROM read_parquet('data/parquet-testing/aws2.parquet')`,
+`parquet_scan`, or a single-quoted path as the source. FROM shorthand works too.
+A Parquet requirement needs a subsequent literal fixture path in SQL and a
+completed scan. The reader cannot satisfy writer-only workloads.
+Missing or unsupported inputs are not verified SQL errors.
+
+The Rust Parquet decoder materializes all row groups, without pushdown.
+Flat required or optional columns can contain booleans, floats, doubles,
+integers fitting the pilot's INT (signed up to INT64, unsigned 8/16-bit),
+UTF-8 strings or binary blobs. Uncompressed, Snappy and gzip are supported.
+Limits are 2,048 columns, one million cells, 16 MiB per declared uncompressed
+column chunk and 16 MiB total decoded text and binary data. Nested types,
+decimals, dates, scan options and writes are out of scope.
 
 The scorer inventories every .test and .test_slow recursively and checks the
 two totals. Use the pinned tree, not just any directory with matching counts.
