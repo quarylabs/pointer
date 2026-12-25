@@ -4,7 +4,7 @@ use crate::structs::{Schema, Struct};
 use std::sync::Arc;
 
 // Fold once per projection over the input snapshot, before WHERE and LIMIT.
-pub(crate) fn summarize(arg: &Expr, columns: &[Type], rows: &[Row]) -> Result<Value> {
+pub(crate) fn summarize(arg: &Expr, columns: &[Type], rows: &[Row]) -> Result<Expr> {
     if !supported(arg) {
         return Err("unsupported STATS expression".into());
     }
@@ -19,10 +19,21 @@ pub(crate) fn summarize(arg: &Expr, columns: &[Type], rows: &[Row]) -> Result<Va
             }
             stats.add(value)?;
         } else {
-            stats.add(&arg.eval(row)?)?;
+            match arg.eval(row) {
+                Ok(value) => stats.add(&value)?,
+                Err(error) => {
+                    // Bind the schema but defer the fault for CASE, COALESCE and TYPEOF.
+                    let schema = Stats::new(&ty)?.finish(&ty, 0)?.ty();
+                    return Ok(Expr::StructCall(
+                        crate::StructFn::FailedStats(Box::new(error)),
+                        vec![],
+                        schema,
+                    ));
+                }
+            }
         }
     }
-    stats.finish(&ty, keys.len())
+    Ok(Expr::Literal(stats.finish(&ty, keys.len())?))
 }
 
 // Only evaluate deterministic expressions while binding the projection.

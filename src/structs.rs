@@ -158,6 +158,7 @@ impl fmt::Display for Struct {
 
 pub(super) enum StructFn {
     Stats,
+    FailedStats(Box<crate::Error>),
     Pack(bool, Vec<Option<String>>),
     Modify { replace: bool, slots: Vec<usize> },
     Extract,
@@ -361,10 +362,13 @@ impl StructFn {
                 *self = Self::Field(index);
                 Ok(ty.clone())
             }
-            Self::Stats | Self::Field(_) => unreachable!(),
+            Self::Stats | Self::FailedStats(_) | Self::Field(_) => unreachable!(),
         }
     }
     pub(super) fn eval(&self, args: &[Expr], ty: &Type, row: &[Value]) -> Result<Value> {
+        if let Self::FailedStats(error) = self {
+            return Err((**error).clone());
+        }
         if let Self::Field(index) = self {
             return match args[0].eval(row)? {
                 Value::Null => Ok(Value::Null),

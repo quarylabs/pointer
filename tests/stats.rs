@@ -1,5 +1,22 @@
 use pointer::Session;
 
+#[test]
+fn skipped_stats_do_not_raise_execution_errors() {
+    let mut db = Session::default();
+    assert_eq!(
+        row(
+            &mut db,
+            "select case when false then stats(1 // 0).min else 3 end"
+        ),
+        ["3"]
+    );
+    assert_eq!(
+        row(&mut db, "select typeof(stats(1 // 0).min)"),
+        ["INTEGER"]
+    );
+    assert!(db.execute_one("select stats(1 // 0)").is_err());
+}
+
 fn row(session: &mut Session, sql: &str) -> Vec<String> {
     let out = session.execute_one(sql).unwrap();
     assert_eq!(out.rows.len(), 1);

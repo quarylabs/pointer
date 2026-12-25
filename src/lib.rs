@@ -425,7 +425,7 @@ impl Expr {
                 };
                 let rows = rows.ok_or("STATS requires a SELECT projection")?;
                 arg.bind(names, columns)?;
-                *self = Self::Literal(query::stats::summarize(arg, columns, rows)?);
+                *self = query::stats::summarize(arg, columns, rows)?;
             }
             Self::StructCall(function, args, ty) => {
                 for arg in args.iter_mut() {
