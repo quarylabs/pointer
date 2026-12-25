@@ -1,4 +1,5 @@
 mod query;
+pub use query::STANDARD_VECTOR_SIZE;
 mod threads;
 mod transaction;
 mod value;

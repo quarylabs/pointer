@@ -1,7 +1,10 @@
 mod mutation;
+mod scan;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
+pub use scan::STANDARD_VECTOR_SIZE;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
@@ -173,13 +176,13 @@ enum Join {
     Anti,
 }
 
-struct Input {
+struct Input<'a> {
     names: Vec<(Option<String>, String)>,
     columns: Vec<Type>,
-    rows: Vec<super::Row>,
+    rows: Cow<'a, [super::Row]>,
 }
 
-impl Input {
+impl Input<'_> {
     fn join(&mut self, kind: Join, right: Input, mut on: Option<Expr>) -> Result<()> {
         let left_width = self.names.len();
         let right_width = right.names.len();
@@ -198,7 +201,7 @@ impl Input {
         }
         let mut rows = vec![];
         let mut matched_right = vec![false; right.rows.len()];
-        for mut left in self.rows.drain(..) {
+        for mut left in self.rows.to_mut().drain(..) {
             let mut matched = false;
             for (i, r) in right.rows.iter().enumerate() {
                 left.extend_from_slice(r);
@@ -226,10 +229,10 @@ impl Input {
             }
         }
         if matches!(kind, Join::Right | Join::Full) {
-            for (matched, r) in matched_right.into_iter().zip(right.rows) {
+            for (matched, r) in matched_right.into_iter().zip(right.rows.iter()) {
                 if !matched {
                     let mut row = vec![Value::Null; left_width];
-                    row.extend(r);
+                    row.extend_from_slice(r);
                     rows.push(row);
                 }
             }
@@ -237,7 +240,7 @@ impl Input {
         if rows.len() > MAX_PRODUCT_ROWS {
             return Err("join result limit".into());
         }
-        self.rows = rows;
+        self.rows = Cow::Owned(rows);
         Ok(())
     }
 }
@@ -820,42 +823,45 @@ impl Catalog {
             data: result,
         })
     }
-    fn scan(&self, source: Source) -> Result<Input> {
-        let (mut data, qualifier) = match source.relation {
+    fn scan(&self, source: Source) -> Result<Input<'_>> {
+        let (table, qualifier) = match source.relation {
             Relation::Table(n) => (
-                self.tables
-                    .get(&n)
-                    .ok_or_else(|| format!("unknown table {n}"))?
-                    .table
-                    .clone(),
+                Cow::Borrowed(
+                    &self
+                        .tables
+                        .get(&n)
+                        .ok_or_else(|| format!("unknown table {n}"))?
+                        .table,
+                ),
                 source.alias.or(Some(n)),
             ),
-            Relation::Derived(q) => (self.query(q)?, source.alias),
+            Relation::Derived(q) => (Cow::Owned(self.query(q)?), source.alias),
             Relation::Range(args) => (
-                range(args, &self.threads)?,
+                Cow::Owned(range(args, &self.threads)?),
                 source.alias.or_else(|| Some("range".into())),
             ),
         };
-        if source.columns.len() > data.data.names.len() {
+        let (mut names, columns, rows) = match table {
+            Cow::Borrowed(t) => (
+                t.data.names.clone(),
+                t.types.clone(),
+                Cow::Borrowed(t.data.rows.as_slice()),
+            ),
+            Cow::Owned(t) => (t.data.names, t.types, Cow::Owned(t.data.rows)),
+        };
+        if source.columns.len() > names.len() {
             return Err("too many column aliases".into());
         }
-        for (i, name) in data.data.names.iter_mut().enumerate() {
-            if let Some(alias) = source.columns.get(i) {
-                *name = alias.clone()
-            }
+        for (name, alias) in names.iter_mut().zip(source.columns) {
+            *name = alias;
         }
-        if data.data.rows.len() > MAX_PRODUCT_ROWS {
+        if rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
         Ok(Input {
-            names: data
-                .data
-                .names
-                .into_iter()
-                .map(|n| (qualifier.clone(), n))
-                .collect(),
-            columns: data.types,
-            rows: data.data.rows,
+            names: names.into_iter().map(|n| (qualifier.clone(), n)).collect(),
+            columns,
+            rows,
         })
     }
     fn select(
@@ -886,7 +892,7 @@ impl Catalog {
         } = input.unwrap_or_else(|| Input {
             names: vec![],
             columns: vec![],
-            rows: vec![vec![]],
+            rows: Cow::Owned(vec![vec![]]),
         });
         if let Some(x) = &mut filter {
             x.bind(&names)?
@@ -978,8 +984,44 @@ impl Catalog {
         if filter.is_none() && group.is_none() && aggregates.is_empty() {
             check_union_size(prior_rows, rows.len())?;
         }
-        // Identity projections can reuse the scan, unless grouping must widen the key.
-        if filter.is_none()
+        if let Cow::Borrowed(input) = &rows
+            && group.is_none()
+            && aggregates.is_empty()
+        {
+            let slots: Option<Vec<_>> = exprs
+                .iter()
+                .map(|expr| match expr {
+                    Expr::Slot(slot) => Some(*slot),
+                    _ => None,
+                })
+                .collect();
+            out.rows.resize_with(input.len(), Vec::new);
+            self.threads.for_rows(&mut out.rows, |offset, chunk| {
+                let mut written = 0;
+                scan::scan(
+                    &input[offset..offset + chunk.len()],
+                    filter.as_ref(),
+                    |selected| {
+                        let end = written + selected.len();
+                        scan::project_batch(
+                            selected,
+                            slots.as_deref(),
+                            &mut chunk[written..end],
+                            &project,
+                        )?;
+                        written = end;
+                        Ok(())
+                    },
+                )
+            })?;
+            if filter.is_some() {
+                out.rows.retain(|row| !row.is_empty());
+            }
+            return Ok(Table { types, data: out });
+        }
+        // Identity projections can reuse owned inputs unless grouping must widen the key.
+        if matches!(rows, Cow::Owned(_))
+            && filter.is_none()
             && exprs.len() == columns.len()
             && exprs
                 .iter()
@@ -987,7 +1029,7 @@ impl Catalog {
                 .all(|(i, expr)| matches!(expr, Expr::Slot(j) if *j == i))
             && group.is_none_or(|slot| columns[slot] != Type::Double)
         {
-            out.rows = rows;
+            out.rows = rows.into_owned();
             if let Some(slot) = group {
                 let mut seen = HashSet::new();
                 out.rows
@@ -996,7 +1038,7 @@ impl Catalog {
             return Ok(Table { types, data: out });
         }
         if group.is_none() && aggregates.is_empty() {
-            out.rows = rows;
+            out.rows = rows.into_owned();
             self.threads.for_rows(&mut out.rows, |_, chunk| {
                 for row in chunk {
                     if let Some(x) = &filter
@@ -1016,33 +1058,32 @@ impl Catalog {
             return Ok(Table { types, data: out });
         }
         let mut groups = HashMap::new();
-        for mut row in rows {
-            if let Some(x) = &filter
-                && !x.matches_filter(&row)?
-            {
-                continue;
-            }
-            let index = if let Some(slot) = group {
-                match groups.entry(GroupKey::new(&row[slot])) {
-                    Entry::Occupied(e) => *e.get(),
-                    Entry::Vacant(e) => {
-                        // Widen only the projected key, not filter or aggregate inputs.
-                        let key = row[slot].clone();
-                        if columns[slot] == Type::Double {
-                            row[slot] = key.clone().cast(Type::Double)?;
+        scan::scan(&rows, filter.as_ref(), |selected| {
+            for &row in selected {
+                let index = if let Some(slot) = group {
+                    match groups.entry(GroupKey::new(&row[slot])) {
+                        Entry::Occupied(e) => *e.get(),
+                        Entry::Vacant(e) => {
+                            // Widen only the projected key, not filter or aggregate inputs.
+                            if columns[slot] == Type::Double {
+                                let mut widened = row.clone();
+                                widened[slot] = row[slot].clone().cast(Type::Double)?;
+                                out.rows.push(project(&widened)?);
+                            } else {
+                                out.rows.push(project(row)?);
+                            }
+                            *e.insert(out.rows.len() - 1)
                         }
-                        out.rows.push(project(&row)?);
-                        row[slot] = key;
-                        *e.insert(out.rows.len() - 1)
                     }
+                } else {
+                    0
+                };
+                for (i, agg) in &aggregates {
+                    agg.update(&mut out.rows[index][*i], row, types[*i])?;
                 }
-            } else {
-                0
-            };
-            for (i, agg) in &aggregates {
-                agg.update(&mut out.rows[index][*i], &row, types[*i])?;
             }
-        }
+            Ok(())
+        })?;
         if group.is_some() {
             for (i, _) in aggregates {
                 if types[i] == Type::Double {
