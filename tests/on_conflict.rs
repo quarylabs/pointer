@@ -64,6 +64,8 @@ fn unrelated_errors_abort_the_entire_insert_even_on_conflicting_rows() {
     .unwrap();
     for suffix in [
         "(1,3,null) on conflict do nothing",
+        "(1,3,null) on conflict(a) do nothing",
+        "(null,1,3) on conflict(b) do nothing",
         "(null,1,3) on conflict do nothing",
         "(1,3,'bad') on conflict do nothing",
         "(1,3,3) on conflict (c) do nothing",

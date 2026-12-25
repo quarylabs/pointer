@@ -189,16 +189,23 @@ pub(super) fn conflict_target<'a>(
         .ok_or_else(|| "Binder Error: The specified columns as conflict target are not referenced by a UNIQUE/PRIMARY KEY CONSTRAINT".into())
 }
 
+pub(super) fn check_required(constraints: &[Constraint], rows: &[Row]) -> Result<()> {
+    for constraint in constraints {
+        if constraint.kind != Kind::Unique && rows.iter().any(|row| constraint.has_null(row)) {
+            return Err("Constraint Error: NOT NULL constraint failed".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn skip_conflicts(
     constraints: &[Constraint],
     stored: &[Row],
     rows: &mut Vec<Row>,
 ) -> Result<()> {
+    check_required(constraints, rows)?;
     let mut indexes = vec![];
     for constraint in constraints {
-        if constraint.kind != Kind::Unique && rows.iter().any(|row| constraint.has_null(row)) {
-            return Err("Constraint Error: NOT NULL constraint failed".into());
-        }
         if constraint.kind != Kind::NotNull {
             let seen: HashSet<_> = stored
                 .iter()

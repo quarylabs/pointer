@@ -84,6 +84,9 @@ impl StoredTable {
             slots.push(slot);
         }
         let target = crate::query::constraint::conflict_target(&self.constraints, &slots)?;
+        if clause.update.is_none() {
+            crate::query::constraint::check_required(&self.constraints, &rows)?;
+        }
         let mut assignments = vec![];
         let mut filter = None;
         if let Some(update) = clause.update {
