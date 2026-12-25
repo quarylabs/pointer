@@ -89,6 +89,8 @@ fn rejects_missing_ambiguous_and_invalid_keys_even_without_rows() {
     db.execute("create table a(k int,v int); create table b(k int,w int)")
         .unwrap();
     for sql in [
+        "select a.* from a join a using(k)",
+        "select t.* from a t join b t using(k)",
         "select * from a join b using(v)",
         "select * from a join b using(w)",
         "select * from a cross join b join a c using(k)",

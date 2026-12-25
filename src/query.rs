@@ -303,6 +303,16 @@ struct Source {
     alias: Option<String>,
     columns: Vec<String>,
 }
+impl Source {
+    fn qualifier(&self) -> Option<&str> {
+        self.alias.as_deref().or(match &self.relation {
+            Relation::Table(name, ..) => Some(name),
+            Relation::Range(_) => Some("range"),
+            _ => None,
+        })
+    }
+}
+
 enum Relation {
     Table(String),
     Derived(Query),
@@ -903,20 +913,16 @@ impl Catalog {
         })
     }
     fn scan(&self, source: Source) -> Result<Input> {
-        let (mut data, qualifier) = match source.relation {
-            Relation::Table(n) => (
-                self.tables
-                    .get(&n)
-                    .ok_or_else(|| format!("unknown table {n}"))?
-                    .table
-                    .clone(),
-                source.alias.or(Some(n)),
-            ),
-            Relation::Derived(q) => (self.query(q)?, source.alias),
-            Relation::Range(args) => (
-                range(args, &self.threads)?,
-                source.alias.or_else(|| Some("range".into())),
-            ),
+        let qualifier = source.qualifier().map(str::to_owned);
+        let mut data = match source.relation {
+            Relation::Table(n) => self
+                .tables
+                .get(&n)
+                .ok_or_else(|| format!("unknown table {n}"))?
+                .table
+                .clone(),
+            Relation::Derived(q) => self.query(q)?,
+            Relation::Range(args) => range(args, &self.threads)?,
         };
         if source.columns.len() > data.data.names.len() {
             return Err("too many column aliases".into());
@@ -950,6 +956,25 @@ impl Catalog {
         prior_rows: usize,
     ) -> Result<Table> {
         let mut types = vec![];
+        for item in &items {
+            if let Item::Star(Some(table)) = item {
+                let mut matches = sources
+                    .iter()
+                    .flat_map(|chain| {
+                        std::iter::once(&chain.first).chain(
+                            chain
+                                .joins
+                                .iter()
+                                .filter(|(kind, _, _)| !matches!(kind, Join::Semi | Join::Anti))
+                                .map(|(_, source, _)| source),
+                        )
+                    })
+                    .filter(|source| source.qualifier() == Some(table));
+                if matches.nth(1).is_some() {
+                    return Err(format!("ambiguous table {table}"));
+                }
+            }
+        }
         let mut input: Option<Input> = None;
         for source in sources {
             let mut chain = self.scan(source.first)?;
