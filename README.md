@@ -36,6 +36,19 @@ or `RESET default_null_order` to change the session default. The alias
 override the setting per key. A nonnegative
 integer LIMIT applies after sorting the combined result.
 
+Variable-length LISTs use a common child type, e.g. `INTEGER[]` or
+`VARCHAR[][]`. Construct them with `[1, NULL, 3]`, `ARRAY[...]` or LIST_VALUE.
+Indexing starts at one; negative indexes count from the end. Slices include
+both endpoints (`a[2:4]`, `a[:-:-1]`). LENGTH, ARRAY_LENGTH, LIST_EXTRACT,
+LIST_SLICE, LIST_CONTAINS, LIST_POSITION, LIST_APPEND, LIST_PREPEND,
+LIST_REVERSE, FLATTEN and LIST_CONCAT are supported. CONCAT skips NULL
+lists while `||` propagates them. LIST and ARRAY_AGG collect rows in input
+order, including NULLs, and return NULL on empty input. Lists compare
+lexicographically with NULL children last. Nesting is limited to 64 levels;
+computed projections and individual LIST aggregates have a 32 MiB list
+payload budget. No fixed-size arrays, string-to-list parsing, UNNEST,
+lambda expressions or aggregate-local ordering.
+
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
 `CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are
