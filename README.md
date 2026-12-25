@@ -26,7 +26,8 @@ comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
-A nonnegative integer LIMIT applies after sorting the combined result.
+After sorting the combined result, OFFSET skips rows and LIMIT caps the
+remaining rows. Both accept nonnegative integers, alone or in either order.
 
 WITH definitions are local to their query and can reference earlier definitions.
 They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
@@ -255,7 +256,8 @@ See LICENSE.duckdb for upstream attribution.
 | ON CONFLICT and UPDATE FROM | 68/6173 | 2/905 | 70/7078 |
 | DISTINCT reductions, OR and regular expressions | 74/6173 | 2/905 | 76/7078 |
 | LIKE, RETURNING and QUALIFY | 78/6173 | 2/905 | 80/7078 |
-| Common table expressions | 81/6173 | 2/905 | 83/7078 |
+| Integer series, implicit aliases and OFFSET | 83/6173 | 3/905 | 86/7078 |
+| Common table expressions | 88/6173 | 3/905 | 91/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and

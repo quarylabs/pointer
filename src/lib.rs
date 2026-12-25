@@ -108,8 +108,7 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
-        } else if self.keyword("abs") {
-            self.expect(Token::LParen)?;
+        } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))

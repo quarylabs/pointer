@@ -137,6 +137,7 @@ impl Cte {
                 || !self.query.ctes.is_empty()
                 || !self.query.order.is_empty()
                 || self.query.limit.is_some()
+                || self.query.offset != 0
             {
                 return Err("expected anchor UNION ALL recursive member".into());
             }
