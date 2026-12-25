@@ -162,3 +162,13 @@ fn rejects_invalid_arguments() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn re2_literals_are_not_rust_operators() {
+    assert_eq!(
+        row("SELECT regexp_full_match('<tag>', regexp_escape('<tag>')),
+        regexp_full_match('tag', regexp_escape('<tag>')),
+        regexp_full_match('a&_1', '[[:alnum:]&&_0-9]+')"),
+        [Value::Bool(true), Value::Bool(false), Value::Bool(true)]
+    );
+}

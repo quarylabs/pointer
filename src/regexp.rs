@@ -283,10 +283,15 @@ fn re2_pattern(pattern: &str) -> Result<String> {
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
+            // RE2 has no class intersection or symmetric difference.
+            if matches!(c, '&' | '~') {
+                result.push('\\');
+            }
             result.push(c);
             continue;
         }
         match chars.next() {
+            Some(c @ ('<' | '>')) => result.push(c),
             Some('d') => result.push_str("[0-9]"),
             Some('D') => result.push_str("[^0-9]"),
             Some('w') => result.push_str("[0-9A-Za-z_]"),
