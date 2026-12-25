@@ -40,6 +40,25 @@ impl GroupKey {
     }
 }
 
+// Ordered integer keys need only the previous non-NULL key and a NULL flag.
+// Check order before mutating so unsorted inputs can still use the hash set.
+fn group_ordered_integers(rows: &mut Vec<super::Row>, slot: usize) -> bool {
+    if !rows
+        .iter()
+        .filter_map(|row| row[slot].integer())
+        .is_sorted()
+    {
+        return false;
+    }
+    let mut last = None;
+    let mut seen_null = false;
+    rows.retain(|row| match row[slot].integer() {
+        Some(key) => last.replace(key) != Some(key),
+        None => !std::mem::replace(&mut seen_null, true),
+    });
+    true
+}
+
 const MAX_PRODUCT_ROWS: usize = 1_000_000;
 
 #[derive(Clone, Default)]
@@ -207,14 +226,14 @@ impl Input {
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
+        self.columns.extend(right.columns);
         if let Some(expr) = &mut on {
-            expr.bind(&self.names)?;
+            expr.bind(&self.names, &self.columns)?;
         }
         let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
             self.names.truncate(left_width);
-        } else {
-            self.columns.extend(right.columns);
+            self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
@@ -226,7 +245,7 @@ impl Input {
             for (i, r) in right.rows.iter().enumerate() {
                 left.extend_from_slice(r);
                 let hit = match &on {
-                    Some(expr) => expr.matches_filter(&left)?,
+                    Some(expr) => expr.matches_filter(&left, false)?,
                     None => true,
                 };
                 if hit && !existence {
@@ -279,7 +298,8 @@ enum Relation {
 fn range(args: Vec<Expr>) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
-    for arg in args {
+    for mut arg in args {
+        arg.bind(&[], &[])?;
         match arg.eval(&[])? {
             Value::Int(n) => bounds.push(i128::from(n)),
             Value::BigInt(n) => bounds.push(i128::from(n)),
@@ -734,9 +754,12 @@ impl Session {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for row in rows {
+                    for mut row in rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
+                        }
+                        for expr in &mut row {
+                            expr.bind(&[], &[])?;
                         }
                         data.rows
                             .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
@@ -905,10 +928,10 @@ impl Session {
             rows: vec![vec![]],
         });
         if let Some(x) = &mut filter {
-            x.bind(&names)?
+            x.bind(&names, &columns)?
         }
         let group = if let Some(mut key) = group {
-            key.bind(&names)?;
+            key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
                 return Err("expected GROUP BY column".into());
             };
@@ -927,13 +950,13 @@ impl Session {
                     match &mut agg {
                         Aggregate::Count(arg) => {
                             if let Some(x) = arg {
-                                x.bind(&names)?;
+                                x.bind(&names, &columns)?;
                             }
                             exprs.push(Expr::Literal(Value::BigInt(0)));
                             types.push(Type::BigInt);
                         }
                         Aggregate::Sum(x) => {
-                            x.bind(&names)?;
+                            x.bind(&names, &columns)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(match x.ty(&columns) {
                                 Type::Float | Type::Double => Type::Double,
@@ -946,7 +969,7 @@ impl Session {
                             });
                         }
                         Aggregate::Min(x) => {
-                            x.bind(&names)?;
+                            x.bind(&names, &columns)?;
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(x.ty(&columns));
                         }
@@ -968,7 +991,7 @@ impl Session {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    x.bind(&names)?;
+                    x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -1007,7 +1030,9 @@ impl Session {
             && group.is_none_or(|slot| columns[slot] != Type::Double)
         {
             out.rows = rows;
-            if let Some(slot) = group {
+            if let Some(slot) = group
+                && !(columns[slot].integer() && group_ordered_integers(&mut out.rows, slot))
+            {
                 let mut seen = HashSet::new();
                 seen.try_reserve(out.rows.len())
                     .map_err(|_| "not enough memory for grouping")?;
@@ -1019,7 +1044,7 @@ impl Session {
         let mut groups = HashMap::new();
         for mut row in rows {
             if let Some(x) = &filter
-                && !x.matches_filter(&row)?
+                && !x.matches_filter(&row, true)?
             {
                 continue;
             }

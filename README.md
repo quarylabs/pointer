@@ -28,6 +28,13 @@ positions, or ALL for every output column in order, with ASC/DESC and
 NULLS FIRST/LAST (default last). A nonnegative
 integer LIMIT applies after sorting the combined result.
 
+Searched and simple CASE support nested results, optional ELSE (default NULL)
+and first-match evaluation. Simple CASE accepts lists and comparisons such as
+`CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are
+also supported. Conditional branches bind before evaluation; only the selected
+result is evaluated. Numeric results widen to a common type. WHERE and WHEN
+accept numeric predicates (zero is false); JOIN ON requires booleans.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products are capped at one million rows. WHERE supports three-valued AND.
@@ -104,8 +111,9 @@ See LICENSE.duckdb for upstream attribution.
 | Table changes and row mutations | 35/6173 | 0/905 | 35/7078 |
 | Row reuse and bounded top-N sorting | 36/6173 | 0/905 | 36/7078 |
 | Wider integers and aggregate types | 38/6173 | 1/905 | 39/7078 |
+| Conditional expressions | 41/6173 | 1/905 | 42/7078 |
 
-The empty repository had no measured baseline. These 39 files cover
-208 records, not a representative percentage of DuckDB functionality.
+The empty repository had no measured baseline. These 42 files cover
+237 records, not a representative percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
 case_insensitive_caps) check only statement success, not query results.
