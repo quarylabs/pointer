@@ -2,6 +2,18 @@ use Value::{Blob, Int, Null, Text};
 use pointer::{Session, Value};
 
 #[test]
+fn mixed_binary_results_are_not_silently_stored_as_text() {
+    let mut db = Session::default();
+    assert!(
+        db.execute_one(
+            r"create table t as select b||b as x from (values (blob '\x80'),('a')) t(b)"
+        )
+        .unwrap_err()
+        .contains("mixed column types")
+    );
+}
+
+#[test]
 fn every_byte_round_trips_through_storage_and_text() {
     let mut db = Session::default();
     let bytes: Vec<u8> = (0..=255).collect();

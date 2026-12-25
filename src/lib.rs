@@ -349,6 +349,9 @@ impl Expr {
                 Token::StringConcat => match (l.ty(columns), r.ty(columns)) {
                     (Type::Blob, Type::Blob) => Type::Blob,
                     (Type::Null, _) | (_, Type::Null) => Type::Null,
+                    (Type::Mixed, Type::Mixed | Type::Blob) | (Type::Blob, Type::Mixed) => {
+                        Type::Mixed
+                    }
                     _ => Type::Text,
                 },
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
