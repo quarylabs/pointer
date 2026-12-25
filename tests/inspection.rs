@@ -186,3 +186,21 @@ fn copied_columns_preserve_spelling_without_changing_bindings() {
         [vec![text("Mixed")], vec![text("Renamed")]]
     );
 }
+
+#[test]
+fn defaults_remain_valid_expressions() {
+    let mut db = Session::default();
+    db.execute_one("create table src(n int default -(-1), b bool default true)")
+        .unwrap();
+    let rows = db.execute_one("describe src").unwrap().rows;
+    let sql = format!(
+        "create table dst(i int, n int default {}, b bool default {})",
+        rows[0][4], rows[1][4]
+    );
+    db.execute_one(&sql).unwrap();
+    db.execute_one("insert into dst(i) values (0)").unwrap();
+    assert_eq!(
+        db.execute_one("select n,b from dst").unwrap().rows,
+        [vec![Value::Int(1), Value::Bool(true)]]
+    );
+}

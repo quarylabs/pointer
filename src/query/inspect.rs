@@ -145,9 +145,16 @@ impl Expr {
     pub(super) fn default_sql(&self) -> Result<String> {
         Ok(match self {
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
-            Self::Literal(Value::Bool(b)) => format!("CAST('{b}' AS BOOLEAN)"),
+            Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(v) => v.to_string(),
-            Self::Neg(x) => format!("-{}", x.default_sql()?),
+            Self::Neg(x) => {
+                let operand = x.default_sql()?;
+                if operand.starts_with('-') {
+                    format!("-({operand})")
+                } else {
+                    format!("-{operand}")
+                }
+            }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
