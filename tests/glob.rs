@@ -1,6 +1,27 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn implicit_glob_alias_at_projection_boundaries() {
+    let mut db = Session::default();
+    for sql in [
+        "select 'a' glob",
+        "select 'a' glob;",
+        "select 'a' glob, 1",
+        "select 'a' glob from range(1)",
+        "select 'a' glob order by 1",
+        "select * from (select 'a' glob) t",
+    ] {
+        let result = db.execute_one(sql).unwrap();
+        assert_eq!(result.names[0], "glob", "{sql}");
+        assert_eq!(result.rows[0][0], Text("a".into()), "{sql}");
+    }
+    let result = db
+        .execute_one("select 'abc' glob view from (select 'a*' as view) t")
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true)]]);
+}
+
+#[test]
 fn unicode_classes_and_escapes() {
     let result = Session::default()
         .execute_one(

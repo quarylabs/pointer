@@ -66,6 +66,29 @@ impl Parser {
             _ => Err("expected type".into()),
         }
     }
+    fn glob_operator(&mut self) -> bool {
+        use sqlparser::keywords::Keyword;
+        // At a projection boundary, GLOB can be an implicit column alias.
+        match self.tokens.as_slice().get(1) {
+            None | Some(Token::EOF | Token::SemiColon | Token::Comma | Token::RParen) => false,
+            Some(Token::Word(w))
+                if matches!(
+                    w.keyword,
+                    Keyword::FROM
+                        | Keyword::WHERE
+                        | Keyword::GROUP
+                        | Keyword::HAVING
+                        | Keyword::ORDER
+                        | Keyword::LIMIT
+                        | Keyword::OFFSET
+                        | Keyword::UNION
+                ) =>
+            {
+                false
+            }
+            _ => self.keyword("glob"),
+        }
+    }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
         if depth > 64 {
             return Err("expression depth limit".into());
@@ -163,7 +186,7 @@ impl Parser {
                 left = Expr::Cast(Box::new(left), self.ty()?);
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
-            } else if min <= 4 && self.keyword("glob") {
+            } else if min <= 4 && self.glob_operator() {
                 left = Expr::TextCall(TextFn::Glob, vec![left, self.expr(5, depth + 1)?]);
             } else if min <= 3 && self.keyword("is") {
                 let negated = self.keyword("not");
