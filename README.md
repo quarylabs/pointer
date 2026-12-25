@@ -132,8 +132,9 @@ Neither directive counts as a SQL check.
 
 Outside a transaction, the connection that loaded the temporary database
 can run `CHECKPOINT` to replace its private snapshot with committed data.
-`SELECT * FROM pragma_database_size()` reports the last checkpoint visible
-to the catalog, not pending changes. The name is `temporary` or `memory`;
+`SELECT * FROM pragma_database_size()` reports the latest physical checkpoint
+across connections, even in a transaction, not pending changes.
+The name is `temporary` or `memory`;
 the size is the file length in bytes (zero without a file). On Unix,
 `total_blocks` and `used_blocks` count the file's allocated 512-byte units
 as reported by the OS. There is no internal free list (`free_blocks = 0`).

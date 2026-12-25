@@ -120,9 +120,13 @@ impl Catalog {
         let metadata = self
             .checkpoint
             .as_deref()
-            .map(File::metadata)
-            .transpose()
-            .map_err(storage_error)?;
+            .map(|file| {
+                file.lock()
+                    .map_err(storage_error)?
+                    .metadata()
+                    .map_err(storage_error)
+            })
+            .transpose()?;
         let bytes = metadata.as_ref().map_or(0, std::fs::Metadata::len);
         let (block_size, blocks, free) = match &metadata {
             #[cfg(unix)]
@@ -204,11 +208,16 @@ impl Session {
         if !self.temporary_owner {
             return Err("checkpoint requires the temporary database owner".into());
         }
-        let mut catalog = self.committed.lock().map_err(storage_error)?;
+        let catalog = self.committed.lock().map_err(storage_error)?;
         // Publish only a fully written snapshot, leaving the old one intact on error.
         let mut file = tempfile::tempfile().map_err(storage_error)?;
         catalog.write_snapshot(&mut file)?;
-        catalog.checkpoint = Some(Arc::new(file));
+        // All catalog snapshots share one physical file slot, even during BEGIN.
+        let current = catalog
+            .checkpoint
+            .as_ref()
+            .ok_or("missing temporary database")?;
+        *current.lock().map_err(storage_error)? = file;
         Ok(())
     }
 
@@ -217,7 +226,7 @@ impl Session {
         drop(self);
         let file = tempfile::tempfile().map_err(storage_error)?;
         let fresh = Catalog {
-            checkpoint: Some(Arc::new(file)),
+            checkpoint: Some(Arc::new(Mutex::new(file))),
             ..Catalog::default()
         };
         Ok(Self {
@@ -254,7 +263,10 @@ impl Session {
             .checkpoint
             .take()
             .ok_or("missing temporary database")?;
-        let mut file = Arc::try_unwrap(snapshot).map_err(|_| "snapshot still in use")?;
+        let mut file = Arc::try_unwrap(snapshot)
+            .map_err(|_| "snapshot still in use")?
+            .into_inner()
+            .map_err(storage_error)?;
         file.rewind().map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
         catalog.write_snapshot(&mut file)?;
@@ -288,7 +300,7 @@ impl Snapshot {
                 .tables
                 .insert(name, Arc::new(StoredTable::new(table, defaults)));
         }
-        catalog.checkpoint = Some(Arc::new(self.file));
+        catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
         Ok(Session {
             temporary_owner: true,
             committed: Arc::new(Mutex::new(catalog)),
@@ -301,7 +313,7 @@ impl Snapshot {
 mod tests {
     use super::*;
 
-    fn snapshot_file(db: &Session) -> Arc<File> {
+    fn snapshot_file(db: &Session) -> Arc<Mutex<File>> {
         db.committed.lock().unwrap().checkpoint.clone().unwrap()
     }
 
@@ -356,7 +368,7 @@ mod tests {
         )
         .unwrap();
         let row = sizes(&mut db);
-        let meta = snapshot_file(&db).metadata().unwrap();
+        let meta = snapshot_file(&db).lock().unwrap().metadata().unwrap();
         assert_eq!(row[0], Value::Text("temporary".into()));
         assert_eq!(row[1], Value::Text(format!("{} bytes", meta.len())));
         assert!(row[6..].iter().all(|v| *v == Value::Null));
@@ -390,7 +402,7 @@ mod tests {
         db.execute_one("DROP TABLE test").unwrap();
         assert_eq!(sizes(&mut db)[1], row[1]);
         db.execute_one("CHECKPOINT").unwrap();
-        let smaller = snapshot_file(&db).metadata().unwrap().len();
+        let smaller = snapshot_file(&db).lock().unwrap().metadata().unwrap().len();
         assert!(smaller < meta.len());
         let mut db = db.restart().unwrap();
         assert_eq!(sizes(&mut db)[1], Value::Text(format!("{smaller} bytes")));
@@ -403,10 +415,38 @@ mod tests {
         let mut other = owner.connect();
         let file = Arc::downgrade(&snapshot_file(&owner));
         drop(owner);
-        let len = file.upgrade().unwrap().metadata().unwrap().len();
+        let len = file
+            .upgrade()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len();
         assert_eq!(sizes(&mut other)[1], Value::Text(format!("{len} bytes")));
         drop(other);
         assert!(file.upgrade().is_none());
+    }
+
+    #[test]
+    fn transactions_share_checkpoint_allocation_but_not_rows() {
+        let mut owner = Session::default().load_temporary().unwrap();
+        owner.execute("CREATE TABLE t(i INT); CHECKPOINT").unwrap();
+        let mut reader = owner.connect();
+        reader.execute_one("BEGIN").unwrap();
+        let before = sizes(&mut reader);
+        owner
+            .execute("INSERT INTO t VALUES (1); CHECKPOINT")
+            .unwrap();
+        assert_ne!(sizes(&mut reader)[1], before[1]);
+        assert_eq!(sizes(&mut reader), sizes(&mut owner));
+        assert!(
+            reader
+                .execute_one("SELECT * FROM t")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
     }
 
     #[test]
