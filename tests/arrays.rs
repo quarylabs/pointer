@@ -119,3 +119,18 @@ fn list_operations_cannot_change_a_fixed_width_in_place() {
             .is_err()
     );
 }
+
+#[test]
+fn array_text_can_contain_variable_length_dimensions() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select '[[1,2],[3]]'::integer[][2],
+        try_cast('[[[1], [bad]], NULL]' as integer[1][][2])",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0][0].to_string(), "[[1, 2], [3]]");
+    assert_eq!(rows[0][1].to_string(), "[[[1], [NULL]], NULL]");
+    assert!(db.execute_one("select '[1,2]'::integer[]").is_err());
+}

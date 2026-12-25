@@ -18,9 +18,14 @@ impl List {
     }
 
     pub(crate) fn cast(input: Value, ty: Type, fallible: bool) -> Result<Value> {
+        Self::cast_nested(input, ty, fallible, false)
+    }
+
+    fn cast_nested(input: Value, ty: Type, fallible: bool, in_array: bool) -> Result<Value> {
+        let in_array = in_array || ty.width().is_some();
         let values = match input {
             Value::Array(v) | Value::List(v) => Arc::unwrap_or_clone(v).values,
-            Value::Text(s) if ty.width().is_some() => match parse_children(&s) {
+            Value::Text(s) if in_array => match parse_children(&s) {
                 Ok(values) => values,
                 Err(_) if fallible => return Ok(Value::Null),
                 Err(e) => return Err(e),
@@ -33,6 +38,9 @@ impl List {
         }
         let child = ty.child()?;
         Self::convert(ty, values, |v| {
+            if in_array && v != Value::Null && matches!(child, Type::List(..)) {
+                return Self::cast_nested(v, child, fallible, true);
+            }
             if fallible {
                 v.try_cast(child)
             } else {
