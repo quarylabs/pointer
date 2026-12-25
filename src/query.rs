@@ -1,10 +1,13 @@
+mod constraint;
 mod mutation;
 mod set;
+mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
+use window::Window;
 
 #[derive(Hash, PartialEq, Eq)]
 enum GroupKey {
@@ -45,7 +48,13 @@ pub(super) struct Table {
 
 pub(super) enum Statement {
     Threads(Option<Expr>),
-    Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
+    Create(
+        String,
+        Vec<String>,
+        Vec<Type>,
+        Vec<Option<Expr>>,
+        Vec<constraint::Definition>,
+    ),
     CreateAs(String, Query),
     Insert(String, Option<Vec<String>>, Query),
     Mutate(String, Mutation),
@@ -58,8 +67,8 @@ pub(super) struct Query {
     order: Vec<SortKey>,
     limit: Option<usize>,
 }
-struct SortKey {
-    column: SortColumn,
+struct SortKey<C = SortColumn> {
+    column: C,
     descending: bool,
     nulls_first: bool,
 }
@@ -89,7 +98,8 @@ impl SortKey {
         };
         Ok(index..index + 1)
     }
-
+}
+impl<C> SortKey<C> {
     fn compare(&self, a: &Value, b: &Value) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
@@ -118,6 +128,7 @@ pub(super) enum Term {
     },
 }
 pub(super) enum Item {
+    Window(Window, Option<String>),
     Star,
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
@@ -373,20 +384,25 @@ impl Parser {
             let mut names = vec![];
             let mut types = vec![];
             let mut defaults = vec![];
+            let mut constraints = vec![];
             loop {
-                let col = self.ident()?;
-                if names.contains(&col) {
-                    return Err(format!("duplicate column {col}"));
+                if let Some(key) = self.table_key()? {
+                    constraints.push(key);
+                } else {
+                    let col = self.ident()?;
+                    if names.contains(&col) {
+                        return Err(format!("duplicate column {col}"));
+                    }
+                    types.push(self.ty()?);
+                    defaults.push(self.column_constraints(&col, &mut constraints)?);
+                    names.push(col);
                 }
-                names.push(col);
-                types.push(self.ty()?);
-                defaults.push(self.column_default()?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
             }
             self.expect(Token::RParen)?;
-            Ok(Statement::Create(name, names, types, defaults))
+            Ok(Statement::Create(name, names, types, defaults, constraints))
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
@@ -486,6 +502,8 @@ impl Parser {
                         let arg = self.expr(0, 0)?;
                         self.expect(Token::RParen)?;
                         items.push(Item::Aggregate(Aggregate::Min(arg), self.alias()?))
+                    } else if let Some(window) = self.ranking_window()? {
+                        items.push(Item::Window(window, self.alias()?))
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
@@ -544,20 +562,8 @@ impl Parser {
                 } else {
                     SortColumn::Name(self.ident()?)
                 };
-                let descending = !self.keyword("asc") && self.keyword("desc");
-                let nulls_first = self.keyword("nulls")
-                    && if self.keyword("first") {
-                        true
-                    } else {
-                        self.require("last")?;
-                        false
-                    };
                 let all = matches!(column, SortColumn::All);
-                order.push(SortKey {
-                    column,
-                    descending,
-                    nulls_first,
-                });
+                order.push(self.sort_key(column)?);
                 if all || !self.eat(Token::Comma) {
                     break;
                 }
@@ -572,6 +578,21 @@ impl Parser {
             ops,
             order,
             limit,
+        })
+    }
+    fn sort_key<C>(&mut self, column: C) -> Result<SortKey<C>> {
+        let descending = !self.keyword("asc") && self.keyword("desc");
+        let nulls_first = self.keyword("nulls")
+            && if self.keyword("first") {
+                true
+            } else {
+                self.require("last")?;
+                false
+            };
+        Ok(SortKey {
+            column,
+            descending,
+            nulls_first,
         })
     }
     fn nonnegative_integer(&mut self) -> Result<usize> {
@@ -770,7 +791,7 @@ impl Catalog {
                 self.tables
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
-            Statement::Create(name, names, types, defaults) => {
+            Statement::Create(name, names, types, defaults, constraints) => {
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
@@ -786,8 +807,11 @@ impl Catalog {
                         rows: vec![],
                     },
                 };
-                self.tables
-                    .insert(name, Arc::new(StoredTable::new(table, defaults)));
+                let mut stored = StoredTable::new(table, defaults);
+                for def in constraints {
+                    stored.add_constraint(def)?;
+                }
+                self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
             Statement::Insert(name, columns, q) => {
@@ -974,8 +998,19 @@ impl Catalog {
         let mut out = Output::default();
         let mut exprs = vec![];
         let mut aggregates = vec![];
+        let mut windows = vec![];
         for item in items {
             match item {
+                Item::Window(mut window, alias) => {
+                    for key in &mut window.keys {
+                        key.column.bind(&names)?;
+                    }
+                    out.names
+                        .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
+                    windows.push((exprs.len(), window));
+                    exprs.push(Expr::Literal(Value::Null));
+                    types.push(Type::Int);
+                }
                 Item::Aggregate(mut agg, alias) => {
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
@@ -1032,6 +1067,9 @@ impl Catalog {
             }
             Ok(values)
         };
+        if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
+            return Err("ranking over grouped results requires a derived table".into());
+        }
         if let Some(slot) = group {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
@@ -1048,6 +1086,25 @@ impl Catalog {
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() {
             check_union_size(prior_rows, rows.len())?;
+        }
+        if !windows.is_empty() {
+            let mut selected = Vec::new();
+            for row in rows.iter() {
+                if let Some(x) = &filter
+                    && !x.matches_filter(row)?
+                {
+                    continue;
+                }
+                selected.push(row);
+            }
+            check_union_size(prior_rows, selected.len())?;
+            for row in &selected {
+                out.rows.push(project(row)?);
+            }
+            for (slot, window) in windows {
+                window.apply(&selected, &mut out.rows, slot)?;
+            }
+            return Ok(Table { types, data: out });
         }
         // Identity projections can reuse the scan, unless grouping must widen the key.
         if filter.is_none()
