@@ -149,6 +149,7 @@ impl Expr {
         Ok(match self {
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            Self::Literal(v @ Value::Blob(_)) => format!("BLOB '{v}'"),
             Self::Literal(v) => v.to_string(),
             Self::Regex(call) => {
                 let args = call

@@ -25,6 +25,21 @@ fn concatenation_in_both_between_bounds() {
 }
 
 #[test]
+fn described_blob_defaults_can_be_reused() {
+    let mut db = Session::default();
+    db.execute_one(r"create table t(i int default octet_length('a''\xff'))")
+        .unwrap();
+    let info = db.execute_one("describe t").unwrap();
+    let Text(default) = &info.rows[0][4] else {
+        panic!("missing default")
+    };
+    assert_eq!(
+        db.execute_one(&format!("select {default}")).unwrap().rows[0],
+        [Int(3)]
+    );
+}
+
+#[test]
 fn every_byte_round_trips_through_storage_and_text() {
     let mut db = Session::default();
     let bytes: Vec<u8> = (0..=255).collect();
