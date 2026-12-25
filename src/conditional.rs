@@ -144,10 +144,13 @@ impl Case {
             arm.result.bind(names, columns)?;
         }
         self.fallback.bind(names, columns)?;
-        self.ty = result_type(
-            self.arms.iter().map(|a| &a.result).chain([&self.fallback]),
-            columns,
-        )?;
+        let results = self.arms.iter().map(|a| &a.result);
+        // Nested field order starts with ELSE. Preserve scalar promotion order.
+        self.ty = if self.fallback.ty(columns).depth() > 0 {
+            result_type(std::iter::once(&self.fallback).chain(results), columns)?
+        } else {
+            result_type(results.chain([&self.fallback]), columns)?
+        };
         Ok(())
     }
 
@@ -172,10 +175,10 @@ impl Case {
                     test.matches_filter(row, true)?
                 };
                 if matches {
-                    return arm.result.eval(row)?.cast(self.ty);
+                    return arm.result.eval(row)?.cast_to(&self.ty);
                 }
             }
         }
-        self.fallback.eval(row)?.cast(self.ty)
+        self.fallback.eval(row)?.cast_to(&self.ty)
     }
 }

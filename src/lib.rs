@@ -1,3 +1,6 @@
+mod structs;
+pub use structs::Struct;
+use structs::StructFn;
 mod list;
 pub use list::List;
 use list::ListFn;
@@ -71,7 +74,22 @@ impl Parser {
         }
     }
     fn ty(&mut self) -> Result<Type> {
+        self.nested_type(0)
+    }
+    fn nested_type(&mut self, depth: u8) -> Result<Type> {
+        if depth > 64 {
+            return Err("type depth limit".into());
+        }
         let mut ty = match self.tokens.next() {
+            Some(Token::Word(w))
+                if w.value.eq_ignore_ascii_case("struct")
+                    || w.value.eq_ignore_ascii_case("row") =>
+            {
+                self.struct_type(depth, false)
+            }
+            Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("tuple") => {
+                self.struct_type(depth, true)
+            }
             Some(Token::Word(w))
                 if matches!(
                     w.value.to_ascii_lowercase().as_str(),
@@ -104,12 +122,38 @@ impl Parser {
         if depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if let Some(list) = self.list_expr(depth)? {
+        let mut left = if let Some(s) = self.struct_expr(depth)? {
+            s
+        } else if let Some(list) = self.list_expr(depth)? {
             list
+        } else if self
+            .tokens
+            .as_slice()
+            .starts_with(&[Token::LParen, Token::RParen])
+        {
+            self.tokens.next();
+            self.tokens.next();
+            Expr::StructCall(StructFn::Pack(false, vec![]), vec![], Type::Null)
         } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
-            self.expect(Token::RParen)?;
-            x
+            if self.eat(Token::Comma) {
+                let mut args = vec![x];
+                while self.peek() != &Token::RParen {
+                    args.push(self.expr(0, depth + 1)?);
+                    if !self.eat(Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(Token::RParen)?;
+                Expr::StructCall(
+                    StructFn::Pack(false, vec![None; args.len()]),
+                    args,
+                    Type::Null,
+                )
+            } else {
+                self.expect(Token::RParen)?;
+                x
+            }
         } else if self.eat(Token::Plus) {
             Expr::Numeric(
                 NumericFn::Positive,
@@ -255,6 +299,12 @@ impl Parser {
         loop {
             if self.eat(Token::LBracket) {
                 left = self.subscript(left, depth)?;
+            } else if self.eat(Token::Period) {
+                left = Expr::StructCall(
+                    StructFn::Extract,
+                    vec![left, Expr::Literal(Value::Text(self.ident()?))],
+                    Type::Null,
+                );
             } else if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?, false);
             } else if self.eat(Token::ExclamationMark) {
@@ -302,6 +352,7 @@ impl Parser {
     }
 }
 enum Expr {
+    StructCall(StructFn, Vec<Expr>, Type),
     ListCall(ListFn, Vec<Expr>, Type),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
@@ -326,7 +377,8 @@ impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
-            Self::ListCall(_, args, _)
+            Self::StructCall(_, args, _)
+            | Self::ListCall(_, args, _)
             | Self::Numeric(_, args, _)
             | Self::Calendar(_, args)
             | Self::TextCall(_, args)
@@ -356,6 +408,19 @@ impl Expr {
                 for arg in args {
                     arg.bind(names, columns)?;
                     function.check(arg.ty(columns))?;
+                }
+            }
+            Self::StructCall(function, args, ty) => {
+                for arg in args.iter_mut() {
+                    arg.bind(names, columns)?;
+                }
+                if matches!(function, StructFn::Subscript)
+                    && !matches!(args[0].ty(columns), Type::Struct(_))
+                {
+                    let ty = ListFn::Extract.bind(args, columns)?;
+                    *self = Self::ListCall(ListFn::Extract, std::mem::take(args), ty);
+                } else {
+                    *ty = function.bind(args, columns)?;
                 }
             }
             Self::ListCall(function, args, ty) => {
@@ -410,6 +475,21 @@ impl Expr {
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
             Self::Column(qualifier, name) => {
+                if let Some(base) = qualifier
+                    && !names
+                        .iter()
+                        .any(|(q, n)| q.as_ref() == Some(base) && n == name)
+                {
+                    *self = Self::StructCall(
+                        StructFn::Extract,
+                        vec![
+                            Self::Column(None, base.clone()),
+                            Self::Literal(Value::Text(name.clone())),
+                        ],
+                        Type::Null,
+                    );
+                    return self.bind(names, columns);
+                }
                 let mut slots = names
                     .iter()
                     .enumerate()
@@ -430,9 +510,11 @@ impl Expr {
                 l.bind(names, columns)?;
                 r.bind(names, columns)?;
                 let (a, b) = (l.ty(columns), r.ty(columns));
-                if matches!(a, Type::List(..)) || matches!(b, Type::List(..)) {
-                    let ty = a.common(b);
-                    if *op == Token::Plus && ty != Type::Mixed {
+                if matches!(a, Type::List(..) | Type::Struct(_))
+                    || matches!(b, Type::List(..) | Type::Struct(_))
+                {
+                    let ty = a.clone().common(b.clone());
+                    if *op == Token::Plus && matches!(ty, Type::List(_)) {
                         let Self::Binary(l, _, r) =
                             std::mem::replace(self, Self::Literal(Value::Null))
                         else {
@@ -452,10 +534,10 @@ impl Expr {
                                 | Token::GtEq
                         )
                     {
-                        return Err("incompatible list operands".into());
+                        return Err("incompatible nested operands".into());
                     }
                     if a != ty {
-                        l.coerce(ty)
+                        l.coerce(ty.clone())
                     }
                     if b != ty {
                         r.coerce(ty)
@@ -523,11 +605,13 @@ impl Expr {
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
-            Self::Case(case) => case.ty,
-            Self::Coalesce(_, ty) => *ty,
+            Self::Case(case) => case.ty.clone(),
+            Self::Coalesce(_, ty) => ty.clone(),
             Self::Concat(_) => Type::Text,
             Self::TypeOf(..) => Type::Text,
-            Self::ListCall(_, _, ty) | Self::Numeric(_, _, ty) => *ty,
+            Self::StructCall(_, _, ty) | Self::ListCall(_, _, ty) | Self::Numeric(_, _, ty) => {
+                ty.clone()
+            }
             Self::Calendar(function, _) => function.ty(),
             Self::TextCall(TextFn::Concat, args)
                 if args.iter().any(|arg| arg.ty(columns) == Type::Null) =>
@@ -536,10 +620,10 @@ impl Expr {
             }
             Self::TextCall(function, _) => function.ty(),
             Self::NullIf(x, _) => x.ty(columns),
-            Self::Slot(i) => columns[*i],
+            Self::Slot(i) => columns[*i].clone(),
             Self::Literal(v) => v.ty(),
             Self::IsNull(..) | Self::And(..) => Type::Bool,
-            Self::Cast(_, t, _) => *t,
+            Self::Cast(_, t, _) => t.clone(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -580,8 +664,9 @@ impl Expr {
         match self {
             Self::Case(case) => case.eval(row),
             Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?)),
-            Self::ListCall(function, args, ty) => function.eval(args, *ty, row),
-            Self::Numeric(function, args, ty) => function.eval(args, *ty, row),
+            Self::StructCall(function, args, ty) => function.eval(args, ty, row),
+            Self::ListCall(function, args, ty) => function.eval(args, ty.clone(), row),
+            Self::Numeric(function, args, ty) => function.eval(args, ty.clone(), row),
             Self::Calendar(function, args) => function.eval(args, row),
             Self::TextCall(function, args) => function.eval(args, row),
             Self::Concat(args) => {
@@ -605,7 +690,7 @@ impl Expr {
                 for arg in args {
                     let value = arg.eval(row)?;
                     if value != Value::Null {
-                        return value.cast(*ty);
+                        return value.cast(ty.clone());
                     }
                 }
                 Ok(Value::Null)
@@ -625,8 +710,8 @@ impl Expr {
             Self::Literal(v) => Ok(v.clone()),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Abs(x) => x.eval(row)?.unary(true),
-            Self::Cast(x, t, true) => x.eval(row)?.try_cast(*t),
-            Self::Cast(x, t, false) => x.eval(row)?.cast(*t),
+            Self::Cast(x, t, true) => x.eval(row)?.try_cast(t.clone()),
+            Self::Cast(x, t, false) => x.eval(row)?.cast(t.clone()),
             Self::Binary(l, op, r) => {
                 let left = match l.as_ref() {
                     Self::Literal(v) => v,

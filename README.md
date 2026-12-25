@@ -49,6 +49,15 @@ computed projections and individual LIST aggregates have a 32 MiB list
 payload budget. No fixed-size arrays, string-to-list parsing, UNNEST,
 lambda expressions or aggregate-local ordering.
 
+Named STRUCTs preserve field order and spelling; keys bind case-insensitively.
+Use `{x: 1, y: [2]}` or `struct_pack(x := 1, y := [2])`, and read fields with
+`s.x`, `s['x']`, STRUCT_EXTRACT or one-based STRUCT_EXTRACT_AT. STRUCT_INSERT,
+STRUCT_UPDATE and STRUCT_CONCAT return new values. ROW and tuple literals
+produce positional TUPLEs. Named casts align matching keys and fill missing
+fields with NULL; tuple casts match by position. LISTs and STRUCTs can nest
+within the same depth and computed payload limits. No dynamic field keys,
+string-to-struct parsing, star expansion of structs or UNNEST.
+
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
 `CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are

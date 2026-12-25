@@ -94,7 +94,9 @@ impl NumericFn {
                 continue;
             }
             let valid = match self {
-                Self::Binom | Self::Factorial => t.integer() && t.common(Type::Int) == Type::Int,
+                Self::Binom | Self::Factorial => {
+                    t.integer() && t.clone().common(Type::Int) == Type::Int
+                }
                 Self::BitCount | Self::Gcd | Self::Lcm => t.integer() && t != Type::UHugeInt,
                 _ => t.integer() || matches!(t, Type::Float | Type::Double | Type::Decimal(..)),
             };
