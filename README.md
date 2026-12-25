@@ -92,6 +92,11 @@ The target/source product is limited to one million pairs. For duplicate
 matches, all assignments are evaluated but only the last matching source
 row supplies values. Do not rely on a particular order in DuckDB.
 
+INSERT, UPDATE and DELETE accept RETURNING with
+scalar expressions, aliases and wildcards. Results use cast, default-filled
+inserted rows, final updated rows or the original deleted rows. A failed
+projection leaves the whole statement unapplied.
+
 CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
 and column NOT NULL. Any NULL component is invalid for primary keys and
 exempts a row from a UNIQUE check. ALTER TABLE ADD PRIMARY KEY checks existing

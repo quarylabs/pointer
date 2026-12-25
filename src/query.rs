@@ -58,7 +58,13 @@ pub(super) enum Statement {
         Vec<constraint::Definition>,
     ),
     CreateAs(String, Query),
-    Insert(String, Option<Vec<String>>, Query, bool),
+    Insert(
+        String,
+        Option<Vec<String>>,
+        Query,
+        bool,
+        Vec<mutation::Returning>,
+    ),
     Mutate(String, Mutation),
     Read(Query),
 }
@@ -532,10 +538,16 @@ impl Parser {
                 self.require("do")?;
                 self.require("nothing")?;
             }
-            Ok(Statement::Insert(name, columns, query, skip_conflicts))
+            Ok(Statement::Insert(
+                name,
+                columns,
+                query,
+                skip_conflicts,
+                self.returning()?,
+            ))
         } else if self.keyword("update") {
             let name = self.ident()?;
-            let alias = self.alias()?;
+            let alias = self.alias()?.map(|a| a.to_ascii_lowercase());
             self.require("set")?;
             let mut assignments = vec![];
             loop {
@@ -568,13 +580,14 @@ impl Parser {
                     alias,
                     sources,
                     filter: self.filter()?,
+                    returning: self.returning()?,
                 },
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
             Ok(Statement::Mutate(
                 self.ident()?,
-                Mutation::Delete(self.filter()?),
+                Mutation::Delete(self.filter()?, self.returning()?),
             ))
         } else if self.keyword("alter") {
             self.require("table")?;
@@ -942,14 +955,20 @@ impl Catalog {
                 }
                 self.tables.insert(name, Arc::new(stored));
             }
-            Statement::Mutate(name, change) => self.mutate(name, change)?,
-            Statement::Insert(name, columns, q, skip_conflicts) => {
+            Statement::Mutate(name, change) => return self.mutate(name, change),
+            Statement::Insert(name, columns, q, skip_conflicts, returning) => {
                 let data = self.query(q)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data, skip_conflicts)?;
+                return Arc::make_mut(table).insert(
+                    &name,
+                    columns,
+                    data,
+                    skip_conflicts,
+                    returning,
+                );
             }
         }
         Ok(Output::default())
