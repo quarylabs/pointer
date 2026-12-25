@@ -191,3 +191,16 @@ fn concurrent_consumers_share_one_counter() {
     assert_eq!(values, (1..=2000).collect::<Vec<_>>());
     scalar(&mut s, "SELECT currval('s')", 2000);
 }
+
+#[test]
+fn bigint_text_bounds() {
+    let mut s = Session::default();
+    s.execute("create table ids(id bigint)").unwrap();
+    assert!(
+        s.execute_one("insert into ids values ('-9223372036854775809')")
+            .is_err()
+    );
+    s.execute("insert into ids values ('-9223372036854775808')")
+        .unwrap();
+    scalar(&mut s, "select id from ids", i64::MIN);
+}

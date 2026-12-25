@@ -99,9 +99,13 @@ impl Value {
         }
         if t == Type::BigInt
             && let Self::Text(s) = &self
-            && let Ok(n) = s.trim().parse()
+            && !s.contains(['.', 'e', 'E'])
         {
-            return Ok(Self::BigInt(n));
+            return s
+                .trim()
+                .parse()
+                .map(Self::BigInt)
+                .map_err(|_| "invalid BIGINT cast".into());
         }
         let n = match &self {
             Self::Text(s) => s
