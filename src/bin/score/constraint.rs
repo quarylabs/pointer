@@ -115,6 +115,16 @@ insert into t values (1,2,'violates primary key constraint')";
     }
 
     #[test]
+    fn stored_conflict_precedes_earlier_incoming_duplicate() {
+        let sql = "insert into t values (3,4,null),(3,4,null),(1,2,null)";
+        assert!(passes(
+            sql,
+            r#"Duplicate key "b: 2, a: 1" violates primary key constraint."#
+        ));
+        assert!(!passes(sql, "PRIMARY KEY or UNIQUE constraint violation"));
+    }
+
+    #[test]
     fn check_site_matters() {
         let batch = "insert into t values (3,4,null),(3,4,null)";
         assert!(passes(batch, "PRIMARY KEY or UNIQUE constraint violation"));

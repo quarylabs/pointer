@@ -156,6 +156,7 @@ impl Constraint {
         } else {
             0
         });
+        let mut batch_duplicate = None;
         for (index, row) in rows.enumerate() {
             if let Some(&slot) = self
                 .columns
@@ -193,22 +194,34 @@ impl Constraint {
                     Check::Commit => Conflict::Commit,
                     Check::Build => Conflict::Build,
                 };
-                let key = self
-                    .columns
-                    .iter()
-                    .map(|&i| (names[i].clone(), row[i].to_string()))
-                    .collect();
-                return Err(Error::Constraint(Violation::Duplicate {
-                    kind: if self.primary() {
-                        KeyKind::Primary
-                    } else {
-                        KeyKind::Unique
-                    },
-                    key,
-                    conflict,
-                }));
+                // Stored keys are verified before the incoming keys are appended.
+                if conflict == Conflict::Batch {
+                    batch_duplicate.get_or_insert(row);
+                    continue;
+                }
+                return Err(self.duplicate(names, row, conflict));
             }
         }
+        if let Some(row) = batch_duplicate {
+            return Err(self.duplicate(names, row, Conflict::Batch));
+        }
         Ok(())
+    }
+
+    fn duplicate(&self, names: &[String], row: &Row, conflict: Conflict) -> Error {
+        let key = self
+            .columns
+            .iter()
+            .map(|&i| (names[i].clone(), row[i].to_string()))
+            .collect();
+        Error::Constraint(Violation::Duplicate {
+            kind: if self.primary() {
+                KeyKind::Primary
+            } else {
+                KeyKind::Unique
+            },
+            key,
+            conflict,
+        })
     }
 }
