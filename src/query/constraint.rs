@@ -181,9 +181,22 @@ impl Constraint {
         &self,
         table: &str,
         names: &[String],
-        rows: impl Iterator<Item = &'a Row>,
+        rows: impl Iterator<Item = &'a Row> + Clone,
         mut check: Check<'_>,
     ) -> Result<()> {
+        // Strict order across the entire write proves uniqueness without a key map.
+        // On disorder or NULL, keep the original iterator for conflict diagnostics.
+        if self.primary()
+            && let &[slot] = self.columns.as_slice()
+        {
+            let mut previous = None;
+            if rows.clone().all(|row| match row[slot] {
+                Value::Int(n) => previous.replace(n).is_none_or(|last| last < n),
+                _ => false,
+            }) {
+                return Ok(());
+            }
+        }
         // Every primary key needs an entry; avoid rehashing large appends.
         let mut seen = HashMap::with_capacity(if self.primary() {
             rows.size_hint().0

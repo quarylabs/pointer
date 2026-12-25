@@ -6,6 +6,43 @@ fn rejected(db: &mut Session, sql: &str, reason: &str) {
 }
 
 #[test]
+fn ordered_primary_keys_check_the_entire_append() {
+    use pointer::{Conflict, Error, Violation};
+
+    let mut db = Session::default();
+    db.execute(
+        "create table t(v int, id int primary key);
+         insert into t select 0, range from range(100000);
+         insert into t values (0,100000),(0,100001)",
+    )
+    .unwrap();
+    for (values, expected) in [
+        ("(0,100001),(0,100002)", Conflict::Existing),
+        ("(0,100002),(0,100003),(0,100002)", Conflict::Batch),
+    ] {
+        let err = db
+            .execute_one_detailed(&format!("insert into t values {values}"))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Constraint(Violation::Duplicate { conflict, .. }) if conflict == expected)
+        );
+    }
+    rejected(
+        &mut db,
+        "insert into t values (0,100002),(0,null)",
+        "NOT NULL",
+    );
+    db.execute("insert into t values (0,100003),(0,100002)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select id from t where id >= 100002 order by id")
+            .unwrap()
+            .rows,
+        [vec![Value::Int(100002)], vec![Value::Int(100003)]]
+    );
+}
+
+#[test]
 fn keys_bind_after_columns_and_check_cast_rows_atomically() {
     let mut db = Session::default();
     db.execute(
