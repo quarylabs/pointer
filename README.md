@@ -105,10 +105,19 @@ Sequential `loop i start end` (nonnegative i32 bounds, exclusive end) and
 `foreach name value ...` can nest and run in the same session until `endloop`.
 Bindings replace `{name}` or `${name}` in SQL only. Foreach supports literal
 tokens, comma-separated tuples and the pinned signed, unsigned, integral,
-numeric and alltypes collections. Empty loops, exclusions, dynamic collections,
-parallel loops and control flow like `continue` are nonpasses.
+numeric and alltypes collections.
+
+`concurrentloop i start end` runs each iteration on its own scoped thread and
+connection to the file's database. Workers inherit outer bindings but not
+uncommitted changes. Sequential loops may run inside a worker. All workers
+must finish successfully before the next record runs. Autocommit reads on
+shared connections use snapshots; autocommit writes and commit publication
+take the catalog lock. Scheduling and commit order are unspecified.
+Nested parallel loops, named connections inside workers, more than 64 workers,
+`concurrentforeach`, empty loops, exclusions, dynamic collections and control
+flow like `continue` are nonpasses.
 Single-line `require` checks use the worker target for `64bit`, `linux`,
-`windows`, `notwindows`, `notmingw` and `notmusl`. One in-memory session per
+`windows`, `notwindows`, `notmingw` and `notmusl`. One in-memory database per
 file satisfies `skip_reload`, `noforcestorage` and `no_force_storage`.
 Unmet or unknown requirements fail rather than skip. A file or loop body
 with only requirements cannot pass.
@@ -129,6 +138,7 @@ See LICENSE.duckdb for upstream attribution.
 | Row reuse and bounded top-N sorting | 36/6173 | 0/905 | 36/7078 |
 | Including sequential loops and platform requirements | 37/6173 | 0/905 | 37/7078 |
 | Named connections and transactions | 51/6173 | 2/905 | 53/7078 |
+| Concurrent loops | 52/6173 | 2/905 | 54/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
