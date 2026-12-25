@@ -1,5 +1,6 @@
 use super::{Error, Expr, Parser, Result, Token, Type, Value};
 use std::fmt;
+pub(super) mod strptime;
 
 /// Signed days since 1970-01-01. DuckDB reserves ±INT_MAX, not INT_MIN.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -475,6 +476,16 @@ impl Parser {
             return Ok(None);
         }
         let name = w.value.to_ascii_lowercase();
+        if matches!(name.as_str(), "strptime" | "try_strptime") {
+            self.tokens.next();
+            self.tokens.next();
+            let input = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let format = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            let formats = strptime::Formats::new(format, name == "try_strptime")?;
+            return Ok(Some(Expr::Strptime(Box::new(input), formats)));
+        }
         let function = match name.as_str() {
             "make_date" => Make,
             "isfinite" => Finite,

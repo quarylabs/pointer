@@ -129,6 +129,14 @@ DATE converts to midnight; converting back drops the time. Calendar functions
 also accept TIMESTAMP. TIME, TIMESTAMPTZ, other timestamp precisions and
 INTERVAL arithmetic aren't supported.
 
+STRPTIME and TRY_STRPTIME accept text and a literal format or nonempty
+list of literal formats, tried in order. The first complete match wins.
+Missing date and clock fields default to 1900-01-01 at midnight. Numeric
+dates, English names, ordinal and week dates, 12/24-hour clocks, %g and %f
+fractions, %c, %x, %X, %T and %% are supported. TRY_STRPTIME returns NULL
+on input mismatch, not for malformed formats or unsupported directives
+such as %n, %z and %Z. A NULL input or NULL format returns NULL.
+
 In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
 unlike an explicit INT cast. Mixing signed and unsigned integer operands

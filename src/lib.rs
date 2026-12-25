@@ -317,6 +317,7 @@ enum Expr {
     TypeOf(Box<Expr>, Type),
     Numeric(NumericFn, Vec<Expr>, Type),
     Calendar(date::Calendar, Vec<Expr>),
+    Strptime(Box<Expr>, date::strptime::Formats),
     TextCall(TextFn, Vec<Expr>),
     Cast(Box<Expr>, Type, bool),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -334,7 +335,7 @@ impl Expr {
             | Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Literal(_) => true,
-            Self::TypeOf(x, _) => x.depends_only_on(slot),
+            Self::TypeOf(x, _) | Self::Strptime(x, _) => x.depends_only_on(slot),
             Self::Column(..) => false,
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
                 x.depends_only_on(slot)
@@ -351,6 +352,12 @@ impl Expr {
                 x.bind(names, columns)?;
                 *ty = x.ty(columns);
                 ty.sql_name()?;
+            }
+            Self::Strptime(input, _) => {
+                input.bind(names, columns)?;
+                if !matches!(input.ty(columns), Type::Text | Type::Null) {
+                    return Err("strptime expects VARCHAR input".into());
+                }
             }
             Self::Calendar(function, args) => {
                 for arg in args {
@@ -528,6 +535,7 @@ impl Expr {
             Self::Concat(_) => Type::Text,
             Self::TypeOf(..) => Type::Text,
             Self::ListCall(_, _, ty) | Self::Numeric(_, _, ty) => *ty,
+            Self::Strptime(..) => Type::Timestamp,
             Self::Calendar(function, _) => function.ty(),
             Self::TextCall(TextFn::Concat, args)
                 if args.iter().any(|arg| arg.ty(columns) == Type::Null) =>
@@ -582,6 +590,7 @@ impl Expr {
             Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?)),
             Self::ListCall(function, args, ty) => function.eval(args, *ty, row),
             Self::Numeric(function, args, ty) => function.eval(args, *ty, row),
+            Self::Strptime(input, formats) => formats.eval(input.eval(row)?),
             Self::Calendar(function, args) => function.eval(args, row),
             Self::TextCall(function, args) => function.eval(args, row),
             Self::Concat(args) => {
