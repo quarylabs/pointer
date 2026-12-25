@@ -92,3 +92,13 @@ fn scalar_operators_receive_the_declared_aggregate_type() {
         .unwrap();
     assert_eq!(result.rows, [vec![Real(1.5)]]);
 }
+
+#[test]
+fn like_binds_the_group_key_in_the_completed_projection() {
+    let result = Session::default()
+        .execute_one(
+            "select count(*) > 0 and k like 'a%' from (values (1,'abc')) t(i,k) group by k",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true)]]);
+}

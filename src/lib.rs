@@ -1,3 +1,4 @@
+mod like;
 mod prepared;
 mod query;
 mod regexp;
@@ -42,6 +43,7 @@ struct Catalog {
 #[derive(Default)]
 struct Parser {
     projection: Option<Vec<query::Aggregate>>,
+    qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
@@ -88,6 +90,8 @@ impl Parser {
         }
         let mut left = if let Some(slot) = self.aggregate_slot(depth)? {
             Expr::Slot(slot)
+        } else if let Some(slot) = self.qualify_window()? {
+            Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
         } else if self.eat(Token::LParen) {
@@ -96,6 +100,8 @@ impl Parser {
             x
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+        } else if let Some(expr) = self.like_function(depth)? {
+            expr
         } else if let Some(call) = self.regexp(depth)? {
             call
         } else if self.function("current_setting") {
@@ -150,6 +156,14 @@ impl Parser {
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 4
+                && let Some(op) = self.like_operator()?
+            {
+                let mut args = vec![left, self.expr(5, depth + 1)?];
+                if self.keyword("escape") {
+                    args.push(self.expr(5, depth + 1)?);
+                }
+                left = Expr::Like(op, args);
+            } else if min <= 4
                 && (self.at_keyword(0, "between")
                     || self.at_keyword(0, "not") && self.at_keyword(1, "between"))
             {
@@ -190,6 +204,7 @@ impl Parser {
     }
 }
 enum Expr {
+    Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
@@ -210,6 +225,7 @@ enum Expr {
 impl Expr {
     fn depends_only_on(&self, slot: Option<usize>) -> bool {
         match self {
+            Self::Like(_, args) => args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => Some(*i) == slot,
             Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
@@ -224,19 +240,19 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
-        self.bind_columns(names, &Ok)
+        self.bind_scope(names, &mut [], &Ok)
     }
-
-    fn bind_columns(
+    fn bind_scope(
         &mut self,
         names: &[(Option<String>, String)],
+        aliases: &mut [query::SelectAlias],
         map: &dyn Fn(usize) -> Result<usize>,
     ) -> Result<()> {
         match self {
             Self::Regex(call) => {
                 call.bind_pattern()?;
                 for arg in &mut call.args {
-                    arg.bind_columns(names, map)?;
+                    arg.bind_scope(names, aliases, map)?;
                 }
             }
             Self::Column(qualifier, name) => {
@@ -244,26 +260,42 @@ impl Expr {
                     .iter()
                     .enumerate()
                     .filter(|(_, (q, n))| n == name && (qualifier.is_none() || q == qualifier));
-                let slot = slots
-                    .next()
-                    .ok_or_else(|| format!("unknown column {name}"))?
-                    .0;
+                let slot = if let Some((i, _)) = slots.next() {
+                    i
+                } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
+                    let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
+                    let alias = matches
+                        .next()
+                        .ok_or_else(|| format!("unknown column {name}"))?;
+                    if matches.next().is_some() {
+                        return Err(format!("ambiguous alias {name}"));
+                    }
+                    alias.used = true;
+                    names.len() + alias.slot
+                } else {
+                    return Err(format!("unknown column {name}"));
+                };
                 if slots.next().is_some() {
                     return Err(format!("ambiguous column {name}"));
                 }
                 *self = Self::Slot(map(slot)?);
             }
+            Self::Like(_, args) => {
+                for arg in args {
+                    arg.bind_scope(names, aliases, map)?;
+                }
+            }
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.bind_columns(names, map)?
+                x.bind_scope(names, aliases, map)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_columns(names, map)?;
+                    x.bind_scope(names, aliases, map)?;
                 }
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
-                l.bind_columns(names, map)?;
-                r.bind_columns(names, map)?;
+                l.bind_scope(names, aliases, map)?;
+                r.bind_scope(names, aliases, map)?;
             }
             _ => {}
         }
@@ -276,6 +308,7 @@ impl Expr {
             Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
+            Self::Like(..) => Type::Bool,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
@@ -314,6 +347,7 @@ impl Expr {
         match self {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").1.clone()),
             Self::Literal(v) => Ok(v.clone()),
