@@ -247,6 +247,17 @@ impl StoredTable {
 
 impl Catalog {
     pub(super) fn mutate(&mut self, name: String, change: Mutation) -> Result<()> {
+        if self.views.contains_key(&name) {
+            if let Mutation::RenameTable(new) = change {
+                return self.rename_view(name, new);
+            }
+            return Err(match change {
+                Mutation::Update(..) => "Binder Error: Can only update base tables",
+                Mutation::Delete(..) => "Binder Error: Can only delete from base tables",
+                _ => "expected a table, not a view",
+            }
+            .into());
+        }
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
@@ -255,7 +266,7 @@ impl Catalog {
             return Ok(());
         }
         if let Mutation::RenameTable(new) = change {
-            if new != name && self.tables.contains_key(&new) {
+            if new != name && self.relation_exists(&new) {
                 return Err(format!("table {new} already exists"));
             }
             let table = self.tables.remove(&name).ok_or_else(missing)?;

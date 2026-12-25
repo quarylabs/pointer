@@ -1,10 +1,12 @@
 mod cte;
 mod mutation;
+mod view;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::StoredTable;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
+pub(super) use view::View;
 
 #[derive(Hash, PartialEq, Eq)]
 enum GroupKey {
@@ -44,6 +46,9 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
+    CreateView(String, View, bool, bool),
+    RenameView(String, String),
+    DropView(String, bool),
     Threads(Option<Expr>),
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
@@ -258,7 +263,7 @@ struct Source {
 }
 #[derive(Clone)]
 enum Relation {
-    Table(String),
+    Table(String, u8),
     Derived(Query),
     Range(Vec<Expr>),
 }
@@ -371,6 +376,14 @@ impl Parser {
             self.expect(Token::Eq)?;
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
+            if self.keyword("or") {
+                self.require("replace")?;
+                self.require("view")?;
+                return self.create_view(true);
+            }
+            if self.keyword("view") {
+                return self.create_view(false);
+            }
             self.require("table")?;
             let name = self.ident()?;
             if self.keyword("as") {
@@ -431,13 +444,25 @@ impl Parser {
                 Mutation::Delete(self.filter()?),
             ))
         } else if self.keyword("alter") {
+            if self.keyword("view") {
+                let name = self.ident()?;
+                self.require("rename")?;
+                self.require("to")?;
+                return Ok(Statement::RenameView(name, self.ident()?));
+            }
             self.require("table")?;
             Ok(Statement::Mutate(self.ident()?, self.alter()?))
         } else if self.keyword("drop") {
-            self.require("table")?;
+            let view = self.keyword("view");
+            if !view {
+                self.require("table")?;
+            }
             let if_exists = self.keyword("if");
             if if_exists {
                 self.require("exists")?;
+            }
+            if view {
+                return Ok(Statement::DropView(self.ident()?, if_exists));
             }
             Ok(Statement::Mutate(
                 self.ident()?,
@@ -639,7 +664,7 @@ impl Parser {
                 ..Query::default()
             })
         } else {
-            Relation::Table(self.ident()?)
+            Relation::Table(self.ident()?, depth)
         };
         let alias = self.alias()?;
         let columns = if alias.is_some() {
@@ -672,9 +697,14 @@ impl Catalog {
     pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
+            Statement::CreateView(name, view, replace, if_missing) => {
+                self.define_view(name, view, replace, if_missing)?
+            }
+            Statement::RenameView(name, new) => self.rename_view(name, new)?,
+            Statement::DropView(name, if_exists) => self.drop_view(name, if_exists)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(name, q) => {
-                if self.tables.contains_key(&name) {
+                if self.relation_exists(&name) {
                     return Err(format!("table {name} already exists"));
                 }
                 let mut table = self.query(q)?;
@@ -697,7 +727,7 @@ impl Catalog {
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
             Statement::Create(name, names, types, defaults) => {
-                if self.tables.contains_key(&name) {
+                if self.relation_exists(&name) {
                     return Err(format!("table {name} already exists"));
                 }
                 let defaults = defaults
@@ -717,6 +747,9 @@ impl Catalog {
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
             Statement::Insert(name, columns, q) => {
+                if self.views.contains_key(&name) {
+                    return Err("Catalog Error: cannot insert into a view".into());
+                }
                 let data = self.query(q)?.data;
                 let table = self
                     .tables
@@ -747,12 +780,18 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for row in rows {
+                    for mut row in rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        data.rows
-                            .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        if self.schema_only {
+                            for expr in &mut row {
+                                expr.bind(&[])?;
+                            }
+                        } else {
+                            data.rows
+                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        }
                         for (ty, expr) in types.iter_mut().zip(row) {
                             *ty = ty.common(expr.ty(&[]));
                         }
@@ -845,17 +884,41 @@ impl Catalog {
     }
     fn scan(&self, source: Source) -> Result<Input> {
         let (mut data, qualifier) = match source.relation {
-            Relation::Table(n) => (
-                self.tables
+            Relation::Table(n, depth) => {
+                let table = if let Some(stored) = self
+                    .ctes
                     .get(&n)
-                    .ok_or_else(|| format!("unknown table {n}"))?
-                    .table
-                    .clone(),
-                source.alias.or(Some(n)),
-            ),
+                    .map(Arc::as_ref)
+                    .or_else(|| self.tables.get(&n).map(|t| &t.table))
+                {
+                    if self.schema_only {
+                        Table {
+                            types: stored.types.clone(),
+                            data: Output {
+                                names: stored.data.names.clone(),
+                                rows: vec![],
+                            },
+                        }
+                    } else {
+                        stored.clone()
+                    }
+                } else if let Some(view) = self.views.get(&n) {
+                    self.expand_view(&n, view, depth + 1)?
+                } else {
+                    return Err(format!("unknown table {n}"));
+                };
+                (table, source.alias.or(Some(n)))
+            }
             Relation::Derived(q) => (self.query(q)?, source.alias),
             Relation::Range(args) => (
-                range(args, &self.threads)?,
+                if self.schema_only {
+                    for mut arg in args {
+                        arg.bind(&[])?;
+                    }
+                    Table::range(vec![])
+                } else {
+                    range(args, &self.threads)?
+                },
                 source.alias.or_else(|| Some("range".into())),
             ),
         };
@@ -995,7 +1058,12 @@ impl Catalog {
             if aggregates.len() != exprs.len() {
                 return Err("mixed aggregate and scalar projections not supported".into());
             }
-            out.rows.push(project(&[])?);
+            if !self.schema_only {
+                out.rows.push(project(&[])?);
+            }
+        }
+        if self.schema_only {
+            return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() {

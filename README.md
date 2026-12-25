@@ -33,6 +33,15 @@ They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
 … WITH. Only referenced definitions run; both MATERIALIZED and NOT MATERIALIZED
 use the same materializing executor.
 
+CREATE VIEW stores a read-only query, not its results. Creation checks names
+and column aliases without running projections. Each read binds against the
+current catalog snapshot, including changes to underlying tables. A WITH
+binding can shadow a view, but cannot change the sources inside that view.
+View definitions can have their own WITH clauses. Nested views and derived
+queries share the 24-level query depth limit. CREATE OR REPLACE VIEW,
+CREATE VIEW IF NOT EXISTS, ALTER VIEW ... RENAME TO and DROP VIEW [IF EXISTS]
+participate in transactions. No temporary views, schemas or dependency tracking.
+
 WITH RECURSIVE supports one anchor and one recursive member joined by UNION ALL.
 Each iteration reads the preceding iteration's rows and casts its output to the
 anchor types. The result must finish within 10,000 steps and one million rows;

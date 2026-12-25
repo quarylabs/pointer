@@ -1,7 +1,4 @@
-use super::{
-    Catalog, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, StoredTable, Table, Term, Token,
-    Type, Value,
-};
+use super::{Catalog, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, Table, Term, Token, Type};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone)]
@@ -61,7 +58,7 @@ impl Query {
                         std::iter::once(&chain.first).chain(chain.joins.iter().map(|j| &j.1))
                     {
                         match &source.relation {
-                            Relation::Table(name) => {
+                            Relation::Table(name, _) => {
                                 names.insert(name.clone());
                             }
                             Relation::Derived(q) => names.extend(q.dependencies().0),
@@ -115,9 +112,7 @@ impl Catalog {
     }
 
     fn bind_cte(&mut self, name: String, table: Table) {
-        let defaults = vec![Value::Null; table.types.len()];
-        self.tables
-            .insert(name, Arc::new(StoredTable::new(table, defaults)));
+        self.ctes.insert(name, Arc::new(table));
     }
 }
 
