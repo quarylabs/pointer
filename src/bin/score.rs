@@ -65,6 +65,8 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
                         || s == if *b { "1" } else { "0" }
                 }
                 Value::Int(n) => s.parse::<i32>() == Ok(*n),
+                Value::BigInt(n) => s.parse::<i64>() == Ok(*n),
+                Value::HugeInt(n) => s.parse::<i128>() == Ok(*n),
                 Value::Text(t) if t.is_empty() => s == "(empty)",
                 _ => v.to_string() == s,
             };

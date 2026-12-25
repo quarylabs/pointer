@@ -19,7 +19,7 @@ Expected rows: tea with 3.0 and cake with 9.0. The library exposes
 
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
-casts and row executor are Rust. Tables support INT (i32), FLOAT, DOUBLE,
+casts and row executor are Rust. Tables support INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
@@ -37,8 +37,11 @@ outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
-of the group key or constants when grouped. Range values, counts and integer
-sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
+of the group key or constants when grouped. Range values and counts use BIGINT.
+Integer and boolean sums accumulate in checked HUGEINT, floating sums in DOUBLE.
+SUM and MIN return NULL for empty or all-NULL inputs. Integer literals use the
+smallest supported signed width that fits. Integer arithmetic checks overflow
+at the wider operand width; integer comparisons and grouping stay exact.
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
@@ -55,8 +58,8 @@ do not leave partial changes. DROP TABLE accepts IF EXISTS.
 This is a materializing prototype for small trusted inputs. No persistence,
 transactions, optimizer, multi-key grouping or extensions.
 Types are checked mostly at evaluation, not planned statically. Decimal literals
-use f64, FLOAT casts round through f32, UNION ALL checks width but does not
-infer a common type, and identifier, cast and error behavior are incomplete.
+use f64, FLOAT casts round through f32, UNION ALL checks width but only
+partially applies type promotion, and identifier, cast and error behavior are incomplete.
 Prefer AS for aliases. No performance or general SQL compatibility claim.
 
 ## Reproduce the pilot
@@ -100,8 +103,9 @@ See LICENSE.duckdb for upstream attribution.
 | Explicit joins and ORDER BY ALL | 25/6173 | 0/905 | 25/7078 |
 | Table changes and row mutations | 35/6173 | 0/905 | 35/7078 |
 | Row reuse and bounded top-N sorting | 36/6173 | 0/905 | 36/7078 |
+| Wider integers and aggregate types | 38/6173 | 1/905 | 39/7078 |
 
-The empty repository had no measured baseline. These 36 files cover
-182 records, not a representative percentage of DuckDB functionality.
+The empty repository had no measured baseline. These 39 files cover
+208 records, not a representative percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
 case_insensitive_caps) check only statement success, not query results.

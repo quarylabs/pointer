@@ -69,7 +69,16 @@ impl Parser {
             self.expect(Token::RParen)?;
             x
         } else if self.eat(Token::Minus) {
-            Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+            // Include the sign when sizing a literal, but postfix casts bind first.
+            if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
+                && !matches!(rest.first(), Some(Token::DoubleColon))
+            {
+                let value = Value::number(&format!("-{n}"))?;
+                self.tokens.next();
+                Expr::Literal(value)
+            } else {
+                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+            }
         } else if self.keyword("abs") {
             self.expect(Token::LParen)?;
             let x = self.expr(0, depth + 1)?;
@@ -203,7 +212,7 @@ impl Expr {
                 _ => match (l.ty(columns), r.ty(columns)) {
                     (Type::Float, Type::Float) => Type::Float,
                     _ if *op == Token::Div => Type::Double,
-                    (Type::Int, Type::Int) => Type::Int,
+                    (a, b) if a.integer() && b.integer() => a.common(b),
                     (Type::Null, t) | (t, Type::Null) => t,
                     (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
                     _ => Type::Double,
