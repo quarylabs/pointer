@@ -43,6 +43,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
@@ -87,7 +88,9 @@ impl Parser {
         if depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if self.keyword("not") {
+        let mut left = if let Some(slot) = self.qualify_window()? {
+            Expr::Slot(slot)
+        } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
         } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
@@ -242,11 +245,19 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
+        self.bind_scope(names, &mut [], 0)
+    }
+    fn bind_scope(
+        &mut self,
+        names: &[(Option<String>, String)],
+        aliases: &mut [query::SelectAlias],
+        offset: usize,
+    ) -> Result<()> {
         match self {
             Self::Regex(call) => {
                 call.bind_pattern()?;
                 for arg in &mut call.args {
-                    arg.bind(names)?;
+                    arg.bind_scope(names, aliases, offset)?;
                 }
             }
             Self::Column(qualifier, name) => {
@@ -254,14 +265,25 @@ impl Expr {
                     .iter()
                     .enumerate()
                     .filter(|(_, (q, n))| n == name && (qualifier.is_none() || q == qualifier));
-                let slot = slots
-                    .next()
-                    .ok_or_else(|| format!("unknown column {name}"))?
-                    .0;
+                let slot = if let Some((i, _)) = slots.next() {
+                    i
+                } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
+                    let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
+                    let alias = matches
+                        .next()
+                        .ok_or_else(|| format!("unknown column {name}"))?;
+                    if matches.next().is_some() {
+                        return Err(format!("ambiguous alias {name}"));
+                    }
+                    alias.used = true;
+                    names.len() + alias.slot
+                } else {
+                    return Err(format!("unknown column {name}"));
+                };
                 if slots.next().is_some() {
                     return Err(format!("ambiguous column {name}"));
                 }
-                *self = Self::Slot(slot);
+                *self = Self::Slot(offset + slot);
             }
             Self::Like(_, args) => {
                 for arg in args {
@@ -269,16 +291,16 @@ impl Expr {
                 }
             }
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.bind(names)?
+                x.bind_scope(names, aliases, offset)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind(names)?;
+                    x.bind_scope(names, aliases, offset)?;
                 }
             }
             Self::Binary(l, _, r) | Self::Levenshtein(l, r) | Self::And(l, r) | Self::Or(l, r) => {
-                l.bind(names)?;
-                r.bind(names)?;
+                l.bind_scope(names, aliases, offset)?;
+                r.bind_scope(names, aliases, offset)?;
             }
             _ => {}
         }
