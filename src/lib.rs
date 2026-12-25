@@ -17,6 +17,7 @@ use transaction::{Command, Transaction};
 use value::Type;
 pub use value::Value;
 
+type Settings = Arc<OnceLock<threads::Snapshot>>;
 type Result<T> = std::result::Result<T, String>;
 pub type Row = Vec<Value>;
 
@@ -28,6 +29,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    session_order: Option<bool>,
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
@@ -42,7 +44,7 @@ struct Catalog {
 #[derive(Default)]
 struct Parser {
     parameters: Option<prepared::Parameters>,
-    current_threads: Option<Arc<OnceLock<i32>>>,
+    settings: Option<Settings>,
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
@@ -99,9 +101,9 @@ impl Parser {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
             };
-            threads::check_name(&name)?;
+            let setting = threads::Setting::parse(&name)?;
             self.expect(Token::RParen)?;
-            Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            Expr::Setting(setting, self.settings.get_or_insert_default().clone())
         } else if self.keyword("abs") {
             self.expect(Token::LParen)?;
             let x = self.expr(0, depth + 1)?;
@@ -188,7 +190,7 @@ impl Parser {
 }
 enum Expr {
     Parameter(prepared::Slot),
-    Threads(Arc<OnceLock<i32>>),
+    Setting(threads::Setting, Settings),
     Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
@@ -209,7 +211,7 @@ impl Expr {
         match self {
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
-            Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -264,7 +266,8 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
-            Self::Threads(_) => Type::Int,
+            Self::Setting(threads::Setting::Threads, _) => Type::Int,
+            Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
@@ -306,7 +309,15 @@ impl Expr {
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").1.clone()),
             Self::Literal(v) => Ok(v.clone()),
-            Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
+            Self::Setting(setting, snapshot) => {
+                let snapshot = snapshot.get().expect("statement initialized");
+                Ok(match setting {
+                    threads::Setting::Threads => Value::Int(snapshot.threads),
+                    threads::Setting::PreserveInsertionOrder => {
+                        Value::Bool(snapshot.preserve_insertion_order)
+                    }
+                })
+            }
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),

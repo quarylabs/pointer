@@ -206,6 +206,18 @@ fn defaults_remain_valid_expressions() {
 }
 
 #[test]
+fn describes_setting_defaults_without_folding_them() {
+    let mut db = Session::default();
+    db.execute_one("create table t(a int default current_setting('threads'), b bool default current_setting('preserve_insertion_order'))").unwrap();
+    let rows = db.execute_one("describe t").unwrap().rows;
+    assert_eq!(rows[0][4], text("current_setting('threads')"));
+    assert_eq!(
+        rows[1][4],
+        text("current_setting('preserve_insertion_order')")
+    );
+}
+
+#[test]
 fn describes_range_defaults_without_folding_them() {
     let mut db = Session::default();
     db.execute_one("create table t(a bool default 2 between 1 and 3, b bool default 4 not between 1 and 2 + 1)").unwrap();

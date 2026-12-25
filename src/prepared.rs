@@ -14,11 +14,7 @@ pub(super) struct Parameters {
 
 pub(super) enum Action {
     Prepare(String, Template),
-    Execute(
-        String,
-        Vec<(Option<String>, Expr)>,
-        Option<Arc<OnceLock<i32>>>,
-    ),
+    Execute(String, Vec<(Option<String>, Expr)>, Option<super::Settings>),
     Deallocate(String),
 }
 
@@ -33,11 +29,11 @@ impl Parameters {
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self) -> Result<(Command, Parameters)> {
+    fn instantiate(&self, settings: Option<super::Settings>) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             tokens: self.0.clone().into_iter(),
+            settings,
             parameters: Some(Parameters::default()),
-            ..Default::default()
         };
         let command = parser.sql_command()?;
         parser.expect(Token::EOF)?;
@@ -94,7 +90,7 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
+            template.instantiate(None)?;
             return Ok(Some(Action::Prepare(name, template)));
         }
         if self.keyword("deallocate") {
@@ -122,11 +118,7 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
-        Ok(Some(Action::Execute(
-            name,
-            args,
-            self.current_threads.take(),
-        )))
+        Ok(Some(Action::Execute(name, args, self.settings.take())))
     }
 }
 
@@ -139,17 +131,17 @@ impl Session {
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads) => {
+            Action::Execute(name, args, settings) => {
                 let template = self
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate()?;
+                let (command, mut params) = template.instantiate(settings.clone())?;
                 if args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
-                if let Some(value) = threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                if let Some(value) = settings {
+                    self.init_settings(&value);
                 }
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
                     if key.is_some() != params.named() {
