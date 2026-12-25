@@ -74,18 +74,21 @@ impl Projection {
             }
         }
 
+        // Zero is also the final result for a mutation that exits early with no matches.
+        if exprs.is_empty() {
+            result.names.push("Count".into());
+            result.rows.push(vec![Value::BigInt(0)]);
+        }
         Ok(Self { exprs, result })
     }
 
-    fn finish(self, affected: usize) -> Result<Output> {
+    fn set_count(&mut self, affected: usize) -> Result<()> {
         if !self.exprs.is_empty() {
-            return Ok(self.result);
+            return Ok(());
         }
         let count = i64::try_from(affected).map_err(|_| "affected row count out of range")?;
-        Ok(Output {
-            names: vec!["Count".into()],
-            rows: vec![vec![Value::BigInt(count)]],
-        })
+        self.result.rows[0][0] = Value::BigInt(count);
+        Ok(())
     }
 
     fn push(&mut self, row: &[Value]) -> Result<()> {
@@ -315,9 +318,9 @@ impl StoredTable {
                 projection.push(row)?;
             }
         }
-        let result = projection.finish(data.rows.len())?;
+        projection.set_count(data.rows.len())?;
         self.append(data.rows);
-        Ok(result)
+        Ok(projection.result)
     }
 
     fn bindings(&self, name: &str) -> Vec<(Option<String>, String)> {
@@ -367,14 +370,14 @@ impl Catalog {
             Mutation::Delete(filter, returning) => {
                 let mut projection = Projection::bind(stored, &name, returning)?;
                 let indices = stored.matching_rows(&name, filter)?;
+                projection.set_count(indices.len())?;
                 if !projection.exprs.is_empty() {
                     for &i in &indices {
                         projection.push(&stored.table.data.rows[i])?;
                     }
                 }
-                let result = projection.finish(indices.len())?;
                 stored.delete(indices);
-                return Ok(result);
+                return Ok(projection.result);
             }
             Mutation::Update(assignments, filter, returning) => {
                 let mut projection = Projection::bind(stored, &name, returning)?;
@@ -393,6 +396,7 @@ impl Catalog {
                     stored.versions();
                 }
                 let rows = &mut stored.table.data.rows;
+                projection.set_count(indices.len())?;
                 // All expressions see the original row, even when swapping columns.
                 let mut values = vec![];
                 for &index in &indices {
@@ -410,7 +414,6 @@ impl Catalog {
                         projection.push(&row)?;
                     }
                 }
-                let result = projection.finish(indices.len())?;
                 let mut values = values.into_iter();
                 for index in indices {
                     stored.versions.get_mut().unwrap()[index].1 += 1;
@@ -418,7 +421,7 @@ impl Catalog {
                         rows[index][*slot] = values.next().unwrap();
                     }
                 }
-                return Ok(result);
+                return Ok(projection.result);
             }
             Mutation::RenameTable(_) | Mutation::DropTable { .. } => unreachable!(),
             Mutation::RenameColumn(old, new) => {
