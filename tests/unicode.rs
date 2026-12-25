@@ -12,6 +12,21 @@ fn strings<const N: usize>(values: [&str; N]) -> Vec<Value> {
 }
 
 #[test]
+fn malformed_text_calls_reject_the_whole_batch_before_writes() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    assert!(
+        db.execute("insert into t values (1); select lower('a','b')")
+            .is_err()
+    );
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+    assert!(matches!(
+        db.execute_one_detailed("select 1; select reverse()"),
+        Err(Error::Other(_))
+    ));
+}
+
+#[test]
 fn windows_clip_after_resolving_both_bounds() {
     assert_eq!(
         row(

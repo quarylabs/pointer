@@ -40,6 +40,7 @@ pub struct Session {
 }
 
 struct Parser {
+    invalid_text_arity: bool,
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
@@ -672,6 +673,7 @@ impl Session {
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
+            invalid_text_arity: false,
             tokens: tokens.into_iter(),
         };
         let mut results = vec![];
@@ -684,6 +686,11 @@ impl Session {
                 parser.expect(Token::SemiColon)?
             }
             results.push(stmt);
+        }
+        // Reject malformed batches before any statement runs. Single statements
+        // still bind the arguments before reporting a typed signature error.
+        if results.len() > 1 && parser.invalid_text_arity {
+            return Err("wrong number of arguments to text function".into());
         }
         Ok(results)
     }

@@ -138,6 +138,7 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
+        self.invalid_text_arity |= function.check_arity(args.len()).is_err();
         Ok(Expr::TextCall(function, args))
     }
 }
