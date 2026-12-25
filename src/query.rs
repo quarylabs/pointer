@@ -11,6 +11,7 @@ enum GroupKey {
     Bool(bool),
     Text(String),
     Number(u64),
+    Wide(i64),
 }
 
 impl GroupKey {
@@ -20,6 +21,8 @@ impl GroupKey {
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
             Value::Int(n) => f64::from(*n),
+            Value::BigInt(n) if n.unsigned_abs() > (1 << 53) => return Self::Wide(*n),
+            Value::BigInt(n) => *n as f64,
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
         };
@@ -43,6 +46,7 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
+    Sequence(super::sequence::Ddl),
     Threads(Option<Expr>),
     Create(String, Vec<String>, Vec<Type>, Vec<Option<Expr>>),
     CreateAs(String, Query),
@@ -106,7 +110,7 @@ impl SortKey {
     }
 }
 pub(super) enum Term {
-    Values(Vec<Vec<Expr>>),
+    Values(Vec<Vec<Option<Expr>>>),
     Select {
         items: Vec<Item>,
         sources: Vec<FromItem>,
@@ -361,6 +365,14 @@ impl Parser {
             self.expect(Token::Eq)?;
             Ok(Statement::Threads(Some(self.expr(0, 0)?)))
         } else if self.keyword("create") {
+            if self.keyword("sequence") {
+                return self.create_sequence(false);
+            }
+            if self.keyword("or") {
+                self.require("replace")?;
+                self.require("sequence")?;
+                return self.create_sequence(true);
+            }
             self.require("table")?;
             let name = self.ident()?;
             if self.keyword("as") {
@@ -424,6 +436,9 @@ impl Parser {
             self.require("table")?;
             Ok(Statement::Mutate(self.ident()?, self.alter()?))
         } else if self.keyword("drop") {
+            if self.keyword("sequence") {
+                return self.drop_sequence();
+            }
             self.require("table")?;
             let if_exists = self.keyword("if");
             if if_exists {
@@ -572,7 +587,11 @@ impl Parser {
             self.expect(Token::LParen)?;
             let mut row = vec![];
             loop {
-                row.push(self.expr(0, 0)?);
+                row.push(if self.keyword("default") {
+                    None
+                } else {
+                    Some(self.expr(0, 0)?)
+                });
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -649,8 +668,14 @@ impl Parser {
 }
 
 impl Catalog {
-    pub(super) fn run(&mut self, stmt: Statement) -> Result<Output> {
+    pub(super) fn run(
+        &mut self,
+        stmt: Statement,
+        calls: Vec<Arc<super::sequence::Call>>,
+    ) -> Result<Output> {
+        self.resolve_sequences(calls)?;
         match stmt {
+            Statement::Sequence(ddl) => self.sequence_ddl(ddl)?,
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(name, q) => {
@@ -672,7 +697,7 @@ impl Catalog {
                     }
                 }
                 Table::cast_rows(&table.types, &mut table.data.rows)?;
-                let defaults = vec![Value::Null; table.types.len()];
+                let defaults = vec![Expr::Literal(Value::Null); table.types.len()];
                 self.tables
                     .insert(name, Arc::new(StoredTable::new(table, defaults)));
             }
@@ -697,17 +722,33 @@ impl Catalog {
             }
             Statement::Mutate(name, change) => self.mutate(name, change)?,
             Statement::Insert(name, columns, q) => {
-                let data = self.query(q)?.data;
+                let target = self
+                    .tables
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                let defaults = slots.as_ref().map(|slots| {
+                    slots
+                        .iter()
+                        .map(|&i| target.defaults[i].clone())
+                        .collect::<Vec<_>>()
+                });
+                let data = self
+                    .query_with_defaults(q, defaults.as_deref().unwrap_or(&target.defaults))?
+                    .data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                Arc::make_mut(table).insert(columns, data)?;
+                Arc::make_mut(table).insert(slots, data)?;
             }
         }
         Ok(Output::default())
     }
     fn query(&self, q: Query) -> Result<Table> {
+        self.query_with_defaults(q, &[])
+    }
+    fn query_with_defaults(&self, q: Query, defaults: &[Expr]) -> Result<Table> {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
@@ -728,10 +769,26 @@ impl Catalog {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        data.rows
-                            .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
-                        for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                        let mut values = Vec::with_capacity(width);
+                        for (i, expr) in row.into_iter().enumerate() {
+                            let mut x = expr
+                                .or_else(|| {
+                                    if union {
+                                        None
+                                    } else {
+                                        defaults.get(i).cloned()
+                                    }
+                                })
+                                .ok_or("DEFAULT requires direct INSERT VALUES")?;
+
+                            x.bind(&[])?;
+                            types[i] = types[i].common(x.ty(&[]));
+                            if q.limit != Some(0) {
+                                values.push(x.eval(&[])?);
+                            }
+                        }
+                        if q.limit != Some(0) {
+                            data.rows.push(values);
                         }
                     }
                     Table { types, data }
@@ -741,7 +798,14 @@ impl Catalog {
                     sources,
                     filter,
                     group,
-                } => self.select(items, sources, filter, group, result.rows.len())?,
+                } => self.select(
+                    items,
+                    sources,
+                    filter,
+                    group,
+                    result.rows.len(),
+                    q.limit == Some(0),
+                )?,
             };
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
@@ -865,6 +929,7 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         prior_rows: usize,
+        empty: bool,
     ) -> Result<Table> {
         let mut types = vec![];
         let mut input: Option<Input> = None;
@@ -922,6 +987,7 @@ impl Catalog {
                             types.push(match x.ty(&columns) {
                                 Type::Float | Type::Double => Type::Double,
                                 Type::Int | Type::Null => Type::Int,
+                                Type::BigInt => Type::BigInt,
                                 _ => return Err("expected number in SUM".into()),
                             });
                         }
@@ -953,6 +1019,9 @@ impl Catalog {
                     exprs.push(x);
                 }
             }
+        }
+        if empty {
+            return Ok(Table { types, data: out });
         }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::with_capacity(exprs.len());
@@ -997,7 +1066,7 @@ impl Catalog {
         }
         if group.is_none() && aggregates.is_empty() {
             out.rows = rows;
-            self.threads.for_rows(&mut out.rows, |_, chunk| {
+            let project_rows = |_: usize, chunk: &mut [super::Row]| -> Result<()> {
                 for row in chunk {
                     if let Some(x) = &filter
                         && !x.matches_filter(row)?
@@ -1009,7 +1078,14 @@ impl Catalog {
                     }
                 }
                 Ok(())
-            })?;
+            };
+            if exprs.iter().any(Expr::has_sequence)
+                || filter.as_ref().is_some_and(Expr::has_sequence)
+            {
+                project_rows(0, &mut out.rows)?;
+            } else {
+                self.threads.for_rows(&mut out.rows, project_rows)?;
+            }
             if filter.is_some() {
                 out.rows.retain(|row| !row.is_empty());
             }

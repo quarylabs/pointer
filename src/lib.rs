@@ -1,4 +1,5 @@
 mod query;
+mod sequence;
 mod threads;
 mod transaction;
 mod value;
@@ -32,11 +33,14 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    sequences: sequence::Registry,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }
 
+#[derive(Default)]
 struct Parser {
+    sequence_calls: Vec<Arc<sequence::Call>>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
 }
@@ -83,7 +87,17 @@ impl Parser {
             self.expect(Token::RParen)?;
             x
         } else if self.eat(Token::Minus) {
-            Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+            if matches!(self.peek(),Token::Number(n,false) if n=="9223372036854775808") {
+                self.tokens.next();
+                Expr::Literal(Value::BigInt(i64::MIN))
+            } else {
+                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+            }
+        } else if let Some(function) = ["nextval", "currval", "setval"]
+            .into_iter()
+            .find(|f| self.function(f))
+        {
+            self.sequence_call(function, depth)?
         } else if self.function("current_setting") {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
@@ -158,7 +172,9 @@ impl Parser {
         Ok(left)
     }
 }
+#[derive(Clone)]
 enum Expr {
+    Sequence(Arc<sequence::Call>, Vec<Expr>),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -174,6 +190,7 @@ enum Expr {
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
+            Self::Sequence(_, args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
@@ -187,6 +204,11 @@ impl Expr {
     }
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
         match self {
+            Self::Sequence(_, args) => {
+                for arg in args {
+                    arg.bind(names)?;
+                }
+            }
             Self::Column(qualifier, name) => {
                 let mut slots = names
                     .iter()
@@ -215,6 +237,7 @@ impl Expr {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
+            Self::Sequence(..) => Type::BigInt,
             Self::Threads(_) => Type::Int,
             Self::IsNull(..) | Self::And(..) => Type::Bool,
             Self::Cast(_, t) => *t,
@@ -227,6 +250,9 @@ impl Expr {
                     (Type::Float, Type::Float) => Type::Float,
                     _ if *op == Token::Div => Type::Double,
                     (Type::Int, Type::Int) => Type::Int,
+                    (Type::BigInt, Type::Int | Type::BigInt) | (Type::Int, Type::BigInt) => {
+                        Type::BigInt
+                    }
                     (Type::Null, t) | (t, Type::Null) => t,
                     (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
                     _ => Type::Double,
@@ -250,6 +276,7 @@ impl Expr {
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Literal(v) => Ok(v.clone()),
+            Self::Sequence(call, args) => call.eval(args, row),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Abs(x) => x.eval(row)?.unary(true),
@@ -289,8 +316,8 @@ impl Session {
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
-            current_threads: None,
             tokens: tokens.into_iter(),
+            ..Parser::default()
         };
         let mut results = vec![];
         while parser.peek() != &Token::EOF {

@@ -19,7 +19,7 @@ Expected rows: tea with 3.0 and cake with 9.0. The library exposes
 
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
-casts and row executor are Rust. Tables support INT (i32), FLOAT, DOUBLE,
+casts and row executor are Rust. Tables support INT (i32), BIGINT (i64), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
@@ -38,8 +38,8 @@ outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. No USING, lateral references, hash joins or filter pushdown.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr) and numeric SUM(expr) can project alongside expressions
-of the group key or constants when grouped. Range values, counts and integer
-sums use checked INT, not DuckDB's wider result types. Floating sums use DOUBLE.
+of the group key or constants when grouped. Range values, counts and INT
+sums use checked INT. BIGINT sums use checked BIGINT, not HUGEINT. Floating sums use DOUBLE.
 
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
@@ -52,6 +52,17 @@ defaults. Added columns backfill existing rows. INSERT with a column list
 uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE accepts IF EXISTS.
+
+CREATE [OR REPLACE] SEQUENCE and DROP SEQUENCE have their own in-memory
+namespace in main. IF NOT EXISTS and IF EXISTS are supported, along with
+START [WITH], INCREMENT [BY], [NO] MINVALUE, [NO] MAXVALUE and [NO] CYCLE.
+For example, `CREATE SEQUENCE s START 100 INCREMENT 2; SELECT nextval('s') FROM range(2)`
+returns 100 and 102. The name must be constant. NEXTVAL, CURRVAL and SETVAL
+return BIGINT. Sequence calls in column defaults run when the default is used;
+drop dependent defaults before dropping or replacing a sequence.
+DDL rolls back, but changes to an existing counter are visible to other
+connections immediately and survive rollback. No temporary sequences, custom
+schemas, CASCADE or disk persistence.
 
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted

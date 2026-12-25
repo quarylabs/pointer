@@ -1,0 +1,193 @@
+use pointer::{
+    Session,
+    Value::{BigInt, Null},
+};
+
+fn scalar(s: &mut Session, sql: &str, n: i64) {
+    assert_eq!(s.execute_one(sql).unwrap().rows, [vec![BigInt(n)]], "{sql}");
+}
+
+#[test]
+fn identity_and_options() {
+    let mut s = Session::default();
+    s.execute("CREATE TABLE s(i int); CREATE SEQUENCE main.S START WITH 100 INCREMENT BY 2 NO MINVALUE NO MAXVALUE NO CYCLE; CREATE SEQUENCE IF NOT EXISTS s START 10").unwrap();
+    assert!(s.execute_one("CREATE SEQUENCE s").is_err());
+    assert!(s.execute_one("SELECT currval('S')").is_err());
+    assert_eq!(
+        s.execute_one("SELECT nextval('main.s'),nextval('\"S\"'),currval('s'),nextval(NULL)")
+            .unwrap()
+            .rows,
+        [vec![BigInt(100), BigInt(102), BigInt(102), Null]]
+    );
+    s.execute("CREATE OR REPLACE SEQUENCE s INCREMENT -3")
+        .unwrap();
+    assert!(s.execute_one("SELECT currval('s')").is_err());
+    scalar(&mut s, "SELECT nextval('s')", -1);
+    scalar(&mut s, "SELECT nextval('s')", -4);
+    s.execute("DROP SEQUENCE s; DROP SEQUENCE IF EXISTS s; SELECT * FROM s")
+        .unwrap();
+    assert!(s.execute_one("SELECT nextval('s') FROM range(0)").is_err());
+    assert!(s.execute_one("DROP SEQUENCE s").is_err());
+    for options in [
+        "increment 0",
+        "minvalue 5 maxvalue 5",
+        "cycle start 0",
+        "start null",
+        "increment 1.2",
+        "start 9223372036854775808",
+        "minvalue 1 no minvalue",
+        "cycle no cycle",
+        "start 1 start 2",
+        "increment 2 increment by 3",
+        "cache 10",
+    ] {
+        assert!(
+            s.execute_one(&format!("CREATE SEQUENCE bad {options}"))
+                .is_err(),
+            "{options}"
+        );
+    }
+}
+
+#[test]
+fn checked_bounds_cycle_and_setval() {
+    let mut s = Session::default();
+    s.execute("CREATE SEQUENCE upseq START 9223372036854775807; CREATE SEQUENCE downseq INCREMENT -1 START -9223372036854775808 CYCLE; CREATE SEQUENCE exhausted MAXVALUE 4 START 5").unwrap();
+    scalar(&mut s, "SELECT nextval('upseq')", i64::MAX);
+    for _ in 0..2 {
+        assert!(
+            s.execute_one("SELECT nextval('upseq')")
+                .unwrap_err()
+                .contains("maximum")
+        );
+        assert!(s.execute_one("SELECT nextval('exhausted')").is_err());
+    }
+    scalar(&mut s, "SELECT currval('upseq')", i64::MAX);
+    scalar(&mut s, "SELECT nextval('downseq')", i64::MIN);
+    scalar(&mut s, "SELECT nextval('downseq')", -1);
+    s.execute("CREATE SEQUENCE c MAXVALUE 5 INCREMENT -4 MINVALUE -2 CYCLE")
+        .unwrap();
+    assert_eq!(
+        s.execute_one("SELECT nextval('c') FROM range(3)")
+            .unwrap()
+            .rows,
+        [vec![BigInt(5)], vec![BigInt(1)], vec![BigInt(5)]]
+    );
+    scalar(&mut s, "SELECT setval('c',0,false)", 0);
+    scalar(&mut s, "SELECT currval('c')", 5);
+    scalar(&mut s, "SELECT nextval('c')", 0);
+    scalar(&mut s, "SELECT setval('c',4)", 4);
+    assert!(s.execute_one("SELECT setval('c',6)").is_err());
+    scalar(&mut s, "SELECT nextval('c')", 0);
+    s.execute("CREATE SEQUENCE entire MINVALUE -9223372036854775808 START 9223372036854775807")
+        .unwrap();
+    assert!(s.execute_one("SELECT nextval('entire')").is_err());
+}
+
+#[test]
+fn ordered_volatile_projection_and_defaults() {
+    let mut s = Session::default();
+    s.execute(
+        "SET threads=4; CREATE SEQUENCE s; CREATE TABLE t(id BIGINT DEFAULT nextval('s'), n INT)",
+    )
+    .unwrap();
+    assert!(s.execute_one("SELECT currval('s')").is_err());
+    s.execute("INSERT INTO t(n) VALUES (9),(10); INSERT INTO t VALUES (99,11)")
+        .unwrap();
+    assert_eq!(
+        s.execute_one("SELECT id FROM t ORDER BY id").unwrap().rows,
+        [vec![BigInt(1)], vec![BigInt(2)], vec![BigInt(99)]]
+    );
+    assert!(s.execute_one("DROP SEQUENCE s").is_err());
+    let rows = s
+        .execute_one("SELECT abs(nextval('s')) + 1 FROM range(50000) t(i) WHERE i >= 10")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 49990);
+    for (i, r) in rows.iter().enumerate() {
+        assert_eq!(r, &[BigInt(i as i64 + 4)]);
+    }
+    s.execute("DROP TABLE t; DROP SEQUENCE s").unwrap();
+}
+
+#[test]
+fn consumption_survives_rollback_but_ddl_does_not() {
+    let mut s = Session::default();
+    let mut other = s.connect();
+    s.execute("BEGIN; CREATE SEQUENCE s").unwrap();
+    assert!(other.execute_one("SELECT nextval('s')").is_err());
+    s.execute("COMMIT; BEGIN; SELECT nextval('s')").unwrap();
+    scalar(&mut other, "SELECT currval('s')", 1);
+    scalar(&mut other, "SELECT nextval('s')", 2);
+    s.execute(
+        "SELECT setval('s',55); DROP SEQUENCE s; CREATE SEQUENCE s; SELECT nextval('s'); ROLLBACK",
+    )
+    .unwrap();
+    scalar(&mut other, "SELECT nextval('s')", 56);
+    s.execute("BEGIN; CREATE TABLE pending(i INT); DROP SEQUENCE s")
+        .unwrap();
+    other
+        .execute("CREATE OR REPLACE SEQUENCE s START 88")
+        .unwrap();
+    assert!(s.execute_one("COMMIT").is_err());
+    assert!(other.execute_one("SELECT * FROM pending").is_err());
+    scalar(&mut s, "SELECT nextval('s')", 88);
+    s.execute("BEGIN; CREATE TABLE dep(i BIGINT DEFAULT nextval('s'))")
+        .unwrap();
+    other.execute("DROP SEQUENCE s").unwrap();
+    assert!(s.execute_one("COMMIT").is_err());
+}
+
+#[test]
+fn explicit_defaults_and_failed_writes() {
+    let mut s = Session::default();
+    s.execute(
+        "CREATE SEQUENCE s; CREATE TABLE t(id BIGINT DEFAULT nextval('s'), n INT);
+        SELECT nextval('s') FROM range(10) LIMIT 0;
+        INSERT INTO t VALUES (DEFAULT,3),(DEFAULT,4)",
+    )
+    .unwrap();
+    scalar(&mut s, "SELECT currval('s')", 2);
+    assert!(
+        s.execute_one("INSERT INTO t VALUES (nextval('s'),'bad')")
+            .is_err()
+    );
+    scalar(&mut s, "SELECT currval('s')", 3);
+    assert_eq!(
+        s.execute_one("SELECT id FROM t ORDER BY id").unwrap().rows,
+        [vec![BigInt(1)], vec![BigInt(2)]]
+    );
+    s.execute("ALTER TABLE t ALTER COLUMN id DROP DEFAULT; DROP SEQUENCE s")
+        .unwrap();
+}
+
+#[test]
+fn concurrent_consumers_share_one_counter() {
+    let mut s = Session::default();
+    s.execute("CREATE SEQUENCE s").unwrap();
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let mut c = s.connect();
+            std::thread::spawn(move || {
+                c.execute("BEGIN").unwrap();
+                let rows = c
+                    .execute_one("SELECT nextval('s') FROM range(500)")
+                    .unwrap()
+                    .rows;
+                c.execute("ROLLBACK").unwrap();
+                rows
+            })
+        })
+        .collect();
+    let mut values: Vec<_> = handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .map(|row| match row[0] {
+            BigInt(n) => n,
+            _ => panic!("expected BIGINT"),
+        })
+        .collect();
+    values.sort_unstable();
+    assert_eq!(values, (1..=2000).collect::<Vec<_>>());
+    scalar(&mut s, "SELECT currval('s')", 2000);
+}
