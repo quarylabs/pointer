@@ -2,6 +2,14 @@ use Value::{Blob, Int, Null, Text};
 use pointer::{Session, Value};
 
 #[test]
+fn binary_session_variables_preserve_bytes_and_bind_lengths() {
+    let mut db = Session::default();
+    db.execute(r"set variable payload = bytea '\x80\xff'; set variable n = octet_length(getvariable('payload'))").unwrap();
+    let out = db.execute_one("select distinct getvariable('payload'), getvariable('n') from range(octet_length(getvariable('payload')))").unwrap();
+    assert_eq!(out.rows, [vec![Blob(vec![128, 255].into()), Int(2)]]);
+}
+
+#[test]
 fn typeof_does_not_evaluate_a_discarded_qualify_alias() {
     let rows = Session::default()
         .execute_one(

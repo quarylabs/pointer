@@ -6,6 +6,7 @@ mod regexp;
 mod threads;
 mod transaction;
 mod value;
+mod variables;
 use query::StoredTable;
 use sqlparser::{
     dialect::DuckDbDialect,
@@ -30,6 +31,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
@@ -45,6 +47,7 @@ struct Catalog {
 #[derive(Default)]
 struct Parser {
     in_scalar: bool,
+    lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
@@ -112,6 +115,13 @@ impl Parser {
             x
         } else if self.eat(Token::Minus) {
             Expr::Neg(Box::new(self.expr(8, depth + 1)?))
+        } else if self.function("getvariable") {
+            // Resolve names before rows exist, never against QUALIFY window slots.
+            let windows = self.qualify_windows.take();
+            let name = self.expr(0, depth + 1)?;
+            self.qualify_windows = windows;
+            self.expect(Token::RParen)?;
+            self.lookup(name, false)
         } else if let Some(expr) = self.like_function(depth)? {
             expr
         } else if let Some(call) = self.regexp(depth)? {
@@ -246,6 +256,7 @@ enum Expr {
     OctetLength(Box<Expr>),
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
+    Variable(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -271,7 +282,7 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
-            Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::OctetLength(x)
             | Self::Not(x)
@@ -375,7 +386,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Slot(i) => columns[*i],
-            Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) | Self::OctetLength(_) => Type::Int,
             Self::Concat(_) | Self::TypeOf(_) => Type::Text,
@@ -462,7 +473,9 @@ impl Expr {
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
-            Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").1.clone()),
+            Self::Variable(slot) | Self::Parameter(slot) => {
+                Ok(slot.get().expect("parameter bound").1.clone())
+            }
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),

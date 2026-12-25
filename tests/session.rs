@@ -1,6 +1,77 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn from_first_distinct_requires_explicit_select() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); insert into t values (1),(1),(2)")
+        .unwrap();
+    for sql in [
+        "from t distinct",
+        "from t s distinct",
+        "from t distinct order by x limit 2",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("from t order by x limit 2").unwrap().rows,
+        [vec![Int(1)], vec![Int(1)]]
+    );
+    assert_eq!(
+        db.execute_one("from t s select distinct x order by x limit 2")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)]]
+    );
+}
+
+#[test]
+fn distinct_compares_complete_projected_rows() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select distinct x % 2 as k, y from
+         (values (1,null),(3,null),(1,2),(3,2),(2,2),(null,null),(null,null)) t(x,y)
+         order by all",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(0), Int(2)],
+            vec![Int(1), Int(2)],
+            vec![Int(1), Null],
+            vec![Null, Null]
+        ]
+    );
+}
+
+#[test]
+fn distinct_precedes_top_n_and_stays_local_to_each_select() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); insert into t values (2),(1),(2),(1),(3)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select distinct * from t order by x limit 2")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one("select distinct count(*) from t group by x union all select 2 order by 1")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)], vec![Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one("select distinct x from t order by x limit 1 offset 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2)]]
+    );
+    assert!(db.execute_one("select distinct on (x) x from t").is_err());
+}
+
+#[test]
 fn offset_slices_each_query_after_ordering() {
     let mut db = Session::default();
     for clause in ["limit 2 offset 1", "offset 1 limit 2"] {
