@@ -998,7 +998,8 @@ impl Catalog {
         {
             out.rows = rows;
             if let Some(slot) = group {
-                let mut seen = HashSet::new();
+                // Avoid holding both old and new hash tables during high-cardinality grouping.
+                let mut seen = HashSet::with_capacity(out.rows.len());
                 out.rows
                     .retain(|row| seen.insert(GroupKey::new(&row[slot])));
             }
