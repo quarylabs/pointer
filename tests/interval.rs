@@ -202,3 +202,13 @@ fn reject_unknown_unit_suffixes() {
         );
     }
 }
+
+#[test]
+fn literal_qualifiers_leave_abbreviated_aliases() {
+    let out = Session::default()
+        .execute_one("select interval '1 day' c, interval '2 hrs' d, interval '3' days ms")
+        .unwrap();
+    assert_eq!(out.names, ["c", "d", "ms"]);
+    assert_eq!(out.rows[0][0].to_string(), "1 day");
+    assert_eq!(out.rows[0][2].to_string(), "3 days");
+}

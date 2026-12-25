@@ -43,27 +43,42 @@ impl Interval {
         Self::default().combine(self, -1)
     }
 
+    fn qualifier(name: &str) -> Option<Part> {
+        use Part::*;
+        Some(match name {
+            "year" | "years" => Year,
+            "month" | "months" => Month,
+            "quarter" | "quarters" => Quarter,
+            "day" | "days" => Day,
+            "week" | "weeks" => Week,
+            "hour" | "hours" => Hour,
+            "minute" | "minutes" => Minute,
+            "second" | "seconds" => Second,
+            "millisecond" | "milliseconds" => Millisecond,
+            "microsecond" | "microseconds" => Microsecond,
+            "decade" | "decades" => Decade,
+            "century" | "centuries" => Century,
+            "millennium" | "millennia" => Millennium,
+            _ => return None,
+        })
+    }
+
     pub(super) fn unit(name: &str) -> Option<Part> {
         use Part::*;
         Some(match name {
-            "y" | "yr" | "yrs" | "years" => Year,
-            "mon" | "mons" | "months" => Month,
-            "quarters" => Quarter,
-            "d" | "days" => Day,
-            "w" | "weeks" => Week,
-            "h" | "hr" | "hrs" | "hours" => Hour,
-            "m" | "min" | "mins" | "minutes" => Minute,
-            "s" | "sec" | "secs" | "seconds" => Second,
+            "y" | "yr" | "yrs" => Year,
+            "mon" | "mons" => Month,
+            "d" | "dayofmonth" => Day,
+            "w" | "weekofyear" => Week,
+            "h" | "hr" | "hrs" => Hour,
+            "m" | "min" | "mins" => Minute,
+            "s" | "sec" | "secs" => Second,
             "ms" | "msec" | "msecs" | "msecond" | "mseconds" => Millisecond,
             "us" | "usec" | "usecs" | "usecond" | "useconds" => Microsecond,
-            "dec" | "decs" | "decades" => Decade,
-            "c" | "cent" | "centuries" => Century,
-            "mil" | "mils" | "millennia" | "millenniums" | "millenium" => Millennium,
-            _ => match Part::parse(name)? {
-                p @ (Millennium | Century | Decade | Year | Quarter | Month | Week | Day | Hour
-                | Minute | Second | Millisecond | Microsecond) => p,
-                _ => return None,
-            },
+            "dec" | "decs" => Decade,
+            "c" | "cent" => Century,
+            "mil" | "mils" | "millenniums" | "millenium" => Millennium,
+            _ => return Self::qualifier(name),
         })
     }
 
@@ -401,7 +416,7 @@ impl Parser {
             };
             if let Token::Word(word) = self.peek()
                 && word.quote_style.is_none()
-                && let Some(unit) = Interval::unit(&word.value.to_ascii_lowercase())
+                && let Some(unit) = Interval::qualifier(&word.value.to_ascii_lowercase())
             {
                 self.tokens.next();
                 (arg, unit)
