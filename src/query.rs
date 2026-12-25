@@ -123,6 +123,7 @@ pub(super) enum Term {
 }
 pub(super) enum Item {
     Star,
+    SortRowId(usize),
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
 }
@@ -188,6 +189,7 @@ impl Item {
                 Aggregate::Count(Some(x)) | Aggregate::Min(x) | Aggregate::Sum(x),
                 _,
             ) => x.references_rowid(),
+            Self::SortRowId(_) => true,
             Self::Star | Self::Aggregate(Aggregate::Count(None), _) => false,
         }
     }
@@ -583,6 +585,16 @@ impl Parser {
             .keyword("limit")
             .then(|| self.nonnegative_integer())
             .transpose()?;
+        // A rowid sort may need an extra projection even for SELECT *.
+        if let [Term::Select { items, .. }] = terms.as_mut_slice() {
+            for (index, key) in order.iter().enumerate() {
+                if matches!(&key.column, SortColumn::Name(n) if n == "rowid")
+                    || matches!(key.column, SortColumn::QualifiedRowId(_))
+                {
+                    items.push(Item::SortRowId(index));
+                }
+            }
+        }
         Ok(Query {
             terms,
             order,
@@ -739,10 +751,11 @@ impl Catalog {
         }
         Ok(Output::default())
     }
-    fn query(&self, mut q: Query) -> Result<Table> {
+    fn query(&self, q: Query) -> Result<Table> {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
+        let mut q = q;
         let union = q.terms.len() > 1;
         for term in q.terms {
             let Table {
@@ -927,10 +940,7 @@ impl Catalog {
         order: &mut [SortKey],
     ) -> Result<Table> {
         let mut types = vec![];
-        let with_id = order.iter().any(|key| {
-            matches!(&key.column, SortColumn::Name(n) if n == "rowid")
-                || matches!(key.column, SortColumn::QualifiedRowId(_))
-        }) || items.iter().any(Item::references_rowid)
+        let with_id = items.iter().any(Item::references_rowid)
             || filter.iter().chain(&group).any(Expr::references_rowid)
             || sources
                 .iter()
@@ -1005,6 +1015,19 @@ impl Catalog {
                     }
                     aggregates.push((exprs.len() - 1, agg));
                 }
+                Item::SortRowId(index) => {
+                    let key = &mut order[index];
+                    let qualifier = match &key.column {
+                        SortColumn::Name(n) if !out.names.contains(n) => None,
+                        SortColumn::QualifiedRowId(table) => Some(table.clone()),
+                        _ => continue,
+                    };
+                    let mut expr = Expr::Column(qualifier, "rowid".into());
+                    expr.bind_input(&names, &hidden)?;
+                    key.column = SortColumn::Hidden(exprs.len());
+                    types.push(expr.ty(&columns));
+                    exprs.push(expr);
+                }
                 Item::Star => {
                     if names.is_empty() {
                         return Err("star requires a source".into());
@@ -1028,19 +1051,6 @@ impl Catalog {
                     exprs.push(x);
                 }
             }
-        }
-        // Carry a non-projected sort key only through sorting and LIMIT.
-        for key in order {
-            let qualifier = match &key.column {
-                SortColumn::Name(n) if n == "rowid" && !out.names.contains(n) => None,
-                SortColumn::QualifiedRowId(table) => Some(table.clone()),
-                _ => continue,
-            };
-            let mut expr = Expr::Column(qualifier, "rowid".into());
-            expr.bind_input(&names, &hidden)?;
-            key.column = SortColumn::Hidden(exprs.len());
-            types.push(expr.ty(&columns));
-            exprs.push(expr);
         }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::with_capacity(exprs.len());
