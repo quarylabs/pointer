@@ -409,6 +409,7 @@ impl Expr {
                     arg.bind(names, columns)?;
                     function.check(index, arg.ty(columns))?;
                 }
+                function.bind_trunc(args)?;
             }
             Self::StructCall(function, args, ty) => {
                 for arg in args.iter_mut() {

@@ -27,6 +27,13 @@ fn truncation_calendar_boundaries() {
 #[test]
 fn truncation_clock_and_nulls() {
     assert_eq!(
+        row(
+            "select date_trunc('unknown', null::date), date_trunc(NULL, 'bad'::date),
+            typeof(date_trunc('unknown', NULL::timestamp))"
+        ),
+        ["NULL", "NULL", "TIMESTAMP"]
+    );
+    assert_eq!(
         row("select date_trunc('hour', t), date_trunc('minute', t),
         date_trunc('epoch', t), date_trunc('ms', t), date_trunc('microseconds', t),
         date_trunc(p, t), date_trunc(NULL::varchar, t), date_trunc(p, null::date),

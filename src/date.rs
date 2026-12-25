@@ -721,12 +721,7 @@ impl Parser {
                 let first = text_literal(first);
                 if trunc {
                     self.expect(Token::RParen)?;
-                    return Ok(Some(match first {
-                        Expr::Literal(Value::Text(s)) => {
-                            Expr::Calendar(Trunc(Some(self::Part::trunc_unit(&s)?)), vec![second])
-                        }
-                        unit => Expr::Calendar(Trunc(None), vec![second, unit]),
-                    }));
+                    return Ok(Some(Expr::Calendar(Trunc(None), vec![second, first])));
                 }
                 let (pattern, date) = match (first, text_literal(second)) {
                     (date, Expr::Literal(Value::Text(pattern)))
@@ -897,6 +892,27 @@ impl Fields {
 }
 
 impl Calendar {
+    pub(super) fn bind_trunc(&mut self, args: &mut Vec<Expr>) -> Result<()> {
+        let Self::Trunc(unit) = self else {
+            return Ok(());
+        };
+        fn null_literal(expr: &Expr) -> bool {
+            match expr {
+                Expr::Literal(Value::Null) => true,
+                Expr::Cast(inner, ..) => null_literal(inner),
+                _ => false,
+            }
+        }
+        // DuckDB folds constant NULLs before resolving the part.
+        if args.iter().any(null_literal) {
+            *args = vec![Expr::Literal(Value::Null)];
+        } else if let Some(Expr::Literal(Value::Text(name))) = args.get(1) {
+            *unit = Some(Part::trunc_unit(name)?);
+            args.pop();
+        }
+        Ok(())
+    }
+
     pub(super) fn comparison(l: &Expr, op: &Token, r: &Expr, columns: &[Type]) -> Option<Expr> {
         if !matches!(op, Token::Eq | Token::Neq) {
             return None;
