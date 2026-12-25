@@ -30,6 +30,20 @@ pub(super) fn parse_path(parser: &mut Parser, min: u8, depth: u8) -> Result<Expr
     for _ in 0..parens {
         parser.expect(Token::RParen)?;
     }
+    // Casts and arithmetic bind more tightly than arrows. They would modify
+    // the path list, not the result, and only bare constant lists are supported.
+    if matches!(
+        parser.peek(),
+        Token::DoubleColon
+            | Token::Plus
+            | Token::Minus
+            | Token::Mul
+            | Token::Div
+            | Token::DuckIntDiv
+            | Token::Mod
+    ) {
+        return Err("expected constant JSON path list".into());
+    }
     Ok(Expr::Literal(Value::List(
         List {
             ty: Type::List(&Type::Text),

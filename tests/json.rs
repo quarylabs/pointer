@@ -242,3 +242,14 @@ fn parentheses_preserve_constant_path_lists() {
             .is_err()
     );
 }
+
+#[test]
+fn arrow_cast_requires_parenthesizing_the_result() {
+    for sql in [
+        "select '{}' -> (['a'])::json",
+        "select '{}' ->> ['a']::varchar",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(row("select ('{}' -> ['a'])::json"), [Json("[null]".into())]);
+}
