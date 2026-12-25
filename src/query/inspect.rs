@@ -62,11 +62,14 @@ impl Parser {
 
 impl Catalog {
     pub(super) fn show_tables(&self) -> Table {
-        let mut names: Vec<_> = self
-            .tables
-            .values()
-            .map(|t| t.display_name.clone())
-            .collect();
+        let mut names: Vec<_> = if self.schema_only {
+            vec![]
+        } else {
+            self.tables
+                .values()
+                .map(|t| t.display_name.clone())
+                .collect()
+        };
         names.sort_unstable();
         Table {
             types: vec![Type::Text],
@@ -95,6 +98,10 @@ impl Catalog {
             .tables
             .get(name)
             .ok_or_else(|| format!("Catalog Error: Table with name {name} does not exist!"))?;
+        let types = vec![Type::Text; data.names.len()];
+        if self.schema_only {
+            return Ok(Table { types, data });
+        }
         for (i, ty) in stored.table.types.iter().enumerate() {
             let mut nullable = true;
             let mut key = None;
@@ -119,10 +126,7 @@ impl Catalog {
                 Value::Null,
             ]);
         }
-        Ok(Table {
-            types: vec![Type::Text; data.names.len()],
-            data,
-        })
+        Ok(Table { types, data })
     }
 }
 
