@@ -159,3 +159,15 @@ fn conversion_and_arithmetic_are_checked() {
         );
     }
 }
+
+#[test]
+fn ordered_insert_uses_duration_but_preserves_text() {
+    for typed in ["null::interval", "interval '1 year'"] {
+        let mut db = Session::default();
+        db.execute(&format!("create table t(s varchar); insert into t values ('10 days'),('2d'),({typed}) order by 1 limit 1")).unwrap();
+        assert_eq!(
+            db.execute_one("select * from t").unwrap().rows[0][0].to_string(),
+            "2d"
+        );
+    }
+}

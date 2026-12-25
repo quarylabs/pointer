@@ -1203,11 +1203,11 @@ impl Session {
                     .unwrap_or_else(|| self.default_null_order.first(key.descending));
                 for mut slot in key.resolve(&branches)? {
                     // Direct inserts must keep exact elements for the destination cast.
-                    // Sort by a hidden common-typed key when list types differ.
+                    // Sort by a hidden common-typed key when input types differ.
                     let ty = types[slot];
                     if insert_target
                         && single
-                        && matches!(ty, Type::List(..))
+                        && matches!(ty, Type::Interval | Type::List(..))
                         && result
                             .rows
                             .iter()
