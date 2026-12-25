@@ -77,6 +77,17 @@ impl Projection {
         Ok(Self { exprs, result })
     }
 
+    fn finish(self, affected: usize) -> Result<Output> {
+        if !self.exprs.is_empty() {
+            return Ok(self.result);
+        }
+        let count = i64::try_from(affected).map_err(|_| "affected row count out of range")?;
+        Ok(Output {
+            names: vec!["Count".into()],
+            rows: vec![vec![Value::BigInt(count)]],
+        })
+    }
+
     fn push(&mut self, row: &[Value]) -> Result<()> {
         self.result.rows.push(
             self.exprs
@@ -304,8 +315,9 @@ impl StoredTable {
                 projection.push(row)?;
             }
         }
+        let result = projection.finish(data.rows.len())?;
         self.append(data.rows);
-        Ok(projection.result)
+        Ok(result)
     }
 
     fn bindings(&self, name: &str) -> Vec<(Option<String>, String)> {
@@ -360,8 +372,9 @@ impl Catalog {
                         projection.push(&stored.table.data.rows[i])?;
                     }
                 }
+                let result = projection.finish(indices.len())?;
                 stored.delete(indices);
-                return Ok(projection.result);
+                return Ok(result);
             }
             Mutation::Update(assignments, filter, returning) => {
                 let mut projection = Projection::bind(stored, &name, returning)?;
@@ -397,6 +410,7 @@ impl Catalog {
                         projection.push(&row)?;
                     }
                 }
+                let result = projection.finish(indices.len())?;
                 let mut values = values.into_iter();
                 for index in indices {
                     stored.versions.get_mut().unwrap()[index].1 += 1;
@@ -404,7 +418,7 @@ impl Catalog {
                         rows[index][*slot] = values.next().unwrap();
                     }
                 }
-                return Ok(projection.result);
+                return Ok(result);
             }
             Mutation::RenameTable(_) | Mutation::DropTable { .. } => unreachable!(),
             Mutation::RenameColumn(old, new) => {

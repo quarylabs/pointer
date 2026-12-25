@@ -11,6 +11,7 @@ enum GroupKey {
     Bool(bool),
     Text(String),
     Number(u64),
+    BigInt(i64),
 }
 
 impl GroupKey {
@@ -20,6 +21,7 @@ impl GroupKey {
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
             Value::Int(n) => f64::from(*n),
+            Value::BigInt(n) => return Self::BigInt(*n),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
         };
