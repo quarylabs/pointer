@@ -266,3 +266,26 @@ fn window_extrema_widen_before_outer_arithmetic() {
         &["2147483648.0", "2147483648.0"],
     );
 }
+
+#[test]
+fn qualify_shares_large_text_extrema_until_filtering() {
+    let mut db = Session::default();
+    db.execute_one("create table docs as select i as id, 'a' as body from range(50000) t(i)")
+        .unwrap();
+    db.execute_one(&format!(
+        "insert into docs values (50000,'{}')",
+        "z".repeat(16384)
+    ))
+    .unwrap();
+    let result = db
+        .execute_one("select id from docs qualify max(body) over () = body")
+        .unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0][0].to_string(), "50000");
+    check(
+        "select id, min(s) over (partition by k) as lo
+         from (values (1,1,'b'),(2,2,null),(3,1,'a'),(4,2,'c')) t(id,k,s)
+         qualify lo = s and max(s) over (partition by k) >= lo",
+        &["3,a", "4,c"],
+    );
+}

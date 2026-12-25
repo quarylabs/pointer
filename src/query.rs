@@ -1051,11 +1051,20 @@ impl Catalog {
                     out.rows.push(project(row)?);
                 }
             }
+            let mut deferred = Vec::new();
             for (slot, window) in windows {
-                window.apply(&selected, &mut out.rows, slot)?;
+                let shared = qualify.as_ref().map(|_| &mut deferred);
+                window.apply(&selected, &mut out.rows, slot, shared)?;
             }
             if let Some(q) = qualify {
-                q.filter(&selected, &mut out.rows, &exprs, &window_slots, project)?;
+                q.filter(
+                    &selected,
+                    &mut out.rows,
+                    &exprs,
+                    &window_slots,
+                    &deferred,
+                    project,
+                )?;
                 check_union_size(prior_rows, out.rows.len())?;
             }
             return Ok(Table { types, data: out });

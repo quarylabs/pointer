@@ -2,6 +2,13 @@ use super::{Aggregate, Expr, Item, Parser, Result, SortKey, Token, Type, Value};
 use crate::Row;
 use std::cmp::Ordering;
 
+// Keep one owned extremum per partition until QUALIFY decides which rows survive.
+pub(super) struct PartitionValues {
+    slot: usize,
+    partition_of: Vec<usize>,
+    values: Vec<Value>,
+}
+
 pub(crate) struct Qualify {
     predicates: Vec<(Expr, Vec<usize>)>,
     pub(super) windows: Vec<Window>,
@@ -74,6 +81,7 @@ impl Qualify {
         output: &mut Vec<Row>,
         exprs: &[Expr],
         window_slots: &[usize],
+        deferred: &[PartitionValues],
         project: impl Fn(&[Value]) -> Result<Row>,
     ) -> Result<()> {
         // Predicate slots: unprojected windows, source columns, then SELECT aliases.
@@ -85,6 +93,14 @@ impl Qualify {
             scope.extend_from_slice(row);
             let offset = scope.len();
             scope.extend_from_slice(&output[i]);
+            for column in deferred {
+                let target = if column.slot < exprs.len() {
+                    offset + column.slot
+                } else {
+                    column.slot - exprs.len()
+                };
+                scope[target] = column.values[column.partition_of[i]].clone();
+            }
             for (predicate, slots) in &self.predicates {
                 for &slot in slots {
                     if !window_slots.contains(&slot) {
@@ -97,7 +113,7 @@ impl Qualify {
             }
             let mut values = project(row)?;
             for &slot in window_slots {
-                values[slot] = output[i][slot].clone();
+                values[slot] = std::mem::replace(&mut scope[offset + slot], Value::Null);
             }
             output[kept] = values;
             kept += 1;
@@ -242,7 +258,13 @@ impl Window {
         Ok(self.result_type)
     }
 
-    pub(super) fn apply(self, rows: &[&Row], output: &mut [Row], slot: usize) -> Result<()> {
+    pub(super) fn apply(
+        self,
+        rows: &[&Row],
+        output: &mut [Row],
+        slot: usize,
+        deferred: Option<&mut Vec<PartitionValues>>,
+    ) -> Result<()> {
         // Evaluate keys once, after WHERE. Validate before infallible sorting.
         let mut keys = Vec::new();
         for key in self.keys {
@@ -267,6 +289,16 @@ impl Window {
         // Stable ties use input order for ROW_NUMBER, never for peer equality.
         let mut indices: Vec<_> = (0..rows.len()).collect();
         indices.sort_by(|&a, &b| compare(a, b, keys.len()));
+        let mut shared = deferred
+            .filter(|_| matches!(self.result_type, Type::Text | Type::Mixed))
+            .map(|columns| {
+                columns.push(PartitionValues {
+                    slot,
+                    partition_of: vec![0; rows.len()],
+                    values: Vec::new(),
+                });
+                columns.last_mut().unwrap()
+            });
         for partition in indices.chunk_by(|&a, &b| compare(a, b, self.partition_len).is_eq()) {
             let value = match &self.function {
                 Function::Aggregate(agg) => {
@@ -317,8 +349,15 @@ impl Window {
                     continue;
                 }
             };
-            for &i in partition {
-                output[i][slot] = value.clone();
+            if let Some(column) = &mut shared {
+                for &i in partition {
+                    column.partition_of[i] = column.values.len();
+                }
+                column.values.push(value);
+            } else {
+                for &i in partition {
+                    output[i][slot] = value.clone();
+                }
             }
         }
         Ok(())
