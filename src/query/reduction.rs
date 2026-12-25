@@ -2,7 +2,6 @@ use super::{Aggregate, Expr, Parser, Result, Token, Type, Value};
 
 pub(crate) enum Reduction {
     Avg(Vec<usize>),
-    Product,
     First(usize),
     Last,
     AnyValue,
@@ -19,6 +18,16 @@ pub(crate) enum Reduction {
     },
 }
 
+impl Aggregate {
+    fn reduction(arg: Expr, kind: Reduction) -> Self {
+        Self {
+            arg,
+            kind: super::AggregateKind::Reduce(kind),
+            distinct: false,
+        }
+    }
+}
+
 impl Parser {
     pub(super) fn reduction(&mut self) -> Result<Option<Aggregate>> {
         let kind = if self.function("avg") || self.function("mean") {
@@ -29,8 +38,6 @@ impl Parser {
             Reduction::Last
         } else if self.function("any_value") {
             Reduction::AnyValue
-        } else if self.function("product") {
-            Reduction::Product
         } else if self.function("bool_and") {
             Reduction::BoolAnd
         } else if self.function("bool_or") {
@@ -47,7 +54,7 @@ impl Parser {
                 Some(",".into())
             };
             self.expect(Token::RParen)?;
-            return Ok(Some(Aggregate::Reduction(
+            return Ok(Some(Aggregate::reduction(
                 arg,
                 Reduction::StringAgg {
                     separator,
@@ -68,7 +75,7 @@ impl Parser {
             self.expect(Token::Comma)?;
             let key = Box::new(self.expr(0, 0)?);
             self.expect(Token::RParen)?;
-            return Ok(Some(Aggregate::Reduction(
+            return Ok(Some(Aggregate::reduction(
                 arg,
                 Reduction::ArgExtreme {
                     key,
@@ -79,14 +86,14 @@ impl Parser {
         };
         let arg = self.expr(0, 0)?;
         self.expect(Token::RParen)?;
-        Ok(Some(Aggregate::Reduction(arg, kind)))
+        Ok(Some(Aggregate::reduction(arg, kind)))
     }
 }
 
 impl Reduction {
     pub(super) fn result_type(&self, input: Type) -> Result<Type> {
         match self {
-            Self::Avg(_) | Self::Product => match input {
+            Self::Avg(_) => match input {
                 Type::Int | Type::Float | Type::Double | Type::Null => Ok(Type::Double),
                 _ => Err("expected numeric argument".into()),
             },
@@ -150,14 +157,6 @@ impl Reduction {
                     n
                 } else {
                     state.real()? + n
-                });
-            }
-            Self::Product => {
-                let n = value.real()?;
-                *state = Value::Real(if *state == Value::Null {
-                    n
-                } else {
-                    state.real()? * n
                 });
             }
             Self::BoolAnd | Self::BoolOr => {
