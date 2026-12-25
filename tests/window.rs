@@ -253,3 +253,12 @@ fn qualify_disjunction_binds_regex_alias_after_hidden_rank() {
         &["a", "c"],
     );
 }
+
+#[test]
+fn qualify_disjunction_skips_alias_behind_false_guard() {
+    check(
+        "select cast(s as int) as n from (values ('1'), ('bad'), ('3')) t(s)
+         qualify (row_number() over () = 1 and n > 0) or s = '3'",
+        &["1", "3"],
+    );
+}

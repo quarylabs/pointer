@@ -3,8 +3,56 @@ use crate::Row;
 use std::cmp::Ordering;
 
 pub(crate) struct Qualify {
-    predicates: Vec<(Expr, Vec<usize>)>,
+    predicate: Predicate,
     pub(super) windows: Vec<Window>,
+}
+
+// Keep alias evaluation behind the same short-circuit as matches_filter.
+enum Predicate {
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Leaf(Expr, Vec<usize>),
+}
+
+impl Predicate {
+    fn new(expr: Expr) -> Self {
+        match expr {
+            Expr::And(l, r) => Self::And(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
+            Expr::Or(l, r) => Self::Or(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
+            expr => Self::Leaf(expr, vec![]),
+        }
+    }
+
+    fn bind(
+        &mut self,
+        names: &[(Option<String>, String)],
+        aliases: &mut [super::SelectAlias],
+        offset: usize,
+    ) -> Result<()> {
+        match self {
+            Self::And(l, r) | Self::Or(l, r) => {
+                l.bind(names, aliases, offset)?;
+                r.bind(names, aliases, offset)
+            }
+            Self::Leaf(expr, slots) => {
+                expr.bind_scope(names, aliases, offset)?;
+                for alias in aliases {
+                    if std::mem::take(&mut alias.used) {
+                        slots.push(alias.slot);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn matches(&self, eval: &mut impl FnMut(&Expr, &[usize]) -> Result<bool>) -> Result<bool> {
+        match self {
+            Self::And(l, r) => Ok(l.matches(eval)? && r.matches(eval)?),
+            Self::Or(l, r) => Ok(l.matches(eval)? || r.matches(eval)?),
+            Self::Leaf(expr, slots) => eval(expr, slots),
+        }
+    }
 }
 
 impl Parser {
@@ -15,19 +63,8 @@ impl Parser {
         self.qualify_windows = Some(Vec::new());
         let predicate = self.expr(0, 0)?;
         let windows = self.qualify_windows.take().unwrap();
-        // Keep alias evaluation behind the same short-circuit as matches_filter.
-        fn split(expr: Expr, predicates: &mut Vec<(Expr, Vec<usize>)>) {
-            if let Expr::And(left, right) = expr {
-                split(*left, predicates);
-                split(*right, predicates);
-            } else {
-                predicates.push((expr, vec![]));
-            }
-        }
-        let mut predicates = vec![];
-        split(predicate, &mut predicates);
         Ok(Some(Box::new(Qualify {
-            predicates,
+            predicate: Predicate::new(predicate),
             windows,
         })))
     }
@@ -57,15 +94,7 @@ impl Qualify {
                 key.column.bind(names)?;
             }
         }
-        for (predicate, slots) in &mut self.predicates {
-            predicate.bind_scope(names, aliases, self.windows.len())?;
-            for alias in aliases.iter_mut() {
-                if std::mem::take(&mut alias.used) {
-                    slots.push(alias.slot);
-                }
-            }
-        }
-        Ok(())
+        self.predicate.bind(names, aliases, self.windows.len())
     }
 
     pub(super) fn filter(
@@ -79,21 +108,21 @@ impl Qualify {
         // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
         let mut scope = Vec::new();
         let mut kept = 0;
-        'rows: for (i, row) in input.iter().enumerate() {
+        for (i, row) in input.iter().enumerate() {
             scope.clear();
             scope.extend(output[i].drain(exprs.len()..));
             scope.extend_from_slice(row);
             let offset = scope.len();
             scope.extend_from_slice(&output[i]);
-            for (predicate, slots) in &self.predicates {
+            if !self.predicate.matches(&mut |predicate, slots| {
                 for &slot in slots {
                     if !ranks.contains(&slot) {
                         scope[offset + slot] = exprs[slot].eval(row)?;
                     }
                 }
-                if !predicate.matches_filter(&scope)? {
-                    continue 'rows;
-                }
+                predicate.matches_filter(&scope)
+            })? {
+                continue;
             }
             let mut values = project(row)?;
             for &slot in ranks {
