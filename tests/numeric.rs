@@ -150,3 +150,20 @@ fn nan_sign_is_zero() {
         .unwrap();
     assert_eq!(out.rows, [vec![TinyInt(0), TinyInt(0)]]);
 }
+
+#[test]
+fn typeof_checks_group_keys_without_evaluating_its_argument() {
+    let mut db = Session::default();
+    db.execute_one("create table t(k int,v int)").unwrap();
+    db.execute_one("insert into t values (1,2)").unwrap();
+    assert!(
+        db.execute_one("select typeof(v) from t group by k")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select typeof(k // 0) from t group by k")
+            .unwrap()
+            .rows,
+        [vec![Text("INTEGER".into())]]
+    );
+}

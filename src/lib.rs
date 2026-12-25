@@ -109,7 +109,7 @@ impl Parser {
         } else if self.function("typeof") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
-            Expr::TypeOf(Box::new(x))
+            Expr::TypeOf(Box::new(x), Type::Null)
         } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
             && w.quote_style.is_none()
             && let Some(op) = numeric::arithmetic(&w.value)
@@ -248,7 +248,7 @@ enum Expr {
     Neg(Box<Expr>),
     Abs(Box<Expr>),
     Concat(Vec<Expr>),
-    TypeOf(Box<Expr>),
+    TypeOf(Box<Expr>, Type),
     Numeric(NumericFn, Vec<Expr>, Type),
     TextCall(TextFn, Vec<Expr>),
     Cast(Box<Expr>, Type),
@@ -264,7 +264,8 @@ impl Expr {
             | Self::Concat(args)
             | Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
-            Self::Literal(_) | Self::TypeOf(_) => true,
+            Self::Literal(_) => true,
+            Self::TypeOf(x, _) => x.depends_only_on(slot),
             Self::Column(..) => false,
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -277,9 +278,10 @@ impl Expr {
     fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
         match self {
             Self::Case(case) => case.bind(names, columns)?,
-            Self::TypeOf(x) => {
+            Self::TypeOf(x, ty) => {
                 x.bind(names, columns)?;
-                *self = Self::Literal(Value::Text(x.ty(columns).sql_name()?.into()));
+                *ty = x.ty(columns);
+                ty.sql_name()?;
             }
             Self::Numeric(function, args, ty) => {
                 for arg in args.iter_mut() {
@@ -360,7 +362,7 @@ impl Expr {
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::Concat(_) => Type::Text,
-            Self::TypeOf(_) => Type::Text,
+            Self::TypeOf(..) => Type::Text,
             Self::Numeric(_, _, ty) => *ty,
             Self::TextCall(TextFn::Concat, args)
                 if args.iter().any(|arg| arg.ty(columns) == Type::Null) =>
@@ -405,7 +407,7 @@ impl Expr {
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
             Self::Case(case) => case.eval(row),
-            Self::TypeOf(_) => Err("unbound typeof".into()),
+            Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?.into())),
             Self::Numeric(function, args, ty) => function.eval(args, *ty, row),
             Self::TextCall(function, args) => function.eval(args, row),
             Self::Concat(args) => {
