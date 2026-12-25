@@ -200,7 +200,8 @@ See LICENSE.duckdb for upstream attribution.
 | Query thread controls | 53/6173 | 2/905 | 55/7078 |
 | Primary keys and uniqueness | 59/6173 | 2/905 | 61/7078 |
 | Prepared statements and ranking windows | 62/6173 | 2/905 | 64/7078 |
-| Common table expressions | 65/6173 | 2/905 | 67/7078 |
+| Catalog inspection and BETWEEN | 66/6173 | 2/905 | 68/7078 |
+| Common table expressions | 69/6173 | 2/905 | 71/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
