@@ -487,6 +487,39 @@ impl Parser {
             _ => Err("expected identifier".into()),
         }
     }
+    fn table_alias(&mut self) -> Result<Option<String>> {
+        // DuckDB TableAliasWithoutAs takes Identifier, not the narrower BareColLabel.
+        // Pinned PEG keywords outside the unreserved and column-name categories.
+        #[rustfmt::skip]
+        const RESERVED: &[&str] = &[
+            "all", "analyse", "analyze", "and", "anti", "any", "array", "as", "asc", "asof",
+            "asymmetric", "at", "authorization", "binary", "both", "by", "case", "cast", "check",
+            "collate", "collation", "column", "concurrently", "constraint", "create", "cross",
+            "default", "deferrable", "desc", "describe", "distinct", "do", "else", "end",
+            "except", "false", "fetch", "for", "foreign", "freeze", "from", "full", "glob",
+            "group", "having", "ilike", "in", "initially", "inner", "intersect", "into", "is",
+            "isnull", "join", "lambda", "lateral", "leading", "left", "like", "limit",
+            "match_recognize", "natural", "not", "notnull", "null", "offset", "on", "only", "or",
+            "order", "outer", "overlaps", "pivot", "pivot_longer", "pivot_wider", "placing",
+            "positional", "primary", "qualify", "references", "returning", "right", "select",
+            "semi", "show", "similar", "some", "summarize", "symmetric", "table", "tablesample",
+            "then", "to", "trailing", "true", "union", "unique", "unpack", "unpivot", "using",
+            "variadic", "verbose", "when", "where", "window", "with",
+        ];
+        if self.keyword("as") {
+            return self.ident().map(Some);
+        }
+        let Token::Word(word) = self.peek() else {
+            return Ok(None);
+        };
+        let name = word.value.to_ascii_lowercase();
+        if word.quote_style.is_none() && RESERVED.binary_search(&name.as_str()).is_ok() {
+            return Ok(None);
+        }
+        self.tokens.next();
+        Ok(Some(name))
+    }
+
     fn alias(&mut self) -> Result<Option<String>> {
         if self.keyword("as")
             || matches!(self.peek(),Token::Word(w) if w.quote_style.is_some() || w.keyword==sqlparser::keywords::Keyword::NoKeyword)
@@ -577,7 +610,11 @@ impl Parser {
             ))
         } else if self.keyword("update") {
             let name = self.ident()?;
-            let alias = self.alias()?.map(|a| a.to_ascii_lowercase());
+            let alias = if self.at_keyword(0, "set") {
+                None
+            } else {
+                self.table_alias()?
+            };
             self.require("set")?;
             let mut assignments = vec![];
             loop {
@@ -833,7 +870,7 @@ impl Parser {
         } else {
             Relation::Table(self.ident()?)
         };
-        let alias = self.alias()?.map(|a| a.to_ascii_lowercase());
+        let alias = self.table_alias()?;
         let mut columns = vec![];
         if alias.is_some() && self.eat(Token::LParen) {
             loop {
