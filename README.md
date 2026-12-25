@@ -68,6 +68,15 @@ or ROLLBACK (each optionally followed by TRANSACTION). BEGIN snapshots the
 catalog and rows. Writes copy affected tables on demand. Parse and execution
 errors abort the transaction; COMMIT then rolls back, as does disconnecting.
 
+Prepared statements are private to each connection. For example:
+`PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.
+SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:
+`?` in occurrence order, one-based `$1` or `?1`, or named `$x` with
+`EXECUTE p(x := 42)`. Do not mix named and positional parameters.
+PREPARE validates syntax and stores tokens, not a cached query plan.
+EXECUTE binds scalar arguments as typed values and resolves tables and
+columns against the current transaction. Preparing the same name replaces it.
+
 Commits merge concurrent appends and changes to disjoint rows. Conflicting
 row or schema writes are checked optimistically at commit, not necessarily at
 the statement where DuckDB reports them. No savepoints or durability.
