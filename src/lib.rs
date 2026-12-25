@@ -232,13 +232,33 @@ impl Expr {
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.bind(names, columns)?
             }
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::NullIf(l, r) => {
+            Self::Binary(l, op, r) => {
+                l.bind(names, columns)?;
+                r.bind(names, columns)?;
+                // A fitting integer literal takes the other operand's narrow width.
+                if matches!(
+                    op,
+                    Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
+                ) {
+                    l.bind_integer_literal(r, columns);
+                    r.bind_integer_literal(l, columns);
+                }
+            }
+            Self::And(l, r) | Self::NullIf(l, r) => {
                 l.bind(names, columns)?;
                 r.bind(names, columns)?;
             }
             _ => {}
         }
         Ok(())
+    }
+    fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
+        if let Self::Literal(Value::Int(n)) = self
+            && let ty @ (Type::TinyInt | Type::SmallInt) = other.ty(columns)
+            && let Ok(value) = Value::Int(*n).cast(ty)
+        {
+            *self = Self::Literal(value);
+        }
     }
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
@@ -325,7 +345,19 @@ impl Expr {
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
-            Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
+            Self::Binary(l, op, r) => {
+                let left = match l.as_ref() {
+                    Self::Literal(v) => v,
+                    Self::Slot(i) => &row[*i],
+                    _ => &l.eval(row)?,
+                };
+                let right = match r.as_ref() {
+                    Self::Literal(v) => v,
+                    Self::Slot(i) => &row[*i],
+                    _ => &r.eval(row)?,
+                };
+                left.binary(op, right)
+            }
             Self::And(l, r) => match (l.eval(row)?, r.eval(row)?) {
                 (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
                 (Value::Null, Value::Bool(false)) | (Value::Bool(false), Value::Null) => {

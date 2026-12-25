@@ -21,14 +21,10 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.clone()),
-            Value::Int(_) | Value::BigInt(_) | Value::HugeInt(_) if ty == Type::Double => {
-                value.real().unwrap()
-            }
-            Value::Int(n) => return Self::Integer(i128::from(*n).to_ne_bytes()),
-            Value::BigInt(n) => return Self::Integer(i128::from(*n).to_ne_bytes()),
-            Value::HugeInt(n) => return Self::Integer(n.to_ne_bytes()),
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
+            _ if ty == Type::Double => value.real().unwrap(),
+            _ => return Self::Integer(value.integer().unwrap().to_ne_bytes()),
         };
         // Match numeric comparison across widths, signed zero and all NaNs.
         Self::Number(if n.is_nan() {
@@ -275,13 +271,15 @@ impl Aggregate {
                 }
                 Value::BigInt(n)
             }
-            Self::Sum(Expr::Slot(i)) if matches!(columns[*i], Type::Int | Type::BigInt) => {
+            Self::Sum(Expr::Slot(i)) if columns[*i].integer() && columns[*i] != Type::HugeInt => {
                 // Even a million i64 values fit in i128.
                 let mut sum = 0i128;
                 let mut any = false;
                 for row in rows {
                     match row[*i] {
                         Value::Null => continue,
+                        Value::TinyInt(n) => sum += i128::from(n),
+                        Value::SmallInt(n) => sum += i128::from(n),
                         Value::Int(n) => sum += i128::from(n),
                         Value::BigInt(n) => sum += i128::from(n),
                         _ => return None,
@@ -486,6 +484,8 @@ fn range(args: Vec<Expr>) -> Result<Table> {
     for mut arg in args {
         arg.bind(&[], &[])?;
         match arg.eval(&[])? {
+            Value::TinyInt(n) => bounds.push(i128::from(n)),
+            Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),
             Value::BigInt(n) => bounds.push(i128::from(n)),
             Value::Null => empty = true,
@@ -1040,7 +1040,7 @@ impl Session {
         // floating columns intact until a consumer chooses a destination type.
         if branches.len() > 1 || has_values {
             for (i, &ty) in types.iter().enumerate() {
-                if matches!(ty, Type::BigInt | Type::HugeInt) {
+                if ty.integer() && ty != Type::TinyInt {
                     for row in &mut result.rows {
                         if row[i].ty() != ty {
                             row[i] = row[i].clone().cast(ty)?;
@@ -1225,11 +1225,8 @@ impl Session {
                             exprs.push(Expr::Literal(Value::Null));
                             types.push(match x.ty(&columns) {
                                 Type::Float | Type::Double => Type::Double,
-                                Type::Bool
-                                | Type::Int
-                                | Type::BigInt
-                                | Type::HugeInt
-                                | Type::Null => Type::HugeInt,
+                                Type::Bool | Type::Null => Type::HugeInt,
+                                ty if ty.integer() => Type::HugeInt,
                                 _ => return Err("expected number in SUM".into()),
                             });
                         }

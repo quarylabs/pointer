@@ -164,7 +164,7 @@ impl Case {
         for arm in &self.arms {
             for (op, test) in &arm.tests {
                 let matches = if let Some(value) = &operand {
-                    value.clone().binary(op, test.eval(row)?)? == Value::Bool(true)
+                    value.binary(op, &test.eval(row)?)? == Value::Bool(true)
                 } else {
                     test.matches_filter(row, true)?
                 };

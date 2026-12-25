@@ -64,6 +64,8 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
                     s.eq_ignore_ascii_case(if *b { "true" } else { "false" })
                         || s == if *b { "1" } else { "0" }
                 }
+                Value::TinyInt(n) => s.parse::<i8>() == Ok(*n),
+                Value::SmallInt(n) => s.parse::<i16>() == Ok(*n),
                 Value::Int(n) => s.parse::<i32>() == Ok(*n),
                 Value::BigInt(n) => s.parse::<i64>() == Ok(*n),
                 Value::HugeInt(n) => s.parse::<i128>() == Ok(*n),
