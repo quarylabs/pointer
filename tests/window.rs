@@ -222,3 +222,24 @@ fn qualify_not_between_binds_alias_and_source_after_hidden_rank() {
         &["3,4", "4,5"],
     );
 }
+
+#[test]
+fn update_from_uses_only_qualified_source_rows() {
+    use pointer::Value::Int;
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int, v int);
+         insert into t values (1,0),(2,0);
+         update t set v=s.n from (
+             select k,n from (values (1,4),(1,9),(2,7)) src(k,n)
+             qualify row_number() over (partition by k order by n desc) = 1
+         ) s where t.id=s.k",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select id,v from t order by id")
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(9)], vec![Int(2), Int(7)]]
+    );
+}
