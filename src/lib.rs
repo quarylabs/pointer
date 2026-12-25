@@ -109,6 +109,8 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if min <= 2 && self.keyword("and") {
+                left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 3 && self.keyword("is") {
                 let negated = self.keyword("not");
                 self.require("null")?;
@@ -145,8 +147,22 @@ enum Expr {
     Abs(Box<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
 }
 impl Expr {
+    fn depends_only_on(&self, slot: usize) -> bool {
+        match self {
+            Self::Slot(i) => *i == slot,
+            Self::Literal(_) => true,
+            Self::Column(..) => false,
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+                x.depends_only_on(slot)
+            }
+            Self::Binary(l, _, r) | Self::And(l, r) => {
+                l.depends_only_on(slot) && r.depends_only_on(slot)
+            }
+        }
+    }
     fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
         match self {
             Self::Column(qualifier, name) => {
@@ -164,13 +180,46 @@ impl Expr {
                 *self = Self::Slot(slot);
             }
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
-            Self::Binary(l, _, r) => {
+            Self::Binary(l, _, r) | Self::And(l, r) => {
                 l.bind(names)?;
                 r.bind(names)?;
             }
             _ => {}
         }
         Ok(())
+    }
+    fn ty(&self, columns: &[Type]) -> Type {
+        match self {
+            Self::Column(..) => unreachable!("unbound expression"),
+            Self::Slot(i) => columns[*i],
+            Self::Literal(v) => v.ty(),
+            Self::IsNull(..) | Self::And(..) => Type::Bool,
+            Self::Cast(_, t) => *t,
+            Self::Neg(x) | Self::Abs(x) => x.ty(columns),
+            Self::Binary(l, op, r) => match op {
+                Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                    Type::Bool
+                }
+                _ => match (l.ty(columns), r.ty(columns)) {
+                    (Type::Float, Type::Float) => Type::Float,
+                    _ if *op == Token::Div => Type::Double,
+                    (Type::Int, Type::Int) => Type::Int,
+                    (Type::Null, t) | (t, Type::Null) => t,
+                    (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
+                    _ => Type::Double,
+                },
+            },
+        }
+    }
+    fn matches_filter(&self, row: &[Value]) -> Result<bool> {
+        if let Self::And(l, r) = self {
+            return Ok(l.matches_filter(row)? && r.matches_filter(row)?);
+        }
+        match self.eval(row)? {
+            Value::Bool(b) => Ok(b),
+            Value::Null => Ok(false),
+            _ => Err("expected boolean filter".into()),
+        }
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
@@ -182,6 +231,15 @@ impl Expr {
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
+            Self::And(l, r) => match (l.eval(row)?, r.eval(row)?) {
+                (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
+                (Value::Null, Value::Bool(false)) | (Value::Bool(false), Value::Null) => {
+                    Ok(Value::Bool(false))
+                }
+                (Value::Null, Value::Null | Value::Bool(true))
+                | (Value::Bool(true), Value::Null) => Ok(Value::Null),
+                _ => Err("expected boolean AND operands".into()),
+            },
         }
     }
 }
