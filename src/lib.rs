@@ -172,16 +172,16 @@ enum Expr {
     And(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
+    fn depends_only_on(&self, slot: usize) -> bool {
         match self {
-            Self::Slot(i) => allowed(*i),
+            Self::Slot(i) => *i == slot,
             Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.slots_match(allowed)
+                x.depends_only_on(slot)
             }
             Self::Binary(l, _, r) | Self::And(l, r) => {
-                l.slots_match(allowed) && r.slots_match(allowed)
+                l.depends_only_on(slot) && r.depends_only_on(slot)
             }
         }
     }

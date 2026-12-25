@@ -234,14 +234,23 @@ impl<'a> AsofKey<'a> {
             Token::LtEq => Token::GtEq,
             _ => return None,
         };
-        // Constants satisfy both tests; only opposite, nonempty sides order matches.
-        let side = |e: &Expr| {
-            (
-                e.slots_match(&|i| i < width),
-                e.slots_match(&|i| i >= width),
-            )
-        };
-        match (side(l), side(r)) {
+        // Track both inputs in one pass; a constant alone cannot order matches.
+        fn sides(expr: &Expr, width: usize) -> (bool, bool) {
+            match expr {
+                Expr::Slot(i) => (*i < width, *i >= width),
+                Expr::IsNull(x, _) | Expr::Neg(x) | Expr::Abs(x) | Expr::Cast(x, _) => {
+                    sides(x, width)
+                }
+                Expr::Binary(l, _, r) | Expr::And(l, r) => {
+                    let (ll, lr) = sides(l, width);
+                    let (rl, rr) = sides(r, width);
+                    (ll || rl, lr || rr)
+                }
+                Expr::Column(..) => unreachable!("unbound ASOF expression"),
+                _ => (false, false),
+            }
+        }
+        match (sides(l, width), sides(r, width)) {
             ((true, false), (false, true)) => Some((l, op.clone(), r)),
             ((false, true), (true, false)) => Some((r, reversed, l)),
             _ => None,
@@ -1125,7 +1134,7 @@ impl Catalog {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.slots_match(&|i| i == slot)) {
+            if !exprs.iter().all(|x| x.depends_only_on(slot)) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {
