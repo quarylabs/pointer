@@ -1,3 +1,5 @@
+mod conditional;
+use conditional::Case;
 mod query;
 mod value;
 use query::StoredTable;
@@ -79,6 +81,17 @@ impl Parser {
             } else {
                 Expr::Neg(Box::new(self.expr(7, depth + 1)?))
             }
+        } else if self.keyword("case") {
+            self.case_expr(depth + 1)?
+        } else if matches!(self.tokens.as_slice().get(1), Some(Token::LParen))
+            && let Token::Word(w) = self.peek()
+            && w.quote_style.is_none()
+            && matches!(
+                w.value.to_ascii_lowercase().as_str(),
+                "if" | "ifnull" | "coalesce" | "nullif"
+            )
+        {
+            self.conditional_call(depth + 1)?
         } else if self.keyword("abs") {
             self.expect(Token::LParen)?;
             let x = self.expr(0, depth + 1)?;
@@ -147,6 +160,9 @@ impl Parser {
     }
 }
 enum Expr {
+    Case(Box<Case>),
+    Coalesce(Vec<Expr>, Type),
+    NullIf(Box<Expr>, Box<Expr>),
     Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
@@ -161,19 +177,28 @@ enum Expr {
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
+            Self::Case(case) => case.depends_only_on(slot),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Literal(_) => true,
             Self::Column(..) => false,
             Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
-            Self::Binary(l, _, r) | Self::And(l, r) => {
+            Self::Binary(l, _, r) | Self::And(l, r) | Self::NullIf(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
             }
         }
     }
-    fn bind(&mut self, names: &[(Option<String>, String)]) -> Result<()> {
+    fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
         match self {
+            Self::Case(case) => case.bind(names, columns)?,
+            Self::Coalesce(args, ty) => {
+                for arg in args.iter_mut() {
+                    arg.bind(names, columns)?;
+                }
+                *ty = conditional::result_type(args.iter(), columns)?;
+            }
             Self::Column(qualifier, name) => {
                 let mut slots = names
                     .iter()
@@ -188,10 +213,12 @@ impl Expr {
                 }
                 *self = Self::Slot(slot);
             }
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => x.bind(names)?,
-            Self::Binary(l, _, r) | Self::And(l, r) => {
-                l.bind(names)?;
-                r.bind(names)?;
+            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+                x.bind(names, columns)?
+            }
+            Self::Binary(l, _, r) | Self::And(l, r) | Self::NullIf(l, r) => {
+                l.bind(names, columns)?;
+                r.bind(names, columns)?;
             }
             _ => {}
         }
@@ -200,6 +227,9 @@ impl Expr {
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
+            Self::Case(case) => case.ty,
+            Self::Coalesce(_, ty) => *ty,
+            Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Literal(v) => v.ty(),
             Self::IsNull(..) | Self::And(..) => Type::Bool,
@@ -220,18 +250,40 @@ impl Expr {
             },
         }
     }
-    fn matches_filter(&self, row: &[Value]) -> Result<bool> {
+    fn matches_filter(&self, row: &[Value], allow_numeric: bool) -> Result<bool> {
         if let Self::And(l, r) = self {
-            return Ok(l.matches_filter(row)? && r.matches_filter(row)?);
+            return Ok(
+                l.matches_filter(row, allow_numeric)? && r.matches_filter(row, allow_numeric)?
+            );
         }
         match self.eval(row)? {
             Value::Bool(b) => Ok(b),
             Value::Null => Ok(false),
+            v if allow_numeric => Ok(v.real().map_err(|_| "expected boolean filter")? != 0.0),
             _ => Err("expected boolean filter".into()),
         }
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::Case(case) => case.eval(row),
+            Self::Coalesce(args, ty) => {
+                for arg in args {
+                    let value = arg.eval(row)?;
+                    if value != Value::Null {
+                        return value.cast(*ty);
+                    }
+                }
+                Ok(Value::Null)
+            }
+            Self::NullIf(x, y) => {
+                let value = x.eval(row)?;
+                let other = y.eval(row)?;
+                if value != Value::Null && other != Value::Null && value.compare(&other)?.is_eq() {
+                    Ok(Value::Null)
+                } else {
+                    Ok(value)
+                }
+            }
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),

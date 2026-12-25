@@ -80,7 +80,7 @@ impl Parser {
 pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<Value> {
     match expr {
         Some(mut x) => {
-            x.bind(&[])?;
+            x.bind(&[], &[])?;
             x.eval(&[])?.cast(ty)
         }
         None => Ok(Value::Null),
@@ -138,10 +138,10 @@ impl StoredTable {
         let Some(filter) = &mut filter else {
             return Ok((0..rows.len()).collect());
         };
-        filter.bind(&self.bindings(name))?;
+        filter.bind(&self.bindings(name), &self.table.types)?;
         let mut indices = vec![];
         for (i, row) in rows.iter().enumerate() {
-            if filter.matches_filter(row)? {
+            if filter.matches_filter(row, true)? {
                 indices.push(i);
             }
         }
@@ -185,7 +185,7 @@ impl Session {
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}"));
                     }
-                    expr.bind(&bindings)?;
+                    expr.bind(&bindings, &stored.table.types)?;
                     updates.push((slot, expr));
                 }
                 let indices = stored.matching_rows(&name, filter)?;
@@ -252,7 +252,7 @@ impl Session {
                 let i = stored.slot(&column)?;
                 let default = stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
-                expr.bind(&stored.bindings(&name))?;
+                expr.bind(&stored.bindings(&name), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;
                 let values = rows
                     .iter()
