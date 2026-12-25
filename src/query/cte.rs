@@ -49,11 +49,11 @@ impl Parser {
 impl Query {
     // Walk backwards so a definition can only use earlier bindings. Nested
     // queries contribute just their free names, not names they shadow.
-    fn source_names(terms: &[Term]) -> HashSet<String> {
+    fn source_names(terms: &[Term], inspected: &mut HashSet<String>) -> HashSet<String> {
         let mut names = HashSet::new();
         for term in terms {
             if let Term::Describe(name, _) = term {
-                names.insert(name.clone());
+                inspected.insert(name.clone());
             }
             if let Term::Select { sources, .. } = term {
                 for chain in sources {
@@ -64,7 +64,9 @@ impl Query {
                             Relation::Table(name, _) => {
                                 names.insert(name.clone());
                             }
-                            Relation::Derived(q) => names.extend(q.dependencies().0),
+                            Relation::Derived(q) => {
+                                names.extend(q.dependencies_for(&q.terms, inspected).0)
+                            }
                             Relation::Range(_) => {}
                         }
                     }
@@ -75,20 +77,28 @@ impl Query {
     }
 
     pub(super) fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
-        self.dependencies_for(&self.terms)
+        // DESCRIBE always targets the catalog, even under a same-named CTE.
+        let mut inspected = HashSet::new();
+        let (mut names, used) = self.dependencies_for(&self.terms, &mut inspected);
+        names.extend(inspected);
+        (names, used)
     }
 
-    fn dependencies_for(&self, terms: &[Term]) -> (HashSet<String>, Vec<usize>) {
-        let mut names = Self::source_names(terms);
+    fn dependencies_for(
+        &self,
+        terms: &[Term],
+        inspected: &mut HashSet<String>,
+    ) -> (HashSet<String>, Vec<usize>) {
+        let mut names = Self::source_names(terms, inspected);
         let mut used = vec![];
         for (index, cte) in self.ctes.iter().enumerate().rev() {
             if names.remove(&cte.name) {
                 used.push(index);
-                let (mut inputs, _) = cte.query.dependencies();
+                let (mut inputs, _) = cte.query.dependencies_for(&cte.query.terms, inspected);
                 if cte.recursive && cte.query.terms.len() > 1 && cte.query.ctes.is_empty() {
                     inputs.remove(&cte.name);
                     // Only the recursive member shadows an outer seed with the same name.
-                    inputs.extend(Self::source_names(&cte.query.terms[..1]));
+                    inputs.extend(Self::source_names(&cte.query.terms[..1], inspected));
                 }
                 names.extend(inputs);
             }
@@ -98,7 +108,7 @@ impl Query {
 }
 
 impl Catalog {
-    pub(super) fn with_scope(&self, q: &mut Query) -> Result<Self> {
+    pub(super) fn with_scope(&self, q: &mut Query, catalog: &Catalog) -> Result<Self> {
         // Catalog clones share the original tables. Bindings never enter the
         // transaction or replace the target of an INSERT.
         let mut scope = self.clone();
@@ -107,7 +117,7 @@ impl Catalog {
             if used.last() == Some(&index) {
                 used.pop();
                 let name = cte.name.clone();
-                let table = cte.evaluate(&scope)?;
+                let table = cte.evaluate(&scope, catalog)?;
                 scope.bind_cte(name, table);
             }
         }
@@ -120,12 +130,12 @@ impl Catalog {
 }
 
 impl Cte {
-    fn evaluate(mut self, scope: &Catalog) -> Result<Table> {
+    fn evaluate(mut self, scope: &Catalog, catalog: &Catalog) -> Result<Table> {
         let recursive = self.recursive
             && self.query.terms.len() > 1
             && self
                 .query
-                .dependencies_for(&self.query.terms[1..])
+                .dependencies_for(&self.query.terms[1..], &mut HashSet::new())
                 .0
                 .contains(&self.name);
         let step = if recursive {
@@ -144,7 +154,7 @@ impl Cte {
         } else {
             None
         };
-        let mut result = scope.query(self.query)?;
+        let mut result = scope.scoped_query(self.query, catalog)?;
         let names = &mut result.data.names;
         if self.columns.len() > names.len() {
             return Err("too many column aliases".into());
@@ -164,7 +174,7 @@ impl Cte {
             // Each reference reads only the preceding iteration, never the
             // accumulated output. An anti join can emit rows even on an empty anchor.
             local.bind_cte(self.name.clone(), frontier);
-            let mut next = local.query(step.clone())?;
+            let mut next = local.scoped_query(step.clone(), catalog)?;
             if next.types.len() != result.types.len() {
                 return Err("UNION width mismatch".into());
             }

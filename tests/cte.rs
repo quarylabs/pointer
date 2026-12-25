@@ -1,6 +1,23 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn inspections_see_stored_tables_not_cte_bindings() {
+    let mut db = Session::default();
+    let shown = db
+        .execute_one("with t as (select 1) select * from t cross join (show tables)")
+        .unwrap();
+    assert!(shown.rows.is_empty());
+    db.execute_one("create table t(stored int)").unwrap();
+    let described = db
+        .execute_one(
+            "with t(x) as (select 1), d as (select column_name from t cross join (describe main.t))
+             select * from d",
+        )
+        .unwrap();
+    assert_eq!(described.rows, [vec![Text("stored".into())]]);
+}
+
+#[test]
 fn limited_sort_validates_mixed_cte_rows() {
     assert!(
         Session::default()

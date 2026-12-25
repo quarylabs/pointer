@@ -349,3 +349,22 @@ fn inspection_keeps_declared_view_names_and_transaction_visibility() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn describe_view_does_not_bind_a_shadowing_cte() {
+    let mut db = Session::default();
+    db.execute(
+        "create view v as select 1 as Stored;
+        create view info as with v as (select * from missing)
+        select column_name from (describe main.v)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from info").unwrap().rows,
+        [vec![pointer::Value::Text("Stored".into())]]
+    );
+    assert!(
+        db.execute_one("create or replace view v as select * from info")
+            .is_err()
+    );
+}
