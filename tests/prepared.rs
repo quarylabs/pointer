@@ -298,3 +298,18 @@ fn insert_returning_rebinds_for_unresolved_select_and_conflict() {
     assert_eq!(db.execute_one("execute s(1)").unwrap().rows, [[Int(7)]]);
     assert_eq!(db.execute_one("execute c(2)").unwrap().rows, [[Int(7)]]);
 }
+
+#[test]
+fn returning_rebinds_for_table_scans_but_not_constant_sources() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i integer); create table u(i integer); insert into u values (1);
+         prepare p as insert into t select i from u returning getvariable('x');
+         prepare q as insert into t select i from range(1) cross join (select i from u) d returning getvariable('x');
+         prepare r as insert into t select 1 from range(1) returning getvariable('x');
+         set variable x=7",
+    ).unwrap();
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(7)]]);
+    assert_eq!(db.execute_one("execute q").unwrap().rows, [[Int(7)]]);
+    assert_eq!(db.execute_one("execute r").unwrap().rows, [[Null]]);
+}

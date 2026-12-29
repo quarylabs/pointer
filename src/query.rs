@@ -192,12 +192,32 @@ pub(super) struct Query {
 }
 
 impl Query {
+    fn reads_table(&self) -> bool {
+        self.terms.iter().any(|term| {
+            let Term::Select { sources, .. } = term else {
+                return false;
+            };
+            sources.iter().any(|from| {
+                std::iter::once(&from.first)
+                    .chain(from.joins.iter().map(|(_, source, _)| source))
+                    .any(|source| match &source.relation {
+                        Relation::Table(_) => true,
+                        Relation::Derived(query) => query.reads_table(),
+                        Relation::DatabaseSize | Relation::Range(..) => false,
+                    })
+            })
+        })
+    }
+
     // VALUES gets target types from INSERT. A bare SELECT parameter has no
     // type until EXECUTE; an explicit cast supplies one in either form.
     pub(super) fn insert_parameter_types(
         &self,
         slots: &HashMap<String, crate::prepared::Slot>,
     ) -> Option<Vec<(String, usize, Option<Type>)>> {
+        if self.reads_table() {
+            return None;
+        }
         if slots.is_empty() {
             return Some(vec![]);
         }

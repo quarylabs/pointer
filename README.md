@@ -188,7 +188,9 @@ table name, or with the target alias when using ON CONFLICT with an alias.
 For plain INSERTs with a known source signature (including literal and
 direct parameter VALUES), RETURNING keeps the variable values bound at
 PREPARE. A different argument type, changed target schema, ON CONFLICT,
-or unresolved source such as SELECT ? uses the current values instead.
+table-backed SELECT, or unresolved source such as SELECT ? uses the
+current values instead. Unlike DuckDB, unrelated catalog changes do not
+invalidate the binding.
 EXECUTE binds scalar arguments as typed values and resolves tables and
 columns against the current transaction. Preparing the same name replaces it.
 
