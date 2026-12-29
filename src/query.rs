@@ -1886,7 +1886,12 @@ impl Catalog {
         }
         Ok(table)
     }
-    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
+    fn scan(
+        &self,
+        source: Source,
+        filter: &mut Option<Expr>,
+        direct_reduction: bool,
+    ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
@@ -1913,7 +1918,10 @@ impl Catalog {
         if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
         }
-        if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
+        if !self.schema_only
+            && table.data.rows.len() > MAX_PRODUCT_ROWS
+            && !(direct_reduction && matches!(table, Cow::Borrowed(_)))
+        {
             return Err("cross product limit".into());
         }
         let names: Vec<_> = table
@@ -1972,9 +1980,9 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None)?;
+            let mut chain = self.scan(source.first, &mut None, false)?;
             for (kind, right, condition) in source.joins {
-                chain.join(kind, self.scan(right, &mut None)?, condition)?;
+                chain.join(kind, self.scan(right, &mut None, false)?, condition)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, Condition::Cross)?;
@@ -2022,7 +2030,14 @@ impl Catalog {
             columns,
             rows,
         } = if sources.len() == 1 && sources[0].joins.is_empty() {
-            self.scan(sources.pop().unwrap().first, &mut filter)?
+            // Only direct reductions can consume oversized stored inputs without copying them.
+            let direct_reduction = group.is_none()
+                && filter.is_none()
+                && qualify.is_none()
+                && items
+                    .iter()
+                    .all(|item| matches!(item, Item::Aggregate(agg, _) if !agg.distinct));
+            self.scan(sources.pop().unwrap().first, &mut filter, direct_reduction)?
         } else {
             let input = self.scan_sources(sources)?;
             if let Some(x) = &mut filter {
@@ -2255,6 +2270,9 @@ impl Catalog {
         {
             out.rows[0] = values;
             return Ok(Table { types, data: out });
+        }
+        if rows.len() > MAX_PRODUCT_ROWS {
+            return Err("cross product limit".into());
         }
         let mut groups = HashMap::new();
         let mut visit = |row: &super::Row| -> Result<()> {
