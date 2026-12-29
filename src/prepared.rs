@@ -197,8 +197,14 @@ impl Session {
                         .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
                     slot.get_or_init(|| value.clone());
                 }
-                // Reuse the PREPARE policy only when no parameter requires rebinding.
-                if !params.rebind_policy
+                // Reuse the PREPARE policy only for resolved, catalog-independent queries.
+                if matches!(
+                    &command,
+                    Command::Sql(
+                        super::variables::Action::Statement(super::query::Statement::Read(_)),
+                        ..
+                    )
+                ) && !params.rebind_policy
                     && parameter_count == params.typed.len()
                     && params
                         .typed

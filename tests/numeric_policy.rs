@@ -155,3 +155,17 @@ fn repeated_and_mismatched_parameters_rebind() {
     assert_eq!(row(&mut db, "execute d(1.5)"), [Null]);
     assert_eq!(row(&mut db, "execute d(1)"), [Real(f64::INFINITY)]);
 }
+
+#[test]
+fn table_arithmetic_uses_current_settings_after_schema_change() {
+    let mut db = Session::default();
+    db.execute(
+        "create table nums(i int); insert into nums values (1);
+        prepare rem as select i%0 from nums; set ieee_floating_point_ops=false;
+        set error_on_division_by_zero=false; alter table nums alter i type double",
+    )
+    .unwrap();
+    assert_eq!(row(&mut db, "execute rem"), [Null]);
+    db.execute_one("reset ieee_floating_point_ops").unwrap();
+    assert!(matches!(row(&mut db,"execute rem")[0],Real(n) if n.is_nan()));
+}
