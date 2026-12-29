@@ -198,7 +198,20 @@ impl Expr {
         match self {
             Self::Literal(_) | Self::Parameter(_) | Self::Variable(_) | Self::Column(..) => false,
             Self::Cast(x, _) | Self::Not(x) | Self::IsNull(x, _) => x.needs_snapshot(),
-            Self::Neg(x) if matches!(**x, Self::Literal(_)) => false,
+            Self::Neg(x)
+                if matches!(
+                    **x,
+                    Self::Literal(
+                        Value::Int(_)
+                            | Value::BigInt(_)
+                            | Value::HugeInt(_)
+                            | Value::Float(_)
+                            | Value::Real(_)
+                    )
+                ) =>
+            {
+                false
+            }
             Self::And(l, r)
             | Self::Or(l, r)
             | Self::Binary(

@@ -163,6 +163,8 @@ fn snapshot_starts_at_first_access_not_begin() {
         ("set variable n = (select i from t)", true),
         ("select * from range(1)", true),
         ("select 1+1", true),
+        ("select -(1)", false),
+        ("select -null", true),
         ("prepare p as select * from t", true),
         ("show tables", true),
         ("select * from t", true),
