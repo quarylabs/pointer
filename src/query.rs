@@ -1,6 +1,7 @@
 mod constraint;
 mod inspect;
 mod mutation;
+mod pivot;
 mod reduction;
 mod storage;
 mod window;
@@ -316,6 +317,7 @@ impl<C> SortKey<C> {
     }
 }
 pub(super) enum Term {
+    Pivot(Box<pivot::Pivot>),
     ShowTables,
     Describe(String),
     Values(Vec<Vec<Expr>>),
@@ -487,6 +489,21 @@ impl Aggregate {
             }
             _ => Err("expected number in SUM or PRODUCT".into()),
         }
+    }
+
+    fn finish_average<'a>(&self, cells: impl Iterator<Item = &'a mut Value>) -> bool {
+        let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &self.kind else {
+            return false;
+        };
+        for (group, cell) in cells.enumerate() {
+            *cell = match *cell {
+                Value::Null => continue,
+                Value::HugeInt(sum) => Value::Real(reduction::integer_average(sum, counts[group])),
+                Value::Real(sum) => Value::Real(sum / counts[group] as f64),
+                _ => unreachable!(),
+            };
+        }
+        true
     }
 
     fn update(
@@ -1050,7 +1067,9 @@ impl Parser {
         }
         let mut terms = vec![];
         loop {
-            if self.keyword("values") {
+            if self.keyword("pivot") {
+                terms.push(self.pivot(depth)?);
+            } else if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
                 let leading = self.parse_from_clause(depth)?;
@@ -1708,6 +1727,7 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
+                Term::Pivot(pivot) => self.pivot(*pivot)?,
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
@@ -2089,7 +2109,7 @@ impl Catalog {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.depends_only_on(slot)) {
+            if !exprs.iter().all(|x| x.all_slots(&mut |i| i == slot)) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {
@@ -2232,17 +2252,7 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
-            if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
-                for (group, row) in out.rows.iter_mut().enumerate() {
-                    row[i] = match row[i] {
-                        Value::Null => continue,
-                        Value::HugeInt(sum) => {
-                            Value::Real(reduction::integer_average(sum, counts[group]))
-                        }
-                        Value::Real(sum) => Value::Real(sum / counts[group] as f64),
-                        _ => unreachable!(),
-                    };
-                }
+            if agg.finish_average(out.rows.iter_mut().map(|row| &mut row[i])) {
                 continue;
             }
             if types[i] == Type::Double

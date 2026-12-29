@@ -96,6 +96,15 @@ ORDER BY, FILTER or DISTINCT for these additional functions.
 Range and generate_series values and counts use BIGINT. Integer and boolean
 sums use checked HUGEINT. Floating sums and all products use DOUBLE.
 
+Simplified `PIVOT source ON key USING sum(value) GROUP BY category` accepts
+a table or derived query. ON discovers non-NULL values in text order, or
+uses a literal IN list in the given order. Separate axes form a Cartesian
+product; a parenthesized tuple is one text key. With ON, the default is
+COUNT(*) grouped by all unreferenced columns. Without ON, USING computes
+one aggregate and GROUP BY alone returns distinct groups. Supported measures
+are COUNT, SUM, AVG, MIN, MAX and PRODUCT (one per pivot, no DISTINCT).
+Results are limited to fewer than 100,000 pivot columns and one million cells.
+
 Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
 runs after WHERE and before outer ordering and LIMIT. NULL keys group together

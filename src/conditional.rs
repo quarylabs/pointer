@@ -171,14 +171,11 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: usize) -> bool {
-        self.operand
-            .as_ref()
-            .is_none_or(|x| x.depends_only_on(slot))
-            && self.fallback.depends_only_on(slot)
+    pub(super) fn all_slots(&self, check: &mut impl FnMut(usize) -> bool) -> bool {
+        self.operand.as_ref().is_none_or(|x| x.all_slots(check))
+            && self.fallback.all_slots(check)
             && self.arms.iter().all(|a| {
-                a.result.depends_only_on(slot)
-                    && a.tests.iter().all(|(_, x)| x.depends_only_on(slot))
+                a.result.all_slots(check) && a.tests.iter().all(|(_, x)| x.all_slots(check))
             })
     }
 

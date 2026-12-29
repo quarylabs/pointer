@@ -325,23 +325,21 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    fn depends_only_on(&self, slot: usize) -> bool {
+    fn all_slots(&self, check: &mut impl FnMut(usize) -> bool) -> bool {
         match self {
-            Self::Case(case) => case.depends_only_on(slot),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().all(|arg| arg.depends_only_on(slot))
-            }
-            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
-            Self::Slot(i) => *i == slot,
+            Self::Case(case) => case.all_slots(check),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.all_slots(check)),
+            Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_slots(check)),
+            Self::Regex(call) => call.args.iter().all(|arg| arg.all_slots(check)),
+            Self::Slot(i) => check(*i),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(slot)
+                x.all_slots(check)
             }
-            Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
+            Self::Between(args) => args.iter().all(|x| x.all_slots(check)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
+                l.all_slots(check) && r.all_slots(check)
             }
         }
     }
