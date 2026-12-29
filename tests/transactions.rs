@@ -142,9 +142,18 @@ fn pending_storage_alters_block_other_inserts_but_not_reads_or_owner_writes() {
     ] {
         let mut a = Session::default();
         let mut b = a.connect();
-        a.execute("create table t(i int, j int); create table u(i int); begin; insert into t values (1,2)").unwrap();
+        a.execute(
+            "create table t(i int, j int); create table u(i int);
+             begin; insert into t values (1,2)",
+        )
+        .unwrap();
         a.execute_one(&format!("alter table t {alter}")).unwrap();
         assert!(rows(&mut b).is_empty());
+        assert!(
+            b.execute_one("alter table t add x int")
+                .unwrap_err()
+                .contains("conflict")
+        );
         b.execute_one("insert into u values(1)").unwrap();
         for insert in ["insert into t values(2,null)", "insert into t values(2,3)"] {
             assert!(

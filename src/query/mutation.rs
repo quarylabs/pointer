@@ -671,10 +671,9 @@ impl Catalog {
         ) {
             return self.run_statement(stmt, pending);
         }
-        let table = self
-            .tables
-            .get(name)
-            .ok_or_else(|| format!("unknown table {name}"))?;
+        let Some(table) = self.tables.get(name) else {
+            return self.run_statement(stmt, pending);
+        };
         let state = table.alter.clone();
         let mut alter = state.lock().unwrap();
         if alter.conflicts(self.alter_owner.as_ref()) {
