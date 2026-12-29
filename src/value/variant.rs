@@ -68,6 +68,7 @@ impl Value {
             }
             (Self::List(l), Type::Struct(schema)) => {
                 crate::structs::Struct::variant_tuple(schema, Arc::unwrap_or_clone(l).values)
+                    .map_err(|_| invalid)
             }
             (Self::Struct(s), Type::Struct(schema)) => Arc::unwrap_or_clone(s)
                 .convert(schema, false)
