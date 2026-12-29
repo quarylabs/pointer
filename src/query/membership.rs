@@ -26,21 +26,82 @@ pub(crate) struct Input {
     pub(crate) unused: bool,
 }
 
+struct ProjectionScope<'a> {
+    inputs: &'a [Input],
+}
+
+impl ProjectionScope<'_> {
+    // Only infer types that are independent of source columns before binding.
+    fn projection_type(&self, expr: &Expr) -> Option<Type> {
+        use super::{Item, Term};
+        match expr {
+            Expr::Literal(v) => Some(v.ty()),
+            Expr::Cast(_, ty) => Some(*ty),
+            Expr::Abs(x) | Expr::Neg(x) => self.projection_type(x),
+            Expr::Binary(l, op, r) => Some(Expr::binary_type(
+                self.projection_type(l)?,
+                op,
+                self.projection_type(r)?,
+            )),
+            Expr::Subquery(cell) => {
+                let nested = self
+                    .inputs
+                    .iter()
+                    .find(|i| matches!(&i.target, Target::Subquery(c, Kind::Scalar) if Arc::ptr_eq(c, cell)))?;
+                let [Term::Select { items, .. }] = nested.query.terms.as_slice() else {
+                    return None;
+                };
+                let [Item::Expression(value, _)] = items.as_slice() else {
+                    return None;
+                };
+                ProjectionScope {
+                    inputs: &nested.query.inputs,
+                }
+                .projection_type(value)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Input {
-    // DuckDB can inline arithmetic from a single dummy row into COALESCE.
-    // Cast projections and relational inputs still execute independently.
-    pub(crate) fn prune_coalesce_projection(&mut self) {
+    fn inline_arithmetic(&self) -> bool {
         use super::{Item, Term};
         let q = &self.query;
-        if matches!(self.target, Target::Subquery(_, Kind::Scalar))
+        matches!(self.target, Target::Subquery(_, Kind::Scalar))
             && q.order.is_empty()
             && q.offset.is_none()
             && matches!(q.terms.as_slice(), [Term::Select {
                 distinct: false, sources, items, filter: None, group: None, qualify: None,
             }] if sources.is_empty() && matches!(items.as_slice(),
                 [Item::Expression(Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_), _)]))
-        {
-            self.unused = true;
+    }
+
+    pub(crate) fn prune_coalesce(inputs: &mut [Self], args: &[Expr], index: usize) {
+        let arg = &args[index];
+        // Arithmetic can be skipped in the argument itself, or in a scalar
+        // projection inlined from a single dummy row.
+        match arg {
+            Expr::Subquery(_) if inputs.len() == 1 && inputs[0].inline_arithmetic() => (),
+            Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_) => (),
+            _ => return,
+        }
+        let Some(ty) = (ProjectionScope { inputs }).projection_type(arg) else {
+            return;
+        };
+        // Widening keeps the argument live. A lone leading integer literal
+        // can instead adopt its width.
+        let fits = |x: &Expr| x.literal_expression() && ty.common(x.ty(&[])) == ty;
+        let inline = match &args[..index] {
+            [Expr::Literal(v)] if ty.integer() && v.integer().is_some() => {
+                v.clone().cast(ty).is_ok()
+            }
+            prior => prior.iter().all(fits),
+        };
+        if inline && args[index + 1..].iter().all(fits) {
+            for input in inputs {
+                input.unused = true;
+            }
         }
     }
 

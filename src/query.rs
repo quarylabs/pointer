@@ -226,8 +226,16 @@ impl RowCount {
     fn count(self, null_value: usize, schema_only: bool) -> Result<usize> {
         match self {
             Self::Literal(n) => Ok(n),
-            Self::Expression(mut expr) if schema_only && !expr.literal_expression() => {
+            Self::Expression(mut expr) if schema_only => {
                 expr.bind(&[], &[])?;
+                // Negative constants fail binding, but a skipped query need not
+                // execute a failing cast to determine the page size.
+                if expr.literal_expression()
+                    && let Ok(value) = expr.eval(&[])
+                    && value.integer().is_some_and(|n| n < 0)
+                {
+                    return Err("expected nonnegative row count".into());
+                }
                 Ok(null_value)
             }
             Self::Expression(mut expr) => match expr.eval_constant()?.cast(Type::Int)? {
@@ -2064,7 +2072,7 @@ impl Catalog {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
                     let ty = arg.ty(&[]);
-                    if !ty.integer() && ty != Type::Null {
+                    if ty.common(Type::BigInt) != Type::BigInt {
                         return Err("expected integer range bound".into());
                     }
                 }

@@ -891,6 +891,8 @@ fn empty_subqueries_still_validate_range_types() {
     let mut db = Session::default();
     for sql in [
         "select exists(select 1 from range(1::double) where false)",
+        "select 1 in (select 1 from range(1::hugeint) limit 0)",
+        "select (select 1 from generate_series(1,null::hugeint) where false)",
         "select (select 1 from generate_series(1, true) limit 0)",
     ] {
         assert_eq!(
@@ -944,4 +946,125 @@ fn coalesce_skips_only_inline_scalar_arithmetic() {
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
+}
+
+#[test]
+fn coalesce_widening_cast_keeps_the_scalar_live() {
+    let mut db = Session::default();
+    for prior in ["1::bigint", "null,1::bigint", "1::double", "2147483648"] {
+        let sql = format!("select coalesce({prior},(select 2147483647+1))");
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "integer overflow",
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("select coalesce(null,1::int,(select 2147483647+1))")
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+    assert!(
+        db.execute_one("select coalesce(1,(select missing+1))")
+            .is_err()
+    );
+}
+
+#[test]
+fn skipped_pagination_binds_without_raising_conversion_errors() {
+    let mut db = Session::default();
+    db.execute("create table t(i int)").unwrap();
+    for page in ["limit", "offset"] {
+        let sql = format!("create table if not exists t as select 1 {page} 'bad'::int");
+        db.execute(&sql).unwrap();
+        assert!(db.execute(&format!("select 1 {page} 'bad'::int")).is_err());
+    }
+    assert_eq!(
+        db.execute_one("select (select 1 limit 0 offset 'bad'::int)")
+            .unwrap()
+            .rows,
+        [[Null]]
+    );
+}
+
+#[test]
+fn nested_coalesce_arithmetic_preserves_cardinality_when_widened() {
+    let mut db = Session::default();
+    let scalar = "(select (select 1 from range(2))+1)";
+    assert_eq!(
+        db.execute_one(&format!("select coalesce(1,{scalar})"))
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+    for prior in ["1::bigint", "null"] {
+        assert!(
+            db.execute_one(&format!("select coalesce({prior},{scalar})"))
+                .unwrap_err()
+                .contains("More than one row")
+        );
+    }
+}
+
+#[test]
+fn nested_scalar_width_controls_coalesce_inlining() {
+    let mut db = Session::default();
+    let scalar = "(select (select 1 from range(2))+1)";
+    for prior in ["1::int", "null,1", "2147483647"] {
+        let sql = format!("select coalesce({prior},{scalar})");
+        assert!(db.execute_one(&sql).is_ok(), "{sql}");
+    }
+    let sql = format!("select coalesce(2147483648,{scalar})");
+    assert!(
+        db.execute_one(&sql)
+            .unwrap_err()
+            .contains("More than one row")
+    );
+}
+
+#[test]
+fn later_coalesce_arguments_can_widen_scalar_projections() {
+    let mut db = Session::default();
+    for scalar in [
+        "(select 2147483647+1)",
+        "(select (select 1 from range(2))+1)",
+    ] {
+        let sql = format!("select coalesce(1,{scalar},1::bigint)");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+        let sql = format!("select coalesce(1,{scalar},1::int)");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]]);
+    }
+}
+
+#[test]
+fn coalesce_skips_wrapped_scalar_arithmetic_unless_widened() {
+    let mut db = Session::default();
+    for expr in [
+        "(select 2147483647+1)+1",
+        "abs((select 2147483647+1))",
+        "1+(select 1 from range(2))",
+    ] {
+        let sql = format!("select coalesce(1,{expr})");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]], "{sql}");
+        for sql in [
+            format!("select coalesce(1::bigint,{expr})"),
+            format!("select coalesce(null,{expr})"),
+        ] {
+            assert!(db.execute_one(&sql).is_err(), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn constant_nullif_preserves_coalesce_short_circuit() {
+    let mut db = Session::default();
+    for prior in ["1,nullif(1,1)", "nullif(1,2)"] {
+        let sql = format!("select coalesce({prior},(select 2147483647+1))");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]]);
+    }
+    assert!(
+        db.execute_one("select coalesce(nullif(1,1),(select 2147483647+1))")
+            .is_err()
+    );
 }
