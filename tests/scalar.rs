@@ -318,3 +318,25 @@ fn exists_prunes_only_unreferenced_scalar_inputs() {
         );
     }
 }
+
+#[test]
+fn exists_aggregate_order_ordinals() {
+    let mut db = Session::default();
+    for key in ["1", "2", "2 desc", "1, 2", "all"] {
+        let sql = format!("select exists(select count(*),count(*) order by {key})");
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [vec![Bool(true)]],
+            "{sql}"
+        );
+    }
+    for key in ["0", "3", "2, 3"] {
+        let sql = format!("select exists(select count(*),count(*) order by {key})");
+        assert!(
+            db.execute_one(&sql)
+                .unwrap_err()
+                .contains("ORDER BY position out of range"),
+            "{sql}"
+        );
+    }
+}
