@@ -43,6 +43,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    json_fixtures: Arc<HashMap<String, String>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -337,6 +338,7 @@ enum Expr {
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
+    Field(usize, String),
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
@@ -362,7 +364,7 @@ impl Expr {
                 args.iter().all(|arg| arg.depends_only_on(slot))
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
-            Self::Slot(i) => *i == slot,
+            Self::Slot(i) | Self::Field(i, _) => *i == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Json(_, x, path) => {
@@ -420,6 +422,12 @@ impl Expr {
             Self::Column(qualifier, name) => {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
+                } else if let Some(parent) = qualifier
+                    && let Some((_, i)) = Binding::lookup(names, &None, parent)?
+                    && matches!(columns[offset + i], Type::Struct | Type::Map)
+                {
+                    *self = Self::Field(offset + i, name.clone());
+                    return Ok(());
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
                     let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
                     let alias = matches
@@ -463,6 +471,7 @@ impl Expr {
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
+            Self::Field(..) => Type::Mixed,
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
@@ -628,6 +637,19 @@ impl Expr {
                 }
             }
             Self::Slot(i) => Ok(row[*i].clone()),
+            Self::Field(i, name) => match &row[*i] {
+                Value::Null => Ok(Value::Null),
+                Value::Struct(fields) => fields
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| format!("unknown struct field {name}")),
+                Value::Map(fields) => Ok(fields
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map_or(Value::Null, |(_, v)| v.clone())),
+                _ => Err("expected struct or map".into()),
+            },
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
             Self::Like(op, args) => op.eval(args, row),

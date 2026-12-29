@@ -141,6 +141,9 @@ impl Type {
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
             Self::Json => "JSON",
+            Self::List => "LIST",
+            Self::Struct => "STRUCT",
+            Self::Map => "MAP",
             Self::TextList => "VARCHAR[]",
             Self::Null | Self::Mixed => return Err("invalid stored type".into()),
         }
@@ -232,7 +235,7 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
+            Self::Field(..) | Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
                 return Err("invalid column default".into());
             }
         })

@@ -1,5 +1,6 @@
 mod constraint;
 mod inspect;
+mod json_scan;
 pub(super) mod membership;
 mod mutation;
 mod reduction;
@@ -27,6 +28,9 @@ enum GroupKey {
     Bool(bool),
     Text(Box<str>),
     TextList(Box<[Option<String>]>),
+    List(Vec<GroupKey>),
+    Struct(Vec<(String, GroupKey)>),
+    Map(Vec<(String, GroupKey)>),
     Number(u64),
     Integer([u8; 16]),
 }
@@ -38,6 +42,15 @@ impl GroupKey {
 
     fn typed(value: &Value, ty: Type) -> Self {
         let n = match value {
+            Value::List(v) => return Self::List(v.iter().map(Self::new).collect()),
+            Value::Struct(v) | Value::Map(v) => {
+                let entries = v.iter().map(|(k, v)| (k.clone(), Self::new(v))).collect();
+                return if matches!(value, Value::Map(_)) {
+                    Self::Map(entries)
+                } else {
+                    Self::Struct(entries)
+                };
+            }
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) | Value::Json(s) => return Self::Text(s.as_str().into()),
@@ -707,11 +720,13 @@ impl Source {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
+            Relation::Json(scan) => Some(scan.function),
             Relation::Derived(_) => None,
         })
     }
 }
 enum Relation {
+    Json(json_scan::Scan),
     Table(String),
     Derived(Query),
     DatabaseSize,
@@ -1294,6 +1309,8 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if let Some(scan) = json_scan::Scan::parse(self)? {
+            Relation::Json(scan)
         } else if self.function("pragma_database_size") {
             self.expect(Token::RParen)?;
             Relation::DatabaseSize
@@ -1904,6 +1921,7 @@ impl Catalog {
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
+            Relation::Json(scan) => Cow::Owned(scan.read(self)?),
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
