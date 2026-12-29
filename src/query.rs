@@ -17,7 +17,7 @@ pub(super) use window::Window;
 pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
-    pub(super) used: bool,
+    pub(super) expression: Option<Arc<Expr>>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -1989,12 +1989,12 @@ impl Catalog {
         let mut aliases = vec![];
         for item in items {
             if qualify.is_some()
-                && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
+                && let Item::Window(_, Some(alias)) = &item
             {
                 aliases.push(SelectAlias {
                     slot: exprs.len(),
                     name: alias.clone(),
-                    used: false,
+                    expression: None,
                 });
             }
             match item {
@@ -2050,17 +2050,28 @@ impl Catalog {
                     }
                 }
                 Item::Expression(mut x, alias) => {
-                    out.names
-                        .push(
-                            alias
-                                .map(|a| a.to_ascii_lowercase())
-                                .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
-                                    _ => format!("expr{}", exprs.len()),
-                                }),
-                        );
+                    out.names.push(
+                        alias
+                            .as_ref()
+                            .map(|a| a.to_ascii_lowercase())
+                            .unwrap_or_else(|| match &x {
+                                Expr::Column(_, n) => n.clone(),
+                                _ => format!("expr{}", exprs.len()),
+                            }),
+                    );
                     x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
+                    if qualify.is_some()
+                        && let Some(name) = alias
+                    {
+                        let expression = Arc::new(x);
+                        aliases.push(SelectAlias {
+                            slot: exprs.len(),
+                            name,
+                            expression: Some(expression.clone()),
+                        });
+                        x = Expr::Alias(expression, 0);
+                    }
                     exprs.push(x);
                 }
             }
@@ -2080,7 +2091,7 @@ impl Catalog {
             if windows.is_empty() && q.windows.is_empty() {
                 return Err("QUALIFY requires a window function".into());
             }
-            q.bind(&names, &mut aliases, &columns, &types)?;
+            q.bind(&names, &aliases, &columns, &types)?;
             for (i, window) in q.windows.drain(..).enumerate() {
                 windows.push((exprs.len() + i, window));
             }
@@ -2135,7 +2146,7 @@ impl Catalog {
                 window.apply(&selected, &mut out.rows, slot, &columns)?;
             }
             if let Some(q) = qualify {
-                q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
+                q.filter(&selected, &mut out.rows, exprs.len(), &ranks, project)?;
                 check_union_size(prior_rows, out.rows.len())?;
             }
             return Ok(Table { types, data: out });

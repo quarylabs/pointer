@@ -134,3 +134,23 @@ fn try_recovers_wide_integer_and_nested_predicate_failures() {
         ]
     );
 }
+
+#[test]
+fn qualify_evaluates_aliases_inside_try_after_hidden_ranks() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select x::int as n from (values ('bad'), ('2')) t(x)
+         qualify row_number() over () > 0 and try(n) is not null",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(2)]]);
+    assert!(
+        db.execute_one(
+            "select x::int as n, row_number() over () as rn from (values ('bad')) t(x)
+         qualify try(n) is null"
+        )
+        .is_err()
+    );
+}

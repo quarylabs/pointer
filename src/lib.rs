@@ -314,6 +314,7 @@ enum Expr {
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
+    Alias(Arc<Expr>, usize),
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
@@ -338,6 +339,9 @@ impl Expr {
                 args.iter().all(|arg| arg.depends_only_on(slot))
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
+            Self::Alias(x, offset) => slot
+                .checked_sub(*offset)
+                .is_some_and(|i| x.depends_only_on(i)),
             Self::Slot(i) => *i == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
@@ -354,12 +358,12 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0, columns.len(), columns)
+        self.bind_scope(names, &[], 0, columns.len(), columns)
     }
     fn bind_scope(
         &mut self,
         names: &[Binding],
-        aliases: &mut [query::SelectAlias],
+        aliases: &[query::SelectAlias],
         offset: usize,
         input_width: usize,
         columns: &[Type],
@@ -385,14 +389,19 @@ impl Expr {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
-                    let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
+                    let mut matches = aliases.iter().filter(|a| a.name == *name);
                     let alias = matches
                         .next()
                         .ok_or_else(|| format!("unknown column {name}"))?;
                     if matches.next().is_some() {
                         return Err(format!("ambiguous alias {name}"));
                     }
-                    alias.used = true;
+                    // Evaluate a scalar alias at its use site, inside any TRY or CASE.
+                    // Its slots refer to the source row after the hidden window keys.
+                    if let Some(expr) = &alias.expression {
+                        *self = Self::Alias(expr.clone(), offset);
+                        return Ok(());
+                    }
                     input_width + alias.slot
                 } else {
                     return Err(format!("unknown column {name}"));
@@ -429,6 +438,7 @@ impl Expr {
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
+            Self::Alias(x, offset) => x.ty(&columns[*offset..]),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
@@ -594,6 +604,7 @@ impl Expr {
                     Ok(value)
                 }
             }
+            Self::Alias(x, offset) => x.eval(&row[*offset..]),
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}").into()),
             Self::Like(op, args) => op.eval(args, row),
