@@ -271,10 +271,19 @@ enum SortColumn {
 }
 
 impl SortKey {
-    fn bind_repeated_column(&mut self, names: &[String], exprs: &[Expr]) {
+    fn bind_select_name(&mut self, names: &[String], exprs: &[Expr], explicit: &[usize]) {
         let SortColumn::Name(name) = &self.column else {
             return;
         };
+        // The last explicit alias wins even over a later bare column or star.
+        if let Some(&slot) = explicit
+            .iter()
+            .rev()
+            .find(|&&i| names[i].eq_ignore_ascii_case(name))
+        {
+            self.column = SortColumn::Position(slot + 1);
+            return;
+        }
         let mut matches = names
             .iter()
             .enumerate()
@@ -2072,7 +2081,18 @@ impl Catalog {
         let mut aggregates = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
+        let mut explicit = vec![];
         for item in items {
+            if !order.is_empty()
+                && matches!(
+                    &item,
+                    Item::Window(_, Some(_))
+                        | Item::Expression(_, Some(_))
+                        | Item::Aggregate(_, Some(_))
+                )
+            {
+                explicit.push(exprs.len());
+            }
             if qualify.is_some()
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
             {
@@ -2164,7 +2184,7 @@ impl Catalog {
             }
         }
         for key in order {
-            key.bind_repeated_column(&out.names, &exprs);
+            key.bind_select_name(&out.names, &exprs, &explicit);
         }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
