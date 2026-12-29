@@ -63,6 +63,12 @@ Cast lists, arrays or bracketed text to arrays with `::` or CAST. Each fixed
 dimension checks its length. TRY_CAST nulls the mismatched dimension or
 failed element, not its parent.
 
+ARRAY_COSINE_SIMILARITY and ARRAY_COSINE_DISTANCE take equal-width arrays
+with a common FLOAT or DOUBLE element type. LIST_COSINE_SIMILARITY and
+LIST_COSINE_DISTANCE accept equal-length numeric lists. Empty lists and
+NULL vectors return NULL; NULL elements are errors. Zero norms and nonfinite
+elements yield NaN, which can be tested with ISNAN.
+
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
 `CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are

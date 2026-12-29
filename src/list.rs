@@ -1,6 +1,9 @@
 use super::{Expr, Parser, Result, Token, Type, Value};
 use std::{cmp::Ordering, fmt, sync::Arc};
 
+mod cosine;
+use cosine::Cosine;
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct List {
     pub(crate) ty: Type,
@@ -151,6 +154,7 @@ pub(super) enum ListFn {
     Pipe,
     Reverse,
     Flatten,
+    Cosine(Cosine),
 }
 
 impl Parser {
@@ -194,6 +198,10 @@ impl Parser {
                         "list_concat" | "array_concat" | "array_cat" => ListFn::Concat,
                         "list_reverse" | "array_reverse" => ListFn::Reverse,
                         "flatten" => ListFn::Flatten,
+                        "array_cosine_similarity" => ListFn::Cosine(Cosine::ArraySimilarity),
+                        "array_cosine_distance" => ListFn::Cosine(Cosine::ArrayDistance),
+                        "list_cosine_similarity" => ListFn::Cosine(Cosine::ListSimilarity),
+                        "list_cosine_distance" => ListFn::Cosine(Cosine::ListDistance),
                         _ => return Ok(None),
                     };
                     (op, Token::RParen)
@@ -282,6 +290,9 @@ impl ListFn {
             return Err("wrong number of arguments to list function".into());
         }
         let types: Vec<_> = args.iter().map(|a| a.ty(columns)).collect();
+        if let Cosine(op) = self {
+            return op.bind(args, [types[0], types[1]]);
+        }
         if matches!(self, Pack | ArrayValue) {
             // Bare string literals can be converted to the other elements' type.
             let inferred = args
@@ -376,6 +387,7 @@ impl ListFn {
             .collect::<Result<Vec<_>>>()?;
         match self {
             Pack | ArrayValue => return List::build(ty, values),
+            Cosine(op) => return op.eval(&values, ty),
             Concat | Pipe => {
                 if ty == Type::Null || (matches!(self, Pipe) && values.contains(&Null)) {
                     return Ok(Null);

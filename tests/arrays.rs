@@ -1,6 +1,120 @@
 use pointer::{Session, Value};
 
 #[test]
+fn bignum_vectors_promote_to_double() {
+    let result = Session::default()
+        .execute_one(
+            "select list_cosine_similarity([3,4]::bignum[],[4,3]),
+                list_cosine_distance([1]::bignum[],[1]::float[]),
+                array_cosine_similarity([1]::bignum[1],[1]::float[1]),
+                array_cosine_similarity([1]::bignum[1],[1]::decimal(10,2)[1]),
+                array_cosine_distance([1]::int[1],[1]::uhugeint[1]),
+                isnan(1::bignum)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0],
+        [
+            Value::Real(0.96),
+            Value::Real(0.0),
+            Value::Real(1.0),
+            Value::Real(1.0),
+            Value::Real(0.0),
+            Value::Bool(false)
+        ]
+    );
+}
+
+#[test]
+fn cosine_scales_each_vector_in_its_bound_precision() {
+    let result = Session::default()
+        .execute_one(
+            "select array_cosine_similarity([1e-45,0]::float[2], [1e30,0]::float[2]),
+                    array_cosine_distance([1e308,1e308]::double[2], [-1e308,-1e308]::double[2]),
+                    list_cosine_similarity([1e-320,0], [1e-320,0]),
+                    list_cosine_distance([1e-320,-1e-320], [1e308,1e308]),
+                    list_cosine_similarity([1,2,3]::float[], [4,5,6]),
+                    array_cosine_distance([1,2,3]::float[3], [4,5,6]::double[3])",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0],
+        [
+            Value::Float(1.0),
+            Value::Real(2.0),
+            Value::Real(1.0),
+            Value::Real(1.0),
+            Value::Float(0.9746319),
+            Value::Real(0.025368153802923787),
+        ]
+    );
+}
+
+#[test]
+fn cosine_distinguishes_undefined_and_missing_vectors() {
+    let mut db = Session::default();
+    db.execute(
+        "create table vectors(id int, v double[2]);
+         insert into vectors values (1,[0,0]), (2,['NaN'::double,1]),
+              (3,[1,'inf'::double]), (4,[1,2]), (5,NULL)",
+    )
+    .unwrap();
+    let result = db
+        .execute_one(
+            "select isnan(array_cosine_similarity(v,[1,2]::double[2])),
+                isnan(list_cosine_distance([1,2],v)) from vectors order by id",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [Some(true), Some(true), Some(true), Some(false), None].map(|v| vec![
+            v.map_or(
+                Value::Null,
+                Value::Bool
+            );
+            2
+        ])
+    );
+    assert_eq!(
+        db.execute_one("select list_cosine_similarity([],[]), isnan('inf'::float), isnan(NULL)")
+            .unwrap()
+            .rows[0],
+        [Value::Null, Value::Bool(false), Value::Null]
+    );
+}
+
+#[test]
+fn cosine_validates_dimensions_types_and_null_elements() {
+    let mut db = Session::default();
+    for (sql, detail) in [
+        (
+            "array_cosine_distance([1]::float[1],[1,2]::float[2])",
+            "same size",
+        ),
+        (
+            "array_cosine_similarity([1]::int[1],[1]::int[1])",
+            "FLOAT or DOUBLE",
+        ),
+        ("array_cosine_similarity([1e0],[1e0])", "arrays"),
+        (
+            "list_cosine_distance([1],[1,2])",
+            "left length '1' and right length '2'",
+        ),
+        (
+            "array_cosine_similarity([NULL]::float[1],[1]::float[1])",
+            "left argument can not contain NULL",
+        ),
+        (
+            "list_cosine_similarity([1],[NULL])",
+            "right argument can not contain NULL",
+        ),
+    ] {
+        let err = db.execute_one(&format!("select {sql}")).err().unwrap();
+        assert!(err.to_string().contains(detail), "{sql}: {err}");
+    }
+}
+
+#[test]
 fn restart_preserves_fixed_width_and_timestamp_array_defaults() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
