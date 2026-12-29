@@ -141,3 +141,24 @@ fn numeric_winners_use_the_declared_double_type() {
         [vec![Real(1.), Real(3.), Real(1.), Real(1.), Real(3.)]]
     );
 }
+
+#[test]
+fn wide_integer_averages_preserve_precision_until_division() {
+    let result = Session::default()
+        .execute_one(
+            "select avg(i), avg(i::hugeint), avg(i::double), count(distinct i), sum(i), arg_max(i,-i)
+             from (values (9007199254740992),(1),(-9007199254740992)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Real(1. / 3.),
+            Real(1. / 3.),
+            Real(0.),
+            BigInt(3),
+            HugeInt(1),
+            BigInt(-9007199254740992)
+        ]]
+    );
+}

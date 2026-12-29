@@ -62,11 +62,14 @@ impl Parser {
 
 impl Catalog {
     pub(super) fn show_tables(&self) -> Table {
-        let mut names: Vec<_> = self
-            .tables
-            .values()
-            .map(|t| t.display_name.clone())
-            .collect();
+        let mut names: Vec<_> = if self.schema_only {
+            vec![]
+        } else {
+            self.tables
+                .values()
+                .map(|t| t.display_name.clone())
+                .collect()
+        };
         names.sort_unstable();
         Table {
             types: vec![Type::Text],
@@ -95,6 +98,10 @@ impl Catalog {
             .tables
             .get(name)
             .ok_or_else(|| format!("Catalog Error: Table with name {name} does not exist!"))?;
+        let types = vec![Type::Text; data.names.len()];
+        if self.schema_only {
+            return Ok(Table { types, data });
+        }
         for (i, ty) in stored.table.types.iter().enumerate() {
             let mut nullable = true;
             let mut key = None;
@@ -119,10 +126,7 @@ impl Catalog {
                 Value::Null,
             ]);
         }
-        Ok(Table {
-            types: vec![Type::Text; data.names.len()],
-            data,
-        })
+        Ok(Table { types, data })
     }
 }
 
@@ -132,6 +136,7 @@ impl Type {
             Self::Bool => "BOOLEAN",
             Self::Int => "INTEGER",
             Self::BigInt => "BIGINT",
+            Self::HugeInt => "HUGEINT",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
@@ -144,8 +149,22 @@ impl Type {
 
 impl Expr {
     // Store the expression, not its evaluated insert value (including DEFAULT NULL).
-    pub(super) fn default_sql(&self) -> Result<String> {
+    pub(crate) fn default_sql(&self) -> Result<String> {
         Ok(match self {
+            Self::Case(case) => case.default_sql()?,
+            Self::Concat(args) | Self::Coalesce(args, _) => {
+                let name = if matches!(self, Self::Concat(_)) {
+                    "concat"
+                } else {
+                    "COALESCE"
+                };
+                let args = args
+                    .iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?;
+                format!("{name}({})", args.join(", "))
+            }
+            Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(v) => v.to_string(),
@@ -196,11 +215,25 @@ impl Expr {
                 if *not { "NOT " } else { "" }
             ),
             Self::Threads(_) => "current_setting('threads')".into(),
+            Self::Variable(slot) => {
+                let (_, value) = slot.get().ok_or("invalid column default")?;
+                match value {
+                    Value::Float(_) => format!("CAST({value} AS FLOAT)"),
+                    _ => Self::Literal(value.clone()).default_sql()?,
+                }
+            }
             Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
                 return Err("invalid column default".into());
             }
         })
     }
+}
+
+#[test]
+fn only_variable_slots_render_as_defaults() {
+    let slot = std::sync::Arc::new(std::sync::OnceLock::from((Type::Int, Value::Int(7))));
+    assert_eq!(Expr::Variable(slot.clone()).default_sql().unwrap(), "7");
+    assert!(Expr::Parameter(slot).default_sql().is_err());
 }
 
 #[test]

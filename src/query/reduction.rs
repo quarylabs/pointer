@@ -1,7 +1,10 @@
 use super::{Aggregate, Expr, Parser, Result, Token, Type, Value};
 
 pub(crate) enum Reduction {
-    Avg(Vec<usize>),
+    Avg {
+        counts: Vec<usize>,
+        integer: bool,
+    },
     First(usize),
     Last,
     AnyValue,
@@ -31,7 +34,10 @@ impl Aggregate {
 impl Parser {
     pub(super) fn reduction(&mut self) -> Result<Option<Aggregate>> {
         let kind = if self.function("avg") || self.function("mean") {
-            Reduction::Avg(vec![])
+            Reduction::Avg {
+                counts: vec![],
+                integer: false,
+            }
         } else if self.function("first") || self.function("arbitrary") {
             Reduction::First(0)
         } else if self.function("last") {
@@ -91,12 +97,16 @@ impl Parser {
 }
 
 impl Reduction {
-    pub(super) fn result_type(&self, input: Type) -> Result<Type> {
+    pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
-            Self::Avg(_) => match input {
-                Type::Int | Type::Float | Type::Double | Type::Null => Ok(Type::Double),
-                _ => Err("expected numeric argument".into()),
-            },
+            Self::Avg { integer, .. } => {
+                *integer = input.integer();
+                if *integer || matches!(input, Type::Float | Type::Double | Type::Null) {
+                    Ok(Type::Double)
+                } else {
+                    Err("expected numeric argument".into())
+                }
+            }
             Self::BoolAnd | Self::BoolOr => match input {
                 Type::Bool | Type::Null => Ok(Type::Bool),
                 _ => Err("expected boolean argument".into()),
@@ -147,17 +157,21 @@ impl Reduction {
                     *state = value;
                 }
             }
-            Self::Avg(counts) => {
+            Self::Avg { counts, integer } => {
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);
                 }
                 counts[group] += 1;
-                let n = value.real()?;
-                *state = Value::Real(if *state == Value::Null {
+                let n = value.cast(if *integer {
+                    Type::HugeInt
+                } else {
+                    Type::Double
+                })?;
+                *state = if *state == Value::Null {
                     n
                 } else {
-                    state.real()? + n
-                });
+                    state.clone().binary(&Token::Plus, n)?
+                };
             }
             Self::BoolAnd | Self::BoolOr => {
                 let Value::Bool(b) = value else {
