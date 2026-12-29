@@ -6,6 +6,82 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
+fn explain_binds_integer_scans_without_generating_rows() {
+    let mut db = Session::default();
+    db.execute_one("set variable stop = 1000000").unwrap();
+    for (query, estimate) in [
+        ("from range(-1)", "~0 rows"),
+        ("from generate_series(0)", "~1 row"),
+        ("from range(1, 5, 2)", "~2 rows"),
+        ("from generate_series(1, 5, 2)", "~3 rows"),
+        ("from range(9, -2, -3)", "~4 rows"),
+        ("from generate_series(9, -2, -3)", "~4 rows"),
+        ("from generate_series(NULL, 4, -1)", "~0 rows"),
+        ("from range(4, 1, 2)", "~1 row"),
+        ("from range(1, 2, 0)", "~1 row"),
+        (
+            "from range(9007199254740993)",
+            "~9,007,199,254,740,992 rows",
+        ),
+        (
+            "from range(9007199254740995)",
+            "~9,007,199,254,740,995 rows",
+        ),
+        (
+            "select t.* from range(getvariable('stop') + 1) t(i)",
+            "~1,000,001 rows",
+        ),
+        (
+            "select * from generate_series(9223372036854775807)",
+            "~9,223,372,036,854,775,808 rows",
+        ),
+    ] {
+        let output = db.execute_one(&format!("explain {query}")).unwrap();
+        assert_eq!(output.names, ["explain_key", "explain_value"]);
+        assert_eq!(output.rows.len(), 1);
+        let [key, Value::Text(plan)] = output.rows[0].as_slice() else {
+            panic!("{query}")
+        };
+        assert_eq!(key, &text("physical_plan"));
+        let function = if query.contains("generate_series") {
+            "GENERATE_SERIES"
+        } else {
+            "RANGE"
+        };
+        assert!(plan.contains(&format!("Function: {function} ")), "{plan}");
+        assert!(plan.contains(&format!("{estimate} ")), "{plan}");
+    }
+    assert!(db.execute_one("from range(1000001)").is_err());
+    assert!(db.execute_one("from range(1, 2, 0)").is_err());
+    assert!(
+        db.execute_one("from range(4, 1, 2)")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn explain_does_not_drop_unsupported_operators_or_invalid_bindings() {
+    let mut db = Session::default();
+    for query in [
+        "from range(missing)",
+        "from range(3) r(x,y)",
+        "select x.* from range(3) r",
+        "select count(*) from range(3)",
+        "from range(3) where false",
+        "from range(3) limit 0",
+        "from range(3), range(4)",
+        "from range(3) union all from range(4)",
+    ] {
+        assert!(
+            db.execute_one(&format!("explain {query}")).is_err(),
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn restart_preserves_committed_spelling_and_default_expressions() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(

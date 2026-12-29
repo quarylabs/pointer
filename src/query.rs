@@ -183,6 +183,7 @@ pub(super) enum Statement {
     ),
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
+    Explain(Query),
 }
 #[derive(Default)]
 pub(super) struct Query {
@@ -733,48 +734,82 @@ impl RangeKind {
     }
 }
 
-fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
-    let mut bounds = vec![];
-    let mut empty = false;
-    for mut arg in args {
-        arg.bind(&[], &[])?;
-        match arg.eval(&[])? {
-            Value::Int(n) => bounds.push(i128::from(n)),
-            Value::BigInt(n) => bounds.push(i128::from(n)),
-            Value::Null => empty = true,
-            _ => return Err("expected integer range bound".into()),
+struct RangeScan {
+    kind: RangeKind,
+    start: i128,
+    step: i128,
+    span: i128,
+}
+
+impl RangeScan {
+    fn bind(kind: RangeKind, args: Vec<Expr>) -> Result<Self> {
+        let mut bounds = vec![];
+        let mut empty = false;
+        for mut arg in args {
+            arg.bind(&[], &[])?;
+            match arg.eval(&[])? {
+                Value::Int(n) => bounds.push(i128::from(n)),
+                Value::BigInt(n) => bounds.push(i128::from(n)),
+                Value::Null => empty = true,
+                _ => return Err("expected integer range bound".into()),
+            }
         }
-    }
-    if empty {
-        return Ok(Table::range(kind, vec![]));
-    }
-    let (start, end, step) = match *bounds.as_slice() {
-        [end] => (0, end, 1),
-        [start, end] => (start, end, 1),
-        [start, end, step] => (start, end, step),
-        _ => return Err("expected one to three range arguments".into()),
-    };
-    if step == 0 {
-        return Err("zero range step".into());
-    }
-    // Compute in the widened bound type so even the full signed span fits.
-    let distance = (end - start) * step.signum();
-    let len = match kind {
-        RangeKind::Range => (distance.max(0) + step.abs() - 1) / step.abs(),
-        RangeKind::GenerateSeries if distance < 0 => 0,
-        RangeKind::GenerateSeries => distance / step.abs() + 1,
-    };
-    if len > MAX_PRODUCT_ROWS as i128 {
-        return Err("range limit".into());
-    }
-    let mut rows = vec![vec![]; len as usize];
-    threads.for_rows(&mut rows, |offset, chunk| {
-        for (i, row) in chunk.iter_mut().enumerate() {
-            *row = vec![Value::BigInt((start + (offset + i) as i128 * step) as i64)];
+        if empty {
+            return Ok(Self {
+                kind,
+                start: 0,
+                step: 1,
+                span: 0,
+            });
         }
-        Ok(())
-    })?;
-    Ok(Table::range(kind, rows))
+        let (start, end, step) = match *bounds.as_slice() {
+            [end] => (0, end, 1),
+            [start, end] => (start, end, 1),
+            [start, end, step] => (start, end, step),
+            _ => return Err("expected one to three range arguments".into()),
+        };
+        // Normalize inclusive bounds to a half-open span in the widened type.
+        let span = if step < 0 { start - end } else { end - start }
+            + i128::from(matches!(kind, RangeKind::GenerateSeries));
+        Ok(Self {
+            kind,
+            start,
+            step,
+            span,
+        })
+    }
+
+    fn cardinality(&self) -> i128 {
+        // DuckDB casts the quotient to unsigned before adding a remainder row.
+        // Its hugeint divmod by zero leaves the entire span as the remainder.
+        let stride = self.step.abs();
+        self.span.checked_div(stride).unwrap_or(0).max(0)
+            + i128::from(self.span.checked_rem(stride).unwrap_or(self.span) != 0)
+    }
+
+    fn execute(self, threads: &super::threads::Threads) -> Result<Table> {
+        let Self {
+            kind,
+            start,
+            step,
+            span,
+        } = self;
+        if step == 0 {
+            return Err("zero range step".into());
+        }
+        let len = if span > 0 { self.cardinality() } else { 0 };
+        if len > MAX_PRODUCT_ROWS as i128 {
+            return Err("range limit".into());
+        }
+        let mut rows = vec![vec![]; len as usize];
+        threads.for_rows(&mut rows, |offset, chunk| {
+            for (i, row) in chunk.iter_mut().enumerate() {
+                *row = vec![Value::BigInt((start + (offset + i) as i128 * step) as i64)];
+            }
+            Ok(())
+        })?;
+        Ok(Table::range(kind, rows))
+    }
 }
 
 impl Table {
@@ -1039,7 +1074,13 @@ impl Parser {
                 vec![],
             ))
         } else {
-            Ok(Statement::Read(self.query(0)?))
+            let explain = self.keyword("explain");
+            let query = self.query(0)?;
+            Ok(if explain {
+                Statement::Explain(query)
+            } else {
+                Statement::Read(query)
+            })
         }
     }
     fn filter(&mut self) -> Result<Option<Expr>> {
@@ -1572,6 +1613,7 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
+            Statement::Explain(q) => return q.explain(),
             Statement::CreateAs(display_name, q, if_missing) => {
                 let mut result = Output {
                     names: vec!["Count".into()],
@@ -1908,7 +1950,9 @@ impl Catalog {
                 }
                 Cow::Owned(Table::range(kind, vec![]))
             }
-            Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
+            Relation::Range(kind, args) => {
+                Cow::Owned(RangeScan::bind(kind, args)?.execute(&self.threads)?)
+            }
         };
         if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
