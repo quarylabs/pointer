@@ -155,6 +155,7 @@ impl Expr {
     // Store the expression, not its evaluated insert value (including DEFAULT NULL).
     pub(crate) fn default_sql(&self) -> Result<String> {
         Ok(match self {
+            Self::In(p) => p.default_sql()?,
             Self::Case(case) => case.default_sql()?,
             Self::Json(fun, input, path) => {
                 let input = input.default_sql()?;

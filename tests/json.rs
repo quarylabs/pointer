@@ -206,6 +206,19 @@ fn path_keys_keep_non_quote_escapes_literal() {
 }
 
 #[test]
+fn path_lists_bind_as_typed_membership_operands() {
+    assert_eq!(
+        row(
+            "select json_exists('{}',['a']) in (json_exists('{}',['x'])),
+             json_type('{}',['a']) not in (json_type('{}',['$'])),
+             json_array_length('[]',['$']) in (select json_array_length('[]',['$'])),
+             json_extract('{}',['a']) in (select json_extract('{}',['b']))"
+        ),
+        vec![Bool(true); 4]
+    );
+}
+
+#[test]
 fn text_list_equality_compares_missing_elements_in_place() {
     assert_eq!(
         row("select nullif(json_type('{}',['a']),json_type('{}',['a']))"),
