@@ -1427,7 +1427,12 @@ impl Catalog {
             && !table.table.data.rows.is_empty()
         {
             let rows = &table.table.data.rows;
-            *spare = Some(rows.capacity() - rows.len());
+            // Copy-on-write clones the rows, not their spare capacity.
+            *spare = Some(if Arc::strong_count(table) == 1 {
+                rows.capacity() - rows.len()
+            } else {
+                0
+            });
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
