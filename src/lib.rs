@@ -888,6 +888,15 @@ impl Session {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
             .tokenize()
             .map_err(|e| e.to_string())?;
+        // sqlparser splits ** into two stars. Fold before dropping spaces and comments.
+        tokens.dedup_by(|next, prev| {
+            if *prev == Token::Mul && *next == Token::Mul {
+                *prev = Token::Caret;
+                true
+            } else {
+                false
+            }
+        });
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
             tokens: tokens.into_iter(),

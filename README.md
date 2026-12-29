@@ -123,7 +123,8 @@ DuckDB for special cases. REPEAT, growing REPLACE and `||` limit results to
 
 Numeric calls include BIT_COUNT (signed storage width), GCD, LCM,
 FACTORIAL (also postfix !), BINOM, SIGN, FLOOR, CEIL/CEILING, unary TRUNC,
-EVEN, POW/POWER (also ^), SQRT, CBRT, EXP, SIN, COS, TAN, ATAN and ATAN2.
+EVEN, POW/POWER (also `^` and `**`), SQRT, CBRT, EXP, SIN, COS, TAN, ATAN and ATAN2.
+Both power operators bind tighter than multiplication and group left to right.
 FACTORIAL and BINOM accept up to INTEGER and check HUGEINT overflow.
 ADD, SUBTRACT, MULTIPLY, DIVIDE and MOD use the existing operators
 (+, -, *, // and % respectively). TYPEOF reports the inferred SQL type
