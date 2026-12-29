@@ -238,3 +238,12 @@ fn incompatible_bignum_columns_fail_before_window_or_distinct() {
         assert!(db.execute_one(query).is_err(), "{query}");
     }
 }
+
+#[test]
+fn between_uses_bound_double_precision_for_bignum_limits() {
+    let result = Session::default().execute_one(
+        "select x * 9007199254740993 between 9007199254740992::bignum and 9007199254740992::bignum
+         from (values (1),(null::double)) t(x)",
+    ).unwrap();
+    assert_eq!(result.rows, [vec![Bool(true)], vec![Null]]);
+}
