@@ -33,6 +33,15 @@ override the setting per key. This also applies to window ORDER BY.
 Pointer has only a session default, so unlike DuckDB, unqualified assignments
 and resets affect the same setting as SET SESSION and RESET SESSION.
 Quote "all" to sort by a column of that name.
+
+`SET preserve_identifier_case = 'uppercase'` folds ASCII letters in unquoted
+names in subsequent SQL. Use `'lowercase'` or `'preserve_case'` (default) for
+the other modes. Legacy false and true select lowercase and preserve_case.
+Quoted names, string literals and previously declared names keep their spelling;
+lookup stays case-insensitive. PREPARE retains the original identifier spelling
+after folding. Unqualified SET is session-local; RESET reveals the GLOBAL
+setting. Read the mode with `current_setting('preserve_identifier_case')`.
+
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 

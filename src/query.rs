@@ -929,7 +929,11 @@ impl Parser {
             || self.at_keyword(0, "columns")
             || matches!(self.peek(),Token::Word(w) if w.quote_style.is_some() || w.keyword==sqlparser::keywords::Keyword::NoKeyword)
         {
-            Ok(Some(self.declared_name()?))
+            match self.tokens.next() {
+                Some(Token::SingleQuotedString(alias)) => Ok(Some(alias)),
+                Some(Token::Word(word)) => Ok(Some(word.value)),
+                _ => Err("expected identifier".into()),
+            }
         } else {
             Ok(None)
         }

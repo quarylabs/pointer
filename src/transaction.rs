@@ -3,6 +3,7 @@ use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    Reparse(Vec<super::Token>),
     Prepared(super::prepared::Action),
     Begin,
     Checkpoint,
@@ -94,6 +95,7 @@ impl Session {
     pub fn connect(&self) -> Self {
         Self {
             committed: self.committed.clone(),
+            identifier_case: self.identifier_case.connect(),
             temporary_owner: false,
             transaction: None,
             variables: Default::default(),
@@ -103,7 +105,7 @@ impl Session {
     }
 
     pub(super) fn commands(&mut self, sql: &str) -> Result<Vec<Command>> {
-        Self::parse(sql).inspect_err(|_| self.abort())
+        self.parse(sql).inspect_err(|_| self.abort())
     }
 
     fn abort(&mut self) {
@@ -114,6 +116,10 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::Reparse(tokens) => {
+                let command = self.parse_statement(tokens).inspect_err(|_| self.abort())?;
+                return self.run(command);
+            }
             Command::Checkpoint => {
                 if self.transaction.is_some() {
                     self.abort();

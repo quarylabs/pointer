@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
+    IdentifierCase { global: bool, value: Option<Expr> },
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
@@ -14,16 +15,25 @@ pub(super) enum Action {
 
 // A batch parses up front. Resolve names in expression order at statement
 // start so nested calls and assignments see the previous statement's values.
-pub(super) struct Lookup {
-    name: Expr,
-    required: bool,
-    value: Arc<OnceLock<(Type, Value)>>,
+pub(super) enum Lookup {
+    Case(super::prepared::Slot),
+    Variable {
+        name: Expr,
+        required: bool,
+        value: Arc<OnceLock<(Type, Value)>>,
+    },
 }
 
 impl Parser {
+    pub(super) fn case_lookup(&mut self) -> Expr {
+        let slot = super::prepared::Slot::default();
+        self.lookups.push(Lookup::Case(slot.clone()));
+        Expr::Variable(slot)
+    }
+
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
         let value = Arc::new(OnceLock::new());
-        self.lookups.push(Lookup {
+        self.lookups.push(Lookup::Variable {
             name,
             required,
             value: value.clone(),
@@ -84,7 +94,7 @@ impl Parser {
             if global {
                 return Err("global null order is not supported".into());
             }
-        } else {
+        } else if name != "preserve_identifier_case" {
             super::threads::check_name(&name)?;
             if session {
                 return Err("threads is a global setting".into());
@@ -94,6 +104,16 @@ impl Parser {
             self.expect(Token::Eq)?;
         }
         let default = reset || (!pragma && self.keyword("default"));
+        if name == "preserve_identifier_case" {
+            let value = if default {
+                None
+            } else if let Some(text) = self.setting_text() {
+                Some(Expr::Literal(Value::Text(text)))
+            } else {
+                Some(self.expr(0, 0)?)
+            };
+            return Ok(Action::IdentifierCase { global, value });
+        }
         if null_order {
             let order = if default {
                 NullOrder::default()
@@ -160,11 +180,24 @@ impl Parser {
 
 impl Session {
     pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
-        for mut lookup in lookups {
-            let value = match lookup.name.eval_constant()? {
+        for lookup in lookups {
+            let (mut name, required, slot) = match lookup {
+                Lookup::Case(slot) => {
+                    slot.get_or_init(|| {
+                        (Type::Text, Value::Text(self.identifier_case.current().name))
+                    });
+                    continue;
+                }
+                Lookup::Variable {
+                    name,
+                    required,
+                    value,
+                } => (name, required, value),
+            };
+            let value = match name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
-                    None if lookup.required => {
+                    None if required => {
                         return Err(format!("Values were not provided for parameter {name}"));
                     }
                     None => (Type::Null, Value::Null),
@@ -172,7 +205,7 @@ impl Session {
                 Value::Null => (Type::Null, Value::Null),
                 _ => return Err("getvariable requires a constant VARCHAR name".into()),
             };
-            lookup.value.get_or_init(|| value);
+            slot.get_or_init(|| value);
         }
         Ok(())
     }
@@ -184,6 +217,12 @@ impl Session {
     ) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::IdentifierCase { global, value } => {
+                self.identifier_case.set(
+                    global,
+                    value.map(|mut expr| expr.eval_constant()).transpose()?,
+                )?;
+            }
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
                 return self
