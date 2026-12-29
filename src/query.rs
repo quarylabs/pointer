@@ -2496,6 +2496,7 @@ impl Catalog {
             }
             if types[i] == Type::Double
                 && (group.is_some()
+                    || having.is_some()
                     || agg.distinct
                     || matches!(agg.kind, AggregateKind::Max | AggregateKind::Reduce(_)))
             {

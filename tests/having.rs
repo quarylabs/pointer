@@ -44,6 +44,17 @@ fn implicit_having_uses_final_values_and_hides_predicate_aggregates() {
 }
 
 #[test]
+fn implicit_having_widens_mixed_minimum_before_division() {
+    let result = Session::default()
+        .execute_one(
+            "select min(i) as m from (values (3),(cast(4 as double))) t(i)
+             having min(i)//2>1 and m//2>1",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Real(3.0)]]);
+}
+
+#[test]
 fn implicit_group_exposes_no_input_columns_even_when_empty() {
     let mut db = Session::default();
     db.execute_one("create table t(i int)").unwrap();
