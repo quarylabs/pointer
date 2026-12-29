@@ -98,8 +98,8 @@ fn writes_read_old_rows_and_keep_column_types() {
     assert_eq!(
         db.execute_one("select * from t order by j").unwrap().rows,
         [
-            vec![Text("12".into()), Int(1)],
-            vec![Text("16".into()), Int(3)]
+            vec![Text("12".into()), BigInt(1)],
+            vec![Text("16".into()), BigInt(3)]
         ]
     );
     db.execute("update t set i=7; delete from t where i='7'")
@@ -108,7 +108,7 @@ fn writes_read_old_rows_and_keep_column_types() {
         db.execute_one("select count(*), sum(j) from t")
             .unwrap()
             .rows,
-        [vec![Int(0), Null]]
+        [vec![BigInt(0), Null]]
     );
 }
 
@@ -119,9 +119,11 @@ fn sum_uses_the_inferred_width_from_the_first_row() {
         .execute_one("select sum(v) from (values (2147483647),(1),(0.5)) t(v)")
         .unwrap();
     assert_eq!(out.rows, [vec![Real(2147483648.5)]]);
-    assert!(
+    assert_eq!(
         db.execute_one("select sum(v) from (values (2147483647),(1)) t(v)")
-            .is_err()
+            .unwrap()
+            .rows,
+        [vec![HugeInt(2147483648)]]
     );
 }
 
@@ -141,8 +143,48 @@ fn sum_and_remainder_handle_nulls_and_signs() {
         )
         .unwrap()
         .rows,
-        [vec![Int(1), Int(6), Real(6.)], vec![Int(2), Null, Null]]
+        [vec![Int(1), HugeInt(6), Real(6.)], vec![Int(2), Null, Null]]
     );
+}
+
+#[test]
+fn defaults_bind_across_buffered_transaction_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int, v int default 7);
+         insert into t values (1,1);
+         begin;
+         insert into t values (2,2);
+         update t set v=default;
+         commit",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by id").unwrap().rows,
+        [vec![Int(1), Int(7)], vec![Int(2), Int(7)]]
+    );
+}
+
+#[test]
+fn defaults_reach_conflict_and_update_from_returning() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int primary key, v int default 7);
+         insert into t values (1,1),(2,2)",
+    )
+    .unwrap();
+    for (sql, id) in [
+        (
+            "insert into t(v,id) values (default,1) on conflict(id) do update set v=excluded.v returning *",
+            1,
+        ),
+        (
+            "update t set v=default from (values (2)) s(k) where t.id=s.k returning t.id,t.v",
+            2,
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(id), Int(7)]]);
+    }
 }
 
 #[test]
