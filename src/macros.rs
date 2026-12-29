@@ -127,6 +127,15 @@ impl Parser {
         if word.quote_style.is_none() && matches!(name.as_str(), "not" | "case" | "cast") {
             return None;
         }
+        // COUNT(*) and COUNT() denote row counts in every expression context.
+        if name == "count"
+            && matches!(
+                self.tokens.as_slice().get(2),
+                Some(Token::Mul | Token::RParen)
+            )
+        {
+            return None;
+        }
         self.macros.get(&name)
     }
 

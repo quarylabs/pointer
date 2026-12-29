@@ -176,3 +176,15 @@ fn row_counts_are_not_calls_to_a_count_macro() {
         [vec![Int(5)]]
     );
 }
+
+#[test]
+fn parentheses_cannot_turn_a_row_count_into_a_scalar() {
+    let mut db = Session::default();
+    db.execute_one("create macro count() as 42").unwrap();
+    assert_eq!(
+        db.execute_one("select count() from range(3)").unwrap().rows,
+        [vec![BigInt(3)]]
+    );
+    // As without the macro, aggregates inside scalar expressions are unsupported.
+    assert!(db.execute_one("select (count()) from range(3)").is_err());
+}
