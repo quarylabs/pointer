@@ -67,6 +67,7 @@ struct Parser {
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
+    clock: Option<transaction::Clock>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
 }
@@ -313,6 +314,11 @@ impl Parser {
                     let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
                         Expr::Column(Some(name), self.ident()?)
+                    } else if name == "current_timestamp" {
+                        Expr::CurrentTimestamp(
+                            "current_timestamp",
+                            self.clock.get_or_insert_default().clone(),
+                        )
                     } else {
                         Expr::Column(None, name)
                     }
@@ -459,6 +465,7 @@ enum Expr {
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
+    CurrentTimestamp(&'static str, transaction::Clock),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -517,6 +524,15 @@ impl InferredType {
 }
 
 impl Expr {
+    fn output_name(&self, index: usize) -> String {
+        match self {
+            Self::Column(_, name) => name.clone(),
+            Self::CurrentTimestamp("current_timestamp", _) => "current_timestamp".into(),
+            Self::CurrentTimestamp(name, _) => format!("{name}()"),
+            _ => format!("expr{index}"),
+        }
+    }
+
     fn depends_only_on(&self, slot: Option<usize>) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
@@ -531,7 +547,7 @@ impl Expr {
             Self::Slot(i) => Some(*i) == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::TypeOf(x, _) => x.depends_only_on(slot),
-            Self::Column(..) => false,
+            Self::Column(..) | Self::CurrentTimestamp(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
                 x.depends_only_on(slot)
             }
@@ -629,6 +645,19 @@ impl Expr {
                 for arg in &mut call.args {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
+            }
+            Self::CurrentTimestamp(name, clock) => {
+                // Bare CURRENT_TIMESTAMP is a fallback for an unresolved column.
+                if *name == "current_timestamp"
+                    && (Binding::lookup(names, &None, name)?.is_some()
+                        || aliases.iter().any(|alias| alias.name == *name))
+                {
+                    *self = Self::Column(None, name.to_string());
+                    return self.bind_scope(names, aliases, offset, input_width, columns);
+                }
+                *self = Self::Literal(Value::TimestampTz(
+                    *clock.get().ok_or("missing transaction clock")?,
+                ));
             }
             Self::Column(qualifier, name) => {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
@@ -838,7 +867,7 @@ impl Expr {
     }
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
-            Self::Column(..) => unreachable!("unbound expression"),
+            Self::Column(..) | Self::CurrentTimestamp(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::TypeOf(..) => Type::Text,
@@ -1025,6 +1054,7 @@ impl Expr {
                 }
             }
             Self::Slot(i) => Ok(row[*i].clone()),
+            Self::CurrentTimestamp(..) => Err("unbound timestamp".into()),
             Self::Column(_, name) => Err(format!("unbound column {name}").into()),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),

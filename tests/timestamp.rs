@@ -420,3 +420,78 @@ fn zoned_storage_groups_and_orders_by_instant() {
     assert_eq!(out.rows[0][0].to_string(), "1969-12-31 23:59:00+00");
     assert_eq!(out.rows[1][1].to_string(), "3");
 }
+
+#[test]
+fn transaction_clock_is_captured_at_begin_and_is_connection_local() {
+    let mut db = Session::default();
+    let mut other = db.connect();
+    for end in ["commit", "rollback"] {
+        db.execute_one("begin").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let later = other.execute_one("select now()").unwrap();
+        let first = db.execute_one("select current_timestamp").unwrap();
+        let (pointer::Value::TimestampTz(start), pointer::Value::TimestampTz(after)) =
+            (&first.rows[0][0], &later.rows[0][0])
+        else {
+            panic!("expected zoned timestamps");
+        };
+        assert!(start < after);
+        let again = db.execute_one("select transaction_timestamp()").unwrap();
+        assert_eq!(first.rows, again.rows);
+        db.execute_one(end).unwrap();
+        assert_ne!(first.rows, db.execute_one("select now()").unwrap().rows);
+    }
+}
+
+#[test]
+fn clock_aliases_and_column_precedence() {
+    assert_eq!(
+        row(
+            "select typeof(now()), now() = current_timestamp, now() = transaction_timestamp(),
+             now() = get_current_timestamp(), now()::timestamp = current_timestamp"
+        ),
+        ["TIMESTAMP WITH TIME ZONE", "true", "true", "true", "true"]
+    );
+    assert_eq!(
+        row("select current_timestamp from (select 42 as current_timestamp) t"),
+        ["42"]
+    );
+    for sql in [
+        "select now(1)",
+        "select current_timestamp()",
+        "create table t(ts timestamp default now())",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn repeated_prepared_execution_samples_the_executing_transaction() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(ts timestamp);
+         prepare ins as insert into t values (now());
+         prepare same as select $1 = now();
+         execute ins",
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let out = db
+        .execute(
+            "begin; execute ins; insert into t select current_timestamp;
+             execute ins; select count(distinct ts) from t; commit;
+             execute same(now())",
+        )
+        .unwrap();
+    assert_eq!(out[4].rows[0][0].to_string(), "2");
+    assert_eq!(out[6].rows[0][0].to_string(), "true");
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    db.execute_one("execute ins").unwrap();
+    assert_eq!(
+        db.execute_one("select count(distinct ts) from t")
+            .unwrap()
+            .rows[0][0]
+            .to_string(),
+        "3"
+    );
+}

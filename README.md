@@ -174,6 +174,10 @@ a signed HH, HHMM, HH:MM or HH:MM:SS offset and stores the UTC instant.
 Offsetless input, Z and UTC use zero offset. Display, calendar functions and
 casts to and from unzoned types use UTC. No named zone lookup, session time
 zone changes, ICU, TIME, other timestamp precisions or INTERVAL arithmetic.
+NOW(), CURRENT_TIMESTAMP, TRANSACTION_TIMESTAMP() and GET_CURRENT_TIMESTAMP()
+return the same TIMESTAMPTZ from BEGIN until COMMIT or ROLLBACK. Outside a
+transaction each statement (including each EXECUTE) samples its own clock.
+Dynamic column defaults are not supported.
 
 In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,

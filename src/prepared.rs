@@ -1,3 +1,4 @@
+use super::transaction::Clock;
 use super::variables::Lookup;
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
@@ -18,6 +19,7 @@ pub(super) enum Action {
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
+        Option<Clock>,
         Option<Arc<OnceLock<i32>>>,
         Vec<Lookup>,
     ),
@@ -35,8 +37,9 @@ impl Parameters {
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self) -> Result<(Command, Parameters)> {
+    fn instantiate(&self, clock: Option<Clock>) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
+            clock,
             tokens: self.0.clone().into_iter(),
             parameters: Some(Parameters::default()),
             ..Default::default()
@@ -99,7 +102,7 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
+            template.instantiate(None)?;
             return Ok(Some(Action::Prepare(name, template)));
         }
         if self.keyword("deallocate") {
@@ -130,6 +133,7 @@ impl Parser {
         Ok(Some(Action::Execute(
             name,
             args,
+            self.clock.take(),
             self.current_threads.take(),
             std::mem::take(&mut self.lookups),
         )))
@@ -145,12 +149,14 @@ impl Session {
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads, lookups) => {
+            Action::Execute(name, args, clock, threads, lookups) => {
+                // EXECUTE arguments and the instantiated body share one autocommit instant.
+                self.initialize_clock(&clock)?;
                 let template = self
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate()?;
+                let (command, mut params) = template.instantiate(clock)?;
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }

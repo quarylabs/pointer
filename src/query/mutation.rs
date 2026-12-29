@@ -77,10 +77,9 @@ impl Projection {
                     exprs.extend((0..table.table.types.len()).map(Expr::Slot));
                 }
                 Returning::Expression(mut expr, alias) => {
-                    result.names.push(alias.unwrap_or_else(|| match &expr {
-                        Expr::Column(_, n) => n.clone(),
-                        _ => format!("expr{}", exprs.len()),
-                    }));
+                    result
+                        .names
+                        .push(alias.unwrap_or_else(|| expr.output_name(exprs.len())));
                     expr.bind(
                         bindings.get_or_insert_with(|| table.bindings(name)),
                         &table.table.types,
