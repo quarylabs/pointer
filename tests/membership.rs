@@ -296,6 +296,19 @@ fn correlated_row_inputs_fail_before_prepared_statement_registration() {
 }
 
 #[test]
+fn unsupported_tuple_cannot_replace_a_prepared_statement() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 42").unwrap();
+    for sql in [
+        "prepare p as select (1,2) = any(select row(1,2))",
+        "prepare p as select (1,2) in (select s from (values ((1,2))) t(s))",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap_err(), "unsupported row value");
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    }
+}
+
+#[test]
 fn prepare_row_inputs_respects_local_names_and_defers_parameters() {
     let mut db = Session::default();
     db.execute(

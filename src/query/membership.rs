@@ -147,6 +147,9 @@ impl Parser {
         // Resolve outer references before reporting an unsupported nested tuple value.
         if self.row_references.is_some() && !self.at_keyword(0, "in") && !self.at_keyword(0, "not")
         {
+            if let Some(params) = &mut self.parameters {
+                params.unsupported_row = true;
+            }
             return Ok(Expr::UnsupportedRow);
         }
         self.in_predicate(fields, depth, true)

@@ -9,12 +9,13 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
+    pub(crate) unsupported_row: bool,
     highest_position: usize,
     slots: HashMap<String, Slot>,
 }
 
 pub(super) enum Action {
-    Prepare(String, Template, Option<Box<super::query::Query>>),
+    Prepare(String, Template, Option<Box<super::query::Query>>, bool),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -99,14 +100,20 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            let query = match template.instantiate()?.0 {
+            let (command, params) = template.instantiate()?;
+            let query = match command {
                 Command::Sql(
                     super::variables::Action::Statement(super::query::Statement::Read(q)),
                     ..,
                 ) if q.has_row_inputs() => Some(Box::new(q)),
                 _ => None,
             };
-            return Ok(Some(Action::Prepare(name, template, query)));
+            return Ok(Some(Action::Prepare(
+                name,
+                template,
+                query,
+                params.unsupported_row,
+            )));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -145,9 +152,12 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template, query) => {
+            Action::Prepare(name, template, query, unsupported_row) => {
                 if let Some(query) = query {
                     self.with_catalog(true, |catalog, _| query.check_row_inputs(catalog))?;
+                }
+                if unsupported_row {
+                    return Err("unsupported row value".into());
                 }
                 self.prepared.insert(name, template);
             }
