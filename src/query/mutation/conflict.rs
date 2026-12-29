@@ -95,7 +95,8 @@ impl StoredTable {
             let width = bindings.len();
             bindings.extend(self.bindings("excluded"));
             let columns = self.table.types.repeat(2);
-            let bind = |expr: &mut Expr| expr.bind_visible(&bindings, &mut [], 0, width, &columns);
+            let bind =
+                |expr: &mut Expr| expr.bind_visible(&bindings, &mut [], 0, width, 0, &columns);
             for (col, expr) in update.assignments {
                 let slot = self.slot(&col)?;
                 if assignments.iter().any(|(i, _)| *i == slot) {

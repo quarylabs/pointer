@@ -1,6 +1,7 @@
 use super::{Error, Expr, Parser, Result, Token, Type, Value};
 use std::fmt;
 mod interval;
+pub(crate) mod series;
 pub use interval::Interval;
 
 /// Signed days since 1970-01-01. DuckDB reserves ±INT_MAX, not INT_MIN.

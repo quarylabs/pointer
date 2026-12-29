@@ -224,25 +224,7 @@ impl ListFn {
         }
         let types: Vec<_> = args.iter().map(|a| a.ty(columns)).collect();
         if matches!(self, Range | GenerateSeries) {
-            if !types[..2].iter().any(|t| t.temporal())
-                && (types[2] != Type::Interval || types[..2] == [Type::Text, Type::Text])
-            {
-                return Err("expected a temporal range".into());
-            }
-            for ((arg, ty), target) in
-                args.iter_mut()
-                    .zip(types)
-                    .zip([Type::Timestamp, Type::Timestamp, Type::Interval])
-            {
-                if ty != target
-                    && ty != Type::Null
-                    && !(target == Type::Timestamp && ty == Type::Date)
-                    && !matches!(arg, Expr::Literal(Value::Text(_)))
-                {
-                    return Err("invalid timestamp range argument".into());
-                }
-                arg.coerce(target);
-            }
+            super::date::series::bind(args, &types)?;
             return Ok(Type::Timestamp.list());
         }
         if matches!(self, Pack) {
@@ -452,32 +434,20 @@ impl ListFn {
 const MAX_LIST_LENGTH: usize = 1_000_000;
 
 fn timestamp_range(args: &[Value], inclusive: bool, ty: Type) -> Result<Value> {
-    use Value::{Interval, Timestamp};
     if args.contains(&Value::Null) {
         return Ok(Value::Null);
     }
-    let [Timestamp(start), Timestamp(stop), Interval(step)] = args else {
-        return Err("invalid timestamp range arguments".into());
-    };
-    let direction = step.series_direction()?;
     let mut values = Vec::new();
-    if direction != Ordering::Equal {
-        if !start.date().finite() || !stop.date().finite() {
-            return Err("infinite interval bounds".into());
+    super::date::series::generate(args, inclusive, true, |value| {
+        if values.len() == MAX_LIST_LENGTH {
+            return Err("list length limit".into());
         }
-        let mut current = *start;
-        while stop.cmp(&current) == direction || (inclusive && current == *stop) {
-            if values.len() == MAX_LIST_LENGTH {
-                return Err("list length limit".into());
-            }
-            values
-                .try_reserve(1)
-                .map_err(|_| "list allocation failed")?;
-            values.push(Timestamp(current));
-            // Month-end clamping applies to each previous result, not start + n * step.
-            current = step.shift(current)?;
-        }
-    }
+        values
+            .try_reserve(1)
+            .map_err(|_| "list allocation failed")?;
+        values.push(value);
+        Ok(())
+    })?;
     Ok(Value::List(Arc::new(List { ty, values })))
 }
 
