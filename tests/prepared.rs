@@ -446,7 +446,7 @@ fn fixed_aggregate_types_survive_mixed_float_division() {
         db.execute_one("select result_types from duckdb_prepared_statements()")
             .unwrap()
             .rows,
-        [vec![types(&["DOUBLE", "DOUBLE", "INTEGER"])]]
+        [vec![types(&["DOUBLE", "DOUBLE", "BIGINT"])]]
     );
 }
 

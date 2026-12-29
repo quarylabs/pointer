@@ -6,6 +6,84 @@ fn assert_count(out: &Output, expected: i64) {
 }
 
 #[test]
+fn ctas_counts_materialized_rows_including_empty_results() {
+    let mut db = Session::default();
+    let results = db
+        .execute(
+            "create table src(i int);
+             insert into src values (1),(2),(2),(3);
+             create table if not exists t as select i from src where i>1 order by i limit 2;
+             create table e as select i from t where i=0;
+             select * from t;
+             select * from e",
+        )
+        .unwrap();
+    assert!(results[0].rows.is_empty());
+    assert_count(&results[1], 4);
+    assert_count(&results[2], 2);
+    assert_count(&results[3], 0);
+    assert_eq!(results[4].rows, [vec![Int(2)], vec![Int(2)]]);
+    assert_eq!(results[5].names, ["i"]);
+    assert!(results[5].rows.is_empty());
+}
+
+#[test]
+fn skipped_ctas_binds_without_execution_or_count_row() {
+    let mut db = Session::default();
+    db.execute("create table t as select 7 as i").unwrap();
+    for source in [
+        "select i from t",
+        "select * from t order by i limit 1",
+        "select i from t order by i limit 1 offset 1",
+        "select a.name from (show tables) a join (show tables) b on cast(a.name as int)=1",
+        "select a.column_name from (describe t) a join (describe t) b on cast(a.column_name as int)=1",
+        "select cast('bad' as int)",
+        "select * from (values (1//0)) v(x)",
+        "select * from range(1000001)",
+        "select generate_series from generate_series(1000001)",
+        "select j.i from t j where j.i=7",
+    ] {
+        let out = db
+            .execute_one(&format!("create table if not exists T as {source}"))
+            .unwrap();
+        assert_eq!(out.names, ["Count"]);
+        assert!(out.rows.is_empty());
+    }
+    for source in [
+        "select * from absent",
+        "select missing from t",
+        "select * from (describe absent)",
+        "select missing from (show tables)",
+    ] {
+        assert!(
+            db.execute_one(&format!("create table if not exists t as {source}"))
+                .is_err()
+        );
+    }
+    assert!(db.execute_one("create table t as select 8").is_err());
+    assert_eq!(
+        db.execute_one("select i from t").unwrap().rows,
+        [vec![Int(7)]]
+    );
+}
+
+#[test]
+fn failed_or_rolled_back_ctas_leaves_no_table() {
+    let mut db = Session::default();
+    assert!(
+        db.execute_one(
+            "create table if not exists t as select cast(s as int) from (values ('1'),('bad')) v(s)"
+        )
+        .is_err()
+    );
+    assert!(db.execute_one("select * from t").is_err());
+    db.execute("begin").unwrap();
+    assert_count(&db.execute_one("create table t as select 1").unwrap(), 1);
+    db.execute("rollback").unwrap();
+    assert!(db.execute_one("select * from t").is_err());
+}
+
+#[test]
 fn counts_in_batch_order_and_includes_unchanged_matches() {
     let mut db = Session::default();
     let results = db
