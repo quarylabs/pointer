@@ -201,6 +201,15 @@ fn computed_integer_join_keys_keep_types_and_input_scope() {
     let mut db = Session::default();
     assert_eq!(
         db.execute_one(
+            "select count(*) from range(1001) t(i)
+             join (select null as k from range(1000)) d on i=d.k+1"
+        )
+        .unwrap()
+        .rows,
+        [vec![BigInt(0)]]
+    );
+    assert_eq!(
+        db.execute_one(
             "select count(*), sum(i)
              from range(1001) f(i) join range(1000) d(j) on f.i=d.j+1
              where j%20=1"

@@ -725,10 +725,10 @@ fn integer_join_keys<'a>(
             _ => None,
         }
     }
-    let (i, j) = (slot(a)?, slot(b)?);
-    if !columns[*i].integer() || !columns[*j].integer() {
+    if !a.ty(columns).integer() || !b.ty(columns).integer() {
         return None;
     }
+    let (i, j) = (slot(a)?, slot(b)?);
     // Evaluate the original typed arithmetic against each input independently.
     match (*i < left_width, *j < left_width) {
         (true, false) => {
