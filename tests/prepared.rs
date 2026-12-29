@@ -544,6 +544,49 @@ fn qualified_view_remains_available_when_shadowed() {
 }
 
 #[test]
+fn repeated_values_parameters_keep_the_changed_row_count_type() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int);
+        prepare a as insert into t(i) values ($1), ($1);
+        prepare b as insert into t(i) select ?",
+    )
+    .unwrap();
+    for source in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!(
+                "select name,result_types from {source} order by name"
+            ))
+            .unwrap()
+            .rows,
+            [
+                [Text("a".into()), types(&["BIGINT"])],
+                [Text("b".into()), Null]
+            ]
+        );
+    }
+}
+
+#[test]
+fn rendered_source_stops_before_conflict_and_returning() {
+    let mut db = Session::default();
+    db.execute(r#"create table t("a""b" int primary key);
+        prepare p as insert into t ("a""b") values (?), ($1) on conflict do nothing returning "a""b""#).unwrap();
+    assert_eq!(
+        db.execute_one("select statement from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [[Text(
+            r#"INSERT INTO t ("a""b") (VALUES ($1), ($1)) ON CONFLICT DO NOTHING RETURNING "a""b""#
+                .into()
+        )]]
+    );
+}
+
+#[test]
 fn rendered_literals_preserve_adjacent_apostrophes_and_nested_quoting() {
     let mut db = Session::default();
     let nested = format!("{}'a''b'{}", "(".repeat(24), ")".repeat(24));
@@ -836,20 +879,4 @@ fn insert_returning_rebinds_for_unresolved_select_and_conflict() {
     .unwrap();
     assert_eq!(db.execute_one("execute s(1)").unwrap().rows, [[Int(7)]]);
     assert_eq!(db.execute_one("execute c(2)").unwrap().rows, [[Int(7)]]);
-}
-
-#[test]
-fn rendered_source_stops_before_conflict_and_returning() {
-    let mut db = Session::default();
-    db.execute(r#"create table t("a""b" int primary key);
-        prepare p as insert into t ("a""b") values (?), ($1) on conflict do nothing returning "a""b""#).unwrap();
-    assert_eq!(
-        db.execute_one("select statement from duckdb_prepared_statements()")
-            .unwrap()
-            .rows,
-        [[Text(
-            r#"INSERT INTO t ("a""b") (VALUES ($1), ($1)) ON CONFLICT DO NOTHING RETURNING "a""b""#
-                .into()
-        )]]
-    );
 }
