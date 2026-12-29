@@ -1,6 +1,23 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn text_calls_distinguish_merged_and_qualified_using_keys() {
+    let result = Session::default()
+        .execute_one(
+            "select upper(k), length(a.k), lower(b.k) from (values ('a')) a(k)
+             full join (values ('b')) b(k) using(k) order by 1",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Text("A".into()), BigInt(1), Null],
+            vec![Text("B".into()), Null, Text("b".into())],
+        ]
+    );
+}
+
+#[test]
 fn text_calls_bind_qualify_aliases_and_narrow_counts() {
     let result = Session::default()
         .execute_one(
@@ -43,6 +60,18 @@ fn null_concat_allows_numeric_fallbacks() {
         .unwrap();
     assert_eq!(typed.rows, [vec![Int(42), TinyInt(1)]]);
     assert!(db.execute_one("select coalesce('a' || 'z', 42)").is_err());
+}
+
+#[test]
+fn position_separator_is_not_a_membership_predicate() {
+    let result = Session::default()
+        .execute_one(
+            "select position('é' || 'x' in ('🦆éx')),
+                    position('x' in '🦆éx') in (1,3),
+                    position(if('a' in ('a'), 'x', 'q') in '🦆éx')",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![BigInt(2), Bool(true), BigInt(3)]]);
 }
 
 #[test]

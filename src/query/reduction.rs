@@ -1,0 +1,301 @@
+use super::{Aggregate, Expr, Parser, Result, Token, Type, Value};
+
+pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
+    let magnitude = sum.unsigned_abs();
+    if magnitude <= 1 << f64::MANTISSA_DIGITS {
+        return sum as f64 / count as f64;
+    }
+    // Keep two guard bits beyond the 53-bit mantissa. The low bit records
+    // any discarded fraction so only exact halfway cases round to even.
+    let shift = (f64::MANTISSA_DIGITS + 2 + count.ilog2()).saturating_sub(magnitude.ilog2());
+    let scaled = magnitude << shift;
+    let divisor = count as u128;
+    let quotient = (scaled / divisor) | u128::from(!scaled.is_multiple_of(divisor));
+    (quotient as f64 / (1_u128 << shift) as f64).copysign(sum as f64)
+}
+
+pub(crate) enum Reduction {
+    Avg {
+        counts: Vec<usize>,
+        integer: bool,
+    },
+    Positional(Box<Position>),
+    BoolAnd,
+    BoolOr,
+    StringAgg {
+        separator: Option<String>,
+        bytes: usize,
+    },
+    ArgExtreme {
+        key: Box<Expr>,
+        max: bool,
+        best: Vec<Value>,
+    },
+}
+
+impl Aggregate {
+    fn reduction(arg: Expr, kind: Reduction) -> Self {
+        Self {
+            arg,
+            kind: super::AggregateKind::Reduce(kind),
+            distinct: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Endpoint {
+    First,
+    Last,
+    AnyValue,
+}
+
+pub(crate) struct Position {
+    endpoint: Endpoint,
+    pub(super) keys: Vec<super::SortKey<(Expr, Type)>>,
+    pub(super) filter: Option<Expr>,
+    best: Vec<Option<Vec<Value>>>,
+}
+
+impl Position {
+    fn update(
+        &mut self,
+        state: &mut Value,
+        value: Value,
+        row: &[Value],
+        group: usize,
+    ) -> Result<()> {
+        let candidate = self
+            .keys
+            .iter()
+            .map(|key| key.column.0.eval(row)?.cast(key.column.1))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(filter) = &self.filter
+            && !filter.matches_filter(row, true)?
+        {
+            return Ok(());
+        }
+        if self.endpoint == Endpoint::AnyValue && value == Value::Null {
+            return Ok(());
+        }
+        if group >= self.best.len() {
+            self.best.resize_with(group + 1, || None);
+        }
+        let last = self.endpoint == Endpoint::Last;
+        if let Some(best) = &self.best[group] {
+            // Ordered endpoints keep the first tie, like arg_min_null/arg_max_null.
+            let order = self
+                .keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| key.compare_as(&candidate[i], &best[i], key.column.1))
+                .find(|order| !order.is_eq());
+            let better = match order {
+                Some(order) => order.is_gt() == last,
+                None => last && self.keys.is_empty(),
+            };
+            if !better {
+                return Ok(());
+            }
+        }
+        self.best[group] = Some(candidate);
+        *state = value;
+        Ok(())
+    }
+}
+
+impl Parser {
+    fn positional(&mut self, endpoint: Endpoint) -> Result<Option<Aggregate>> {
+        let arg = self.expr(0, 0)?;
+        let mut keys = vec![];
+        if self.keyword("order") {
+            self.require("by")?;
+            loop {
+                let expr = self.expr(0, 0)?;
+                keys.push(self.sort_key((expr, Type::Null))?);
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(Token::RParen)?;
+        let filter = if self.function("filter") {
+            self.keyword("where");
+            let predicate = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            Some(predicate)
+        } else {
+            None
+        };
+        Ok(Some(Aggregate::reduction(
+            arg,
+            Reduction::Positional(Box::new(Position {
+                endpoint,
+                keys,
+                filter,
+                best: vec![],
+            })),
+        )))
+    }
+    pub(super) fn reduction(&mut self) -> Result<Option<Aggregate>> {
+        let kind = if self.function("avg") || self.function("mean") {
+            Reduction::Avg {
+                counts: vec![],
+                integer: false,
+            }
+        } else if self.function("first") || self.function("arbitrary") {
+            return self.positional(Endpoint::First);
+        } else if self.function("last") {
+            return self.positional(Endpoint::Last);
+        } else if self.function("any_value") {
+            return self.positional(Endpoint::AnyValue);
+        } else if self.function("bool_and") {
+            Reduction::BoolAnd
+        } else if self.function("bool_or") {
+            Reduction::BoolOr
+        } else if self.function("string_agg") || self.function("group_concat") {
+            let arg = self.expr(0, 0)?;
+            let separator = if self.eat(Token::Comma) {
+                match self.expr(0, 0)? {
+                    Expr::Literal(Value::Text(s)) => Some(s),
+                    Expr::Literal(Value::Null) => None,
+                    _ => return Err("expected literal STRING_AGG separator".into()),
+                }
+            } else {
+                Some(",".into())
+            };
+            self.expect(Token::RParen)?;
+            return Ok(Some(Aggregate::reduction(
+                arg,
+                Reduction::StringAgg {
+                    separator,
+                    bytes: 0,
+                },
+            )));
+        } else {
+            let max =
+                self.function("arg_max") || self.function("argmax") || self.function("max_by");
+            if !max
+                && !self.function("arg_min")
+                && !self.function("argmin")
+                && !self.function("min_by")
+            {
+                return Ok(None);
+            }
+            let arg = self.expr(0, 0)?;
+            self.expect(Token::Comma)?;
+            let key = Box::new(self.expr(0, 0)?);
+            self.expect(Token::RParen)?;
+            return Ok(Some(Aggregate::reduction(
+                arg,
+                Reduction::ArgExtreme {
+                    key,
+                    max,
+                    best: vec![],
+                },
+            )));
+        };
+        let arg = self.expr(0, 0)?;
+        self.expect(Token::RParen)?;
+        Ok(Some(Aggregate::reduction(arg, kind)))
+    }
+}
+
+impl Reduction {
+    pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
+        match self {
+            Self::Avg { integer, .. } => {
+                *integer = input.integer();
+                if *integer || matches!(input, Type::Float | Type::Double | Type::Null) {
+                    Ok(Type::Double)
+                } else {
+                    Err("expected numeric argument".into())
+                }
+            }
+            Self::BoolAnd | Self::BoolOr => match input {
+                Type::Bool | Type::Null => Ok(Type::Bool),
+                _ => Err("expected boolean argument".into()),
+            },
+            Self::StringAgg { .. } => Ok(Type::Text),
+            _ => Ok(input),
+        }
+    }
+
+    pub(super) fn update(
+        &mut self,
+        state: &mut Value,
+        value: Value,
+        row: &[Value],
+        group: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Positional(position) => position.update(state, value, row, group)?,
+            Self::ArgExtreme { key, max, best } => {
+                let candidate = key.eval(row)?;
+                if best.len() == group {
+                    best.push(Value::Null);
+                }
+                let current = &mut best[group];
+                let better = if *max {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                };
+                if value != Value::Null
+                    && candidate != Value::Null
+                    && (*current == Value::Null || candidate.compare(current)? == better)
+                {
+                    *current = candidate;
+                    *state = value;
+                }
+            }
+            _ if value == Value::Null => (),
+            Self::Avg { counts, integer } => {
+                if group >= counts.len() {
+                    counts.resize(group + 1, 0);
+                }
+                counts[group] += 1;
+                let n = value.cast(if *integer {
+                    Type::HugeInt
+                } else {
+                    Type::Double
+                })?;
+                *state = if *state == Value::Null {
+                    n
+                } else {
+                    state.binary(&Token::Plus, &n)?
+                };
+            }
+            Self::BoolAnd | Self::BoolOr => {
+                let Value::Bool(b) = value else {
+                    return Err("expected boolean argument".into());
+                };
+                if *state == Value::Null || b == matches!(self, Self::BoolOr) {
+                    *state = value;
+                }
+            }
+            Self::StringAgg { separator, bytes } => {
+                let Some(separator) = separator else {
+                    return Ok(());
+                };
+                let sep = if *state == Value::Null {
+                    *state = Value::Text(String::new());
+                    ""
+                } else {
+                    separator.as_str()
+                };
+                let Value::Text(output) = state else {
+                    unreachable!()
+                };
+                let text = value.to_string();
+                *bytes += sep.len() + text.len();
+                if *bytes > 64 * 1024 * 1024 {
+                    return Err("STRING_AGG size limit".into());
+                }
+                output.push_str(sep);
+                output.push_str(&text);
+            }
+        }
+        Ok(())
+    }
+}

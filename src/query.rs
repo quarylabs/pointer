@@ -1,11 +1,14 @@
 mod constraint;
 mod inspect;
+pub(super) mod membership;
 mod mutation;
+mod reduction;
 mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
+use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
@@ -182,11 +185,13 @@ pub(super) enum Statement {
         Option<Box<mutation::ConflictClause>>,
         Vec<mutation::Returning>,
     ),
-    Mutate(String, Mutation),
+    Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
 #[derive(Default)]
 pub(super) struct Query {
+    inputs: Vec<membership::Input>,
+    membership: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
     limit: Option<RowCount>,
@@ -318,6 +323,7 @@ impl<C> SortKey<C> {
     }
 }
 pub(super) enum Term {
+    Grouped(Box<Query>),
     ShowTables,
     Describe(String),
     Values(Vec<Vec<Expr>>),
@@ -335,9 +341,10 @@ pub(super) enum Item {
     Star,
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
+    QualifiedStar(String),
 }
-#[derive(Clone, Copy, PartialEq)]
 enum AggregateKind {
+    Reduce(Reduction),
     Count,
     Min,
     Max,
@@ -401,12 +408,13 @@ impl Aggregate {
                 }
                 Value::BigInt(n)
             }
-            (AggregateKind::Sum, Expr::Slot(i), false)
-                if columns[*i].integer() && columns[*i] != Type::HugeInt =>
-            {
-                // Even a million i64 values fit in i128.
+            (
+                AggregateKind::Sum | AggregateKind::Reduce(Reduction::Avg { .. }),
+                Expr::Slot(i),
+                false,
+            ) if columns[*i].integer() || columns[*i] == Type::Null => {
                 let mut sum = 0i128;
-                let mut any = false;
+                let mut count = 0;
                 for row in rows {
                     match row[*i] {
                         Value::Null => continue,
@@ -414,21 +422,40 @@ impl Aggregate {
                         Value::SmallInt(n) => sum += i128::from(n),
                         Value::Int(n) => sum += i128::from(n),
                         Value::BigInt(n) => sum += i128::from(n),
+                        Value::HugeInt(n) => sum = sum.checked_add(n)?,
                         _ => return None,
                     }
-                    any = true;
+                    count += 1;
                 }
-                if any {
+                if count == 0 {
+                    Value::Null
+                } else if matches!(self.kind, AggregateKind::Sum) {
                     Value::HugeInt(sum)
                 } else {
-                    Value::Null
+                    Value::Real(reduction::integer_average(sum, count))
                 }
+            }
+            (AggregateKind::Min | AggregateKind::Max, Expr::Slot(i), _)
+                if columns[*i].integer() || columns[*i] == Type::Null =>
+            {
+                let mut best = None;
+                let less = matches!(self.kind, AggregateKind::Min);
+                for row in rows {
+                    if matches!(row[*i], Value::Null) {
+                        continue;
+                    }
+                    let n = row[*i].integer()?;
+                    if best.is_none_or(|(b, _)| if less { n < b } else { n > b }) {
+                        best = Some((n, &row[*i]));
+                    }
+                }
+                best.map_or(Value::Null, |(_, value)| value.clone())
             }
             (AggregateKind::Min | AggregateKind::Max, Expr::Slot(i), _)
                 if columns[*i] == Type::Text =>
             {
                 let mut best: Option<&str> = None;
-                let less = self.kind == AggregateKind::Min;
+                let less = matches!(self.kind, AggregateKind::Min);
                 for row in rows {
                     if let Value::Text(text) = &row[*i] {
                         let s = text.as_str();
@@ -453,12 +480,13 @@ impl Aggregate {
         Some(result)
     }
 
-    fn result_type(&self, input: Type) -> Result<Type> {
+    fn bind_type(&mut self, input: Type) -> Result<Type> {
         use AggregateKind::*;
         if self.distinct && input == Type::Mixed {
             return Err("unsupported mixed DISTINCT types".into());
         }
-        match self.kind {
+        match &mut self.kind {
+            Reduce(kind) => kind.bind_type(input),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
             Sum if input.integer() || matches!(input, Type::Bool | Type::Null) => Ok(Type::HugeInt),
@@ -471,9 +499,17 @@ impl Aggregate {
         }
     }
 
-    fn update(&self, state: &mut Value, value: Value, result_type: Type) -> Result<()> {
+    fn update(
+        &mut self,
+        state: &mut Value,
+        value: Value,
+        result_type: Type,
+        row: &[Value],
+        group: usize,
+    ) -> Result<()> {
         use AggregateKind::*;
-        match self.kind {
+        match &mut self.kind {
+            Reduce(kind) => kind.update(state, value, row, group)?,
             Count => {
                 let Value::BigInt(n) = state else {
                     unreachable!()
@@ -497,7 +533,7 @@ impl Aggregate {
                 *state = if *state == Value::Null {
                     value
                 } else {
-                    let op = if self.kind == Sum {
+                    let op = if matches!(self.kind, Sum) {
                         Token::Plus
                     } else {
                         Token::Mul
@@ -506,7 +542,7 @@ impl Aggregate {
                 };
             }
             Min | Max => {
-                let better = if self.kind == Min {
+                let better = if matches!(self.kind, Min) {
                     std::cmp::Ordering::Less
                 } else {
                     std::cmp::Ordering::Greater
@@ -522,7 +558,13 @@ impl Aggregate {
 
 pub(super) struct FromItem {
     first: Source,
-    joins: Vec<(Join, Source, Option<Expr>)>,
+    joins: Vec<(Join, Source, Condition)>,
+}
+
+enum Condition {
+    Cross,
+    On(Expr),
+    Using(Vec<String>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -537,7 +579,7 @@ enum Join {
 }
 
 struct Input<'a> {
-    names: Vec<(Option<String>, String)>,
+    names: Vec<super::Binding>,
     columns: Vec<Type>,
     rows: Cow<'a, [super::Row]>,
 }
@@ -551,17 +593,49 @@ impl Input<'_> {
         }
     }
 
-    fn join(&mut self, kind: Join, right: Input<'_>, mut on: Option<Expr>) -> Result<()> {
-        let left_width = self.names.len();
-        let right_width = right.names.len();
-        self.names.extend(right.names);
-        self.columns.extend(right.columns);
-        if let Some(expr) = &mut on {
+    fn join(&mut self, kind: Join, mut right: Input<'_>, condition: Condition) -> Result<()> {
+        let left_width = self.columns.len();
+        let right_width = right.columns.len();
+        let left_names = self.names.len();
+        let existence = matches!(kind, Join::Semi | Join::Anti);
+        let mut predicates = vec![];
+        let mut coalesce = vec![];
+        self.columns.extend_from_slice(&right.columns);
+        match condition {
+            Condition::Cross => (),
+            Condition::On(expr) => predicates.push(expr),
+            Condition::Using(keys) => {
+                for key in keys {
+                    let (li, l) = super::Binding::using_key(&self.names, &key)?;
+                    let (ri, r) = super::Binding::using_key(&right.names, &key)?;
+                    let r = left_width + r;
+                    predicates.push(Expr::Binary(
+                        Box::new(Expr::Slot(l)),
+                        Token::Eq,
+                        Box::new(Expr::Slot(r)),
+                    ));
+                    right.names[ri].visible = None;
+                    if kind == Join::Right {
+                        self.names[li].visible = Some(r);
+                    } else if kind == Join::Full {
+                        let ty = self.columns[l].common(self.columns[r]);
+                        if ty == Type::Mixed {
+                            return Err(format!("incompatible USING types for {key}"));
+                        }
+                        self.names[li].visible = Some(self.columns.len());
+                        coalesce.push((l, r));
+                        self.columns.push(ty);
+                    }
+                }
+            }
+        }
+        self.names
+            .extend(right.names.into_iter().map(|b| b.offset(left_width)));
+        for expr in &mut predicates {
             expr.bind(&self.names, &self.columns)?;
         }
-        let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
-            self.names.truncate(left_width);
+            self.names.truncate(left_names);
             self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
@@ -573,10 +647,13 @@ impl Input<'_> {
             let mut matched = false;
             for (i, r) in right.rows.iter().enumerate() {
                 left.extend_from_slice(r);
-                let hit = match &on {
-                    Some(expr) => expr.matches_filter(&left, false)?,
-                    None => true,
-                };
+                let mut hit = true;
+                for expr in &predicates {
+                    if !expr.matches_filter(&left, false)? {
+                        hit = false;
+                        break;
+                    }
+                }
                 if hit && !existence {
                     rows.push(left.clone());
                 }
@@ -607,6 +684,18 @@ impl Input<'_> {
         }
         if rows.len() > MAX_PRODUCT_ROWS {
             return Err("join result limit".into());
+        }
+        if !coalesce.is_empty() {
+            for row in &mut rows {
+                for &(l, r) in &coalesce {
+                    let value = if row[l] == Value::Null {
+                        &row[r]
+                    } else {
+                        &row[l]
+                    };
+                    row.push(value.clone().cast(self.columns[row.len()])?);
+                }
+            }
         }
         self.rows = Cow::Owned(rows);
         Ok(())
@@ -721,6 +810,11 @@ impl Table {
     }
 
     fn cast_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
+        if let [ty] = types
+            && rows.iter().all(|row| row[0].ty() == *ty)
+        {
+            return Ok(());
+        }
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
                 if v.ty() != *t {
@@ -746,10 +840,10 @@ impl Parser {
         } else if self.function("product") {
             Product
         } else {
-            return Ok(None);
+            return self.reduction();
         };
         let distinct = self.keyword("distinct");
-        let arg = if kind == Count
+        let arg = if matches!(kind, Count)
             && !distinct
             && (self.eat(Token::Mul) || self.peek() == &Token::RParen)
         {
@@ -934,16 +1028,18 @@ impl Parser {
                     filter: self.filter()?,
                     returning: self.returning()?,
                 },
+                std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
             Ok(Statement::Mutate(
                 self.ident()?,
                 Mutation::Delete(self.filter()?, self.returning()?),
+                std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("alter") {
             self.require("table")?;
-            Ok(Statement::Mutate(self.ident()?, self.alter()?))
+            Ok(Statement::Mutate(self.ident()?, self.alter()?, vec![]))
         } else if self.keyword("drop") {
             self.require("table")?;
             let if_exists = self.keyword("if");
@@ -953,6 +1049,7 @@ impl Parser {
             Ok(Statement::Mutate(
                 self.ident()?,
                 Mutation::DropTable { if_exists },
+                vec![],
             ))
         } else {
             Ok(Statement::Read(self.query(0)?))
@@ -971,9 +1068,14 @@ impl Parser {
                 ..Query::default()
             });
         }
+        let previous_depth = std::mem::replace(&mut self.query_depth, depth);
+        let start = self.inputs.len();
         let mut terms = vec![];
         loop {
-            if self.keyword("values") {
+            if self.outer_depth > 0 && self.eat(Token::LParen) {
+                terms.push(Term::Grouped(Box::new(self.query(depth + 1)?)));
+                self.expect(Token::RParen)?;
+            } else if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
                 let leading = self.parse_from_clause(depth)?;
@@ -995,6 +1097,14 @@ impl Parser {
                     }
                     if self.eat(Token::Mul) {
                         items.push(Item::Star)
+                    } else if matches!(
+                        self.tokens.as_slice(),
+                        [Token::Word(_), Token::Period, Token::Mul, ..]
+                    ) {
+                        let table = self.ident()?;
+                        self.expect(Token::Period)?;
+                        self.expect(Token::Mul)?;
+                        items.push(Item::QualifiedStar(table))
                     } else if let Some(agg) = self.aggregate()? {
                         items.push(Item::Aggregate(agg, self.alias()?))
                     } else if let Some(window) = self.ranking_window()? {
@@ -1062,7 +1172,10 @@ impl Parser {
                 break;
             }
         }
+        self.query_depth = previous_depth;
         Ok(Query {
+            inputs: self.inputs.split_off(start),
+            membership: self.outer_depth > 0,
             terms,
             order,
             limit,
@@ -1124,6 +1237,29 @@ impl Parser {
         }
         Ok(Term::Values(rows))
     }
+    fn join_condition(&mut self, kind: Join) -> Result<Condition> {
+        Ok(if kind == Join::Cross {
+            Condition::Cross
+        } else if self.keyword("using") {
+            self.expect(Token::LParen)?;
+            let mut keys = vec![];
+            let mut seen = HashSet::new();
+            loop {
+                let key = self.ident()?;
+                if seen.insert(key.clone()) {
+                    keys.push(key);
+                }
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(Token::RParen)?;
+            Condition::Using(keys)
+        } else {
+            self.require("on")?;
+            Condition::On(self.expr(0, 0)?)
+        })
+    }
     fn join_kind(&mut self) -> Result<Option<Join>> {
         if self.keyword("join") {
             return Ok(Some(Join::Inner));
@@ -1155,13 +1291,8 @@ impl Parser {
                 let mut joins = vec![];
                 while let Some(kind) = self.join_kind()? {
                     let right = self.source(depth)?;
-                    let on = if kind == Join::Cross {
-                        None
-                    } else {
-                        self.require("on")?;
-                        Some(self.expr(0, 0)?)
-                    };
-                    joins.push((kind, right, on));
+                    let condition = self.join_condition(kind)?;
+                    joins.push((kind, right, condition));
                 }
                 sources.push(FromItem { first, joins });
                 if !self.eat(Token::Comma) {
@@ -1192,6 +1323,7 @@ impl Parser {
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
+                membership: self.outer_depth > 0,
                 ..Query::default()
             })
         } else {
@@ -1335,6 +1467,24 @@ impl Query {
     }
 }
 
+// Ordinary queries defer floating casts to their destination. Subqueries
+// used by predicates need a common type before sorting or projecting.
+fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
+    for (i, &ty) in types.iter().enumerate() {
+        if membership && ty == Type::Mixed {
+            return Err("incompatible IN input types".into());
+        }
+        if membership || ty.integer() {
+            for row in rows.iter_mut() {
+                if row[i].ty() != ty {
+                    row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Catalog {
     // Page a simple column projection by row index, cloning only the winners.
     fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
@@ -1422,7 +1572,9 @@ impl Catalog {
             && let Some(mut batch) = slot.take()
         {
             match stmt {
-                Statement::Mutate(name, change) if batch.accepts(&name, &change) => {
+                Statement::Mutate(name, change, inputs)
+                    if inputs.is_empty() && batch.accepts(&name, &change) =>
+                {
                     let output = batch.stage(self, change)?;
                     **slot = Some(batch);
                     return Ok(output);
@@ -1503,9 +1655,14 @@ impl Catalog {
                 }
                 self.tables.insert(name, Arc::new(stored));
             }
-            Statement::Mutate(name, change) => return self.mutate(name, change),
+            Statement::Mutate(name, change, inputs) => {
+                for input in inputs {
+                    input.materialize(self)?;
+                }
+                return self.mutate(name, change);
+            }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let data = self.query_for_destination(q, true)?.data;
+                let data = self.query_for_destination(q, true, None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1541,10 +1698,18 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, false)
+        self.query_for_destination(q, false, None)
     }
 
-    fn query_for_destination(&self, mut q: Query, inserting: bool) -> Result<Table> {
+    fn query_for_destination(
+        &self,
+        mut q: Query,
+        inserting: bool,
+        outer_aliases: Option<&mut Vec<Vec<String>>>,
+    ) -> Result<Table> {
+        for input in std::mem::take(&mut q.inputs) {
+            input.materialize(self)?;
+        }
         let limit = q
             .limit
             .take()
@@ -1597,6 +1762,7 @@ impl Catalog {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
+        let mut grouped_aliases = vec![];
         let union = q.terms.len() > 1;
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
@@ -1605,12 +1771,15 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
+                Term::Grouped(query) => {
+                    self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
+                }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
-                    let mut types = vec![super::InferredType::Typed(Type::Null); width];
+                    let mut types = vec![Type::Null; width];
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
@@ -1627,16 +1796,20 @@ impl Catalog {
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.combine(super::InferredType::of(&expr, &[]));
+                            *ty = if q.membership {
+                                membership::values_type(*ty, &expr)
+                            } else {
+                                super::InferredType::Typed(*ty)
+                                    .combine(super::InferredType::of(&expr, &[]))
+                                    .resolve()
+                            };
                         }
                     }
-                    Table {
-                        types: types
-                            .into_iter()
-                            .map(super::InferredType::resolve)
-                            .collect(),
-                        data,
+                    // Resolve VALUES before UNION can widen the branch to VARCHAR.
+                    if q.membership {
+                        coerce_input_rows(&types, &mut data.rows, true)?;
                     }
+                    Table { types, data }
                 }
                 Term::Select {
                     distinct,
@@ -1677,7 +1850,11 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
+                    *ty = if q.membership {
+                        membership::union_type(*ty, other)
+                    } else {
+                        ty.common(other)
+                    };
                 }
             }
             branches.push(data.names);
@@ -1687,18 +1864,10 @@ impl Catalog {
                 result.rows.extend(data.rows);
             }
         }
-        // Widen integer inputs before downstream arithmetic. Leave mixed
-        // floating columns intact until a consumer chooses a destination type.
-        if union || has_values {
-            for (i, &ty) in types.iter().enumerate() {
-                if ty.integer() {
-                    for row in &mut result.rows {
-                        if row[i].ty() != ty {
-                            row[i] = row[i].clone().cast(ty)?;
-                        }
-                    }
-                }
-            }
+        // Parentheses preserve branch aliases for an enclosing ORDER BY.
+        branches.extend(grouped_aliases);
+        if union || (has_values && !q.membership) {
+            coerce_input_rows(&types, &mut result.rows, q.membership)?;
         }
         if !q.order.is_empty() {
             let compare = order_by(&q.order, &branches, &result.rows, &types)?;
@@ -1720,6 +1889,9 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        if let Some(aliases) = outer_aliases {
+            aliases.extend(branches);
+        }
         let mut table = Table {
             types,
             data: result,
@@ -1766,9 +1938,10 @@ impl Catalog {
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                (
+                super::Binding::new(
                     qualifier.clone(),
                     source.columns.get(i).unwrap_or(name).clone(),
+                    i,
                 )
             })
             .collect();
@@ -1787,22 +1960,27 @@ impl Catalog {
         let (columns, rows) = match table {
             Cow::Owned(table) => (table.types, Cow::Owned(table.data.rows)),
             Cow::Borrowed(table) => {
-                let rows = if let Some((slot, key)) =
-                    filter.as_ref().and_then(Expr::integer_equality)
-                    && table.types[slot] == Type::Int
+                let data = table.data.rows.as_slice();
+                let mut rows = Cow::Borrowed(data);
+                if let Some((slot, key)) = filter.as_ref().and_then(Expr::integer_equality)
+                    && table.types[slot].integer()
                 {
-                    *filter = None;
-                    table
-                        .data
-                        .rows
+                    // A fully matching column can still use borrowed reductions.
+                    if data
                         .iter()
-                        .filter(|row| row[slot] == Value::Int(key))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .into()
-                } else {
-                    Cow::Borrowed(table.data.rows.as_slice())
-                };
+                        .all(|row| row[slot].integer() == Some(i128::from(key)))
+                    {
+                        *filter = None;
+                    } else if table.types[slot] == Type::Int {
+                        *filter = None;
+                        rows = Cow::Owned(
+                            data.iter()
+                                .filter(|row| row[slot] == Value::Int(key))
+                                .cloned()
+                                .collect(),
+                        );
+                    }
+                }
                 (table.types.clone(), rows)
             }
         };
@@ -1816,11 +1994,11 @@ impl Catalog {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
             let mut chain = self.scan(source.first, &mut None)?;
-            for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right, &mut None)?, on)?;
+            for (kind, right, condition) in source.joins {
+                chain.join(kind, self.scan(right, &mut None)?, condition)?;
             }
             if let Some(left) = &mut input {
-                left.join(Join::Cross, chain, None)?;
+                left.join(Join::Cross, chain, Condition::Cross)?;
             } else {
                 input = Some(chain);
             }
@@ -1841,6 +2019,25 @@ impl Catalog {
         prior_rows: usize,
     ) -> Result<Table> {
         let mut types = vec![];
+        for item in &items {
+            if let Item::QualifiedStar(table) = item {
+                let mut matches = sources
+                    .iter()
+                    .flat_map(|chain| {
+                        std::iter::once(&chain.first).chain(
+                            chain
+                                .joins
+                                .iter()
+                                .filter(|(kind, _, _)| !matches!(kind, Join::Semi | Join::Anti))
+                                .map(|(_, source, _)| source),
+                        )
+                    })
+                    .filter(|source| source.qualifier() == Some(table));
+                if matches.nth(1).is_some() {
+                    return Err(format!("ambiguous table {table}"));
+                }
+            }
+        }
         let Input {
             names,
             columns,
@@ -1896,8 +2093,25 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names, &columns)?;
-                    types.push(agg.result_type(agg.arg.ty(&columns))?);
-                    exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
+                    if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
+                        if let Some(predicate) = &mut position.filter {
+                            predicate.bind(&names, &columns)?;
+                        }
+                        for key in &mut position.keys {
+                            let (expr, ty) = &mut key.column;
+                            expr.bind(&names, &columns)?;
+                            *ty = expr.ty(&columns);
+                            if *ty == Type::Mixed {
+                                return Err("invalid aggregate order key type".into());
+                            }
+                        }
+                    }
+                    if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
+                    {
+                        key.bind(&names, &columns)?;
+                    }
+                    types.push(agg.bind_type(agg.arg.ty(&columns))?);
+                    exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
                         Value::BigInt(0)
                     } else {
                         Value::Null
@@ -1908,14 +2122,22 @@ impl Catalog {
                     .then(|| (Distinct::default(), agg.arg.ty(&columns)));
                     aggregates.push((exprs.len() - 1, agg, seen));
                 }
-                Item::Star => {
-                    if names.is_empty() {
-                        return Err("star requires a source".into());
+                Item::Star | Item::QualifiedStar(_) => {
+                    let qualifier = if let Item::QualifiedStar(table) = item {
+                        Some(table)
+                    } else {
+                        None
+                    };
+                    let start = exprs.len();
+                    for binding in &names {
+                        if let Some(i) = binding.resolve(&qualifier) {
+                            out.names.push(binding.name.clone());
+                            exprs.push(Expr::Slot(i));
+                            types.push(columns[i]);
+                        }
                     }
-                    for (i, (_, n)) in names.iter().enumerate() {
-                        out.names.push(n.clone());
-                        exprs.push(Expr::Slot(i));
-                        types.push(columns[i]);
+                    if exprs.len() == start {
+                        return Err("star requires a source".into());
                     }
                 }
                 Item::Expression(mut x, alias) => {
@@ -2056,23 +2278,26 @@ impl Catalog {
             return Ok(Table { types, data: out });
         }
         let mut groups = HashMap::new();
-        for mut row in rows.into_owned() {
+        let mut visit = |row: &super::Row| -> Result<()> {
             if let Some(x) = &filter
-                && !x.matches_filter(&row, true)?
+                && !x.matches_filter(row, true)?
             {
-                continue;
+                return Ok(());
             }
             let index = if let Some(slot) = group {
                 match groups.entry(GroupKey::new(&row[slot])) {
                     Entry::Occupied(e) => *e.get(),
                     Entry::Vacant(e) => {
                         // Widen only the projected key, not filter or aggregate inputs.
-                        let key = row[slot].clone();
-                        if columns[slot] == Type::Double {
-                            row[slot] = key.clone().cast(Type::Double)?;
+                        if columns[slot] == Type::Double
+                            && !matches!(row[slot], Value::Real(_) | Value::Null)
+                        {
+                            let mut widened = row.clone();
+                            widened[slot] = row[slot].clone().cast(Type::Double)?;
+                            out.rows.push(project(&widened)?);
+                        } else {
+                            out.rows.push(project(row)?);
                         }
-                        out.rows.push(project(&row)?);
-                        row[slot] = key;
                         *e.insert(out.rows.len() - 1)
                     }
                 }
@@ -2080,8 +2305,8 @@ impl Catalog {
                 0
             };
             for (i, agg, seen) in &mut aggregates {
-                let mut value = agg.arg.eval(&row)?;
-                if value == Value::Null {
+                let mut value = agg.arg.eval(row)?;
+                if value == Value::Null && !matches!(agg.kind, AggregateKind::Reduce(_)) {
                     continue;
                 }
                 if let Some((seen, input)) = seen {
@@ -2092,12 +2317,32 @@ impl Catalog {
                         continue;
                     }
                 }
-                agg.update(&mut out.rows[index][*i], value, types[*i])?;
+                agg.update(&mut out.rows[index][*i], value, types[*i], row, index)?;
             }
+            Ok(())
+        };
+        match rows {
+            Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
+            Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    row[i] = match row[i] {
+                        Value::Null => continue,
+                        Value::HugeInt(sum) => {
+                            Value::Real(reduction::integer_average(sum, counts[group]))
+                        }
+                        Value::Real(sum) => Value::Real(sum / counts[group] as f64),
+                        _ => unreachable!(),
+                    };
+                }
+                continue;
+            }
             if types[i] == Type::Double
-                && (group.is_some() || agg.distinct || agg.kind == AggregateKind::Max)
+                && (group.is_some()
+                    || agg.distinct
+                    || matches!(agg.kind, AggregateKind::Max | AggregateKind::Reduce(_)))
             {
                 for row in &mut out.rows {
                     row[i] = row[i].clone().cast(Type::Double)?;
