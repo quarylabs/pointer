@@ -98,6 +98,11 @@ impl Parser {
     }
     fn glob_operator(&mut self) -> bool {
         use sqlparser::keywords::Keyword;
+        // The tokenizer splits DuckDB's ~~~ into the LIKE token and a tilde.
+        if let [Token::DoubleTilde, Token::Tilde, ..] = self.tokens.as_slice() {
+            self.tokens.nth(1);
+            return true;
+        }
         // At a projection boundary, GLOB can be an implicit column alias.
         match self.tokens.as_slice().get(1) {
             None | Some(Token::EOF | Token::SemiColon | Token::Comma | Token::RParen) => false,

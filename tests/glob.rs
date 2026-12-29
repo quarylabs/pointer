@@ -106,4 +106,12 @@ fn describe_keeps_glob_default_expression() {
         .unwrap();
     let result = db.execute_one("describe t").unwrap();
     assert_eq!(result.rows[0][4], Text("('🦆' ~~~ '?')".into()));
+    let default = &result.rows[0][4];
+    db.execute_one(&format!(
+        "create table copy_t(i int, b boolean default {default})"
+    ))
+    .unwrap();
+    db.execute_one("insert into copy_t(i) values (1)").unwrap();
+    let result = db.execute_one("select b from copy_t").unwrap();
+    assert_eq!(result.rows, [vec![Bool(true)]]);
 }
