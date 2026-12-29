@@ -254,7 +254,9 @@ impl Value {
                 Self::Text(text.clone()).cast(Type::Json)?;
                 Ok(a.cmp(b))
             }
-            (Self::JsonList(a), Self::JsonList(b)) => Ok(compare_list(a, b)),
+            (Self::TextList(a), Self::TextList(b)) | (Self::JsonList(a), Self::JsonList(b)) => {
+                Ok(compare_list(a, b))
+            }
             (Self::BoolList(a), Self::BoolList(b)) => Ok(compare_list(a, b)),
             (Self::IntList(a), Self::IntList(b)) => Ok(compare_list(a, b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
@@ -270,11 +272,6 @@ impl Value {
         use Token::*;
         if self == Self::Null || r == Self::Null {
             return Ok(Self::Null);
-        }
-        if let (Self::TextList(a), Self::TextList(b)) = (&self, &r)
-            && matches!(op, Eq | Neq)
-        {
-            return Ok(Self::Bool((a == b) == (*op == Eq)));
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
             let ord = self.compare(&r)?;

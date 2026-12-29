@@ -208,6 +208,10 @@ fn path_keys_keep_non_quote_escapes_literal() {
 #[test]
 fn text_list_equality_compares_missing_elements_in_place() {
     assert_eq!(
+        row("select nullif(json_type('{}',['a']),json_type('{}',['a']))"),
+        [Null]
+    );
+    assert_eq!(
         row(r#"select json_type('{}',['a'])=json_type('{}',['a']),
         json_extract_string('{"a":"1"}',['a','b']) <> json_extract_string('{"a":"1"}',['b','a']),
         json_type(NULL,['a'])=json_type('{}',['a'])"#),

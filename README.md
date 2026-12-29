@@ -85,7 +85,7 @@ e.g. `json_array_length(j, ['$.items', '$.other'])`. Results are typed lists
 in path order, including duplicates. Missing paths give NULL elements (false
 for existence); SQL NULL input gives a NULL list. Wildcards, NULL elements
 in path lists, JSON file I/O and general nested SQL types are unsupported.
-VARCHAR list sorting is still unsupported. Casting a JSON list to JSON
+Lists compare element by element, with missing entries last. Casting a JSON list to JSON
 produces valid compact JSON with lowercase `null` for missing entries,
 unlike the pinned DuckDB build's list display with uppercase `NULL`.
 Array lengths use INT and floating-point formatting can differ from DuckDB.

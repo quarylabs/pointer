@@ -1498,9 +1498,6 @@ impl Catalog {
         let mut keys = vec![];
         for key in &q.order {
             for i in key.resolve(std::slice::from_ref(&names)).ok()? {
-                if table.types[slots[i]] == Type::TextList {
-                    return None;
-                }
                 keys.push((slots[i], key));
             }
         }
