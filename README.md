@@ -163,6 +163,13 @@ months, not calendar shifts. Supports interval addition, subtraction,
 numeric scaling and selected constant date parts, not ISO duration strings
 or multi-field qualifiers such as YEAR TO MONTH.
 
+Scalar `range(start, stop, step)` and `generate_series(start, stop, step)`
+accept DATE or TIMESTAMP bounds and an INTERVAL, returning TIMESTAMP[].
+Each step shifts the previous timestamp. Only generate_series includes an
+exact stop. NULL propagates; zero or wrong-direction steps give empty lists.
+Mixed-sign steps and nonzero steps with infinite bounds are rejected.
+The one-million-element cap and list materialization budget apply.
+
 In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
 unlike an explicit INT cast. Mixing signed and unsigned integer operands
