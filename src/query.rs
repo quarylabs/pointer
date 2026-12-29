@@ -755,6 +755,22 @@ fn repeat_row(mut args: Vec<Expr>, mut count: Expr, schema_only: bool) -> Result
         if n > MAX_PRODUCT_ROWS as i64 {
             return Err("repeat_row limit".into());
         }
+        // Text and list payloads are deep-cloned before projection or LIMIT.
+        const MAX_REPEAT_BYTES: usize = 96 * 1024 * 1024;
+        let mut bytes = size_of::<super::Row>() + std::mem::size_of_val(row.as_slice());
+        for value in &row {
+            bytes += match value {
+                Value::Text(s) => s.len(),
+                Value::TextList(items) => {
+                    std::mem::size_of_val(items.as_slice())
+                        + items.iter().flatten().map(String::len).sum::<usize>()
+                }
+                _ => 0,
+            };
+        }
+        if bytes.saturating_mul(n as usize) > MAX_REPEAT_BYTES {
+            return Err("repeat_row size limit".into());
+        }
         vec![row; n as usize]
     };
     Ok(Table {

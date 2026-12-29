@@ -52,7 +52,8 @@ the end when reached exactly. NULL bounds or steps produce no rows.
 Step defaults to one and can be negative but not zero.
 The table function `repeat_row(1, 'hello', num_rows=3)` repeats one or more
 scalar expressions as columns named column0, column1, etc. The named count
-must be a nonnegative integer. Ranges, repeated rows and intermediate
+must be a nonnegative integer. Repeated rows have a 96 MiB estimated
+materialization cap before LIMIT. Ranges, repeated rows and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.

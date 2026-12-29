@@ -1,6 +1,18 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn bounds_repeated_payloads_before_limit() {
+    let sql = format!(
+        "FROM repeat_row('{}', num_rows=1000000) LIMIT 1",
+        "x".repeat(8192)
+    );
+    assert_eq!(
+        Session::default().execute_one(&sql).err().unwrap(),
+        "repeat_row size limit"
+    );
+}
+
+#[test]
 fn validates_constants_even_when_ctas_skips_creation() {
     let mut db = Session::default();
     db.execute_one("CREATE TABLE t(a INT)").unwrap();
