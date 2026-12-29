@@ -1924,7 +1924,6 @@ impl Catalog {
         preserve_names: bool,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
-        let mut declared = None;
         if !preserve_names {
             for name in &mut source.columns {
                 name.make_ascii_lowercase();
@@ -1937,7 +1936,13 @@ impl Catalog {
                     .get(&n)
                     .ok_or_else(|| format!("unknown table {n}"))?;
                 if preserve_names {
-                    declared = Some(&stored.column_names);
+                    let aliases = source.columns.len();
+                    source
+                        .columns
+                        .extend(stored.column_names.iter().skip(aliases).cloned());
+                    if aliases != 0 {
+                        columns::unique_names(&mut source.columns);
+                    }
                 }
                 Cow::Borrowed(&stored.table)
             }
@@ -1973,6 +1978,7 @@ impl Catalog {
         if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
+        let mut aliases = source.columns.into_iter();
         let names: Vec<_> = table
             .data
             .names
@@ -1981,12 +1987,7 @@ impl Catalog {
             .map(|(i, name)| {
                 super::Binding::new(
                     qualifier.clone(),
-                    source
-                        .columns
-                        .get(i)
-                        .or_else(|| declared.map(|names| &names[i]))
-                        .unwrap_or(name)
-                        .clone(),
+                    aliases.next().unwrap_or_else(|| name.clone()),
                     i,
                 )
             })
