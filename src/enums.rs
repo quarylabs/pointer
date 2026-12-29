@@ -11,7 +11,7 @@ struct Definition {
     positions: BTreeMap<Arc<str>, usize>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TypeEntry {
     pub(crate) ty: Type,
     pub(crate) source: Option<String>,
@@ -23,12 +23,12 @@ pub(crate) type References = HashMap<String, NamedType>;
 // Batches parse up front. Bind each name against its statement's snapshot,
 // then store only concrete types in the catalog (never a chain of aliases).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct NamedType(Arc<OnceLock<Arc<Type>>>);
+pub(crate) struct NamedType(Arc<OnceLock<Arc<TypeEntry>>>);
 
 impl Type {
     pub(crate) fn resolved(&self) -> Result<Self> {
         match self {
-            Self::Named(ty) => Ok(ty.0.get().ok_or("unresolved type")?.as_ref().clone()),
+            Self::Named(ty) => Ok(ty.0.get().ok_or("unresolved type")?.ty.clone()),
             _ => Ok(self.clone()),
         }
     }
@@ -189,7 +189,11 @@ impl Catalog {
                 .types
                 .get(&name)
                 .ok_or_else(|| format!("unsupported type {name}"))?;
-            ty.0.get_or_init(|| Arc::new(def.ty.clone()));
+            if !Arc::ptr_eq(ty.0.get_or_init(|| def.clone()), def) {
+                return Err(format!(
+                    "transaction conflict: type {name} changed during EXECUTE"
+                ));
+            }
         }
         Ok(())
     }
