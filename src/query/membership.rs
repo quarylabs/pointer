@@ -68,8 +68,8 @@ impl Input {
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
-    Correlated(Box<Select>),
-    Query(Column, Option<Token>),
+    Correlated(Box<Select>, Token),
+    Query(Column, Token),
     Bound {
         keys: HashSet<GroupKey>,
         unequal: bool,
@@ -205,7 +205,7 @@ impl Parser {
         Ok(Expr::Scalar(cell))
     }
 
-    fn comparison_input(&mut self, depth: u8, op: Option<Token>) -> Result<Candidates> {
+    fn comparison_input(&mut self, depth: u8, op: Token) -> Result<Candidates> {
         let query = self.nested_input(depth)?;
         let column = Column::default();
         self.inputs.push(Input {
@@ -242,7 +242,7 @@ impl Parser {
         };
         Ok(Expr::In(Box::new(Predicate {
             probe,
-            candidates: self.comparison_input(depth, Some(op))?,
+            candidates: self.comparison_input(depth, op)?,
             negated: all,
             ty: Type::Null,
         })))
@@ -256,7 +256,7 @@ impl Parser {
             self.expect(Token::LParen)?;
         }
         let candidates = if !list && self.starts_query(0) {
-            self.comparison_input(depth, None)?
+            self.comparison_input(depth, Token::Eq)?
         } else {
             let end = if list { Token::RBracket } else { Token::RParen };
             let mut items = vec![];
@@ -376,7 +376,7 @@ impl Predicate {
     pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
         self.probe.slots_match(allowed)
             && match &self.candidates {
-                Candidates::Correlated(select) => select.slots_match(allowed),
+                Candidates::Correlated(select, _) => select.slots_match(allowed),
                 Candidates::Query(..) | Candidates::Bound { .. } | Candidates::Extreme { .. } => {
                     true
                 }
@@ -410,12 +410,9 @@ impl Predicate {
                 self.candidates = match column.get().ok_or("unresolved IN query")? {
                     ColumnData::Values(other, values) => {
                         ty = input_type(*other)?;
-                        Candidates::from_column(op.as_ref().unwrap_or(&Token::Eq), values, ty)?
+                        Candidates::from_column(op, values, ty)?
                     }
                     ColumnData::Deferred(select) => {
-                        if op.is_some() {
-                            return Err("correlated ANY/ALL not supported".into());
-                        }
                         let mut select = select.clone();
                         let outer = names
                             .iter()
@@ -424,11 +421,11 @@ impl Predicate {
                             .collect::<Vec<_>>();
                         let schema = select.bind(&outer, columns)?;
                         ty = input_type(select::single(&schema.columns)?)?;
-                        Candidates::Correlated(select)
+                        Candidates::Correlated(select, op.clone())
                     }
                 };
             }
-            Candidates::Correlated(_) | Candidates::Bound { .. } | Candidates::Extreme { .. } => {
+            Candidates::Correlated(..) | Candidates::Bound { .. } | Candidates::Extreme { .. } => {
                 return Ok(());
             }
             Candidates::List(xs, element) => {
@@ -468,16 +465,18 @@ impl Predicate {
     pub(crate) fn eval(&self, row: &[Value], filter: bool) -> Result<Value> {
         let probe = coerce(self.probe.eval(row)?, self.ty)?;
         let (matched, unknown) = match &self.candidates {
-            Candidates::Correlated(select) => {
+            Candidates::Correlated(select, op) => {
                 let mut matched = false;
                 let mut unknown = false;
-                let key = GroupKey::new(&probe);
+                let key = matches!(op, Token::Eq | Token::Neq).then(|| GroupKey::new(&probe));
                 for value in select.eval(row)?.rows.into_owned().into_iter().flatten() {
                     let value = coerce(value, self.ty)?;
                     if value == Value::Null || probe == Value::Null {
                         unknown = true;
+                    } else if let Some(key) = &key {
+                        matched |= (*key == GroupKey::new(&value)) == (*op == Token::Eq);
                     } else {
-                        matched |= key == GroupKey::new(&value);
+                        matched |= probe.clone().binary(op, value)? == Value::Bool(true);
                     }
                 }
                 (matched, unknown)

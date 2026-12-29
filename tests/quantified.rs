@@ -86,7 +86,8 @@ fn bind_before_comparing() {
     );
     for sql in [
         "select 1 = any(select 1,2 where false)",
-        "select 1 < all(select i) from (values (1)) t(i)",
+        "select 1 < all(select i, i) from (values (1)) t(i)",
+        "select 1 = any(select missing.i) from (values (1)) t(i)",
         "select true = any(select 1::float)",
         "select 1::double < all(select true)",
         "select 1 = all(select '1')",
@@ -94,4 +95,77 @@ fn bind_before_comparing() {
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
+}
+
+#[test]
+fn correlated_filters_distinguish_empty_and_unknown() {
+    let mut db = Session::default();
+    db.execute("create table t(i integer); insert into t values (null),(1),(2);")
+        .unwrap();
+    let result = db
+        .execute_one(
+            "select i,
+            i = any(select i from t where i=o.i),
+            i <> all(select i from t where i=o.i),
+            i = any(select i from t where i=o.i or i is null),
+            i = all(select i from t where i=o.i or i is null),
+            i <> any(select i from t where i<>o.i or i is null),
+            i = all(select i from t where i<>o.i or i is null)
+         from t o order by i nulls first",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Null, Bool(false), Bool(true), Null, Null, Null, Null],
+            vec![
+                Int(1),
+                Bool(true),
+                Bool(false),
+                Bool(true),
+                Null,
+                Bool(true),
+                Bool(false)
+            ],
+            vec![
+                Int(2),
+                Bool(true),
+                Bool(false),
+                Bool(true),
+                Null,
+                Bool(true),
+                Bool(false)
+            ]
+        ]
+    );
+}
+
+#[test]
+fn correlated_projection_and_ordered_filters() {
+    let mut db = Session::default();
+    db.execute("create table t(i integer); insert into t values (1),(2),(3),(null);")
+        .unwrap();
+    let result = db
+        .execute_one(
+            "select i, i > all(select (i+o.i-1)/2 from t),
+                i > all(select (i+o.i-1)/2 from t where i is not null),
+                i < any(select i from t where i<>o.i),
+                i <= all(select i from t where i<>o.i)
+         from t o where i >= any(select i from t where i=o.i) order by i",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Int(1), Bool(false), Bool(false), Bool(true), Bool(true)],
+            vec![Int(2), Bool(false), Bool(false), Bool(true), Bool(false)],
+            vec![Int(3), Null, Bool(true), Bool(false), Bool(false)]
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select 1 < all(select i) from (values (1)) t(i)")
+            .unwrap()
+            .rows,
+        [vec![Bool(false)]]
+    );
 }
