@@ -309,7 +309,7 @@ impl Pattern {
         if let Some(i) = part {
             add(&input.names[i].name, Field::Input(i));
         }
-        if self.all {
+        if self.all && part != Some(key) {
             add(&input.names[key].name, Field::Input(key));
         }
         for (name, m) in &self.measures {
