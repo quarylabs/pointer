@@ -70,6 +70,11 @@ impl Position {
             .iter()
             .map(|key| key.column.0.eval(row)?.cast(key.column.1))
             .collect::<Result<Vec<_>>>()?;
+        if let Some(filter) = &self.filter
+            && !filter.matches_filter(row, true)?
+        {
+            return Ok(());
+        }
         if self.endpoint == Endpoint::AnyValue && value == Value::Null {
             return Ok(());
         }

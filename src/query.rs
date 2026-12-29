@@ -2090,12 +2090,6 @@ impl Catalog {
                 0
             };
             for (i, agg, seen) in &mut aggregates {
-                if let AggregateKind::Reduce(Reduction::Positional(position)) = &agg.kind
-                    && let Some(filter) = &position.filter
-                    && !filter.matches_filter(row, true)?
-                {
-                    continue;
-                }
                 let mut value = agg.arg.eval(row)?;
                 if value == Value::Null && !matches!(agg.kind, AggregateKind::Reduce(_)) {
                     continue;

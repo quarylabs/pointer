@@ -234,13 +234,13 @@ fn positional_keys_are_independent_with_nulls_and_ties() {
 }
 
 #[test]
-fn filters_precede_values_and_keys_even_when_groups_have_gaps() {
+fn positional_filters_preserve_groups_even_when_no_rows_match() {
     let result = Session::default()
         .execute_one(
             "select g, first(cast(s as int) order by k desc) filter (where keep) as a,
          last(k order by cast(s as int)) filter (keep),
          any_value(k order by s) filter (where keep), first(k) filter (where keep)
-         from (values (1,'bad',7,false),(2,'2',1,true),(3,'bad',4,NULL),
+         from (values (1,'9',7,false),(2,'2',1,true),(3,'8',4,NULL),
                       (1,'5',3,true),(2,'1',2,true)) t(g,s,k,keep)
          group by g order by g",
         )
@@ -253,6 +253,26 @@ fn filters_precede_values_and_keys_even_when_groups_have_gaps() {
             vec![Int(3), Null, Null, Null, Null],
         ]
     );
+}
+
+#[test]
+fn positional_filters_do_not_hide_argument_or_order_key_errors() {
+    for aggregate in [
+        "first(cast(s as int))",
+        "first(cast(s as int) order by k)",
+        "last(k order by cast(s as int))",
+        "any_value(k order by cast(s as int))",
+    ] {
+        let sql = format!(
+            "select {aggregate} filter (where keep)
+             from (values ('bad',7,false),('5',3,true)) t(s,k,keep)"
+        );
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap_err(),
+            "invalid numeric cast",
+            "{sql}"
+        );
+    }
 }
 
 #[test]

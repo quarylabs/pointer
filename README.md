@@ -78,8 +78,8 @@ BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
 These return NULL on empty input. FIRST and LAST include NULLs; ANY_VALUE
 takes the first non-NULL value. These three accept independent input orderings
 and filters, e.g. `first(v ORDER BY k DESC NULLS LAST, id) FILTER (WHERE active)`.
-This pilot applies filters before evaluating values and keys. DuckDB can
-still raise cast errors on filtered-out rows. Without ORDER BY they use
+Values and keys are evaluated even on rows excluded by the aggregate
+filter, so invalid casts still raise errors. Without ORDER BY they use
 encounter order. With ORDER BY all three keep the first row on equal keys;
 add a unique final key to break ties. ARG_MIN and ARG_MAX ignore
 rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
