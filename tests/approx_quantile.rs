@@ -95,3 +95,30 @@ fn requires_constant_non_null_fractions_in_range_even_on_empty_input() {
         assert!(Session::default().execute_one(&sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn fractions_bind_after_parameters_and_variables_are_available() {
+    let mut db = Session::default();
+    db.execute(
+        "prepare q as select approx_quantile(x, ?) from (values (1.0),(3.0)) t(x);
+                set variable p = 0.5",
+    )
+    .unwrap();
+    for (sql, expected) in [
+        ("execute q(0)", "1.0"),
+        ("execute q([1,0])", "[3.0, 1.0]"),
+        (
+            "select approx_quantile(x, getvariable('p')) from (values (1.0),(3.0)) t(x)",
+            "2.0",
+        ),
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows[0][0].to_string(),
+            expected
+        );
+    }
+    assert!(
+        db.execute_one("select approx_quantile(1.5, getvariable('missing'))")
+            .is_err()
+    );
+}
