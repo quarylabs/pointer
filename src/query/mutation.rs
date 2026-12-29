@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
 pub(crate) struct StoredTable {
+    pub(super) prefix: super::AggregateCache,
     schema: Arc<()>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
@@ -234,6 +235,7 @@ impl StoredTable {
             table,
             defaults,
             constraints: vec![],
+            prefix: Default::default(),
             schema: Arc::new(()),
             versions: OnceLock::new(),
             next_id,
@@ -273,6 +275,7 @@ impl StoredTable {
         if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
             return Err("transaction conflict: schema changed".into());
         }
+        self.prefix = Default::default();
         let mut deleted = vec![];
         for &(id, revision) in base.versions() {
             let edit = local.versions().binary_search_by_key(&id, |v| v.0).ok();
@@ -536,6 +539,7 @@ impl StoredTable {
     }
 
     fn apply_edit(&mut self, edit: Edit) {
+        self.prefix = Default::default();
         match edit {
             Edit::Delete(indices) => self.delete(indices),
             Edit::Update {
@@ -662,6 +666,7 @@ impl Catalog {
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
+        stored.prefix = Default::default();
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {

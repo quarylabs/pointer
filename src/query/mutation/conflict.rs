@@ -184,6 +184,7 @@ impl StoredTable {
         &mut self,
         updates: std::collections::BTreeMap<usize, Row>,
     ) {
+        self.prefix = Default::default();
         self.versions();
         for (i, row) in updates {
             self.table.data.rows[i] = row;
