@@ -206,6 +206,19 @@ fn path_keys_keep_non_quote_escapes_literal() {
 }
 
 #[test]
+fn cross_join_shares_projected_json_payloads() {
+    let sql = format!(
+        "select x from (select json_extract('[{}]', ['$']) as x) t cross join range(2)",
+        "1,".repeat(32768)
+    );
+    let result = Session::default().execute_one(&sql).unwrap();
+    let (JsonList(a), JsonList(b)) = (&result.rows[0][0], &result.rows[1][0]) else {
+        panic!("expected JSON lists")
+    };
+    assert!(std::sync::Arc::ptr_eq(a, b));
+}
+
+#[test]
 fn list_paths_survive_storage_and_preserve_order() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
@@ -225,9 +238,9 @@ fn list_paths_survive_storage_and_preserve_order() {
             .unwrap()
             .rows,
         [
-            vec![IntList(vec![Some(0)])],
-            vec![IntList(vec![Some(1)])],
-            vec![IntList(vec![None])]
+            vec![IntList(vec![Some(0)].into())],
+            vec![IntList(vec![Some(1)].into())],
+            vec![IntList(vec![None].into())]
         ]
     );
     db.execute_one("insert into d(i) values (1)").unwrap();
@@ -250,12 +263,12 @@ fn ordered_path_lists_preserve_missing_and_null_values() {
     assert_eq!(
         result,
         [
-            IntList(vec![Some(2), Some(0), Some(0), None, Some(0), Some(2)]),
-            BoolList(vec![Some(true), Some(false), Some(true)]),
-            TextList(vec![Some("NULL".into()), None]),
-            JsonList(vec![Some("null".into()), None, Some("[1,2]".into())]),
-            TextList(vec![None, None, Some("NULL".into())]),
-            TextList(vec![None, Some("42".into()), None, None]),
+            IntList(vec![Some(2), Some(0), Some(0), None, Some(0), Some(2)].into()),
+            BoolList(vec![Some(true), Some(false), Some(true)].into()),
+            TextList(vec![Some("NULL".into()), None].into()),
+            JsonList(vec![Some("null".into()), None, Some("[1,2]".into())].into()),
+            TextList(vec![None, None, Some("NULL".into())].into()),
+            TextList(vec![None, Some("42".into()), None, None].into()),
         ]
     );
     assert_eq!(result[2].to_string(), "['NULL', NULL]");

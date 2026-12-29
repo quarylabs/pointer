@@ -266,7 +266,7 @@ fn extract_all(re: &Regex, input: &str, group: i32) -> Result<Value> {
             }
         }
     }
-    Ok(Value::TextList(values))
+    Ok(Value::TextList(values.into()))
 }
 
 // RE2 rewrites use \0 through \9 and \\, not Rust regex's $ syntax.

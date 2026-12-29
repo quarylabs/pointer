@@ -1,5 +1,5 @@
 use super::{Result, Token};
-use std::fmt;
+use std::{fmt, sync::Arc};
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Type {
     Null,
@@ -65,11 +65,11 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
-    TextList(Vec<Option<String>>),
+    TextList(Arc<Vec<Option<String>>>),
     Json(String),
-    JsonList(Vec<Option<String>>),
-    IntList(Vec<Option<i32>>),
-    BoolList(Vec<Option<bool>>),
+    JsonList(Arc<Vec<Option<String>>>),
+    IntList(Arc<Vec<Option<i32>>>),
+    BoolList(Arc<Vec<Option<bool>>>),
 }
 fn display_list(f: &mut fmt::Formatter, items: &[Option<impl fmt::Display>]) -> fmt::Result {
     write!(f, "[")?;

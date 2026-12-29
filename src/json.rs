@@ -3,6 +3,7 @@ mod path;
 
 use super::{Expr, Parser, Result, Token, Type, Value};
 use document::Node;
+use std::sync::Arc;
 
 pub(super) fn parse_path(parser: &mut Parser, min: u8, depth: u8) -> Result<Expr> {
     let tokens = parser.tokens.as_slice();
@@ -43,7 +44,7 @@ pub(super) fn parse_path(parser: &mut Parser, min: u8, depth: u8) -> Result<Expr
     ) {
         return Err("expected constant JSON path list".into());
     }
-    Ok(Expr::Literal(Value::TextList(paths)))
+    Ok(Expr::Literal(Value::TextList(paths.into())))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -182,10 +183,10 @@ impl Function {
 
     fn project_many(self, root: &Node, paths: &[Option<String>]) -> Result<Value> {
         let mut list = match self {
-            Self::Exists => Value::BoolList(vec![]),
-            Self::Length => Value::IntList(vec![]),
-            Self::Extract => Value::JsonList(vec![]),
-            Self::String | Self::Type | Self::Value => Value::TextList(vec![]),
+            Self::Exists => Value::BoolList(Default::default()),
+            Self::Length => Value::IntList(Default::default()),
+            Self::Extract => Value::JsonList(Default::default()),
+            Self::String | Self::Type | Self::Value => Value::TextList(Default::default()),
             Self::Valid | Self::Compact => unreachable!(),
         };
         // Repeated paths can expand a small document into a very large list.
@@ -202,12 +203,14 @@ impl Function {
                 return Err("JSON list materialization limit".into());
             }
             match (&mut list, v) {
-                (Value::BoolList(items), Value::Bool(v)) => items.push(Some(v)),
-                (Value::IntList(items), Value::Int(v)) => items.push(Some(v)),
-                (Value::IntList(items), Value::Null) => items.push(None),
+                (Value::BoolList(items), Value::Bool(v)) => Arc::make_mut(items).push(Some(v)),
+                (Value::IntList(items), Value::Int(v)) => Arc::make_mut(items).push(Some(v)),
+                (Value::IntList(items), Value::Null) => Arc::make_mut(items).push(None),
                 (Value::TextList(items), Value::Text(v))
-                | (Value::JsonList(items), Value::Json(v)) => items.push(Some(v)),
-                (Value::TextList(items) | Value::JsonList(items), Value::Null) => items.push(None),
+                | (Value::JsonList(items), Value::Json(v)) => Arc::make_mut(items).push(Some(v)),
+                (Value::TextList(items) | Value::JsonList(items), Value::Null) => {
+                    Arc::make_mut(items).push(None)
+                }
                 _ => unreachable!(),
             }
         }
