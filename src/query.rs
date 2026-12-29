@@ -835,12 +835,13 @@ impl Source {
 
     fn needs_prefix(
         &self,
+        catalog: &Catalog,
         prefix: &[super::Binding],
         local: &[super::Binding],
         condition: &Condition,
     ) -> bool {
         if let Relation::Lateral(query) = &self.relation {
-            return self.projection_needs_prefix(query, prefix, local, condition);
+            return self.projection_needs_prefix(catalog, query, prefix, local, condition);
         }
         if self.range_needs_outer(local) {
             return true;
@@ -2248,8 +2249,8 @@ impl Catalog {
                 chain.join(outer, kind, right, condition, None)?;
                 continue;
             }
-            if let Some(left) =
-                input.take_if(|left| right.needs_prefix(&left.names, &chain.names, &condition))
+            if let Some(left) = input
+                .take_if(|left| right.needs_prefix(self, &left.names, &chain.names, &condition))
             {
                 outer = chain.prepend(left)?;
             }

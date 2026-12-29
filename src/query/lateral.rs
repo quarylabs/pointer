@@ -24,8 +24,34 @@ fn output_name(item: &Item, slot: usize) -> String {
 }
 
 impl Source {
+    // Only names are needed here. Leave unknown derived column names
+    // conservative rather than evaluating a subquery to discover them.
+    fn add_local_names(&self, catalog: &super::Catalog, scope: &mut Vec<crate::Binding>) -> bool {
+        if self.range_needs_outer(scope) || matches!(self.relation, Relation::Lateral(_)) {
+            return false;
+        }
+        if matches!(self.relation, Relation::Range(..)) {
+            scope.push(self.range_binding());
+            return true;
+        }
+        let mut names = self.columns.clone();
+        if let Relation::Table(table) = &self.relation
+            && let Some(stored) = catalog.tables.get(table)
+        {
+            names.extend(stored.table.data.names.iter().skip(names.len()).cloned());
+        }
+        scope.extend(
+            names
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| crate::Binding::new(self.qualifier().map(str::to_owned), name, i)),
+        );
+        true
+    }
+
     pub(super) fn projection_needs_prefix(
         &self,
+        catalog: &super::Catalog,
         query: &Query,
         prefix: &[crate::Binding],
         local: &[crate::Binding],
@@ -48,14 +74,34 @@ impl Source {
                     ..
                 },
             ] => {
-                if !sources.is_empty()
-                    || filter.as_ref().is_some_and(external)
+                let mut scope = local.to_vec();
+                for chain in sources {
+                    if !chain.first.add_local_names(catalog, &mut scope) {
+                        return true;
+                    }
+                    for (kind, right, on) in &chain.joins {
+                        let width = scope.len();
+                        if !right.add_local_names(catalog, &mut scope)
+                            || matches!(on, super::Condition::On(expr) if !expr.depends_only_on(None, &scope))
+                        {
+                            return true;
+                        }
+                        if matches!(kind, Join::Semi | Join::Anti) {
+                            scope.truncate(width);
+                        }
+                    }
+                }
+                let external = |expr: &Expr| !expr.depends_only_on(None, &scope);
+                if filter.as_ref().is_some_and(external)
                     || qualify
                         .as_ref()
                         .is_some_and(|q| !q.depends_only_on(local, prefix, items))
                     || items.iter().any(|item| match item {
                         Item::Expression(expr, _) => external(expr),
                         Item::Window(w, _) => w.keys.iter().any(|k| external(&k.column)),
+                        Item::Star | Item::QualifiedStar(_) if !sources.is_empty() => {
+                            matches!(condition, super::Condition::On(_))
+                        }
                         _ => true,
                     })
                 {

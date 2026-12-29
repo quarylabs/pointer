@@ -269,3 +269,17 @@ fn lateral_projection_can_follow_independent_outer_join() {
         &["0,2,NULL", "0,NULL,3"],
     );
 }
+
+#[test]
+fn lateral_from_defers_unused_comma_product() {
+    check(
+        "select count(*) from range(1001) a(i), range(1000) b(i)
+        cross join lateral (select i+k from range(1) c(k) where false) s",
+        &["0"],
+    );
+    check(
+        "select a.i,b.j,s.x from range(2) a(i), range(1) b(j)
+        cross join lateral (select j as x from range(1) c(k) join range(1) d(l) on k+l=a.i) s",
+        &["0,0,0"],
+    );
+}
