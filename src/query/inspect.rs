@@ -152,6 +152,7 @@ impl Type {
             Self::Text => "VARCHAR",
             Self::Timestamp => "TIMESTAMP",
             Self::TimestampS => "TIMESTAMP_S",
+            Self::TimestampMs => "TIMESTAMP_MS",
             Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("invalid stored type".into()),
@@ -304,6 +305,7 @@ impl Expr {
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(Value::TimestampS(t)) => format!("TIMESTAMP_S '{t}'"),
+            Self::Literal(Value::TimestampMs(t)) => format!("TIMESTAMP_MS '{t}'"),
             Self::Literal(Value::Timestamp(t)) => format!("TIMESTAMP '{t}'"),
             Self::Literal(Value::Date(d)) => format!("DATE '{d}'"),
             Self::Literal(Value::Decimal(d)) => {

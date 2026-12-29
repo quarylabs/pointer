@@ -35,15 +35,33 @@ macro_rules! sql_types {
 }
 // Temporal and integer families are ordered by precision for common type inference.
 sql_types!(
-    Null, Bool, Date, TimestampS, Timestamp, TinyInt, SmallInt, Int, BigInt, HugeInt, UTinyInt,
-    USmallInt, UInt, UBigInt, UHugeInt, BigNum, Float, Double, Text
+    Null,
+    Bool,
+    Date,
+    TimestampS,
+    TimestampMs,
+    Timestamp,
+    TinyInt,
+    SmallInt,
+    Int,
+    BigInt,
+    HugeInt,
+    UTinyInt,
+    USmallInt,
+    UInt,
+    UBigInt,
+    UHugeInt,
+    BigNum,
+    Float,
+    Double,
+    Text
 );
 impl Type {
     pub fn temporal(self) -> bool {
         self == Self::Date || self.timestamp()
     }
     pub fn timestamp(self) -> bool {
-        matches!(self, Self::Timestamp | Self::TimestampS)
+        matches!(self, Self::Timestamp | Self::TimestampS | Self::TimestampMs)
     }
     pub fn storage_name(self) -> &'static str {
         match self {
@@ -128,6 +146,7 @@ impl Type {
             "bool" | "boolean" => Ok(Self::Bool),
             "date" => Ok(Self::Date),
             "timestamp_s" => Ok(Self::TimestampS),
+            "timestamp_ms" => Ok(Self::TimestampMs),
             "timestamp" | "datetime" => Ok(Self::Timestamp),
             "real" | "float" => Ok(Self::Float),
             "double" | "float8" => Ok(Self::Double),
@@ -142,6 +161,7 @@ pub enum Value {
     Date(super::Date),
     Timestamp(super::Timestamp),
     TimestampS(super::TimestampS),
+    TimestampMs(super::TimestampMs),
     Null,
     TinyInt(i8),
     SmallInt(i16),
@@ -167,6 +187,7 @@ impl fmt::Display for Value {
             Self::Date(d) => d.fmt(f),
             Self::Timestamp(t) => t.fmt(f),
             Self::TimestampS(t) => t.fmt(f),
+            Self::TimestampMs(t) => t.fmt(f),
             Self::Null => write!(f, "NULL"),
             Self::TinyInt(n) => write!(f, "{n}"),
             Self::SmallInt(n) => write!(f, "{n}"),
@@ -195,6 +216,7 @@ impl Value {
             Self::Date(_) => Type::Date,
             Self::Timestamp(_) => Type::Timestamp,
             Self::TimestampS(_) => Type::TimestampS,
+            Self::TimestampMs(_) => Type::TimestampMs,
             Self::TinyInt(_) => Type::TinyInt,
             Self::SmallInt(_) => Type::SmallInt,
             Self::Int(_) => Type::Int,
@@ -337,6 +359,7 @@ impl Value {
         match self {
             Self::Timestamp(t) => Ok(*t),
             Self::TimestampS(t) => Ok(t.timestamp()),
+            Self::TimestampMs(t) => Ok(t.timestamp()),
             Self::Text(s) => super::Timestamp::parse(s),
             Self::Date(d) => super::Timestamp::new(*d, 0),
             _ => Err("unsupported TIMESTAMP cast".into()),
@@ -367,10 +390,13 @@ impl Value {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
         }
-        if (t == Type::TimestampS && !(self.ty().temporal() || self.ty() == Type::Text))
-            || (self.ty() == Type::TimestampS && !(t.temporal() || t == Type::Text))
+        let reduced = |ty| matches!(ty, Type::TimestampS | Type::TimestampMs);
+        if (reduced(t) && !(self.ty().temporal() || self.ty() == Type::Text))
+            || (reduced(self.ty()) && !(t.temporal() || t == Type::Text))
         {
-            return Err(Error::Conversion("unsupported TIMESTAMP_S cast"));
+            return Err(Error::Conversion(
+                "unsupported reduced precision timestamp cast",
+            ));
         }
         if matches!(t, Type::List(..)) {
             let Self::List(l) = self else {
@@ -381,14 +407,16 @@ impl Value {
         if t == Type::TimestampS {
             return super::TimestampS::round(self.as_timestamp()?).map(Self::TimestampS);
         }
+        if t == Type::TimestampMs {
+            return super::TimestampMs::round(self.as_timestamp()?).map(Self::TimestampMs);
+        }
         if t == Type::Timestamp {
             return self.as_timestamp().map(Self::Timestamp);
         }
         if t == Type::Date {
             return match self {
                 Self::Text(s) => super::Date::parse(&s).map(Self::Date),
-                Self::TimestampS(t) => Ok(Self::Date(t.timestamp().date())),
-                Self::Timestamp(t) => Ok(Self::Date(t.date())),
+                v if v.ty().timestamp() => Ok(Self::Date(v.as_timestamp()?.date())),
                 _ => Err("unsupported DATE cast".into()),
             };
         }
@@ -624,6 +652,7 @@ impl Value {
             (Self::Date(a), Self::Date(b)) => Ok(a.cmp(b)),
             (Self::Timestamp(a), Self::Timestamp(b)) => Ok(a.cmp(b)),
             (Self::TimestampS(a), Self::TimestampS(b)) => Ok(a.cmp(b)),
+            (Self::TimestampMs(a), Self::TimestampMs(b)) => Ok(a.cmp(b)),
             _ => {
                 let (a, b) = (self.real()?, other.real()?);
                 // DuckDB treats all NaNs as equal and greater than +infinity.
@@ -649,14 +678,10 @@ impl Value {
             // Coerce strings for predicates only: mixed sort keys must have
             // a single total order, not alternate lexical and calendar order.
             let ord = match (self, r) {
-                (Self::TimestampS(a), Self::Text(s)) => {
-                    a.cmp(&super::TimestampS::round(super::Timestamp::parse(s)?)?)
+                (a, Self::Text(_)) if a.ty().timestamp() => a.compare(&r.clone().cast(a.ty())?)?,
+                (Self::Text(_), b) if b.ty().timestamp() => {
+                    self.clone().cast(b.ty())?.compare(b)?
                 }
-                (Self::Text(s), Self::TimestampS(b)) => {
-                    super::TimestampS::round(super::Timestamp::parse(s)?)?.cmp(b)
-                }
-                (Self::Timestamp(a), Self::Text(s)) => a.cmp(&super::Timestamp::parse(s)?),
-                (Self::Text(s), Self::Timestamp(b)) => super::Timestamp::parse(s)?.cmp(b),
                 (Self::Date(a), Self::Text(s)) => a.cmp(&super::Date::parse(s)?),
                 (Self::Text(s), Self::Date(b)) => super::Date::parse(s)?.cmp(b),
                 _ => self.compare_promoted(r)?,

@@ -2,7 +2,7 @@ mod list;
 pub use list::List;
 use list::ListFn;
 mod date;
-pub use date::{Date, Timestamp, TimestampS};
+pub use date::{Date, Timestamp, TimestampMs, TimestampS};
 mod decimal;
 pub use decimal::Decimal;
 mod conditional;
@@ -104,7 +104,14 @@ impl Parser {
         match self.tokens.as_slice() {
             [Token::Word(w), Token::SingleQuotedString(_), ..] => matches!(
                 w.value.to_ascii_lowercase().as_str(),
-                "decimal" | "numeric" | "dec" | "date" | "timestamp" | "timestamp_s" | "datetime"
+                "decimal"
+                    | "numeric"
+                    | "dec"
+                    | "date"
+                    | "timestamp"
+                    | "timestamp_s"
+                    | "timestamp_ms"
+                    | "datetime"
             ),
             [
                 Token::Word(w),
@@ -134,6 +141,9 @@ impl Parser {
                 self.expect(Token::RParen)?;
                 match precision {
                     Some(Token::Number(n, false)) if n == "0" => Ok(Type::TimestampS),
+                    Some(Token::Number(n, false)) if matches!(n.as_str(), "1" | "2" | "3") => {
+                        Ok(Type::TimestampMs)
+                    }
                     _ => return Err("unsupported timestamp precision".into()),
                 }
             }
