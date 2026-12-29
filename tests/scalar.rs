@@ -535,3 +535,20 @@ fn coalesce_widening_cast_keeps_the_scalar_live() {
             .is_err()
     );
 }
+
+#[test]
+fn skipped_pagination_binds_without_raising_conversion_errors() {
+    let mut db = Session::default();
+    db.execute("create table t(i int)").unwrap();
+    for page in ["limit", "offset"] {
+        let sql = format!("create table if not exists t as select 1 {page} 'bad'::int");
+        db.execute(&sql).unwrap();
+        assert!(db.execute(&format!("select 1 {page} 'bad'::int")).is_err());
+    }
+    assert_eq!(
+        db.execute_one("select (select 1 limit 0 offset 'bad'::int)")
+            .unwrap()
+            .rows,
+        [[Null]]
+    );
+}
