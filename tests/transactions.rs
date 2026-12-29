@@ -191,6 +191,21 @@ fn earlier_appends_cannot_publish_during_alter() {
 }
 
 #[test]
+fn deleted_private_appends_do_not_block_either_commit() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("create table t(i int); create table u(i int); insert into t values(1)")
+        .unwrap();
+    b.execute("begin; insert into u values(1); insert into t values(2); delete from t where i=2")
+        .unwrap();
+    a.execute("begin; alter table t add j int").unwrap();
+    b.execute_one("commit").unwrap();
+    a.execute_one("commit").unwrap();
+    assert_eq!(rows(&mut a), [vec![Value::Int(1), Value::Null]]);
+    assert_eq!(a.execute_one("select * from u").unwrap().rows.len(), 1);
+}
+
+#[test]
 fn alter_reservations_end_with_the_transaction() {
     let mut db = Session::default();
     db.execute_one("create table t(i int)").unwrap();

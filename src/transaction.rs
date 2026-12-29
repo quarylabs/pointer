@@ -60,7 +60,7 @@ impl Transaction {
         let mut next = committed.clone();
         for (name, base) in &self.base.tables {
             let local = self.working.tables.get(name);
-            if local.is_some_and(|t| t.unchanged_from(base)) {
+            if local.is_some_and(|t| t.same_rows_and_schema(base)) {
                 continue;
             }
             if let Some(table) = local

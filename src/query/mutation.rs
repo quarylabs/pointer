@@ -266,7 +266,12 @@ impl StoredTable {
     }
 
     pub(crate) fn appended_to(&self, base: &Self) -> bool {
-        Arc::ptr_eq(&self.alter, &base.alter) && self.next_id > base.next_id
+        Arc::ptr_eq(&self.alter, &base.alter)
+            && self.next_id > base.next_id
+            && self
+                .versions
+                .get()
+                .is_none_or(|rows| rows.last().is_some_and(|&(id, _)| id >= base.next_id))
     }
 
     // Until the first edit, row IDs are dense and all revisions are zero.
@@ -288,13 +293,20 @@ impl StoredTable {
         }
     }
 
-    // Copy-on-write can detach a table even when no rows match.
-    pub(crate) fn unchanged_from(&self, base: &Self) -> bool {
+    // Private IDs allocated and deleted in one transaction need not be published.
+    pub(crate) fn same_rows_and_schema(&self, base: &Self) -> bool {
         std::ptr::eq(self, base)
             || (Arc::ptr_eq(&self.schema, &base.schema)
-                && self.next_id == base.next_id
-                && (self.versions.get().is_none() && base.versions.get().is_none()
-                    || self.versions() == base.versions()))
+                && if self.versions.get().is_none() && base.versions.get().is_none() {
+                    self.next_id == base.next_id
+                } else {
+                    self.versions() == base.versions()
+                })
+    }
+
+    // Committed IDs, however, must not be reused across overlapping snapshots.
+    pub(crate) fn unchanged_from(&self, base: &Self) -> bool {
+        self.next_id == base.next_id && self.same_rows_and_schema(base)
     }
 
     // Rebase local edits onto the latest committed rows, never rerunning predicates.
