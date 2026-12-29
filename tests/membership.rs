@@ -358,3 +358,11 @@ fn grouped_queries_obey_depth_limit() {
     let sql = format!("select 1 in ({}select 1{})", "(".repeat(26), ")".repeat(26));
     assert!(Session::default().execute_one(&sql).is_err());
 }
+
+#[test]
+fn grouped_order_can_reference_later_branch_aliases() {
+    let out = Session::default().execute_one(
+        "select 2 in ((select 1 as a union all select 2 as b) order by b desc limit 1),
+                2 in (((select 1 as a union all select 2 as b)) union all select 3 as c order by b desc limit 2)").unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(true)]]);
+}

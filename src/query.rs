@@ -1538,7 +1538,7 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let data = self.query_for_destination(q, true)?.data;
+                let data = self.query_for_destination(q, true, None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1574,10 +1574,15 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, false)
+        self.query_for_destination(q, false, None)
     }
 
-    fn query_for_destination(&self, mut q: Query, inserting: bool) -> Result<Table> {
+    fn query_for_destination(
+        &self,
+        mut q: Query,
+        inserting: bool,
+        outer_aliases: Option<&mut Vec<Vec<String>>>,
+    ) -> Result<Table> {
         for input in std::mem::take(&mut q.inputs) {
             input.materialize(self)?;
         }
@@ -1633,6 +1638,7 @@ impl Catalog {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
+        let mut grouped_aliases = vec![];
         let union = q.terms.len() > 1;
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
@@ -1641,7 +1647,9 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
-                Term::Grouped(query) => self.query(*query)?,
+                Term::Grouped(query) => {
+                    self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
+                }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
@@ -1729,6 +1737,8 @@ impl Catalog {
                 result.rows.extend(data.rows);
             }
         }
+        // Parentheses preserve branch aliases for an enclosing ORDER BY.
+        branches.extend(grouped_aliases);
         if union || (has_values && !q.membership) {
             coerce_input_rows(&types, &mut result.rows, q.membership)?;
         }
@@ -1752,6 +1762,9 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        if let Some(aliases) = outer_aliases {
+            aliases.extend(branches);
+        }
         let mut table = Table {
             types,
             data: result,
