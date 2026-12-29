@@ -4,6 +4,8 @@ use super::{
     query::{NullOrder, Query, Statement},
 };
 
+pub(super) type ListingSlot = super::Arc<super::OnceLock<bool>>;
+
 pub(super) enum Action {
     Threads(Option<Expr>),
     Statement(Statement),
@@ -16,6 +18,7 @@ pub(super) enum Action {
 // A batch parses up front. Resolve names in expression order at statement
 // start so nested calls and assignments see the previous statement's values.
 pub(super) enum Lookup {
+    ListingVisible(ListingSlot),
     CurrentDatabase(Slot),
     Variable {
         name: Expr,
@@ -166,6 +169,11 @@ impl Session {
     pub(super) fn resolve_variables(&mut self, lookups: Vec<Lookup>) -> Result<()> {
         for lookup in lookups {
             let (mut name, required, slot) = match lookup {
+                Lookup::ListingVisible(slot) => {
+                    let visible = self.listing_visible()?;
+                    slot.get_or_init(|| visible);
+                    continue;
+                }
                 Lookup::CurrentDatabase(slot) => {
                     self.bind_active_catalog()?;
                     slot.get_or_init(|| (Type::Text, Value::Text(self.current_database())));

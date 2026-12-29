@@ -220,6 +220,42 @@ fn begin_after_peer_detach_needs_no_catalog_until_access() {
 }
 
 #[test]
+fn show_tables_checks_live_attachments_without_replacing_the_snapshot() {
+    let mut db = Session::default();
+    let mut peer = db.connect();
+    db.execute(
+        "ATTACH ':memory:' AS d; USE d; CREATE TABLE old AS SELECT 11 AS i;
+                BEGIN; FROM old; PREPARE p AS SELECT name FROM (SHOW TABLES)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("EXECUTE p").unwrap().rows,
+        [[Text("old".into())]]
+    );
+    peer.execute_one("DETACH d").unwrap();
+    assert!(db.execute_one("SHOW TABLES").unwrap().rows.is_empty());
+    assert!(db.execute_one("EXECUTE p").unwrap().rows.is_empty());
+    assert_eq!(db.execute_one("FROM old").unwrap().rows, [[Int(11)]]);
+    peer.execute_one("ATTACH ':memory:' AS D").unwrap();
+    assert!(db.execute_one("SHOW TABLES").unwrap().rows.is_empty());
+    peer.execute_one("DETACH D").unwrap();
+    peer.execute("ATTACH ':memory:' AS d; USE d; CREATE TABLE new AS SELECT 20 AS i")
+        .unwrap();
+    assert_eq!(db.execute_one("FROM old").unwrap().rows, [[Int(11)]]);
+    assert!(
+        db.execute_one("SHOW TABLES")
+            .unwrap_err()
+            .contains("already used by a different database")
+    );
+    assert!(db.execute_one("SELECT 42").is_err());
+    db.execute_one("COMMIT").unwrap();
+    assert_eq!(
+        db.execute_one("SHOW TABLES").unwrap().rows,
+        [[Text("new".into())]]
+    );
+}
+
+#[test]
 fn current_database_pins_the_first_reattachment() {
     let mut db = Session::default();
     let mut peer = db.connect();

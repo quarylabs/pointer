@@ -201,6 +201,37 @@ impl Session {
         Ok(Output::default())
     }
 
+    // SHOW enumerates live attachments, but table scans use the pinned snapshot.
+    pub(super) fn listing_visible(&self) -> Result<bool> {
+        let Some(snapshot) = self
+            .transaction
+            .as_ref()
+            .and_then(|tx| tx.snapshot.as_ref())
+        else {
+            return Ok(true);
+        };
+        let Some(name) = &snapshot.base.attached_name else {
+            return Ok(true);
+        };
+        let active = self
+            .attachments
+            .lock()
+            .unwrap()
+            .get(&name.to_ascii_lowercase())
+            .cloned();
+        match active {
+            None => Ok(false),
+            Some(active) if Arc::ptr_eq(&active, &snapshot.target) => Ok(true),
+            // DuckDB tracks transaction name reuse by the exact ATTACH spelling.
+            Some(active) if active.lock().unwrap().attached_name.as_ref() != Some(name) => {
+                Ok(false)
+            }
+            Some(_) => Err(format!(
+                "Database name \"{name}\" was already used by a different database in this transaction - commit or roll back the transaction before using the name for another database"
+            )),
+        }
+    }
+
     pub(super) fn bind_active_catalog(&mut self) -> Result<()> {
         if self
             .transaction

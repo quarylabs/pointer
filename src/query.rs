@@ -360,7 +360,7 @@ impl<C> SortKey<C> {
 }
 pub(super) enum Term {
     Grouped(Box<Query>),
-    ShowTables,
+    ShowTables(super::variables::ListingSlot),
     Describe(String),
     Values(Vec<Vec<Expr>>),
     Select {
@@ -1797,7 +1797,9 @@ impl Catalog {
                 Term::Grouped(query) => {
                     self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
                 }
-                Term::ShowTables => self.show_tables(),
+                Term::ShowTables(visible) => {
+                    self.show_tables(*visible.get().expect("listing bound"))
+                }
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
