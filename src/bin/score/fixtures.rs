@@ -320,6 +320,34 @@ select count(label) from parquet_scan('data/parquet-testing/x.parquet') where id
     }
 
     #[test]
+    fn skipped_parquet_ctas_does_not_apply_the_materialization_limit() {
+        use parquet::{
+            data_type::BoolType, file::writer::SerializedFileWriter,
+            schema::parser::parse_message_type,
+        };
+        let schema = parse_message_type("message sample { REQUIRED BOOLEAN b; }").unwrap();
+        let mut file =
+            SerializedFileWriter::new(Vec::new(), Arc::new(schema), Default::default()).unwrap();
+        let mut group = file.next_row_group().unwrap();
+        let mut col = group.next_column().unwrap().unwrap();
+        col.typed::<BoolType>()
+            .write_batch(&vec![true; 1_000_001], None, None)
+            .unwrap();
+        col.close().unwrap();
+        group.close().unwrap();
+        let data = file.into_inner().unwrap();
+        let mut db = Session::with_fixture_readers(None, Some(Arc::new(move |_| Ok(data.clone()))));
+        db.execute_one("create table t(i int)").unwrap();
+        db.execute_one("create table if not exists t as select b from 'large.parquet'")
+            .unwrap();
+        assert_eq!(
+            db.execute_one("from 'large.parquet'").unwrap_err(),
+            "Parquet fixture limit"
+        );
+        assert_eq!(db.parquet_scans(), Some(0));
+    }
+
+    #[test]
     fn skipped_parquet_ctas_binds_schema_without_completing_a_scan() {
         let mut db = Session::with_fixture_readers(
             None,
