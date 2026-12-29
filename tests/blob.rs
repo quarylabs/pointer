@@ -338,3 +338,13 @@ fn binary_predicates_decode_only_non_null_pairs() {
     let rows = Session::default().execute_one(r"select nullif(blob 'a','\x61'), case blob 'a' when 'a' then 1 end, null::blob='\xGG', '\xGG'=null::blob").unwrap().rows;
     assert_eq!(rows, [vec![Null, Int(1), Null, Null]]);
 }
+
+#[test]
+fn insert_union_resolves_each_binary_branch_before_ordering() {
+    let mut db = Session::default();
+    db.execute(r"create table t(b blob); insert into t values (blob 'b'), ('\x61') union all values ('c') order by 1 limit 1").unwrap();
+    assert_eq!(
+        db.execute_one("from t").unwrap().rows,
+        [vec![Blob(Box::new([97]))]]
+    );
+}
