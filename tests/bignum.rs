@@ -289,3 +289,23 @@ fn membership_values_coerce_strings_and_unsigned_to_bignum() {
         .unwrap();
     assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
 }
+
+#[test]
+fn ordered_integer_inserts_keep_bignum_keys_exact_after_unsigned_promotion() {
+    for largest in [
+        (num_bigint::BigInt::from(u128::MAX) + 1u8).to_string(),
+        "9".repeat(400),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(x bignum); insert into t values (-1),({}),('{largest}'::bignum)
+             order by 1 desc limit 1",
+            u128::MAX
+        ))
+        .unwrap();
+        assert_eq!(
+            db.execute_one("select x from t").unwrap().rows[0][0].to_string(),
+            largest
+        );
+    }
+}
