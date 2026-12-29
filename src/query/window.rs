@@ -221,6 +221,9 @@ impl Window {
             let ty = key.column.ty(columns);
             let mut sample = None;
             for value in values.iter().filter(|v| **v != Value::Null) {
+                if ty == super::Type::Mixed && matches!(value, Value::Map(_)) {
+                    return Err("incompatible map sort types".into());
+                }
                 if ty == super::Type::Mixed && matches!(value, Value::Struct(_)) {
                     return Err("incompatible struct sort types".into());
                 }

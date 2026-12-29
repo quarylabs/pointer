@@ -13,6 +13,13 @@ pub struct Struct {
     pub(crate) values: Vec<Value>,
 }
 impl Schema {
+    pub(super) fn pair_types(&self) -> Result<(Type, Type)> {
+        let [(_, key), (_, value)] = self.fields.as_slice() else {
+            return Err("expected two fields per map entry".into());
+        };
+        Ok((key.clone(), value.clone()))
+    }
+
     fn build(named: bool, fields: Vec<(Option<String>, Type)>) -> Type {
         let depth = 1 + fields
             .iter()

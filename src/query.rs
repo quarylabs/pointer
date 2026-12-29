@@ -19,7 +19,7 @@ pub(super) struct SelectAlias {
 }
 
 #[derive(Hash, PartialEq, Eq)]
-enum GroupKey {
+pub(super) enum GroupKey {
     Null,
     Bool(bool),
     Date(super::Date),
@@ -27,6 +27,7 @@ enum GroupKey {
     Timestamp(super::Timestamp),
     List(Box<[GroupKey]>),
     Struct(Box<[GroupKey]>),
+    Map(Box<[(GroupKey, GroupKey)]>),
     Number(u64),
     Integer([u8; 16]),
     BigNum(Box<num_bigint::BigInt>),
@@ -38,7 +39,7 @@ impl GroupKey {
         Self::typed(value, value.ty())
     }
 
-    fn typed(value: &Value, ty: Type) -> Self {
+    pub(super) fn typed(value: &Value, ty: Type) -> Self {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
@@ -48,6 +49,14 @@ impl GroupKey {
             }
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::Timestamp(t) => return Self::Timestamp(*t),
+            Value::Map(m) => {
+                return Self::Map(
+                    m.entries
+                        .iter()
+                        .map(|(k, v)| (Self::new(k), Self::new(v)))
+                        .collect(),
+                );
+            }
             Value::Struct(l) => return Self::Struct(l.values.iter().map(Self::new).collect()),
             Value::List(l) => return Self::List(l.values.iter().map(Self::new).collect()),
             Value::Decimal(_) => value.real().expect("validated DOUBLE key"),
@@ -1389,7 +1398,7 @@ fn order_by<'a>(
             // Direct inserts retain exact elements; sort by a common-typed hidden key.
             if matches!(
                 ty,
-                Type::List(..) | Type::Struct(_) | Type::Date | Type::Timestamp
+                Type::List(..) | Type::Struct(_) | Type::Map(_) | Type::Date | Type::Timestamp
             ) && untyped
                 .iter()
                 .any(|r| r[slot] != Value::Null && r[slot].ty() != ty)
@@ -1406,6 +1415,9 @@ fn order_by<'a>(
                 .map(|row| &row[slot])
                 .filter(|v| **v != Value::Null)
             {
+                if matches!(value, Value::Map(_)) && ty == Type::Mixed {
+                    return Err("incompatible map sort types".into());
+                }
                 if matches!(value, Value::Struct(_)) && ty == Type::Mixed {
                     return Err("incompatible struct sort types".into());
                 }
@@ -1911,7 +1923,11 @@ impl Catalog {
                     || ((!inserting || union)
                         && matches!(
                             ty,
-                            Type::Date | Type::Timestamp | Type::List(..) | Type::Struct(_)
+                            Type::Date
+                                | Type::Timestamp
+                                | Type::List(..)
+                                | Type::Struct(_)
+                                | Type::Map(_)
                         ))
                     || (!inserting && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!inserting
@@ -2233,7 +2249,7 @@ impl Catalog {
             for (i, expr) in exprs.iter().enumerate() {
                 let value = expr.eval(if i < input_end { row } else { &values })?;
                 if !matches!(expr, Expr::Slot(_))
-                    && matches!(value, Value::List(_) | Value::Struct(_))
+                    && matches!(value, Value::List(_) | Value::Struct(_) | Value::Map(_))
                 {
                     budget.lock().unwrap().charge(&value)?;
                 }

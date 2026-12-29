@@ -151,6 +151,7 @@ impl Type {
             Self::Decimal(w, s) => return Ok(format!("DECIMAL({w},{s})")),
             Self::Text => "VARCHAR",
             Self::Timestamp => "TIMESTAMP",
+            Self::Map(t) => return Ok(format!("MAP({}, {})", t.0.sql_name()?, t.1.sql_name()?)),
             Self::Struct(schema) => return schema.sql_name(),
             Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
             Self::Null => r#""NULL""#,
@@ -175,6 +176,8 @@ impl Expr {
                     .collect::<Result<Vec<_>>>()?;
                 let name = match function {
                     Pack => "list_value",
+                    Map => "map",
+                    MapFromEntries => "map_from_entries",
                     Extract => "list_extract",
                     Slice {
                         open_start,
@@ -286,6 +289,20 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::Literal(Value::Map(map)) => {
+                let mut keys = Vec::new();
+                let mut values = Vec::new();
+                for (key, value) in map.entries() {
+                    keys.push(Self::Literal(key.clone()).default_sql()?);
+                    values.push(Self::Literal(value.clone()).default_sql()?);
+                }
+                let ty = Type::Map(map.types.clone()).sql_name()?;
+                format!(
+                    "CAST(map([{}], [{}]) AS {ty})",
+                    keys.join(", "),
+                    values.join(", ")
+                )
+            }
             Self::Literal(Value::Struct(record)) => {
                 let items = record
                     .fields()
@@ -383,7 +400,9 @@ impl Expr {
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
                 let (ty, value) = slot.get().ok_or("invalid column default")?;
-                if matches!(value, Value::Null) && matches!(ty, Type::Struct(_) | Type::List(_)) {
+                if matches!(value, Value::Null)
+                    && matches!(ty, Type::Struct(_) | Type::List(_) | Type::Map(_))
+                {
                     return Ok(format!("CAST(NULL AS {})", ty.sql_name()?));
                 }
                 Self::Literal(value.clone()).default_sql()?
