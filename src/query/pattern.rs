@@ -10,7 +10,10 @@ pub(super) struct Pattern {
     measures: Vec<(String, Measure)>,
     all: bool,
     symbols: Vec<String>,
+    minimum: usize,
     repeat_last: bool,
+    anchored_start: bool,
+    anchored_end: bool,
     definitions: Vec<Vec<Test>>,
 }
 
@@ -29,7 +32,7 @@ enum Operand {
     Next(String),
     Start(String),
     Number,
-    Literal(i64),
+    Literal(Value),
 }
 
 struct Test(Operand, Token, Operand);
@@ -50,11 +53,15 @@ impl Parser {
             self.expect(Token::Period)?;
             Operand::Start(self.ident()?)
         } else if matches!(self.peek(), Token::Number(..)) {
-            return Ok(Operand::Literal(
+            return Ok(Operand::Literal(Value::BigInt(
                 self.nonnegative_integer()?
                     .try_into()
                     .map_err(|_| "pattern integer range")?,
-            ));
+            )));
+        } else if let Token::SingleQuotedString(s) = self.peek() {
+            let value = Value::Text(s.clone());
+            self.tokens.next();
+            return Ok(Operand::Literal(value));
         } else {
             return Ok(Operand::Column(self.ident()?));
         };
@@ -130,7 +137,12 @@ impl Parser {
         }
         self.require("pattern")?;
         self.expect(Token::LParen)?;
-        let mut symbols = vec![self.declared_name()?];
+        let anchored_start = self.eat(Token::Caret);
+        let end = Token::Placeholder("$".into());
+        let mut symbols = vec![];
+        if anchored_start || self.peek() != &end {
+            symbols.push(self.declared_name()?);
+        }
         if matches!(self.peek(), Token::Word(_)) {
             symbols.push(self.declared_name()?);
         }
@@ -138,8 +150,21 @@ impl Parser {
             return Err("pattern symbol length".into());
         }
         let repeat_last = self.eat(Token::Plus);
+        let minimum = if symbols.len() == 1 && !repeat_last && self.eat(Token::LBrace) {
+            let n = self.nonnegative_integer()?;
+            self.expect(Token::RBrace)?;
+            if !(1..=64).contains(&n) {
+                return Err("pattern repetition limit".into());
+            }
+            n
+        } else {
+            symbols.len()
+        };
+        let anchored_end = self.eat(end);
         self.expect(Token::RParen)?;
-        self.require("define")?;
+        if !symbols.is_empty() {
+            self.require("define")?;
+        }
         let mut definitions = vec![];
         for index in 0..symbols.len() {
             if index == 1 && symbols[1].eq_ignore_ascii_case(&symbols[0]) {
@@ -160,8 +185,14 @@ impl Parser {
             if !self.keyword("true") {
                 loop {
                     let left = self.pattern_operand(start)?;
-                    let Some(op @ (Token::Eq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq)) =
-                        self.tokens.next()
+                    let Some(
+                        op @ (Token::Eq
+                        | Token::Neq
+                        | Token::Lt
+                        | Token::Gt
+                        | Token::LtEq
+                        | Token::GtEq),
+                    ) = self.tokens.next()
                     else {
                         return Err("unsupported pattern comparison".into());
                     };
@@ -183,7 +214,10 @@ impl Parser {
             measures,
             all,
             symbols,
+            minimum,
             repeat_last,
+            anchored_start,
+            anchored_end,
             definitions,
         })
     }
@@ -204,23 +238,41 @@ struct Cursor<'a> {
     number: u64,
 }
 
+struct BoundOperand<'a> {
+    operand: &'a Operand,
+    col: usize,
+    ty: Type,
+}
+
 impl Operand {
-    fn bind(&self, input: &Input<'_>) -> Result<impl Fn(&Cursor<'_>) -> Option<i128> + '_> {
-        let col = match self {
-            Self::Column(n) | Self::Previous(n) | Self::Next(n) | Self::Start(n) => slot(input, n)?,
-            _ => 0,
+    fn bind(&self, input: &Input<'_>) -> Result<BoundOperand<'_>> {
+        let (col, ty) = match self {
+            Self::Column(n) | Self::Previous(n) | Self::Next(n) | Self::Start(n) => {
+                let i = slot(input, n)?;
+                (i, input.columns[i])
+            }
+            Self::Literal(v) => (0, v.ty()),
+            Self::Number => (0, Type::UBigInt),
         };
-        Ok(move |c: &Cursor| {
-            let row = match self {
-                Self::Previous(_) => c.pos.checked_sub(1)?,
-                Self::Next(_) => c.pos + 1,
-                Self::Start(_) => c.start,
-                Self::Column(_) => c.pos,
-                Self::Literal(v) => return Some((*v).into()),
-                Self::Number => return Some(c.number.into()),
-            };
-            c.rows.get(row)?[col].integer()
+        Ok(BoundOperand {
+            operand: self,
+            col,
+            ty,
         })
+    }
+}
+
+impl BoundOperand<'_> {
+    fn value<'a>(&'a self, c: &'a Cursor, number: &'a Value) -> &'a Value {
+        let row = match self.operand {
+            Operand::Previous(_) => c.pos.wrapping_sub(1),
+            Operand::Next(_) => c.pos + 1,
+            Operand::Start(_) => c.start,
+            Operand::Column(_) => c.pos,
+            Operand::Literal(v) => return v,
+            Operand::Number => return number,
+        };
+        c.rows.get(row).map_or(&Value::Null, |r| &r[self.col])
     }
 }
 
@@ -228,18 +280,14 @@ impl Test {
     fn bind(&self, input: &Input<'_>) -> Result<impl Fn(&Cursor<'_>) -> bool + '_> {
         let left = self.0.bind(input)?;
         let right = self.2.bind(input)?;
+        if (left.ty == Type::Text) != (right.ty == Type::Text) {
+            return Err("mixed text and integer pattern comparison".into());
+        }
         Ok(move |c: &Cursor| {
-            let Some((a, b)) = left(c).zip(right(c)) else {
-                return false;
-            };
-            match self.1 {
-                Token::Eq => a == b,
-                Token::Lt => a < b,
-                Token::Gt => a > b,
-                Token::LtEq => a <= b,
-                Token::GtEq => a >= b,
-                _ => unreachable!(),
-            }
+            let number = Value::UBigInt(c.number);
+            let a = left.value(c, &number);
+            let b = right.value(c, &number);
+            a.binary(&self.1, b).expect("validated pattern comparison") == Value::Bool(true)
         })
     }
 }
@@ -261,9 +309,27 @@ impl Pattern {
             || input
                 .columns
                 .iter()
-                .any(|t| !matches!(t, Type::Int | Type::BigInt))
+                .any(|t| !matches!(t, Type::Int | Type::BigInt | Type::Text))
         {
-            return Err("pattern requires bounded INT/BIGINT input".into());
+            return Err("pattern requires bounded INT/BIGINT/VARCHAR input".into());
+        }
+        // Bound the payload even when a single FIRST value fans out to every cell.
+        if input
+            .rows
+            .iter()
+            .flatten()
+            .any(|v| matches!(v, Value::Text(s) if s.len() > 64))
+        {
+            return Err("pattern text limit".into());
+        }
+        if self.anchored_end
+            && !self.anchored_start
+            && self.repeat_last
+            && self.definitions.iter().flatten().any(|Test(a, _, b)| {
+                matches!(a, Operand::Start(_)) || matches!(b, Operand::Start(_))
+            })
+        {
+            return Err("end-anchored repetition with start-dependent tests".into());
         }
         for (i, binding) in input.names.iter().enumerate() {
             if slot(&input, &binding.name)? != i {
@@ -319,7 +385,11 @@ impl Pattern {
                 match m {
                     Measure::Scoped(s, n) => {
                         let j = slot(&input, n)?;
-                        if s.eq_ignore_ascii_case(&self.symbols[0]) {
+                        if self
+                            .symbols
+                            .first()
+                            .is_some_and(|v| v.eq_ignore_ascii_case(s))
+                        {
                             if self.definitions.len() == 1 {
                                 Field::Input(j)
                             } else {
@@ -355,13 +425,25 @@ impl Pattern {
             return Err("pattern cell limit".into());
         }
         let mut rows: Vec<_> = input.rows.iter().collect();
-        let group = |r: &Row| part.and_then(|i| r[i].integer());
+        // A lone $ cannot start a match: there is no row after the partition.
+        if self.minimum == 0 {
+            return Ok(Table { types, data });
+        }
+        let group = |a: &Row, b: &Row| {
+            let Some(i) = part else {
+                return std::cmp::Ordering::Equal;
+            };
+            match (&a[i], &b[i]) {
+                (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+                (Value::Null, _) => std::cmp::Ordering::Less,
+                (_, Value::Null) => std::cmp::Ordering::Greater,
+                (a, b) => a.compare(b).expect("validated partition key"),
+            }
+        };
         rows.sort_by(|a, b| {
-            group(a)
-                .cmp(&group(b))
-                .then_with(|| self.order.compare_as(&a[key], &b[key], input.columns[key]))
+            group(a, b).then_with(|| self.order.compare_as(&a[key], &b[key], input.columns[key]))
         });
-        for partition in rows.chunk_by(|a, b| group(a) == group(b)) {
+        for partition in rows.chunk_by(|a, b| group(a, b).is_eq()) {
             let mut c = Cursor {
                 rows: partition,
                 start: 0,
@@ -373,12 +455,14 @@ impl Pattern {
                 c.pos < partition.len() && definitions[symbol].iter().all(|test| test(c))
             };
             // Only the last symbol may repeat; no choices or backtracking.
-            while c.start < partition.len() {
+            while c.start + self.minimum <= partition.len()
+                && (!self.anchored_start || c.start == 0)
+            {
                 c.pos = c.start;
-                while c.pos - c.start < self.symbols.len() && accepts(&c) {
+                while c.pos - c.start < self.minimum && accepts(&c) {
                     c.pos += 1;
                 }
-                if c.pos - c.start < self.symbols.len() {
+                if c.pos - c.start < self.minimum {
                     c.start += 1;
                     continue;
                 }
@@ -386,6 +470,13 @@ impl Pattern {
                     while accepts(&c) {
                         c.pos += 1;
                     }
+                }
+                if self.anchored_end && c.pos != partition.len() {
+                    // No earlier restart can cross the failed tail row: its
+                    // predicate is independent of the start, and the match
+                    // number hasn't changed. Avoid rescanning long runs.
+                    c.start = if self.repeat_last { c.pos } else { c.start + 1 };
+                    continue;
                 }
                 let first = if self.all { c.start } else { c.pos - 1 };
                 for i in first..c.pos {
