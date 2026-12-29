@@ -83,19 +83,8 @@ fn number(b: &[u8]) -> usize {
     i
 }
 
-// Parser::StripUnicodeSpaces treats these as separators outside quoted text.
-// Highlighting must instead preserve the source tokens and offsets.
-fn parser_space(c: char) -> bool {
-    matches!(
-        c,
-        '\u{a0}' | '\u{2000}'
-            ..='\u{200b}' | '\u{202f}' | '\u{205f}' | '\u{2060}' | '\u{3000}' | '\u{feff}'
-    )
-}
-
 fn scan<'a>(
     sql: &'a str,
-    unicode_spaces: bool,
     mut emit: impl FnMut(usize, &'static str, &'a str, bool) -> Result<()>,
 ) -> Result<bool> {
     let mut pos = 0;
@@ -169,22 +158,15 @@ fn scan<'a>(
             }
             c if SINGLE.contains(&c) => (1, "OPERATOR"),
             _ => {
-                let n = rest
-                    .find(|c: char| {
-                        if !c.is_ascii() {
-                            return unicode_spaces && parser_space(c);
-                        }
-                        let c = c as u8;
+                let n = b
+                    .iter()
+                    .position(|&c| {
                         c.is_ascii_whitespace()
                             || OPERATORS.contains(&c)
                             || (c != b'$' && SINGLE.contains(&c))
                             || b"';`\".".contains(&c)
                     })
                     .unwrap_or(b.len());
-                if n == 0 {
-                    pos += rest.chars().next().unwrap().len_utf8();
-                    continue;
-                }
                 (n, "IDENTIFIER")
             }
         };
@@ -215,7 +197,7 @@ pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
         || (sql.contains('$') && !sql.is_ascii())
         || sql.contains("/*")
     {
-        scan(sql, false, |pos, label, word, unfinished| {
+        scan(sql, |pos, label, word, unfinished| {
             if label == "STRING_LITERAL" && word.starts_with('$') {
                 let n = dollar_marker(word.as_bytes()).unwrap();
                 let tag = &word[1..n - 1];
@@ -255,7 +237,7 @@ fn highlight(sql: &str) -> Result<Vec<crate::Row>> {
     let mut starts = Vec::new();
     let mut labels = Vec::new();
     let mut words = Vec::new();
-    let unfinished = scan(sql, false, |pos, label, word, _| {
+    let unfinished = scan(sql, |pos, label, word, _| {
         if words.len() >= super::super::MAX_PRODUCT_ROWS {
             return Err("token limit".into());
         }
@@ -312,11 +294,57 @@ impl Catalog {
     }
 }
 
+// Parser::StripUnicodeSpaces runs before tokenization. It skips quoted
+// regions and line comments, but does not recognize block comments.
+fn parser_sql(sql: &str) -> std::borrow::Cow<'_, str> {
+    if sql.is_ascii() {
+        return sql.into();
+    }
+    let mut rest = sql;
+    let mut result = String::new();
+    let mut copied = 0;
+    while rest.len() >= 3 {
+        let bytes = rest.as_bytes();
+        let width = match bytes[0] {
+            b'\'' | b'"' => quoted(bytes, 0).unwrap_or(rest.len()),
+            b'-' if rest.starts_with("--") => rest.find(['\r', '\n']).unwrap_or(rest.len()),
+            b'$' => dollar_marker(bytes).map_or(1, |n| {
+                rest[n..].find(&rest[..n]).map_or(rest.len(), |i| i + 2 * n)
+            }),
+            _ => {
+                let c = rest.chars().next().unwrap();
+                if matches!(
+                    c,
+                    '\u{a0}' | '\u{2000}'
+                        ..='\u{200b}'
+                            | '\u{202f}'
+                            | '\u{205f}'
+                            | '\u{2060}'
+                            | '\u{3000}'
+                            | '\u{feff}'
+                ) {
+                    let pos = sql.len() - rest.len();
+                    result.push_str(&sql[copied..pos]);
+                    result.push_str(&"   "[..c.len_utf8()]);
+                    copied = pos + c.len_utf8();
+                }
+                c.len_utf8()
+            }
+        };
+        rest = &rest[width..];
+    }
+    if copied == 0 {
+        return sql.into();
+    }
+    result.push_str(&sql[copied..]);
+    result.into()
+}
+
 // CheckPEGParserBind at 0a7e8df597 returns when TokenizeInput is false.
 // Only autocomplete emits END_OF_INPUT_AUTOCOMPLETE, so the parser behavior
 // reports lexical errors but never reaches the Program matcher.
 fn check_peg_input(sql: &str) -> Result<()> {
-    scan(sql, true, |_, label, word, unfinished| {
+    scan(&parser_sql(sql), |_, label, word, unfinished| {
         if unfinished {
             match label {
                 "COMMENT" => return Err(format!("unterminated /* comment at or near \"{word}\"")),

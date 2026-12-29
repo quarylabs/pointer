@@ -323,3 +323,12 @@ fn peg_checker_rejects_lexical_and_argument_errors() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn unicode_space_pass_precedes_comment_handling() {
+    let mut db = Session::default();
+    let err = db
+        .execute_one("call check_peg_parser($w$/* ' */ select\u{a0}E'x\\''$w$)")
+        .unwrap_err();
+    assert!(err.contains("unterminated string literal"));
+}
