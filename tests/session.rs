@@ -1,6 +1,34 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn floating_point_text_uses_signed_two_digit_minimum_exponents() {
+    let result = Session::default()
+        .execute_one(
+            "select 1e300::double::varchar, '-1.25e16'::float::varchar,
+                    1e-5::float::varchar, '-2.5e-9'::double::varchar,
+                    1e-10::double::varchar, 5e-324::double::varchar,
+                    1e15::double::varchar, 1e-4::float::varchar,
+                    '-0'::double::varchar, 'inf'::float::varchar",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Text("1e+300".into()),
+            Text("-1.25e+16".into()),
+            Text("1e-05".into()),
+            Text("-2.5e-09".into()),
+            Text("1e-10".into()),
+            Text("5e-324".into()),
+            Text("1000000000000000.0".into()),
+            Text("0.0001".into()),
+            Text("-0.0".into()),
+            Text("inf".into()),
+        ]]
+    );
+}
+
+#[test]
 fn null_order_is_session_local_and_resolved_when_each_statement_runs() {
     let mut db = Session::default();
     let query = "values (1),(null) order by all desc limit 1";
