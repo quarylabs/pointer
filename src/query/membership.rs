@@ -1,4 +1,6 @@
-use super::{Catalog, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value};
+use super::{
+    Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
+};
 use std::sync::{Arc, OnceLock};
 
 type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
@@ -20,6 +22,8 @@ enum Target {
 pub(crate) struct Input {
     query: Query,
     target: Target,
+    pub(super) projected: bool,
+    pub(crate) unused: bool,
 }
 
 impl Input {
@@ -31,12 +35,22 @@ impl Input {
         let column = match self.target {
             Target::Subquery(cell, kind) => {
                 return cell
-                    .set(Prepared::new(catalog, self.query, kind, update)?)
+                    .set(Prepared::new(
+                        catalog,
+                        self.query,
+                        kind,
+                        update,
+                        self.unused,
+                    )?)
                     .map_err(|_| "repeated subquery input".into());
             }
             Target::Membership(column) => column,
         };
-        let table = catalog.query(self.query)?;
+        let table = if self.unused {
+            catalog.query_for_destination(self.query, Destination::Exists, None)?
+        } else {
+            catalog.query(self.query)?
+        };
         let [ty] = table.types.as_slice() else {
             return Err("IN query must return one column".into());
         };
@@ -120,6 +134,8 @@ impl Parser {
         self.inputs.push(Input {
             query,
             target: Target::Subquery(cell.clone(), kind),
+            projected: false,
+            unused: false,
         });
         Ok(Expr::Subquery(cell))
     }
@@ -137,6 +153,8 @@ impl Parser {
             self.inputs.push(Input {
                 query,
                 target: Target::Membership(column.clone()),
+                projected: false,
+                unused: false,
             });
             Candidates::Query(column)
         } else {
@@ -391,7 +409,13 @@ pub(crate) struct Probe {
 }
 
 impl Prepared {
-    fn new(catalog: &Catalog, mut query: Query, kind: Kind, update: bool) -> Result<Self> {
+    fn new(
+        catalog: &Catalog,
+        mut query: Query,
+        kind: Kind,
+        update: bool,
+        unused: bool,
+    ) -> Result<Self> {
         use super::{Item, Term};
         let mut outer_limit = usize::MAX;
         while query.order.is_empty()
@@ -429,8 +453,13 @@ impl Prepared {
             },
             _ => false,
         };
+        let skip_projection = unused || kind == Kind::Exists;
         if !plain_select || !query.order.is_empty() || query.offset.is_some() {
-            let mut table = catalog.query(query)?;
+            let mut table = if skip_projection {
+                catalog.query_for_destination(query, Destination::Exists, None)?
+            } else {
+                catalog.query(query)?
+            };
             table.data.rows.truncate(outer_limit);
             if kind == Kind::Exists {
                 return Ok(Self::Constant(Expr::Literal(Value::Bool(
@@ -440,7 +469,7 @@ impl Prepared {
             let [ty] = table.types.as_slice() else {
                 return Err("scalar subquery must return one column".into());
             };
-            if table.data.rows.len() > 1 {
+            if !unused && table.data.rows.len() > 1 {
                 return Err(TOO_MANY.into());
             }
             let value = table
@@ -452,7 +481,8 @@ impl Prepared {
                 .unwrap_or(Value::Null);
             return Self::scalar(*ty, value);
         }
-        for input in query.inputs {
+        for mut input in query.inputs {
+            input.unused |= skip_projection && input.projected;
             input.prepare(catalog, update)?;
         }
         let Some(Term::Select {
@@ -500,7 +530,10 @@ impl Prepared {
         // Release a self-contained scan before materializing sibling inputs.
         // A failed local bind is retried with the enclosing scope at bind time.
         if let Ok(local) = probe.bound(&names, &columns) {
-            return local.materialize(if catalog.schema_only { &[] } else { &rows });
+            return local.materialize(
+                if catalog.schema_only { &[] } else { &rows },
+                skip_projection,
+            );
         }
         // Only correlated probes need a snapshot that outlives this scan.
         probe.rows = Arc::new(rows.into_owned());
@@ -594,14 +627,13 @@ impl Probe {
         }
     }
 
-    // Preserve eager projection errors for uncorrelated inputs.
-    fn materialize(&self, rows: &[crate::Row]) -> Result<Prepared> {
+    fn materialize(&self, rows: &[crate::Row], skip_projection: bool) -> Result<Prepared> {
         let mut count: usize = 0;
         let mut value = Value::Null;
         for row in rows {
             if self.matches(row)? {
-                for expr in &self.projection {
-                    let projected = expr.eval(row)?;
+                if !skip_projection {
+                    let projected = self.projection[0].eval(row)?;
                     if count == 0 {
                         value = projected;
                     }
@@ -611,7 +643,7 @@ impl Probe {
         }
         let count = count.min(self.limit);
         if let Some(ty) = self.scalar_type {
-            if count > 1 {
+            if !skip_projection && count > 1 {
                 return Err(TOO_MANY.into());
             }
             Prepared::scalar(ty, if count == 0 { Value::Null } else { value })
@@ -683,7 +715,7 @@ fn uncorrelated_exists_releases_scan_before_outer_binding() {
         ..Query::default()
     };
     assert!(matches!(
-        Prepared::new(&Catalog::default(), query, Kind::Exists, false),
+        Prepared::new(&Catalog::default(), query, Kind::Exists, false, false),
         Ok(Prepared::Constant(Expr::Literal(Value::Bool(true))))
     ));
 }

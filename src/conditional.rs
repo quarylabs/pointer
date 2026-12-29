@@ -14,7 +14,37 @@ struct Arm {
     result: Expr,
 }
 
+fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
+    match (operand, test) {
+        (None, Expr::Literal(_)) => test.matches_filter(&[], true).ok(),
+        (None, Expr::Binary(l, _, r))
+            if matches!((&**l, &**r), (Expr::Literal(_), Expr::Literal(_))) =>
+        {
+            test.matches_filter(&[], true).ok()
+        }
+        (Some(Expr::Literal(l)), Expr::Literal(r)) => l
+            .clone()
+            .binary(op, r.clone())
+            .ok()
+            .map(|v| v == Value::Bool(true)),
+        _ => None,
+    }
+}
+
 impl Parser {
+    // Constant CASE arms can discard scalar results, but their queries still
+    // bind and evaluate predicates. Row-dependent conditions cannot do this.
+    fn branch(&mut self, depth: u8, unused: bool) -> Result<Expr> {
+        let start = self.inputs.len();
+        let result = self.expr(0, depth)?;
+        if unused {
+            for input in &mut self.inputs[start..] {
+                input.unused = true;
+            }
+        }
+        Ok(result)
+    }
+
     pub(super) fn case_expr(&mut self, depth: u8) -> Result<Expr> {
         let operand = if self.keyword("when") {
             None
@@ -24,6 +54,7 @@ impl Parser {
             Some(value)
         };
         let mut arms = vec![];
+        let mut done = false;
         loop {
             let mut tests = vec![];
             loop {
@@ -51,16 +82,21 @@ impl Parser {
                 }
             }
             self.require("then")?;
+            let mut conditions = tests
+                .iter()
+                .map(|(op, test)| constant_condition(operand.as_ref(), op, test));
+            let unused = done || conditions.clone().all(|x| x == Some(false));
+            done |= conditions.any(|x| x == Some(true));
             arms.push(Arm {
                 tests,
-                result: self.expr(0, depth)?,
+                result: self.branch(depth, unused)?,
             });
             if !self.keyword("when") {
                 break;
             }
         }
         let fallback = if self.keyword("else") {
-            self.expr(0, depth)?
+            self.branch(depth, done)?
         } else {
             Expr::Literal(Value::Null)
         };
@@ -80,9 +116,10 @@ impl Parser {
         let expr = match name.as_str() {
             "if" => {
                 self.expect(Token::Comma)?;
-                let result = self.expr(0, depth)?;
+                let condition = constant_condition(None, &Token::Eq, &first);
+                let result = self.branch(depth, condition == Some(false))?;
                 self.expect(Token::Comma)?;
-                let fallback = self.expr(0, depth)?;
+                let fallback = self.branch(depth, condition == Some(true))?;
                 Expr::Case(Box::new(Case {
                     operand: None,
                     arms: vec![Arm {
