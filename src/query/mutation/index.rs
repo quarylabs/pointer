@@ -27,16 +27,24 @@ pub(super) struct Index {
 }
 
 impl Index {
+    fn entries(
+        slot: usize,
+        rows: &[crate::Row],
+        ids: impl Iterator<Item = u64>,
+    ) -> impl Iterator<Item = (GroupKey, u64)> {
+        rows.iter().zip(ids).filter_map(move |(row, id)| {
+            let value = &row[slot];
+            (!matches!(value, Value::Null)).then(|| (key(value), id))
+        })
+    }
+
     pub(super) fn extend(&mut self, rows: &[crate::Row], ids: impl Iterator<Item = u64>) {
         if rows.is_empty() {
             return;
         }
         let postings = Arc::make_mut(&mut self.postings);
-        for (row, id) in rows.iter().zip(ids) {
-            let value = &row[self.slot];
-            if !matches!(value, Value::Null) {
-                postings.entry(key(value)).or_default().push(id);
-            }
+        for (key, id) in Self::entries(self.slot, rows, ids) {
+            postings.entry(key).or_default().push(id);
         }
     }
 }
@@ -172,16 +180,24 @@ impl Catalog {
         if let Some(index) = stored.indexes.iter_mut().find(|i| i.slot == slot) {
             index.names.insert(key, entry);
         } else {
-            let mut index = Index {
+            let mut postings = HashMap::<GroupKey, Vec<u64>>::new();
+            let ids = stored.versions().iter().map(|v| v.0);
+            for (key, id) in Index::entries(slot, &stored.table.data.rows, ids) {
+                if postings.len() == postings.capacity() && !postings.contains_key(&key) {
+                    postings
+                        .try_reserve(1)
+                        .map_err(|_| "not enough memory for index")?;
+                }
+                let list = postings.entry(key).or_default();
+                list.try_reserve(1)
+                    .map_err(|_| "not enough memory for index")?;
+                list.push(id);
+            }
+            stored.indexes.push(Index {
                 slot,
                 names: HashMap::from([(key, entry)]),
-                postings: Default::default(),
-            };
-            index.extend(
-                &stored.table.data.rows,
-                stored.versions().iter().map(|v| v.0),
-            );
-            stored.indexes.push(index);
+                postings: Arc::new(postings),
+            });
         }
         stored.schema = Arc::new(());
         Ok(())
@@ -242,6 +258,14 @@ impl StoredTable {
         }
     }
 
+    pub(in crate::query) fn index_definitions(&self) -> Vec<(String, String)> {
+        self.indexes
+            .iter()
+            .flat_map(|index| index.names.values())
+            .map(|entry| (entry.name.clone(), entry.column.clone()))
+            .collect()
+    }
+
     pub(super) fn rebuild_indexes(&mut self) {
         for index in &mut self.indexes {
             index.postings = Default::default();
@@ -271,7 +295,15 @@ impl StoredTable {
         };
         let index = self.indexes.iter().find(|i| i.slot == slot)?;
         let value = expr.eval(&[]).ok()?;
-        if self.table.types[slot].common(value.ty()) == Type::Mixed {
+        let ty = self.table.types[slot];
+        // Floating comparisons round wide integers, unlike exact integer postings.
+        if matches!(ty.common(value.ty()), Type::Mixed | Type::TextList)
+            || matches!(
+                (ty, value.ty()),
+                (Type::BigInt | Type::HugeInt, Type::Float | Type::Double)
+                    | (Type::Float | Type::Double, Type::BigInt | Type::HugeInt)
+            )
+        {
             return None;
         }
         let versions = self.versions();
@@ -315,6 +347,35 @@ mod tests {
             indexed,
             check(db, &format!("select * from t where k+0={k}"), None)
         );
+    }
+
+    #[test]
+    fn upsert_and_restart_keep_index_entries_current() {
+        let mut db = Session::default().load_temporary().unwrap();
+        db.execute(
+            "create table t(id int primary key, k int); insert into t values (1,7);
+            create index idx on t(k); insert into t values (1,8),(2,8)
+            on conflict(id) do update set k=excluded.k",
+        )
+        .unwrap();
+        compare(&mut db, 7, 0);
+        compare(&mut db, 8, 2);
+        let mut db = db.restart().unwrap();
+        compare(&mut db, 8, 2);
+        db.execute("drop index idx").unwrap();
+    }
+
+    #[test]
+    fn floating_comparison_of_wide_keys_matches_scan() {
+        let mut db = Session::default();
+        db.execute("create table t(k bigint); insert into t values (9007199254740993); create index idx on t(k)").unwrap();
+        let rows = check(
+            &mut db,
+            "select * from t where k=cast(9007199254740992 as double)",
+            None,
+        );
+        assert_eq!(rows.len(), 1);
+        check(&mut db, "select * from t where k=9007199254740992", Some(0));
     }
 
     #[test]
@@ -422,6 +483,49 @@ mod tests {
         );
         compare(&mut db, 5, 0);
         compare(&mut db, 9, 2);
+    }
+
+    #[test]
+    fn transaction_edits_match_appended_keys_and_report_counts() {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(k int, v int); insert into t values (1,0); create index a on t(k)",
+        )
+        .unwrap();
+        for (sql, remaining) in [
+            ("update t set k=2 where k=1", 2),
+            ("delete from t where k=1", 0),
+        ] {
+            db.execute("begin; insert into t values (1,1)").unwrap();
+            assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Value::BigInt(2)]]);
+            compare(&mut db, 1, 0);
+            compare(&mut db, 2, remaining);
+            db.execute("rollback").unwrap();
+        }
+        db.execute("begin; insert into t values (1,1)").unwrap();
+        assert!(db.execute("alter table t drop column k").is_err());
+        db.execute("rollback").unwrap();
+        compare(&mut db, 1, 1);
+    }
+
+    #[test]
+    fn returning_errors_leave_indexed_keys_unchanged() {
+        let mut db = Session::default();
+        db.execute("create table t(k int, v varchar); insert into t values (1,'2'),(1,'bad'); create index idx on t(k)").unwrap();
+        assert!(
+            db.execute("update t set k=3 where k=1 returning cast(v as int)")
+                .is_err()
+        );
+        compare(&mut db, 1, 2);
+        compare(&mut db, 3, 0);
+        assert_eq!(
+            db.execute_one("update t set k=3 where k=1 returning k")
+                .unwrap()
+                .rows,
+            [vec![Value::Int(3)], vec![Value::Int(3)]]
+        );
+        compare(&mut db, 1, 0);
+        compare(&mut db, 3, 2);
     }
 
     #[test]

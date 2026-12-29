@@ -81,6 +81,21 @@ fn optional_clause_keyword_round_trips_as_index_name() {
 }
 
 #[test]
+fn restart_preserves_each_shared_index_definition() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table Items(k int); create index Alpha on Items(k);
+         create index Beta on Items(K)",
+    )
+    .unwrap();
+    let query = "select index_name, expressions, sql from duckdb_indexes() order by index_name";
+    let before = db.execute_one(query).unwrap().rows;
+    assert_eq!(before.len(), 2);
+    let mut db = db.restart().unwrap();
+    assert_eq!(db.execute_one(query).unwrap().rows, before);
+}
+
+#[test]
 fn case_only_column_rename_refreshes_every_shared_name() {
     let mut db = Session::default();
     db.execute(
@@ -155,6 +170,6 @@ fn shared_keys_have_independent_snapshot_identities() {
         b.execute_one("select count(*) from duckdb_indexes() where table_name = 't'")
             .unwrap()
             .rows,
-        [vec![Value::Int(0)]]
+        [vec![Value::BigInt(0)]]
     );
 }
