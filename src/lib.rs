@@ -258,6 +258,8 @@ struct Binding {
     slot: usize,
     // USING keeps the qualified slot, but redirects or hides the bare name and *.
     visible: Option<usize>,
+    // Distance to the first binding of this USING group, stable across input offsets.
+    using_back: usize,
 }
 
 impl Binding {
@@ -267,6 +269,7 @@ impl Binding {
             name,
             slot,
             visible: Some(slot),
+            using_back: 0,
         }
     }
 

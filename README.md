@@ -70,7 +70,9 @@ outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. USING matches all listed keys by equality and emits each key once
 in its left position for * and bare references (right value for RIGHT,
 coalesced for FULL). Qualified columns and table.* retain both inputs.
-No lateral references, hash joins or filter pushdown.
+SELECT * and table.* accept EXCLUDE with one name or a parenthesized list.
+Names may be table-qualified. For * the merged USING key appears at the
+first non-excluded member's position. No lateral references, hash joins or filter pushdown.
 
 String filters support NOT, regexp_matches (search) and regexp_full_match.
 regexp_extract returns one capture (default 0, constant index 0–9);

@@ -332,12 +332,36 @@ pub(super) enum Term {
         qualify: Option<Box<Qualify>>,
     },
 }
+// Track matches per star, independently of row count.
+#[derive(Default)]
+pub(super) struct Exclusions(HashMap<String, HashMap<Option<String>, bool>>);
+
+impl Exclusions {
+    fn matches(&mut self, binding: &super::Binding) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let Some(entries) = self.0.get_mut(&binding.name.to_ascii_lowercase()) else {
+            return false;
+        };
+        let key = if entries.contains_key(&None) {
+            &None
+        } else {
+            &binding.table
+        };
+        if let Some(found) = entries.get_mut(key) {
+            *found = true;
+            return true;
+        }
+        false
+    }
+}
+
 pub(super) enum Item {
     Window(Window, Option<String>),
-    Star,
+    Star(Option<String>, Exclusions),
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
-    QualifiedStar(String),
 }
 enum AggregateKind {
     Reduce(Reduction),
@@ -609,6 +633,7 @@ impl Input<'_> {
                         Box::new(Expr::Slot(r)),
                     ));
                     right.names[ri].visible = None;
+                    right.names[ri].using_back = left_names + ri - li;
                     if kind == Join::Right {
                         self.names[li].visible = Some(r);
                     } else if kind == Join::Full {
@@ -858,6 +883,41 @@ impl Parser {
             Err(format!("expected {k}"))
         }
     }
+    fn star(&mut self, table: Option<String>) -> Result<Item> {
+        let mut exclude = Exclusions::default();
+        if self.keyword("exclude") {
+            let list = self.eat(Token::LParen);
+            loop {
+                let (qualifier, name) = if let Token::SingleQuotedString(name) = self.peek() {
+                    let name = name.to_ascii_lowercase();
+                    self.tokens.next();
+                    (None, name)
+                } else {
+                    let first = self.ident()?;
+                    if self.eat(Token::Period) {
+                        (Some(first), self.ident()?)
+                    } else {
+                        (None, first)
+                    }
+                };
+                let entries = exclude.0.entry(name.clone()).or_default();
+                if (qualifier.is_none() && !entries.is_empty())
+                    || entries.contains_key(&None)
+                    || entries.insert(qualifier, false).is_some()
+                {
+                    return Err(format!("Duplicate entry {name} in EXCLUDE list"));
+                }
+                if !list || !self.eat(Token::Comma) || self.peek() == &Token::RParen {
+                    break;
+                }
+            }
+            if list {
+                self.expect(Token::RParen)?;
+            }
+        }
+        Ok(Item::Star(table, exclude))
+    }
+
     pub(super) fn ident(&mut self) -> Result<String> {
         Ok(self.declared_name()?.to_ascii_lowercase())
     }
@@ -1079,11 +1139,11 @@ impl Parser {
                 let mut items = vec![];
                 loop {
                     if implicit_star {
-                        items.push(Item::Star);
+                        items.push(Item::Star(None, Exclusions::default()));
                         break;
                     }
                     if self.eat(Token::Mul) {
-                        items.push(Item::Star)
+                        items.push(self.star(None)?)
                     } else if matches!(
                         self.tokens.as_slice(),
                         [Token::Word(_), Token::Period, Token::Mul, ..]
@@ -1091,7 +1151,7 @@ impl Parser {
                         let table = self.ident()?;
                         self.expect(Token::Period)?;
                         self.expect(Token::Mul)?;
-                        items.push(Item::QualifiedStar(table))
+                        items.push(self.star(Some(table))?)
                     } else if let Some(agg) = self.aggregate()? {
                         items.push(Item::Aggregate(agg, self.alias()?))
                     } else if let Some(window) = self.ranking_window()? {
@@ -1441,7 +1501,7 @@ impl Query {
                 qualify: None,
             },
         ] = self.terms.as_slice()
-            && matches!(items.as_slice(), [Item::Star])
+            && matches!(items.as_slice(), [Item::Star(None, exclude)] if exclude.0.is_empty())
             && let [from] = sources.as_slice()
             && from.joins.is_empty()
             && from.first.columns.is_empty()
@@ -1999,7 +2059,7 @@ impl Catalog {
     ) -> Result<Table> {
         let mut types = vec![];
         for item in &items {
-            if let Item::QualifiedStar(table) = item {
+            if let Item::Star(Some(table), _) = item {
                 let mut matches = sources
                     .iter()
                     .flat_map(|chain| {
@@ -2101,22 +2161,44 @@ impl Catalog {
                     .then(|| (Distinct::default(), agg.arg.ty(&columns)));
                     aggregates.push((exprs.len() - 1, agg, seen));
                 }
-                Item::Star | Item::QualifiedStar(_) => {
-                    let qualifier = if let Item::QualifiedStar(table) = item {
-                        Some(table)
-                    } else {
-                        None
-                    };
-                    let start = exprs.len();
-                    for binding in &names {
-                        if let Some(i) = binding.resolve(&qualifier) {
+                Item::Star(qualifier, mut exclude) => {
+                    let mut source = false;
+                    let mut skipped = HashSet::new();
+                    for (index, binding) in names.iter().enumerate() {
+                        if qualifier.is_some() && qualifier != binding.table {
+                            continue;
+                        }
+                        source = true;
+                        if exclude.matches(binding) {
+                            if binding.visible.is_some() {
+                                skipped.insert(index);
+                            }
+                            continue;
+                        }
+                        // Exclusions precede USING deduplication. The first surviving
+                        // member emits the merged value, not its own qualified slot.
+                        let slot = if qualifier.is_none() && binding.using_back != 0 {
+                            let leader = index - binding.using_back;
+                            if !skipped.remove(&leader) {
+                                continue;
+                            }
+                            names[leader].visible
+                        } else {
+                            binding.resolve(&qualifier)
+                        };
+                        if let Some(i) = slot {
                             out.names.push(binding.name.clone());
                             exprs.push(Expr::Slot(i));
                             types.push(columns[i]);
                         }
                     }
-                    if exprs.len() == start {
+                    if !source {
                         return Err("star requires a source".into());
+                    }
+                    for (name, entries) in exclude.0 {
+                        if entries.values().any(|found| !found) {
+                            return Err(format!("Column {name} in EXCLUDE list not found"));
+                        }
                     }
                 }
                 Item::Expression(mut x, alias) => {
@@ -2134,6 +2216,9 @@ impl Catalog {
                     exprs.push(x);
                 }
             }
+        }
+        if exprs.is_empty() {
+            return Err("SELECT list is empty after resolving * expressions".into());
         }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
