@@ -62,7 +62,11 @@ or UPDATE/DELETE. A row probe such as `(x, y) IN (SELECT a, b FROM t)` or
 `ROW(x, y) NOT IN (VALUES (1, 2))` compares fields by position. A differing
 non-NULL pair rules out a candidate even when another field is NULL. Otherwise
 a partial NULL makes the result unknown unless another row matches exactly.
-Correlated membership and general tuple values are unsupported.
+Multi-column probes also accept `=, <>, <, <=, >, >=` with ANY or ALL over
+uncorrelated subqueries. Ordered comparisons are lexicographic, with NULL
+fields sorting last. Equality and inequality use three-valued field comparisons.
+ANY is false and ALL is true on empty inputs. Correlated membership and
+general tuple values are unsupported.
 CONCAT accepts one or more arguments and skips NULLs, returning an empty string if all are NULL.
 Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
 and optional ESCAPE. Patterns match the entire value: `_` consumes one

@@ -21,12 +21,18 @@ impl Input {
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
-    Query(QueryResult),
+    Query(QueryResult, Token),
     Bound(HashSet<GroupKey>),
     Rows(RowKeys),
+    Ordered {
+        types: Vec<Type>,
+        op: Token,
+        extreme: Option<Vec<Value>>,
+    },
 }
 
 struct RowKeys {
+    unequal: bool,
     types: Vec<Type>,
     complete: HashSet<Vec<GroupKey>>,
     partial: Vec<Vec<GroupKey>>,
@@ -88,11 +94,63 @@ impl Parser {
         if min > 4 {
             return Err("unexpected row probe".into());
         }
+        if min <= 3
+            && fields.len() > 1
+            && matches!(
+                self.peek(),
+                Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
+            )
+        {
+            let op = self.tokens.next().unwrap();
+            let all = self.keyword("all");
+            if !all {
+                self.require("any")?;
+            }
+            self.expect(Token::LParen)?;
+            if !self.starts_query(0) {
+                return Err("expected row comparison subquery".into());
+            }
+            // As for scalar quantifiers, ALL is NOT ANY with the inverse comparison.
+            let op = if all {
+                match op {
+                    Token::Eq => Token::Neq,
+                    Token::Neq => Token::Eq,
+                    Token::Lt => Token::GtEq,
+                    Token::LtEq => Token::Gt,
+                    Token::Gt => Token::LtEq,
+                    Token::GtEq => Token::Lt,
+                    _ => unreachable!(),
+                }
+            } else {
+                op
+            };
+            return Ok(Expr::In(Box::new(Predicate {
+                probe: fields,
+                candidates: self.comparison_input(depth, op)?,
+                negated: all,
+                ty: Type::Null,
+            })));
+        }
         self.in_predicate(fields, depth, true)
     }
 
     pub(crate) fn membership(&mut self, probe: Expr, depth: u8) -> Result<Expr> {
         self.in_predicate(vec![probe], depth, false)
+    }
+
+    fn comparison_input(&mut self, depth: u8, op: Token) -> Result<Candidates> {
+        self.outer_depth += depth + 1;
+        let windows = self.qualify_windows.take();
+        let query = self.query(self.query_depth + 1)?;
+        self.qualify_windows = windows;
+        self.outer_depth -= depth + 1;
+        self.expect(Token::RParen)?;
+        let result = QueryResult::default();
+        self.inputs.push(Input {
+            query,
+            result: result.clone(),
+        });
+        Ok(Candidates::Query(result, op))
     }
 
     fn in_predicate(&mut self, probe: Vec<Expr>, depth: u8, require_query: bool) -> Result<Expr> {
@@ -103,18 +161,7 @@ impl Parser {
             self.expect(Token::LParen)?;
         }
         let candidates = if !list && self.starts_query(0) {
-            self.outer_depth += depth + 1;
-            let windows = self.qualify_windows.take();
-            let query = self.query(self.query_depth + 1)?;
-            self.qualify_windows = windows;
-            self.outer_depth -= depth + 1;
-            self.expect(Token::RParen)?;
-            let result = QueryResult::default();
-            self.inputs.push(Input {
-                query,
-                result: result.clone(),
-            });
-            Candidates::Query(result)
+            self.comparison_input(depth, Token::Eq)?
         } else if require_query {
             return Err("row IN requires a subquery".into());
         } else {
@@ -214,25 +261,69 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
     }
 }
 
-fn query_type(field: &Expr, columns: &[Type], other: Type) -> Result<Type> {
+fn query_type(field: &Expr, columns: &[Type], other: Type, op: &Token) -> Result<Type> {
     let ty = field.ty(columns);
     if ty != Type::Null
         && other != Type::Null
         && (ty == Type::Text) != (other == Type::Text)
-        && !matches!(field, Expr::Literal(Value::Text(_)))
+        // Equality unpacks the row; preserved tuple fields lose literal coercion.
+        && !(*op == Token::Eq && matches!(field, Expr::Literal(Value::Text(_))))
     {
         return Err("IN subquery requires an explicit cast".into());
     }
     comparison_type(ty, other)
 }
 
-impl RowKeys {
-    fn bind(probe: &[Expr], columns: &[Type], table: &super::Table) -> Result<Self> {
+// Ordered tuples have a total order with NULL last, independent of ORDER BY settings.
+fn row_order(left: &[Value], right: &[Value]) -> Result<std::cmp::Ordering> {
+    for (a, b) in left.iter().zip(right) {
+        let order = match (a, b) {
+            (Value::Null, Value::Null) => continue,
+            (Value::Null, _) => std::cmp::Ordering::Greater,
+            (_, Value::Null) => std::cmp::Ordering::Less,
+            _ => a.compare(b)?,
+        };
+        if !order.is_eq() {
+            return Ok(order);
+        }
+    }
+    Ok(std::cmp::Ordering::Equal)
+}
+
+impl Candidates {
+    fn rows(probe: &[Expr], columns: &[Type], table: &super::Table, op: &Token) -> Result<Self> {
         let types = probe
             .iter()
             .zip(&table.types)
-            .map(|(field, &other)| query_type(field, columns, other))
+            .map(|(field, &other)| query_type(field, columns, other, op))
             .collect::<Result<Vec<_>>>()?;
+        if !matches!(op, Token::Eq | Token::Neq) {
+            // Only the maximum can witness < ANY or <= ANY; use the minimum for > and >=.
+            let better = if matches!(op, Token::Lt | Token::LtEq) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            };
+            let mut extreme: Option<Vec<Value>> = None;
+            for row in &table.data.rows {
+                let values = row
+                    .iter()
+                    .zip(&types)
+                    .map(|(v, &ty)| coerce(v.clone(), ty))
+                    .collect::<Result<Vec<_>>>()?;
+                if let Some(current) = &extreme
+                    && row_order(&values, current)? != better
+                {
+                    continue;
+                }
+                extreme = Some(values);
+            }
+            return Ok(Self::Ordered {
+                types,
+                op: op.clone(),
+                extreme,
+            });
+        }
         let mut complete = HashSet::new();
         let mut partial = vec![];
         for row in &table.data.rows {
@@ -247,13 +338,16 @@ impl RowKeys {
                 complete.insert(key);
             }
         }
-        Ok(Self {
+        Ok(Self::Rows(RowKeys {
+            unequal: *op == Token::Neq,
             types,
             complete,
             partial,
-        })
+        }))
     }
+}
 
+impl RowKeys {
     fn eval(&self, fields: &[Expr], row: &[Value], negated: bool) -> Result<Value> {
         let probe = fields
             .iter()
@@ -261,7 +355,7 @@ impl RowKeys {
             .map(|(field, &ty)| Ok(GroupKey::new(&coerce(field.eval(row)?, ty)?)))
             .collect::<Result<Vec<_>>>()?;
         let has_null = probe.contains(&GroupKey::Null);
-        if !has_null && self.complete.contains(&probe) {
+        if !self.unequal && !has_null && self.complete.contains(&probe) {
             return Ok(Value::Bool(!negated));
         }
         // A NULL comparison yields unknown only if no other field rules out that row.
@@ -271,6 +365,20 @@ impl RowKeys {
                 .zip(key)
                 .all(|(a, b)| *a == GroupKey::Null || *b == GroupKey::Null || a == b)
         };
+        if self.unequal {
+            if self
+                .complete
+                .iter()
+                .chain(&self.partial)
+                .any(|key| !compatible(key))
+            {
+                return Ok(Value::Bool(!negated));
+            }
+            if !self.partial.is_empty() || (has_null && !self.complete.is_empty()) {
+                return Ok(Value::Null);
+            }
+            return Ok(Value::Bool(negated));
+        }
         if self.partial.iter().any(compatible) || (has_null && self.complete.iter().any(compatible))
         {
             Ok(Value::Null)
@@ -302,7 +410,10 @@ impl Predicate {
     pub(crate) fn depends_only_on(&self, slot: usize) -> bool {
         self.probe.iter().all(|field| field.depends_only_on(slot))
             && match &self.candidates {
-                Candidates::Query(_) | Candidates::Bound(_) | Candidates::Rows(_) => true,
+                Candidates::Query(..)
+                | Candidates::Bound(_)
+                | Candidates::Rows(_)
+                | Candidates::Ordered { .. } => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
                     xs.iter().all(|x| x.depends_only_on(slot))
                 }
@@ -319,23 +430,23 @@ impl Predicate {
         }
         let mut ty = self.probe[0].ty(columns);
         match &mut self.candidates {
-            Candidates::Query(result) => {
+            Candidates::Query(result, op) => {
                 let table = result.get().ok_or("unresolved IN query")?;
                 if table.types.len() != self.probe.len() {
                     return Err("IN subquery column count mismatch".into());
                 }
                 if self.probe.len() > 1 {
-                    self.candidates = Candidates::Rows(RowKeys::bind(&self.probe, columns, table)?);
+                    self.candidates = Candidates::rows(&self.probe, columns, table, op)?;
                     return Ok(());
                 }
-                ty = query_type(&self.probe[0], columns, table.types[0])?;
+                ty = query_type(&self.probe[0], columns, table.types[0], op)?;
                 let mut keys = HashSet::new();
                 for row in &table.data.rows {
                     keys.insert(GroupKey::new(&coerce(row[0].clone(), ty)?));
                 }
                 self.candidates = Candidates::Bound(keys);
             }
-            Candidates::Bound(_) | Candidates::Rows(_) => {
+            Candidates::Bound(_) | Candidates::Rows(_) | Candidates::Ordered { .. } => {
                 return Ok(());
             }
             Candidates::List(xs, element) => {
@@ -375,7 +486,27 @@ impl Predicate {
     pub(crate) fn eval(&self, row: &[Value], filter: bool) -> Result<Value> {
         let scalar = || coerce(self.probe[0].eval(row)?, self.ty);
         let (matched, unknown) = match &self.candidates {
-            Candidates::Query(_) => return Err("unbound IN query".into()),
+            Candidates::Query(..) => return Err("unbound IN query".into()),
+            Candidates::Ordered { types, op, extreme } => {
+                let probe = self
+                    .probe
+                    .iter()
+                    .zip(types)
+                    .map(|(field, &ty)| coerce(field.eval(row)?, ty))
+                    .collect::<Result<Vec<_>>>()?;
+                let Some(extreme) = extreme else {
+                    return Ok(Value::Bool(self.negated));
+                };
+                let order = row_order(&probe, extreme)?;
+                let matched = match op {
+                    Token::Lt => order.is_lt(),
+                    Token::LtEq => order.is_le(),
+                    Token::Gt => order.is_gt(),
+                    Token::GtEq => order.is_ge(),
+                    _ => unreachable!(),
+                };
+                (matched, false)
+            }
             Candidates::Rows(keys) => return keys.eval(&self.probe, row, self.negated),
             Candidates::Bound(keys) => {
                 let probe = scalar()?;

@@ -178,6 +178,86 @@ fn row_subqueries_bind_each_field_and_check_width_before_lookup() {
 }
 
 #[test]
+fn quantified_rows_compare_lexicographically_with_nulls_last() {
+    let out = Session::default()
+        .execute_one(
+            "select row(0, null) < any(select 1, null),
+                (null, 1) < all(values (null, 2), (null, 1)),
+                (1, 2, 3) >= all(values (1, 2, 3), (0, 3, 4)),
+                (1, null) > any(values (1, null), (1, 3)),
+                (1, 3) <= any(values (1, 3), (1, 2)),
+                (1, 3) > all(values (0, 4), (1, 4)),
+                (null, 1) < all(select 1, 2 where false),
+                (1, 2) >= any(select 1, 2 limit 0)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Bool(true),
+            Bool(false),
+            Bool(true),
+            Bool(true),
+            Bool(true),
+            Bool(false),
+            Bool(true),
+            Bool(false)
+        ]]
+    );
+}
+
+#[test]
+fn quantified_row_mismatch_overrides_unknown() {
+    let out = Session::default()
+        .execute_one(
+            "select (x,y) <> any(values (1,null::int),(1,2)),
+                (x,y) = all(values (1,null::int),(1,2)),
+                (x,y) = any(values (1,null::int),(1,2)),
+                (x,y) <> all(values (1,null::int),(1,2)),
+                (x,y) != any(select 1,2 where false)
+         from (values (1,2),(null,3),(2,null)) t(x,y)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Null, Null, Bool(true), Bool(false), Bool(false)],
+            vec![Bool(true), Bool(false), Null, Null, Bool(false)],
+            vec![
+                Bool(true),
+                Bool(false),
+                Bool(false),
+                Bool(true),
+                Bool(false)
+            ],
+        ]
+    );
+}
+
+#[test]
+fn quantified_rows_check_types_and_arity_before_lookup() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select (1::int, 2::int) <> any(select 1::bigint, 3::bigint),
+                ('01', 2) = any(select 1, 2)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true); 2]]
+    );
+    for sql in [
+        "select (1,2) > any(select 1 where false)",
+        "select (1,2) = all(select 1,2,3)",
+        "select ('1',2) <> any(select 1,2)",
+        "select (1,2) < all(select '1'::varchar,2)",
+        "select (1,2) <> any(select x,2) from (values (1)) t(x)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn mutation_subqueries_see_the_statement_snapshot() {
     let mut db = Session::default();
     db.execute(
