@@ -1,6 +1,7 @@
 mod constraint;
 mod inspect;
 mod json_scan;
+pub(super) use json_scan::Shape;
 pub(super) mod membership;
 mod mutation;
 mod reduction;
@@ -1907,6 +1908,7 @@ impl Catalog {
     }
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
+        let mut shapes = Vec::new().into_iter();
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
                 &self
@@ -1921,7 +1923,11 @@ impl Catalog {
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
-            Relation::Json(scan) => Cow::Owned(scan.read(self)?),
+            Relation::Json(scan) => {
+                let (table, schema) = scan.read(self)?;
+                shapes = schema.into_iter();
+                Cow::Owned(table)
+            }
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
@@ -1942,11 +1948,13 @@ impl Catalog {
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                super::Binding::new(
+                let mut binding = super::Binding::new(
                     qualifier.clone(),
                     source.columns.get(i).unwrap_or(name).clone(),
                     i,
-                )
+                );
+                binding.shape = shapes.next().map(Arc::new);
+                binding
             })
             .collect();
         if let Some(predicate) = filter {

@@ -204,3 +204,22 @@ fn nonfinite_values_in_inferred_and_declared_columns() {
         assert_eq!(out.rows[2][0], Value::Real(f64::NEG_INFINITY));
     }
 }
+
+#[test]
+fn scalar_projections_retain_inferred_types() {
+    let mut session = fixture(r#"[{"id":1,"obj":{"n":3}},{"id":2,"obj":{"n":null}}]"#);
+    session
+        .execute_one(
+            "create table result as select obj.n as n from read_json('data/json/input.json')",
+        )
+        .unwrap();
+    assert_eq!(
+        session
+            .execute_one("select coalesce(n,0) from result")
+            .unwrap()
+            .rows,
+        [vec![Value::BigInt(3)], vec![Value::BigInt(0)]]
+    );
+    let out=session.execute_one("select coalesce(obj.n,0) from read_json('data/json/input.json',map_inference_threshold=1)").unwrap();
+    assert_eq!(out.rows, [vec![Value::BigInt(3)], vec![Value::BigInt(0)]]);
+}

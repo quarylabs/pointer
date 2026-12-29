@@ -145,7 +145,7 @@ impl Scan {
         Ok(Some(scan))
     }
 
-    pub(super) fn read(self, catalog: &Catalog) -> Result<Table> {
+    pub(super) fn read(self, catalog: &Catalog) -> Result<(Table, Vec<Shape>)> {
         let text = catalog
             .json_fixtures
             .get(&self.name)
@@ -207,10 +207,11 @@ impl Scan {
             }
             data.rows.push(row);
         }
-        Ok(Table {
+        let table = Table {
             types: columns.iter().map(|(_, s)| s.ty()).collect(),
             data,
-        })
+        };
+        Ok((table, columns.into_iter().map(|(_, shape)| shape).collect()))
     }
 }
 
@@ -266,7 +267,7 @@ impl Budget {
     }
 }
 
-enum Shape {
+pub(crate) enum Shape {
     Scalar(Type),
     List(Box<Shape>),
     Struct(Vec<(String, Shape)>),
@@ -274,6 +275,18 @@ enum Shape {
 }
 
 impl Shape {
+    pub(crate) fn field_type(&self, name: &str) -> Result<Type> {
+        match self {
+            Self::Struct(fields) => fields
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, shape)| shape.ty())
+                .ok_or_else(|| format!("unknown struct field {name}")),
+            Self::Map(item) => Ok(item.ty()),
+            _ => Err("expected struct or map".into()),
+        }
+    }
+
     fn ty(&self) -> Type {
         match self {
             Self::Scalar(t) => *t,

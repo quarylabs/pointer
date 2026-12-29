@@ -273,6 +273,7 @@ impl Parser {
 }
 #[derive(Clone)]
 struct Binding {
+    shape: Option<Arc<query::Shape>>,
     table: Option<String>,
     name: String,
     slot: usize,
@@ -286,6 +287,7 @@ impl Binding {
             table,
             name,
             slot,
+            shape: None,
             visible: Some(slot),
         }
     }
@@ -338,7 +340,7 @@ enum Expr {
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
-    Field(usize, String),
+    Field(usize, String, Type),
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
@@ -364,7 +366,7 @@ impl Expr {
                 args.iter().all(|arg| arg.depends_only_on(slot))
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
-            Self::Slot(i) | Self::Field(i, _) => *i == slot,
+            Self::Slot(i) | Self::Field(i, ..) => *i == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Json(_, x, path) => {
@@ -427,10 +429,14 @@ impl Expr {
                 } else if let Some(parent) = qualifier
                     && !(parent == "alias"
                         && aliases.iter().any(|a| a.name.eq_ignore_ascii_case(name)))
-                    && let Some((_, i)) = Binding::lookup(names, &None, parent)?
+                    && let Some((binding, i)) = Binding::lookup(names, &None, parent)?
                     && matches!(columns[offset + i], Type::Struct | Type::Map)
                 {
-                    *self = Self::Field(offset + i, name.clone());
+                    let ty = match &names[binding].shape {
+                        Some(shape) => shape.field_type(name)?,
+                        None => Type::Mixed,
+                    };
+                    *self = Self::Field(offset + i, name.clone(), ty);
                     return Ok(());
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
                     let mut matches = aliases
@@ -477,7 +483,7 @@ impl Expr {
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
-            Self::Field(..) => Type::Mixed,
+            Self::Field(_, _, ty) => *ty,
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
@@ -643,7 +649,7 @@ impl Expr {
                 }
             }
             Self::Slot(i) => Ok(row[*i].clone()),
-            Self::Field(i, name) => match &row[*i] {
+            Self::Field(i, name, _) => match &row[*i] {
                 Value::Null => Ok(Value::Null),
                 Value::Struct(fields) => fields
                     .iter()
