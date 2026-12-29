@@ -43,6 +43,8 @@ empty text becomes one zero bit. Numeric casts use the full bit pattern
 rejects wider inputs, even with leading zeroes. For example, `'11111111'::BIT::INT`
 is 255 but `(-1)::BIT::INT` is -1. `get_bit(bits, index)` returns an INTEGER
 digit starting at index zero on the left. Out-of-range indexes raise an error.
+`set_bit(bits, index, digit)` returns a new BIT with that digit replaced by
+0 or 1. Both functions propagate NULL.
 
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).

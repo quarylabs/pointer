@@ -199,3 +199,54 @@ fn get_bit_checks_bounds_and_argument_types() {
         assert!(db.execute_one(&sql).unwrap_err().contains("Binder Error"));
     }
 }
+
+#[test]
+fn set_bit_returns_new_bit_digits_without_mutating_input() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t (b bit, i int, d int);
+        insert into t values ('001', 0, 1), ('111', 2, 0), ('0', 0, 0);",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select set_bit(b,i,d), b, get_bit(set_bit(b,i,d),i) from t")
+        .unwrap();
+    for (row, (updated, original, digit)) in
+        out.rows
+            .iter()
+            .zip([("101", "001", 1), ("110", "111", 0), ("0", "0", 0)])
+    {
+        assert!(matches!(&row[0], Bit(x) if x.to_string() == updated));
+        assert_eq!(row[1].to_string(), original);
+        assert_eq!(row[2], Int(digit));
+    }
+    assert_eq!(out.rows.len(), 3);
+    let out = db.execute_one("select set_bit('bad',null,1),set_bit(null::bit,-1,7),set_bit('0',-1,null),set_bit('001','1','1')::varchar").unwrap();
+    assert_eq!(out.rows, [vec![Null, Null, Null, Text("011".into())]]);
+}
+
+#[test]
+fn set_bit_validates_digit_before_index() {
+    let mut db = Session::default();
+    for index in [-1, 3, i32::MAX] {
+        let sql = format!("select set_bit('001'::bit, {index}, 1)");
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            format!("Out of Range Error: bit index {index} out of valid range (0..2)")
+        );
+    }
+    for args in ["'11111'::bit, 2, 7", "'0', 6, -1"] {
+        assert_eq!(
+            db.execute_one(&format!("select set_bit({args})"))
+                .unwrap_err(),
+            "Invalid Input Error: The new bit must be 1 or 0"
+        );
+    }
+    for args in ["'1'::varchar,0,1", "1,0,1", "'1',0::bigint,1", "'1',0,true"] {
+        assert!(
+            db.execute_one(&format!("select set_bit({args})"))
+                .unwrap_err()
+                .contains("Binder Error")
+        );
+    }
+}

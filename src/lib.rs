@@ -137,12 +137,20 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Expr::Concat(args)
+        } else if self.function("set_bit") {
+            let bits = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let index = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let digit = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::SetBit(Box::new([bits, index, digit]))
         } else if self.function("get_bit") {
             let bits = self.expr(0, depth + 1)?;
             self.expect(Token::Comma)?;
             let index = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
-            Expr::GetBit(Box::new(bits), Box::new(index))
+            Expr::GetBit(Box::new([bits, index]))
         } else if self.function("getvariable") {
             // Resolve names before rows exist, never against QUALIFY window slots.
             let windows = self.qualify_windows.take();
@@ -318,7 +326,8 @@ enum Expr {
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
-    GetBit(Box<Expr>, Box<Expr>),
+    GetBit(Box<[Expr; 2]>),
+    SetBit(Box<[Expr; 3]>),
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
@@ -357,11 +366,11 @@ impl Expr {
             }
             Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::GetBit(l, r)
-            | Self::Binary(l, _, r)
-            | Self::And(l, r)
-            | Self::Or(l, r)
-            | Self::NullIf(l, r) => l.depends_only_on(slot) && r.depends_only_on(slot),
+            Self::GetBit(args) => args.iter().all(|x| x.depends_only_on(slot)),
+            Self::SetBit(args) => args.iter().all(|x| x.depends_only_on(slot)),
+            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+                l.depends_only_on(slot) && r.depends_only_on(slot)
+            }
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
@@ -380,17 +389,21 @@ impl Expr {
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
             )?,
-            Self::GetBit(bits, index) => {
-                for (arg, expected) in [(bits, Type::Bit), (index, Type::Int)] {
+            Self::GetBit(_) | Self::SetBit(_) => {
+                let (args, signature) = match self {
+                    Self::GetBit(args) => (args.as_mut_slice(), "get_bit(BIT, INTEGER)"),
+                    Self::SetBit(args) => (args.as_mut_slice(), "set_bit(BIT, INTEGER, INTEGER)"),
+                    _ => unreachable!(),
+                };
+                for (i, arg) in args.iter_mut().enumerate() {
+                    let expected = if i == 0 { Type::Bit } else { Type::Int };
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                     let ty = arg.ty(columns);
                     if ty != expected
                         && ty != Type::Null
-                        && !matches!(**arg, Self::Literal(Value::Text(_)))
+                        && !matches!(arg, Self::Literal(Value::Text(_)))
                     {
-                        return Err(
-                            "Binder Error: No function matches get_bit(BIT, INTEGER)".into()
-                        );
+                        return Err(format!("Binder Error: No function matches {signature}"));
                     }
                 }
             }
@@ -456,6 +469,7 @@ impl Expr {
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::GetBit(..) => Type::Int,
+            Self::SetBit(_) => Type::Bit,
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
@@ -611,7 +625,25 @@ impl Expr {
                 }
                 Ok(Value::Null)
             }
-            Self::GetBit(bits, index) => {
+            Self::SetBit(args) => {
+                let [bits, index, digit] = args.as_ref();
+                let (bits, index, digit) = (bits.eval(row)?, index.eval(row)?, digit.eval(row)?);
+                if bits == Value::Null || index == Value::Null || digit == Value::Null {
+                    return Ok(Value::Null);
+                }
+                match (
+                    bits.cast(Type::Bit)?,
+                    index.cast(Type::Int)?,
+                    digit.cast(Type::Int)?,
+                ) {
+                    (Value::Bit(bits), Value::Int(index), Value::Int(digit)) => {
+                        bits.set_bit(index, digit).map(Value::Bit)
+                    }
+                    _ => Err("set_bit expects BIT, INTEGER and INTEGER".into()),
+                }
+            }
+            Self::GetBit(args) => {
+                let [bits, index] = args.as_ref();
                 let bits = bits.eval(row)?;
                 let index = index.eval(row)?;
                 if matches!(bits, Value::Null) || matches!(index, Value::Null) {
