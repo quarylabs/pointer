@@ -3,7 +3,7 @@
 //! comments, statement boundaries and unfinished tokens.
 use super::{Catalog, Expr, Output, Result, Table, Token, Type, Value, grammar};
 
-const OPERATORS: &[u8] = b"+-*/%^<>=~!@&|";
+const OPERATORS: &[u8] = b"+-*/%^<>=~!@&|\\";
 const SINGLE: &[u8] = b"(){}[],:?$#";
 
 fn quoted(bytes: &[u8], prefix: usize) -> Option<usize> {
@@ -83,8 +83,19 @@ fn number(b: &[u8]) -> usize {
     i
 }
 
+// Parser::StripUnicodeSpaces treats these as separators outside quoted text.
+// Highlighting must instead preserve the source tokens and offsets.
+fn parser_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{a0}' | '\u{2000}'
+            ..='\u{200b}' | '\u{202f}' | '\u{205f}' | '\u{2060}' | '\u{3000}' | '\u{feff}'
+    )
+}
+
 fn scan<'a>(
     sql: &'a str,
+    unicode_spaces: bool,
     mut emit: impl FnMut(usize, &'static str, &'a str, bool) -> Result<()>,
 ) -> Result<bool> {
     let mut pos = 0;
@@ -158,15 +169,22 @@ fn scan<'a>(
             }
             c if SINGLE.contains(&c) => (1, "OPERATOR"),
             _ => {
-                let n = b
-                    .iter()
-                    .position(|&c| {
+                let n = rest
+                    .find(|c: char| {
+                        if !c.is_ascii() {
+                            return unicode_spaces && parser_space(c);
+                        }
+                        let c = c as u8;
                         c.is_ascii_whitespace()
                             || OPERATORS.contains(&c)
                             || (c != b'$' && SINGLE.contains(&c))
                             || b"';`\".".contains(&c)
                     })
                     .unwrap_or(b.len());
+                if n == 0 {
+                    pos += rest.chars().next().unwrap().len_utf8();
+                    continue;
+                }
                 (n, "IDENTIFIER")
             }
         };
@@ -197,7 +215,7 @@ pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
         || (sql.contains('$') && !sql.is_ascii())
         || sql.contains("/*")
     {
-        scan(sql, |pos, label, word, unfinished| {
+        scan(sql, false, |pos, label, word, unfinished| {
             if label == "STRING_LITERAL" && word.starts_with('$') {
                 let n = dollar_marker(word.as_bytes()).unwrap();
                 let tag = &word[1..n - 1];
@@ -237,7 +255,7 @@ fn highlight(sql: &str) -> Result<Vec<crate::Row>> {
     let mut starts = Vec::new();
     let mut labels = Vec::new();
     let mut words = Vec::new();
-    let unfinished = scan(sql, |pos, label, word, _| {
+    let unfinished = scan(sql, false, |pos, label, word, _| {
         if words.len() >= super::super::MAX_PRODUCT_ROWS {
             return Err("token limit".into());
         }
@@ -267,24 +285,64 @@ fn highlight(sql: &str) -> Result<Vec<crate::Row>> {
 }
 
 impl Catalog {
-    pub(in crate::query) fn sql_tokenize(&self, mut arg: Expr) -> Result<Table> {
+    fn sql_text(&self, mut arg: Expr, function: &str) -> Result<Option<String>> {
         arg.bind(&[], &[])?;
-        let rows = if self.schema_only {
-            vec![]
-        } else {
-            match arg.eval(&[])? {
-                Value::Text(sql) => highlight(&sql)?,
-                Value::Null => {
-                    return Err("sql_auto_complete first parameter cannot be NULL".into());
-                }
-                _ => return Err("sql_tokenize requires VARCHAR".into()),
-            }
+        if self.schema_only {
+            return Ok(None);
+        }
+        match arg.eval(&[])? {
+            Value::Text(sql) => Ok(Some(sql)),
+            Value::Null => Err("sql_auto_complete first parameter cannot be NULL".into()),
+            _ => Err(format!("{function} requires VARCHAR")),
+        }
+    }
+
+    pub(in crate::query) fn sql_tokenize(&self, arg: Expr) -> Result<Table> {
+        let rows = match self.sql_text(arg, "sql_tokenize")? {
+            Some(sql) => highlight(&sql)?,
+            None => vec![],
         };
         Ok(Table {
             types: vec![Type::Int, Type::Text, Type::Text],
             data: Output {
                 names: ["start", "token_type", "word"].map(String::from).to_vec(),
                 rows,
+            },
+        })
+    }
+}
+
+// CheckPEGParserBind at 0a7e8df597 returns when TokenizeInput is false.
+// Only autocomplete emits END_OF_INPUT_AUTOCOMPLETE, so the parser behavior
+// reports lexical errors but never reaches the Program matcher.
+fn check_peg_input(sql: &str) -> Result<()> {
+    scan(sql, true, |_, label, word, unfinished| {
+        if unfinished {
+            match label {
+                "COMMENT" => return Err(format!("unterminated /* comment at or near \"{word}\"")),
+                "IDENTIFIER" => return Err("unterminated quoted identifier".into()),
+                // Dollar strings use PushToken, not the throwing OnLastToken.
+                "STRING_LITERAL" if !word.starts_with('$') => {
+                    return Err("unterminated string literal".into());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+impl Catalog {
+    pub(in crate::query) fn check_peg_parser(&self, arg: Expr) -> Result<Table> {
+        if let Some(sql) = self.sql_text(arg, "check_peg_parser")? {
+            check_peg_input(&sql)?;
+        }
+        Ok(Table {
+            types: vec![Type::Bool],
+            data: Output {
+                names: vec!["success".into()],
+                rows: vec![],
             },
         })
     }

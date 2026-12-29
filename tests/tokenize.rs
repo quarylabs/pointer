@@ -262,3 +262,64 @@ fn backticks_end_words_and_shield_comment_markers() {
         ],
     );
 }
+
+#[test]
+fn peg_checker_tokenizes_without_parsing_or_running_the_input() {
+    let mut db = Session::default();
+    db.execute_one("create table kept(i int)").unwrap();
+    for sql in [
+        "",
+        "select 8//**/2; select 1 /* outer /* inner */ rest */ + 2;",
+        "select 1/**//* second */+2; -- /*",
+        "select 1 +",
+        "select * from missing",
+        "insert into kept values (1); drop table kept;",
+        "select '/*', \"/*\", $tag$/*$tag$",
+        "select $tag$unfinished /*",
+        r"select a\$tag$/*$tag$",
+        "select\u{2002}E'x\\''",
+    ] {
+        let out = db
+            .execute_one(&format!("CALL check_peg_parser($input${sql}$input$)"))
+            .unwrap();
+        assert_eq!(out.names, ["success"]);
+        assert!(out.rows.is_empty());
+    }
+    assert!(db.execute_one("select 1 +").is_err());
+    assert!(db.execute_one("from kept").unwrap().rows.is_empty());
+    let out = db
+        .execute_one(
+            "select check_peg_parser.success from check_peg_parser(concat('select ', '1'))",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["success"]);
+    assert!(out.rows.is_empty());
+}
+
+#[test]
+fn peg_checker_rejects_lexical_and_argument_errors() {
+    let mut db = Session::default();
+    for (sql, message) in [
+        ("select 1 /* /* */", "unterminated /* comment"),
+        ("select 8//*", "unterminated /* comment"),
+        ("select 1 -- /*\r/*", "unterminated /* comment"),
+        ("select 'a''", "unterminated string literal"),
+        ("select E'x\\'", "unterminated string literal"),
+        ("select\"a", "unterminated quoted identifier"),
+        ("select`a", "unterminated quoted identifier"),
+    ] {
+        let err = db
+            .execute_one(&format!("call check_peg_parser($input${sql}$input$)"))
+            .unwrap_err();
+        assert!(err.contains(message), "{sql}: {err}");
+    }
+    for sql in [
+        "call check_peg_parser(NULL)",
+        "call check_peg_parser(1)",
+        "call check_peg_parser()",
+        "call check_peg_parser('a', 'b')",
+        "from check_peg_parser('/*')",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}

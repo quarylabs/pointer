@@ -322,6 +322,7 @@ impl<C> SortKey<C> {
 }
 pub(super) enum Term {
     Grouped(Box<Query>),
+    CheckPeg(Box<Expr>),
     ShowTables,
     Describe(String),
     Values(Vec<Vec<Expr>>),
@@ -708,6 +709,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
+            Relation::CheckPeg(_) => Some("check_peg_parser"),
             Relation::Tokenize(_) => Some("sql_tokenize"),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
@@ -719,6 +721,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
+    CheckPeg(Box<Expr>),
     Tokenize(Box<Expr>),
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>),
@@ -915,7 +918,21 @@ impl Parser {
             Ok(None)
         }
     }
+    fn sql_argument(&mut self) -> Result<Box<Expr>> {
+        let sql = self.expr(0, 0)?;
+        self.expect(Token::RParen)?;
+        Ok(Box::new(sql))
+    }
+
     pub(super) fn statement(&mut self) -> Result<Statement> {
+        if self.at_keyword(1, "check_peg_parser") && self.keyword("call") {
+            self.require("check_peg_parser")?;
+            self.expect(Token::LParen)?;
+            return Ok(Statement::Read(Query {
+                terms: vec![Term::CheckPeg(self.sql_argument()?)],
+                ..Query::default()
+            }));
+        }
         if self.keyword("create") {
             self.require("table")?;
             let if_missing = matches!(self.tokens.as_slice().get(1), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("not"))
@@ -1300,10 +1317,10 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("check_peg_parser") {
+            Relation::CheckPeg(self.sql_argument()?)
         } else if self.function("sql_tokenize") {
-            let sql = self.expr(0, 0)?;
-            self.expect(Token::RParen)?;
-            Relation::Tokenize(Box::new(sql))
+            Relation::Tokenize(self.sql_argument()?)
         } else if self.function("sql_auto_complete") {
             Relation::Autocomplete(Box::new(self.autocomplete_args()?))
         } else if self.function("pragma_database_size") {
@@ -1773,6 +1790,7 @@ impl Catalog {
                 Term::Grouped(query) => {
                     self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
                 }
+                Term::CheckPeg(arg) => self.check_peg_parser(*arg)?,
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
@@ -1913,6 +1931,7 @@ impl Catalog {
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
+            Relation::CheckPeg(arg) => Cow::Owned(self.check_peg_parser(*arg)?),
             Relation::Tokenize(arg) => Cow::Owned(self.sql_tokenize(*arg)?),
             Relation::Autocomplete(arg) => Cow::Owned(self.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
