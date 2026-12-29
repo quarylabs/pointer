@@ -22,7 +22,7 @@ pub(super) struct InsertBinding {
     items: Vec<Returning>,
     has_parameter: bool,
     columns: Option<Vec<String>>,
-    width: Option<usize>,
+    width: Result<Option<usize>>,
     conflict: Option<Box<ConflictClause>>,
     source_types: Option<Vec<(String, usize, Option<Type>)>>,
     threads: Option<Arc<OnceLock<i32>>>,
@@ -143,7 +143,7 @@ impl Parser {
                     mut lookups,
                 ) => {
                     let signature = source.insert_parameter_types(&params.slots);
-                    let width = source.insert_width(signature.is_some())?;
+                    let width = source.insert_width(signature.is_some());
                     let source_types = if !items.is_empty()
                         && conflict.is_none()
                         && !source.reads_table()
@@ -230,7 +230,7 @@ impl Session {
                 .tables
                 .get(&insert.table)
                 .ok_or_else(|| format!("unknown table {}", insert.table))?;
-            let slots = table.insert_slots(insert.columns.as_deref(), insert.width)?;
+            let slots = table.insert_slots(insert.columns.as_deref(), insert.width?)?;
             if let Some(clause) = insert.conflict {
                 table.conflict_target(&clause)?;
             }

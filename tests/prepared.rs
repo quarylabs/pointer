@@ -217,6 +217,17 @@ fn invalid_insert_targets_preserve_the_original_returning_binding() {
 }
 
 #[test]
+fn prepared_width_errors_do_not_discard_prior_statements() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    for values in ["(?, ?)", "(?), (?, ?)"] {
+        let sql = format!("insert into t values (1); prepare p as insert into t values {values}");
+        assert!(db.execute(&sql).is_err());
+    }
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(1)], [Int(1)]]);
+}
+
+#[test]
 fn unresolved_select_width_and_returning_conversion_wait_for_execute() {
     let mut db = Session::default();
     db.execute(
