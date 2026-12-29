@@ -436,3 +436,19 @@ fn exists_prunes_derived_values_but_keeps_source_dependencies() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn empty_subqueries_still_validate_pagination() {
+    let mut db = Session::default();
+    for sql in [
+        "select (select 1 limit 0 offset -1)",
+        "select exists(select 1 where false limit -1)",
+        "select (select 1 where false offset 1-2)",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap_err(),
+            "expected nonnegative row count",
+            "{sql}"
+        );
+    }
+}

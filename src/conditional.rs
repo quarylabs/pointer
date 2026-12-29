@@ -14,7 +14,7 @@ struct Arm {
 
 impl Expr {
     // Only evaluate expressions that need neither binding nor a row.
-    fn literal_expression(&self) -> bool {
+    pub(super) fn literal_expression(&self) -> bool {
         match self {
             Self::Literal(_) => true,
             Self::Cast(x, _) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {

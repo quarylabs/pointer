@@ -226,7 +226,7 @@ impl RowCount {
     fn count(self, null_value: usize, schema_only: bool) -> Result<usize> {
         match self {
             Self::Literal(n) => Ok(n),
-            Self::Expression(mut expr) if schema_only => {
+            Self::Expression(mut expr) if schema_only && !expr.literal_expression() => {
                 expr.bind(&[], &[])?;
                 Ok(null_value)
             }
