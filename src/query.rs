@@ -1859,7 +1859,8 @@ impl Catalog {
         let table = match source.relation {
             Relation::Prepared(snapshot, kind) => match kind {
                 MetadataSource::Function => Cow::Owned(prepared_table(snapshot, false)),
-                MetadataSource::PgView if self.schema_only => {
+                // PREPARE has no execution snapshot; a skipped CTAS still binds the live catalog.
+                MetadataSource::PgView if snapshot.get().is_none() => {
                     return Err("unqualified view requires catalog binding".into());
                 }
                 MetadataSource::PgView if self.tables.contains_key("pg_prepared_statements") => {

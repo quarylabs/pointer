@@ -558,3 +558,16 @@ fn quoted_metadata_view_identifiers() {
         );
     }
 }
+
+#[test]
+fn skipped_ctas_binds_the_visible_prepared_view() {
+    let mut db = Session::default();
+    let sql = "create table if not exists t as select name from pg_prepared_statements";
+    db.execute_one("create table t(i int)").unwrap();
+    db.execute_one(sql).unwrap();
+    db.execute_one("create table pg_prepared_statements(i int)")
+        .unwrap();
+    db.execute_one("create table if not exists t as select i from pg_prepared_statements")
+        .unwrap();
+    assert!(db.execute_one(sql).is_err());
+}
