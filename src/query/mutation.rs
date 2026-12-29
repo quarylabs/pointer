@@ -625,7 +625,21 @@ impl PendingAppend {
 }
 
 impl Catalog {
-    pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
+    pub(super) fn mutate(
+        &mut self,
+        name: String,
+        mut change: Mutation,
+        inputs: Vec<super::membership::Input>,
+    ) -> Result<Output> {
+        let mut deferred = vec![];
+        let update = matches!(change, Mutation::Update { .. });
+        for input in inputs {
+            if update && input.needs_fallback() {
+                deferred.push(input);
+            } else {
+                input.prepare(self, update)?;
+            }
+        }
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
@@ -652,6 +666,24 @@ impl Catalog {
             }
             _ => None,
         };
+        let update_scope = if let Mutation::Update { alias, .. } = &change {
+            let stored = self.tables.get(&name).ok_or_else(missing)?;
+            let target = alias.as_deref().unwrap_or(&name);
+            let mut bindings = stored.bindings(target);
+            let mut columns = stored.table.types.clone();
+            if let Some(input) = &source {
+                let width = bindings.len();
+                bindings.extend(input.names.iter().cloned().map(|b| b.offset(width)));
+                columns.extend_from_slice(&input.columns);
+            }
+            for mut input in deferred {
+                input.resolve_fallback(&bindings, &columns)?;
+                input.prepare(self, true)?;
+            }
+            Some((bindings, columns))
+        } else {
+            None
+        };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
@@ -676,13 +708,7 @@ impl Catalog {
             } => {
                 let target = alias.as_deref().unwrap_or(&name);
                 let mut projection = Projection::bind(stored, target, returning)?;
-                let mut bindings = stored.bindings(target);
-                let mut columns = stored.table.types.clone();
-                if let Some(input) = &source {
-                    let width = bindings.len();
-                    bindings.extend(input.names.iter().cloned().map(|b| b.offset(width)));
-                    columns.extend_from_slice(&input.columns);
-                }
+                let (bindings, columns) = update_scope.unwrap();
                 let mut updates = vec![];
                 for (col, mut expr) in assignments {
                     let slot = stored.slot(&col)?;
