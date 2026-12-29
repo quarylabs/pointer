@@ -1625,9 +1625,6 @@ impl Catalog {
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                if table.batch.is_some() {
-                    Arc::make_mut(table).expand()?;
-                }
                 let mutation::PreparedInsert {
                     rows,
                     updates,
@@ -1644,6 +1641,11 @@ impl Catalog {
                 }
                 if rows.is_empty() {
                     return Ok(output);
+                }
+                // Compact tables have no constraints or conflict targets. Validate
+                // the entire insert before allocating or replacing stored rows.
+                if table.batch.is_some() {
+                    Arc::make_mut(table).expand(rows.len())?;
                 }
                 if let Some(slot) = pending
                     && table.can_buffer_append()

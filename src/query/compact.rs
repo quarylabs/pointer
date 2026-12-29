@@ -219,17 +219,42 @@ impl StoredTable {
         Ok(Cow::Borrowed(&self.table))
     }
 
-    pub(super) fn expand(&mut self) -> Result<()> {
+    pub(super) fn expand(&mut self, additional: usize) -> Result<()> {
         if let Some(batch) = &self.batch {
             let tail = self.page(self.table.data.rows.len(), batch.len)?;
             self.table
                 .data
                 .rows
-                .try_reserve_exact(batch.len)
+                .try_reserve_exact(batch.len.saturating_add(additional))
                 .map_err(|_| MEMORY)?;
             self.table.data.rows.extend(tail.data.rows);
             self.batch = None;
         }
         Ok(())
+    }
+}
+
+#[test]
+fn rejected_writes_preserve_compact_storage() {
+    let mut db = crate::Session::default();
+    db.execute(
+        "create table s as select i from range(3) r(i);
+                create table t(i bigint, v varchar);
+                insert into t select i, concat('n', i) from s",
+    )
+    .unwrap();
+    for sql in [
+        "insert into t values ('bad','text')",
+        "update t set missing=2",
+        "alter table t drop column missing",
+    ] {
+        assert!(db.execute_one(sql).is_err());
+        assert!(db.committed.lock().unwrap().tables["t"].batch.is_some());
+        assert_eq!(
+            db.execute_one("select * from t limit 1 offset 2")
+                .unwrap()
+                .rows,
+            [vec![Value::BigInt(2), Value::Text("n2".into())]]
+        );
     }
 }
