@@ -35,12 +35,20 @@ enum Action<W> {
 
 struct Write {
     columns: Option<Vec<String>>,
-    values: Option<Vec<Expr>>,
+    values: Option<Vec<Option<Expr>>>,
 }
 
 type Assignments = Vec<(usize, Expr)>;
 
 impl Parser {
+    fn merge_value(&mut self) -> Result<Option<Expr>> {
+        if self.keyword("default") {
+            Ok(None)
+        } else {
+            self.expr(0, 0).map(Some)
+        }
+    }
+
     pub(in crate::query) fn merge_into(&mut self) -> Result<Merge> {
         self.require("into")?;
         let target = self.ident()?;
@@ -77,13 +85,20 @@ impl Parser {
                 self.require("nothing")?;
                 Action::Nothing
             } else if self.keyword("insert") {
-                let columns = self.insert_columns()?;
-                let values = if columns.is_some() || self.at_keyword(0, "values") {
+                let columns = if self.keyword("default") {
+                    self.require("values")?;
+                    Some(vec![])
+                } else {
+                    self.insert_columns()?
+                };
+                let values = if columns.as_ref().is_some_and(Vec::is_empty) {
+                    Some(vec![])
+                } else if columns.is_some() || self.at_keyword(0, "values") {
                     self.require("values")?;
                     self.expect(Token::LParen)?;
-                    let mut values = vec![self.expr(0, 0)?];
+                    let mut values = vec![self.merge_value()?];
                     while self.eat(Token::Comma) {
-                        values.push(self.expr(0, 0)?);
+                        values.push(self.merge_value()?);
                     }
                     self.expect(Token::RParen)?;
                     Some(values)
@@ -98,7 +113,8 @@ impl Parser {
             } else {
                 self.require("update")?;
                 let write = if self.keyword("set") && !self.eat(Token::Mul) {
-                    let (columns, values) = self.assignments()?.into_iter().unzip();
+                    let (columns, values) =
+                        self.assignments(Self::merge_value)?.into_iter().unzip();
                     Write {
                         columns: Some(columns),
                         values: Some(values),
@@ -184,23 +200,31 @@ impl StoredTable {
                 let slots = self
                     .insert_slots(write.columns)?
                     .unwrap_or_else(|| (0..width).collect());
-                let mut values = match write.values {
+                let values = match write.values {
                     Some(values) => values,
                     None if side == Side::TargetOnly => {
                         return Err("no source for positional MERGE".into());
                     }
                     None => {
                         let offset = if side == Side::Matched { width } else { 0 };
-                        (offset..columns.len()).map(Expr::Slot).collect()
+                        (offset..columns.len())
+                            .map(|i| Some(Expr::Slot(i)))
+                            .collect()
                     }
                 };
                 if slots.len() != values.len() {
                     return Err("MERGE column count mismatch".into());
                 }
-                for expr in &mut values {
-                    expr.bind(names, columns)?;
-                }
-                Ok(slots.into_iter().zip(values).collect())
+                slots
+                    .into_iter()
+                    .zip(values)
+                    .map(|(slot, value)| {
+                        let mut expr =
+                            value.unwrap_or_else(|| Expr::Literal(self.defaults[slot].clone()));
+                        expr.bind(names, columns)?;
+                        Ok((slot, expr))
+                    })
+                    .collect()
             };
             let action = match action {
                 Action::Update(write) => Action::Update(bind(write)?),

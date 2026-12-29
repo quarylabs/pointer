@@ -180,3 +180,26 @@ fn omitted_defaults_are_cast_before_key_validation() {
         [vec![Text("1".into()), Int(1)]]
     );
 }
+
+#[test]
+fn explicit_default_does_not_capture_a_source_name() {
+    let mut db = Session::default();
+    db.execute("create table d(i int,v int default 42); insert into d values (1,0)")
+        .unwrap();
+    count(
+        &mut db,
+        r#"merge into d using (values (1,10),(2,20),(3,30)) s(i,"default") using(i)
+        when matched then update set v=default
+        when not matched and i=2 then insert values (i,default)
+        when not matched then insert default values"#,
+        3,
+    );
+    assert_eq!(
+        db.execute_one("from d order by i nulls last").unwrap().rows,
+        [
+            vec![Int(1), Int(42)],
+            vec![Int(2), Int(42)],
+            vec![Null, Int(42)]
+        ]
+    );
+}

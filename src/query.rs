@@ -1080,7 +1080,7 @@ impl Parser {
                 self.table_alias()?
             };
             self.require("set")?;
-            let assignments = self.assignments()?;
+            let assignments = self.assignments(|p| p.expr(0, 0))?;
             let sources = self.parse_from_clause(0)?;
             if !sources.is_empty() {
                 let mut names = HashSet::from([alias.as_deref().unwrap_or(&name)]);
@@ -1315,12 +1315,15 @@ impl Parser {
         Ok(Some(list))
     }
 
-    fn assignments(&mut self) -> Result<Vec<(String, Expr)>> {
+    fn assignments<T>(
+        &mut self,
+        value: impl Fn(&mut Self) -> Result<T>,
+    ) -> Result<Vec<(String, T)>> {
         let mut assignments = vec![];
         loop {
             let column = self.ident()?;
             self.expect(Token::Eq)?;
-            assignments.push((column, self.expr(0, 0)?));
+            assignments.push((column, value(self)?));
             if !self.eat(Token::Comma) {
                 return Ok(assignments);
             }
