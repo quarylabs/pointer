@@ -1294,6 +1294,14 @@ fn coalesce_fallbacks_bind_to_their_own_select() {
 #[test]
 fn exists_resolves_coalesce_width_in_the_nearest_matching_scope() {
     let mut db = Session::default();
+    let sql = "select exists(select 1 where coalesce(1,(select 2147483647+1),v.i,-(-2147483648)::int)=1) from (values(1)) v(i)";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
+    assert_eq!(
+        db.execute_one(&sql.replace("2147483648", "2147483647"))
+            .unwrap()
+            .rows,
+        [[Bool(true)]]
+    );
     for sql in [
         "select exists(select 1 from (values(1::int)) v(i) where coalesce(1,(select 2147483647+1),i)=1)",
         "select exists(select 1 where coalesce(1,(select 2147483647+1),v.i)=1) from (values(1::int)) v(i)",
@@ -1342,4 +1350,203 @@ fn update_join_resolves_scalar_fallback_before_binding_on() {
         db.execute_one("select x from t").unwrap().rows,
         [[BigInt(3)]]
     );
+}
+
+#[test]
+fn single_row_scalar_with_explicit_zero_offset_can_fold() {
+    let mut db = Session::default();
+    for offset in ["0", "1-1", "null"] {
+        let sql =
+            format!("select (select 'bad'::int) where (select false limit 1 offset {offset})");
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+        assert!(
+            db.execute_one(&sql.replace("'bad'::int", "missing"))
+                .is_err()
+        );
+    }
+    for page in [
+        "offset 0",
+        "limit 2 offset 0",
+        "limit 1 offset 1",
+        "limit 1 offset -1",
+        "limit 1 offset missing",
+    ] {
+        let sql = format!("select (select 'bad'::int) where (select false {page})");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn first_rank_keeps_constant_siblings_live() {
+    let mut db = Session::default();
+    let sql = "select 7::bigint,row_number() over(order by i) r from (select (select 'bad'::int) i) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(7), Int(1)]]);
+    for live in [
+        sql.replace("7::bigint", "i::int"),
+        sql.replace("7::bigint", "missing"),
+        sql.replace("7::bigint", "2147483647+1"),
+        sql.replace("r=1", "r=2"),
+        sql.replace("by i", "by missing"),
+    ] {
+        assert!(db.execute_one(&live).is_err(), "{live}");
+    }
+}
+
+#[test]
+fn coalesce_respects_negation_and_conditional_fallback_widths() {
+    let mut db = Session::default();
+    for fallback in [
+        "(select -(-2147483648)::int)",
+        "-(-2147483648)::int",
+        "case when true then 1 else 2::bigint end",
+    ] {
+        let sql = format!("select coalesce(1,(select 2147483647+1),{fallback})");
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "integer overflow",
+            "{sql}"
+        );
+    }
+    for fallback in [
+        "(select -(-2147483647)::int)",
+        "(select 1)",
+        "case when true then 1 else 2 end",
+    ] {
+        let sql = format!("select coalesce(1,(select 2147483647+1),{fallback})");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]], "{sql}");
+    }
+}
+
+#[test]
+fn first_rank_preserves_membership_filters_without_evaluating_unused_keys() {
+    let mut db = Session::default();
+    let sql = "select row_number() over(order by i) r from (select (select 'bad'::int) i where 1 in (select 1)) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(1)]]);
+    assert!(
+        db.execute_one(&sql.replace("in (select 1)", "in (select 2)"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    for expr in ["missing", "'bad'::int"] {
+        assert!(
+            db.execute_one(&sql.replace("in (select 1)", &format!("in (select {expr})")))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn deferred_coalesce_keeps_selective_integer_filters() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values(1),(2),(3)")
+        .unwrap();
+    let sql = "select i,coalesce(1,(select 2147483647+1),i) from t where i=2";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(2), Int(1)]]);
+    assert!(
+        db.execute_one(&sql.replace("i=2", "i=4"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn qualify_shadowed_rank_keeps_keys_only_for_matching_sources() {
+    let mut db = Session::default();
+    for key in [
+        "'bad'::int",
+        "(select 'bad'::int)",
+        "(select 1 from range(2))",
+    ] {
+        let sql = format!(
+            "select row_number() over(order by i) r from (select {key} i,2 r) t qualify r=1"
+        );
+        for pred in ["r=1", "1=t.r", "r<=1"] {
+            assert!(
+                db.execute_one(&sql.replace("r=1", pred))
+                    .unwrap()
+                    .rows
+                    .is_empty()
+            );
+        }
+        assert!(db.execute_one(&sql.replace("r=1", "r=2")).is_err());
+        assert!(db.execute_one(&sql.replace("by i", "by missing")).is_err());
+        assert!(db.execute_one(&sql.replace(key, "missing")).is_err());
+    }
+}
+
+#[test]
+fn first_rank_scalar_siblings_still_evaluate() {
+    let mut db = Session::default();
+    let sql = "select (select 7),row_number() over(order by i) r from (select (select 'bad'::int) i) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(7), Int(1)]]);
+    assert_eq!(
+        db.execute_one(&sql.replace("(select 7)", "(select 7)+1"))
+            .unwrap()
+            .rows,
+        [[Int(8), Int(1)]]
+    );
+    let err = db
+        .execute_one(&sql.replace("select 7", "select 7 from range(2)"))
+        .unwrap_err();
+    assert!(err.contains("More than one row"));
+    for live in [
+        "i",
+        "(select missing)",
+        "(select 'bad'::int)",
+        "(select 7)+i",
+    ] {
+        assert!(db.execute_one(&sql.replace("(select 7)", live)).is_err());
+    }
+}
+
+#[test]
+fn filtered_constant_sources_skip_widened_coalesce_without_hiding_errors() {
+    let mut db = Session::default();
+    for source in [
+        "(select 2::bigint i) t",
+        "(values(2::bigint)) t(i)",
+        "(select 2::bigint j) t(i)",
+    ] {
+        for arg in [
+            "(select 2147483647+1)",
+            "(select (select 1 from range(2))+1)",
+        ] {
+            let sql = format!("select coalesce(1,{arg},i) from {source} where i=3");
+            assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+            assert!(db.execute_one(&sql.replace("i=3", "i=2")).is_err());
+            assert!(
+                db.execute_one(&sql.replace(arg, "(select missing)"))
+                    .is_err()
+            );
+        }
+    }
+    let sql = "select coalesce(1,(select 2147483647+1),i) from (values(2::bigint),(4::bigint)) t(i) where i=3";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
+}
+
+#[test]
+fn qualify_only_discards_correlated_inputs_for_rejected_source_rows() {
+    let mut db = Session::default();
+    for op in ["exists", "not exists"] {
+        let sql = format!(
+            "select {op}(select 1 where t.i=2),row_number() over(order by i) r from (select 'bad'::int i,2 r) t qualify r=1"
+        );
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+        assert!(db.execute_one(&sql.replace("t.i", "t.missing")).is_err());
+        assert!(db.execute_one(&sql.replace("r=1", "r=2")).is_err());
+        let live = sql.replace(",2 r", "");
+        assert!(db.execute_one(&live).is_err());
+        assert_eq!(
+            db.execute_one(&live.replace("'bad'::int", "2"))
+                .unwrap()
+                .rows,
+            [[Bool(op == "exists"), Int(1)]]
+        );
+        assert_eq!(
+            db.execute_one(&live.replace("t.i", "2")).unwrap().rows,
+            [[Bool(op == "exists"), Int(1)]]
+        );
+    }
 }

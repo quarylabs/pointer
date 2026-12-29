@@ -786,6 +786,90 @@ fn validate_star_sources(items: &[Item], sources: &[FromItem]) -> Result<()> {
 }
 
 impl Source {
+    fn rejects_all(&self, filter: Option<&Expr>) -> bool {
+        let Relation::Derived(query) = &self.relation else {
+            return false;
+        };
+        query.guaranteed_empty()
+            || filter.is_some_and(|expr| self.constant_filter(expr) == Some(false))
+    }
+
+    fn constant_value(&self, expr: &Expr) -> Option<Value> {
+        let Expr::Column(table, name) = expr else {
+            return expr
+                .literal_expression()
+                .then(|| expr.eval(&[]).ok())
+                .flatten();
+        };
+        if table
+            .as_deref()
+            .is_some_and(|t| Some(t) != self.qualifier())
+        {
+            return None;
+        }
+        let Relation::Derived(query) = &self.relation else {
+            return None;
+        };
+        let value = match query.terms.as_slice() {
+            [Term::Select { items, .. }] => {
+                let mut found = None;
+                for (i, item) in items.iter().enumerate() {
+                    let Item::Expression(x, _) = item else {
+                        return None;
+                    };
+                    let column = self
+                        .columns
+                        .get(i)
+                        .map(String::as_str)
+                        .or_else(|| item.alias())
+                        .or(match x {
+                            Expr::Column(_, n) => Some(n.as_str()),
+                            _ => None,
+                        })?;
+                    if column.eq_ignore_ascii_case(name) && found.replace(x).is_some() {
+                        return None;
+                    }
+                }
+                found?
+            }
+            [Term::Values(rows)] if rows.len() == 1 => {
+                let slot = self
+                    .columns
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(name))?;
+                rows[0].get(slot)?
+            }
+            _ => return None,
+        };
+        value
+            .literal_expression()
+            .then(|| value.eval(&[]).ok())
+            .flatten()
+    }
+
+    // Only fold a predicate when its inputs are fixed by the derived projection.
+    // Binding still runs on the original expressions, including discarded outputs.
+    fn constant_filter(&self, filter: &Expr) -> Option<bool> {
+        match filter {
+            Expr::Binary(
+                l,
+                op @ (Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq),
+                r,
+            ) => {
+                let (l, r) = (self.constant_value(l)?, self.constant_value(r)?);
+                if l != Value::Null
+                    && r != Value::Null
+                    && (l.integer().is_none() || r.integer().is_none())
+                {
+                    return None;
+                }
+                Some(l.binary(op, r).ok()? == Value::Bool(true))
+            }
+            Expr::IsNull(x, negated) => Some((self.constant_value(x)? == Value::Null) != *negated),
+            _ => None,
+        }
+    }
+
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
@@ -1237,10 +1321,11 @@ impl Parser {
                 let scalar_filter = !predicate.is_empty()
                     && predicate.iter().all(membership::Input::is_scalar)
                     && matches!(filter, Some(Expr::Subquery(_) | Expr::And(..)));
-                let empty = filter
-                    .as_ref()
-                    .and_then(|expr| membership::Input::folded_predicate(expr, predicate));
-                if empty == Some(false)
+                let rejected = filter.as_ref().is_some_and(|expr| {
+                    membership::Input::folded_predicate(expr, predicate) == Some(false)
+                }) || matches!(sources.as_slice(), [source] if source.joins.is_empty()
+                    && source.first.rejects_all(filter.as_ref()));
+                if rejected
                     && (group.is_some()
                         || !items.iter().any(|item| matches!(item, Item::Aggregate(..))))
                 {
@@ -2123,11 +2208,29 @@ impl Catalog {
         }
         Ok(table)
     }
+    fn bind_filter(
+        &self,
+        filter: &mut Option<Expr>,
+        deferred: Vec<membership::Input>,
+        names: &[super::Binding],
+        types: &[Type],
+    ) -> Result<()> {
+        for mut input in deferred {
+            input.resolve_fallback(names, types)?;
+            input.materialize(self)?;
+        }
+        if let Some(predicate) = filter {
+            predicate.bind(names, types)?;
+        }
+        Ok(())
+    }
+
     fn scan(
         &self,
         source: Source,
         filter: &mut Option<Expr>,
         destination: Destination<'_>,
+        deferred: Vec<membership::Input>,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
@@ -2175,9 +2278,7 @@ impl Catalog {
                 )
             })
             .collect();
-        if let Some(predicate) = filter {
-            predicate.bind(&names, &table.types)?;
-        }
+        self.bind_filter(filter, deferred, &names, &table.types)?;
         if self.schema_only {
             return Ok(Input {
                 names,
@@ -2218,12 +2319,12 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None, Destination::Read)?;
+            let mut chain = self.scan(source.first, &mut None, Destination::Read, vec![])?;
             for (kind, right, condition) in source.joins {
                 chain.join(
                     self,
                     kind,
-                    self.scan(right, &mut None, Destination::Read)?,
+                    self.scan(right, &mut None, Destination::Read, vec![])?,
                     condition,
                 )?;
             }
@@ -2254,7 +2355,6 @@ impl Catalog {
         let mut types = vec![];
         validate_star_sources(&items, &sources)?;
         let single = sources.len() == 1 && sources[0].joins.is_empty();
-        let early_filter = single && deferred.is_empty();
         let Input {
             names,
             columns,
@@ -2279,21 +2379,12 @@ impl Catalog {
             } else {
                 Destination::Read
             };
-            if early_filter {
-                self.scan(source, &mut filter, destination)?
-            } else {
-                self.scan(source, &mut None, destination)?
-            }
+            self.scan(source, &mut filter, destination, deferred)?
         } else {
-            self.scan_sources(sources)?
+            let input = self.scan_sources(sources)?;
+            self.bind_filter(&mut filter, deferred, &input.names, &input.columns)?;
+            input
         };
-        for mut input in deferred {
-            input.resolve_fallback(&names, &columns)?;
-            input.materialize(self)?;
-        }
-        if !early_filter && let Some(x) = &mut filter {
-            x.bind(&names, &columns)?;
-        }
         let group = if let Some(mut key) = group {
             key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
