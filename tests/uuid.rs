@@ -201,6 +201,29 @@ fn uuid_union_coerces_bytes_and_text_before_projection() {
 }
 
 #[test]
+fn constant_null_uuid_folds_before_later_comparison_casts() {
+    let mut db = Session::default();
+    db.execute("create table t(u uuid, s varchar); insert into t values (null, 'bad')")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select null::uuid='bad', null::uuid=s, s=null::uuid,
+            try_cast('bad' as uuid)='bad', typeof(null::uuid='bad') from t"
+        )
+        .unwrap()
+        .rows,
+        [vec![Null, Null, Null, Null, Text("BOOLEAN".into())]]
+    );
+    for sql in [
+        "select 'bad'=null::uuid",
+        "select u=s from t",
+        "select null::uuid<s from t",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn uuid_equality_accepts_bytes_but_ordering_requires_explicit_casts() {
     let mut db = Session::default();
     db.execute("create table t(u uuid,b blob,s varchar);

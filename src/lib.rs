@@ -517,7 +517,15 @@ impl Expr {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
                 let equality = matches!(op, Token::Eq | Token::Neq);
-                match (l.ty(columns), r.ty(columns)) {
+                let types = (l.ty(columns), r.ty(columns));
+                let null_uuid = (types.0 == Type::Uuid
+                    && l.depends_only_on(usize::MAX)
+                    && matches!(l.eval(&[]), Ok(Value::Null)))
+                    || (types.1 == Type::Uuid
+                        && !l.depends_only_on(usize::MAX)
+                        && r.depends_only_on(usize::MAX)
+                        && matches!(r.eval(&[]), Ok(Value::Null)));
+                match types {
                     // DuckDB folds constants left to right. A constant UUID can
                     // become bytes unless a constant BLOB was visited first.
                     (Type::Uuid, Type::Blob) if equality && l.depends_only_on(usize::MAX) => {
@@ -535,6 +543,9 @@ impl Expr {
                     (Type::Blob, _) => r.bind_comparison_operand(columns, Type::Blob, equality)?,
                     (_, Type::Blob) => l.bind_comparison_operand(columns, Type::Blob, equality)?,
                     _ => {}
+                }
+                if null_uuid {
+                    *self = Self::Cast(Box::new(Self::Literal(Value::Null)), Type::Bool);
                 }
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
