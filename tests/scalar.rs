@@ -254,6 +254,29 @@ fn nested_scopes_shadow_columns_and_aliases_independently() {
 }
 
 #[test]
+fn correlated_exists_binds_without_running_unused_inputs() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select i, exists(select i from (select 2147483648::int) s),
+                exists(select i where (select 1 from range(2))=1 limit 0)
+             from range(2) t(i) order by i",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![BigInt(0), Bool(true), Bool(false)],
+            vec![BigInt(1), Bool(true), Bool(false)]
+        ]
+    );
+    assert!(
+        db.execute_one("select exists(select t.missing limit 0) from range(2) t(i)")
+            .is_err()
+    );
+}
+
+#[test]
 fn correlated_exists_skips_projected_scalar_cardinality_checks() {
     let rows = Session::default()
         .execute_one(
@@ -622,4 +645,59 @@ fn negation_widens_constants_but_not_scalar_inputs() {
             Int(i32::MAX)
         ]]
     );
+}
+
+#[test]
+fn constant_casts_and_empty_scalars_bind_without_executing_dead_inputs() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select if(1::int, 1, (select 1 from range(2))),
+                if(0::int, (select 2147483648::int), 2),
+                (select (select 2147483648::int) where false),
+                (select (select 1 from range(2)) where 1=2),
+                (select 2147483648::int limit 0),
+                (select count(*) where false)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Int(1), Int(2), Null, Null, Null, BigInt(0)]]
+    );
+    for sql in [
+        "select if(0::int, 1, (select 1 from range(2)))",
+        "select if(1::int, 1, (select missing))",
+        "select (select (select missing) where false)",
+        "select (select (select 1,2) where false)",
+        "select (select missing limit 0)",
+        "select (select (select 2147483648::int) where true)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn exists_prunes_derived_values_but_keeps_source_dependencies() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select exists(select 1 from (select 2147483648::int) s),
+                exists(select * from (select (select 1 from range(2))) s),
+                exists(select 1 from (select 2147483648::int) s where false),
+                exists(select 1 from (select 2147483648::int where false) s)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Bool(true), Bool(true), Bool(false), Bool(false)]]
+    );
+    for sql in [
+        "select exists(select 1 from (select missing) s)",
+        "select exists(select 1 from (select 2147483648::int as a) s where a>0)",
+        "select exists(select 1 from (select 2147483648::int order by 1) s)",
+        "select exists(select 1 from (select 1 where 2147483648::int>0) s)",
+        "select exists(select a from (select 2147483648::int as a) s order by 1)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
 }

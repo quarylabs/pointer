@@ -29,14 +29,7 @@ impl Input {
                 .map_err(|_| "repeated EXISTS input".into());
         }
         let table = if self.unused {
-            catalog.query_for_destination(
-                self.query,
-                Destination::Exists {
-                    keys: vec![],
-                    needs_order: true,
-                },
-                None,
-            )?
+            catalog.query_for_destination(self.query, Destination::exists(), None)?
         } else {
             catalog.query(self.query)?
         };
@@ -465,15 +458,13 @@ impl Prepared {
             _ => false,
         };
         if !plain_select || !query.order.is_empty() || query.offset.is_some() {
-            let table = catalog.query_for_destination(
-                query,
-                Destination::Exists {
-                    keys: vec![],
-                    needs_order: true,
-                },
-                None,
-            )?;
+            let table = catalog.query_for_destination(query, Destination::exists(), None)?;
             return Ok(Self::Constant(!table.data.rows.is_empty()));
+        }
+        if !catalog.schema_only && query.guaranteed_empty() {
+            let mut scope = catalog.clone();
+            scope.schema_only = true;
+            return Self::new(&scope, query);
         }
         for mut input in query.inputs {
             input.unused |= input.projected.is_some();
@@ -481,7 +472,7 @@ impl Prepared {
         }
         let Some(Term::Select {
             items,
-            sources,
+            mut sources,
             filter,
             ..
         }) = query.terms.pop()
@@ -493,7 +484,20 @@ impl Prepared {
             names,
             columns,
             rows,
-        } = catalog.scan_sources(sources)?;
+        } = if sources.len() == 1
+            && sources[0].joins.is_empty()
+            && filter
+                .as_ref()
+                .is_none_or(|x| x.constant_filter().is_some())
+        {
+            catalog.scan(
+                sources.pop().unwrap().first,
+                &mut None,
+                Destination::exists(),
+            )?
+        } else {
+            catalog.scan_sources(sources)?
+        };
         let mut projection = vec![];
         for item in items {
             match item {
@@ -517,7 +521,8 @@ impl Prepared {
                 .limit
                 .map(|n| n.count(usize::MAX, catalog.schema_only))
                 .transpose()?
-                == Some(0),
+                == Some(0)
+                || catalog.schema_only,
         };
         // Release a self-contained scan before materializing sibling inputs.
         // A failed local bind is retried with the enclosing scope at bind time.
