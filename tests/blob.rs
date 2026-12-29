@@ -322,3 +322,13 @@ fn blob_between_uses_one_type_for_both_comparisons() {
             .is_err()
     );
 }
+
+#[test]
+fn ordered_insert_respects_reordered_text_destinations() {
+    let mut db = Session::default();
+    db.execute(r"create table t(b varchar,i int); insert into t(i,b) values (1,blob 'a'), (2,'\x61') order by 1").unwrap();
+    assert_eq!(
+        db.execute_one("select b from t where i=2").unwrap().rows,
+        [vec![Text(r"\x61".into())]]
+    );
+}

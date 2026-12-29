@@ -1715,12 +1715,19 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let slots = self
+                let table = self
                     .tables
                     .get(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?
-                    .insert_slots(columns)?;
-                let data = self.query_for_destination(q, true, None)?.data;
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = table.insert_slots(columns)?;
+                let destination = slots.as_ref().map(|indices| {
+                    indices
+                        .iter()
+                        .map(|&i| table.table.types[i])
+                        .collect::<Vec<_>>()
+                });
+                let types = destination.as_deref().unwrap_or(&table.table.types);
+                let data = self.query_for_destination(q, Some(types), None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1756,15 +1763,16 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, false, None)
+        self.query_for_destination(q, None, None)
     }
 
     fn query_for_destination(
         &self,
         mut q: Query,
-        inserting: bool,
+        destination: Option<&[Type]>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
+        let inserting = destination.is_some();
         for input in std::mem::take(&mut q.inputs) {
             input.materialize(self)?;
         }
@@ -1832,12 +1840,12 @@ impl Catalog {
                 data,
             } = match term {
                 Term::Grouped(query) => {
-                    self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
+                    self.query_for_destination(*query, None, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(mut rows) => {
-                    let bind_values = (!inserting || !q.order.is_empty()) && !q.membership;
+                    let bind_values = !inserting && !q.membership;
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
                     let mut types = vec![Type::Null; width];
@@ -1851,11 +1859,24 @@ impl Catalog {
                         }
                         for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
                             expr.bind(&[], &[])?;
+                            // Ordered INSERT VALUES must sort decoded bytes for BLOB
+                            // targets but preserve literal escapes for VARCHAR targets.
+                            if !union
+                                && !q.order.is_empty()
+                                && let Some(&target @ (Type::Text | Type::Blob)) =
+                                    destination.and_then(|types| types.get(i))
+                                && matches!(
+                                    (target, expr.ty(&[])),
+                                    (Type::Blob, Type::Text) | (Type::Text, Type::Blob)
+                                )
+                            {
+                                expr.wrap_cast(target);
+                            }
                             if bind_values
                                 && *ty == Type::Blob
                                 && matches!(expr, Expr::Literal(Value::Text(_)))
                             {
-                                expr.cast_as_blob();
+                                expr.wrap_cast(Type::Blob);
                             }
                             if expr.ty(&[]).unsigned() {
                                 unsigned_columns.insert(i);

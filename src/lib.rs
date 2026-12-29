@@ -621,7 +621,7 @@ impl Expr {
                 if args[..2].iter().any(|x| x.ty(columns) == Type::Blob) {
                     for x in args.iter_mut() {
                         if matches!(x, Self::Literal(Value::Text(_))) {
-                            x.cast_as_blob();
+                            x.wrap_cast(Type::Blob);
                         } else if !matches!(x.ty(columns), Type::Blob | Type::Null) {
                             return Err("incompatible BLOB range types".into());
                         }
@@ -643,8 +643,8 @@ impl Expr {
                     Token::Eq | Token::Neq | Token::Gt | Token::Lt | Token::GtEq | Token::LtEq
                 ) {
                     match (l.ty(columns), r.ty(columns)) {
-                        (Type::Blob, Type::Text) => r.cast_as_blob(),
-                        (Type::Text, Type::Blob) => l.cast_as_blob(),
+                        (Type::Blob, Type::Text) => r.wrap_cast(Type::Blob),
+                        (Type::Text, Type::Blob) => l.wrap_cast(Type::Blob),
                         _ => {}
                     }
                 }
@@ -669,9 +669,9 @@ impl Expr {
         }
         Ok(())
     }
-    fn cast_as_blob(&mut self) {
+    fn wrap_cast(&mut self, ty: Type) {
         let value = std::mem::replace(self, Self::Literal(Value::Null));
-        *self = Self::Cast(Box::new(value), Type::Blob);
+        *self = Self::Cast(Box::new(value), ty);
     }
     fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
         let ty = other.ty(columns);
