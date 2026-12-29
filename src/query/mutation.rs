@@ -1,6 +1,6 @@
 mod conflict;
 use super::constraint::{Constraint, Definition};
-use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
+use super::{Catalog, Expr, Output, Parser, Result, Table, TableName, Token, Type, Value};
 pub(crate) use conflict::ConflictClause;
 
 use std::sync::{Arc, OnceLock};
@@ -574,13 +574,13 @@ enum Edit {
 // so materialize before it, before other statements, or at commit.
 // All fallible work is done immediately; neither predicates nor casts are replayed.
 pub(crate) struct PendingAppend {
-    name: String,
+    name: TableName,
     rows: Vec<crate::Row>,
     edit: Option<Edit>,
 }
 
 impl PendingAppend {
-    pub(super) fn new(name: String, rows: Vec<crate::Row>) -> Self {
+    pub(super) fn new(name: TableName, rows: Vec<crate::Row>) -> Self {
         Self {
             name,
             rows,
@@ -588,8 +588,8 @@ impl PendingAppend {
         }
     }
 
-    pub(super) fn accepts(&self, name: &str, change: &Mutation) -> bool {
-        self.name == name
+    pub(super) fn accepts(&self, name: &TableName, change: &Mutation) -> bool {
+        &self.name == name
             && self.edit.is_none()
             && match change {
                 Mutation::Update {
@@ -603,8 +603,8 @@ impl PendingAppend {
 
     pub(super) fn stage(&mut self, catalog: &Catalog, change: Mutation) -> Result<Output> {
         let table = &catalog.tables[&self.name];
-        let edit = table.prepare_edit(&self.name, change, &self.rows)?;
-        let mut projection = Projection::bind(table, &self.name, vec![])?;
+        let edit = table.prepare_edit(&self.name.table, change, &self.rows)?;
+        let mut projection = Projection::bind(table, &self.name.table, vec![])?;
         match &edit {
             Edit::Delete(indices) | Edit::Update { indices, .. } => {
                 projection.set_count(indices.len())?
@@ -625,7 +625,7 @@ impl PendingAppend {
 }
 
 impl Catalog {
-    pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
+    pub(super) fn mutate(&mut self, name: TableName, mut change: Mutation) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
@@ -634,7 +634,10 @@ impl Catalog {
             return Ok(Output::default());
         }
         if let Mutation::RenameTable(display_name) = change {
-            let new = display_name.to_ascii_lowercase();
+            let new = TableName {
+                schema: name.schema.clone(),
+                table: display_name.to_ascii_lowercase().into(),
+            };
             if new != name && self.tables.contains_key(&new) {
                 return Err(format!("table {new} already exists"));
             }
@@ -656,8 +659,8 @@ impl Catalog {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
-                let mut projection = Projection::bind(stored, &name, returning)?;
-                let indices = stored.matching_rows(&name, filter, &[])?;
+                let mut projection = Projection::bind(stored, &name.table, returning)?;
+                let indices = stored.matching_rows(&name.table, filter, &[])?;
                 projection.set_count(indices.len())?;
                 if !projection.exprs.is_empty() {
                     for &i in &indices {
@@ -674,7 +677,7 @@ impl Catalog {
                 returning,
                 ..
             } => {
-                let target = alias.as_deref().unwrap_or(&name);
+                let target = alias.as_deref().unwrap_or(&name.table);
                 let mut projection = Projection::bind(stored, target, returning)?;
                 let mut bindings = stored.bindings(target);
                 let mut columns = stored.table.types.clone();
@@ -812,7 +815,7 @@ impl Catalog {
                 }
                 stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
-                expr.bind(&stored.bindings(&name), &stored.table.types)?;
+                expr.bind(&stored.bindings(&name.table), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;
                 let mut values = Vec::new();
                 values

@@ -193,9 +193,14 @@ connections. `USE name` selects it for unqualified statements and
 `current_database()` (alias `current_catalog()`) on this connection only. New connections start in the
 original catalog (`memory`, or `temporary` after a temporary load).
 ATTACH and USE are supported outside transactions only. File attachments,
-options, qualified table names and DETACH are unsupported. Database size
+options, catalog-qualified table names and DETACH are unsupported. Database size
 reports only the active catalog. Restart retains only the original temporary
 database.
+
+`CREATE SCHEMA [IF NOT EXISTS] name` creates a schema in the active catalog.
+Use `schema.table` for table creation, reads, writes, ALTER, DROP and DESCRIBE.
+Unqualified names and SHOW TABLES use `main`. Nested schemas, schema switching,
+search paths and DROP SCHEMA are unsupported.
 
 Prepared statements are private to each connection. For example:
 `PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.

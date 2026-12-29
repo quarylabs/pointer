@@ -62,6 +62,11 @@ impl Transaction {
     fn publish(self, committed: &mut Catalog) -> Result<()> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
+        for schema in self.working.schemas.difference(&self.base.schemas) {
+            if !next.schemas.insert(schema.clone()) {
+                return Err("transaction conflict: schema created".into());
+            }
+        }
         for (name, base) in &self.base.tables {
             let local = self.working.tables.get(name);
             if local.is_some_and(|t| t.unchanged_from(base)) {
@@ -222,7 +227,8 @@ mod append_tests {
             let mut db = start();
             db.execute_one(sql).unwrap();
             let tx = db.transaction.as_ref().unwrap();
-            assert!(Arc::ptr_eq(&tx.base.tables["t"], &tx.working.tables["t"]));
+            let key = tx.base.tables.keys().next().unwrap();
+            assert!(Arc::ptr_eq(&tx.base.tables[key], &tx.working.tables[key]));
             db.execute_one("rollback").unwrap();
             assert_eq!(
                 db.execute_one("select * from t").unwrap().rows,

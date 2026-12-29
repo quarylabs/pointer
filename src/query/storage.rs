@@ -13,7 +13,7 @@ struct Snapshot {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Schema {
-    name: String,
+    name: super::TableName,
     display_name: String,
     names: Vec<String>,
     types: Vec<Type>,
@@ -202,6 +202,7 @@ impl Catalog {
 
     fn write_snapshot(&self, file: &mut File) -> Result<(), String> {
         let mut writer = BufWriter::new(file);
+        rmp_serde::encode::write(&mut writer, &self.schemas).map_err(storage_error)?;
         rmp_serde::encode::write(&mut writer, &self.tables.len()).map_err(storage_error)?;
         for (name, stored) in &self.tables {
             let Output { names, rows } = &stored.table.data;
@@ -306,8 +307,12 @@ impl Snapshot {
     fn open(mut self) -> Result<Session, String> {
         self.file.rewind().map_err(storage_error)?;
         let mut reader = BufReader::new(&self.file);
+        let schemas = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
         let tables: usize = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
-        let mut catalog = Catalog::default();
+        let mut catalog = Catalog {
+            schemas,
+            ..Catalog::default()
+        };
         catalog
             .threads
             .set(Some(Expr::Literal(Value::Int(self.threads))))?;
@@ -534,7 +539,7 @@ mod tests {
             .unwrap();
         {
             let mut catalog = db.committed.lock().unwrap();
-            let stored = Arc::make_mut(catalog.tables.get_mut("t").unwrap());
+            let stored = Arc::make_mut(catalog.tables.values_mut().next().unwrap());
             stored.table.data.rows[1][0] = Value::Int(1);
         }
         let error = db.checkpoint().unwrap().open().err().unwrap();

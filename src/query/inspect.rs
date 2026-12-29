@@ -1,4 +1,6 @@
-use super::{Catalog, Expr, Item, Output, Parser, Query, Result, Table, Term, Token, Type, Value};
+use super::{
+    Catalog, Expr, Item, Output, Parser, Query, Result, Table, TableName, Term, Type, Value,
+};
 
 impl Query {
     // CTAS binds folded aliases but stores their declared spelling.
@@ -49,14 +51,7 @@ impl Parser {
         if self.keyword("tables") {
             return Ok(Term::ShowTables);
         }
-        let mut name = self.ident()?;
-        if self.eat(Token::Period) {
-            if name != "main" {
-                return Err(format!("unknown schema {name}"));
-            }
-            name = self.ident()?;
-        }
-        Ok(Term::Describe(name))
+        Ok(Term::Describe(self.table_name()?))
     }
 }
 
@@ -66,8 +61,9 @@ impl Catalog {
             vec![]
         } else {
             self.tables
-                .values()
-                .map(|t| t.display_name.clone())
+                .iter()
+                .filter(|(name, _)| name.schema.as_ref() == "main")
+                .map(|(_, t)| t.display_name.clone())
                 .collect()
         };
         names.sort_unstable();
@@ -80,7 +76,7 @@ impl Catalog {
         }
     }
 
-    pub(super) fn describe(&self, name: &str) -> Result<Table> {
+    pub(super) fn describe(&self, name: &TableName) -> Result<Table> {
         let mut data = Output {
             names: [
                 "column_name",

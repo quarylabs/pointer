@@ -163,25 +163,59 @@ pub(super) struct Table {
     pub(super) data: Output,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(super) struct TableName {
+    schema: Box<str>,
+    table: Box<str>,
+}
+
+impl std::fmt::Display for TableName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.schema.as_ref() != "main" {
+            write!(f, "{}.", self.schema)?;
+        }
+        f.write_str(&self.table)
+    }
+}
+
+impl Catalog {
+    fn has_schema(&self, schema: &str) -> bool {
+        schema == "main" || self.schemas.contains(schema)
+    }
+
+    fn creation_key(&self, mut name: TableName) -> Result<(TableName, String)> {
+        if !self.has_schema(&name.schema) {
+            return Err(format!(
+                "Catalog Error: Schema with name {} does not exist!",
+                name.schema
+            ));
+        }
+        let folded = name.table.to_ascii_lowercase();
+        let display = std::mem::replace(&mut name.table, folded.into());
+        Ok((name, display.into()))
+    }
+}
+
 pub(super) enum Statement {
+    CreateSchema(String, bool),
     Threads(Option<Expr>),
     Create(
-        String,
+        TableName,
         Vec<String>,
         Vec<Type>,
         Vec<Option<Expr>>,
         Vec<constraint::Definition>,
     ),
-    CreateAs(String, Query, bool),
+    CreateAs(TableName, Query, bool),
     Insert(
-        String,
+        TableName,
         Option<Vec<String>>,
         Query,
         Option<String>,
         Option<Box<mutation::ConflictClause>>,
         Vec<mutation::Returning>,
     ),
-    Mutate(String, Mutation, Vec<membership::Input>),
+    Mutate(TableName, Mutation, Vec<membership::Input>),
     Read(Query),
 }
 #[derive(Default)]
@@ -321,7 +355,7 @@ impl<C> SortKey<C> {
 pub(super) enum Term {
     Grouped(Box<Query>),
     ShowTables,
-    Describe(String),
+    Describe(TableName),
     Values(Vec<Vec<Expr>>),
     Select {
         distinct: bool,
@@ -704,7 +738,7 @@ struct Source {
 impl Source {
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
-            Relation::Table(name) => Some(name),
+            Relation::Table(name) => Some(&name.table),
             Relation::Range(kind, _) => Some(kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
@@ -712,7 +746,7 @@ impl Source {
     }
 }
 enum Relation {
-    Table(String),
+    Table(TableName),
     Derived(Query),
     DatabaseSize,
     Range(RangeKind, Vec<Expr>),
@@ -906,16 +940,41 @@ impl Parser {
             Ok(None)
         }
     }
+    fn declared_table(&mut self) -> Result<TableName> {
+        let first = self.declared_name()?;
+        let (schema, table) = if self.eat(Token::Period) {
+            (first.to_ascii_lowercase().into(), self.declared_name()?)
+        } else {
+            ("main".into(), first)
+        };
+        Ok(TableName {
+            schema,
+            table: table.into(),
+        })
+    }
+
+    fn table_name(&mut self) -> Result<TableName> {
+        let mut name = self.declared_table()?;
+        name.table.make_ascii_lowercase();
+        Ok(name)
+    }
+
     pub(super) fn statement(&mut self) -> Result<Statement> {
         if self.keyword("create") {
-            self.require("table")?;
+            let schema = self.keyword("schema");
+            if !schema {
+                self.require("table")?;
+            }
             let if_missing = matches!(self.tokens.as_slice().get(1), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("not"))
                 && self.keyword("if");
             if if_missing {
                 self.require("not")?;
                 self.require("exists")?;
             }
-            let name = self.declared_name()?;
+            if schema {
+                return Ok(Statement::CreateSchema(self.ident()?, if_missing));
+            }
+            let name = self.declared_table()?;
             if self.keyword("as") {
                 return Ok(Statement::CreateAs(name, self.query(0)?, if_missing));
             }
@@ -949,7 +1008,7 @@ impl Parser {
             Ok(Statement::Create(name, names, types, defaults, constraints))
         } else if self.keyword("insert") {
             self.require("into")?;
-            let name = self.ident()?;
+            let name = self.table_name()?;
             let alias = self.keyword("as").then(|| self.ident()).transpose()?;
             let columns = if self.eat(Token::LParen) {
                 let mut list = vec![self.ident()?];
@@ -972,7 +1031,7 @@ impl Parser {
                 self.returning()?,
             ))
         } else if self.keyword("update") {
-            let name = self.ident()?;
+            let name = self.table_name()?;
             let alias = if self.at_keyword(0, "set") {
                 None
             } else {
@@ -990,7 +1049,7 @@ impl Parser {
             }
             let sources = self.parse_from_clause(0)?;
             if !sources.is_empty() {
-                let mut names = HashSet::from([alias.as_deref().unwrap_or(&name)]);
+                let mut names = HashSet::from([alias.as_deref().unwrap_or(&name.table)]);
                 for item in &sources {
                     for source in
                         std::iter::once(&item.first).chain(item.joins.iter().map(|(_, s, _)| s))
@@ -1017,13 +1076,13 @@ impl Parser {
         } else if self.keyword("delete") {
             self.require("from")?;
             Ok(Statement::Mutate(
-                self.ident()?,
+                self.table_name()?,
                 Mutation::Delete(self.filter()?, self.returning()?),
                 std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("alter") {
             self.require("table")?;
-            Ok(Statement::Mutate(self.ident()?, self.alter()?, vec![]))
+            Ok(Statement::Mutate(self.table_name()?, self.alter()?, vec![]))
         } else if self.keyword("drop") {
             self.require("table")?;
             let if_exists = self.keyword("if");
@@ -1031,7 +1090,7 @@ impl Parser {
                 self.require("exists")?;
             }
             Ok(Statement::Mutate(
-                self.ident()?,
+                self.table_name()?,
                 Mutation::DropTable { if_exists },
                 vec![],
             ))
@@ -1311,7 +1370,7 @@ impl Parser {
                 ..Query::default()
             })
         } else {
-            Relation::Table(self.ident()?)
+            Relation::Table(self.table_name()?)
         };
         let alias = self.table_alias()?;
         let mut columns = vec![];
@@ -1427,7 +1486,7 @@ fn top_n<T>(
 }
 
 impl Query {
-    fn direct_scan(&self) -> Option<&str> {
+    fn direct_scan(&self) -> Option<&TableName> {
         if let [
             Term::Select {
                 distinct: false,
@@ -1567,6 +1626,18 @@ impl Catalog {
             }
         }
         match stmt {
+            Statement::CreateSchema(name, if_missing) => {
+                if matches!(name.as_str(), "information_schema" | "pg_catalog") {
+                    return Err("Binder Error: Cannot create schema in system catalog".into());
+                }
+                if !self.has_schema(&name) {
+                    self.schemas.insert(name);
+                } else if !if_missing {
+                    return Err(format!(
+                        "Catalog Error: Schema with name \"{name}\" already exists!"
+                    ));
+                }
+            }
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, if_missing) => {
@@ -1574,7 +1645,7 @@ impl Catalog {
                     names: vec!["Count".into()],
                     rows: vec![],
                 };
-                let name = display_name.to_ascii_lowercase();
+                let (name, display_name) = self.creation_key(display_name)?;
                 if self.tables.contains_key(&name) {
                     if if_missing {
                         // DuckDB binds a skipped CTAS but does not execute its source.
@@ -1617,7 +1688,7 @@ impl Catalog {
                 return Ok(result);
             }
             Statement::Create(display_name, names, types, defaults, constraints) => {
-                let name = display_name.to_ascii_lowercase();
+                let (name, display_name) = self.creation_key(display_name)?;
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
@@ -1656,7 +1727,7 @@ impl Catalog {
                     updates,
                     output,
                 } = table.prepare_insert(
-                    alias.as_deref().unwrap_or(&name),
+                    alias.as_deref().unwrap_or(&name.table),
                     columns,
                     data,
                     conflict,

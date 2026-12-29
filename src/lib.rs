@@ -49,7 +49,8 @@ struct Catalog {
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
-    tables: HashMap<String, Arc<StoredTable>>,
+    schemas: std::collections::HashSet<String>,
+    tables: HashMap<query::TableName, Arc<StoredTable>>,
 }
 
 #[derive(Default)]
