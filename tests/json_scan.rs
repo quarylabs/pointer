@@ -191,3 +191,16 @@ fn map_keys_retain_spelling_while_table_columns_fold_case() {
         ]
     );
 }
+
+#[test]
+fn nonfinite_values_in_inferred_and_declared_columns() {
+    for option in ["", ",columns={n:'DOUBLE'}"] {
+        let mut session = fixture("[NaN,Infinity,-Infinity]");
+        let out = session
+            .execute_one(&format!("from read_json('data/json/input.json'{option})"))
+            .unwrap();
+        assert!(matches!(out.rows[0][0],Value::Real(n) if n.is_nan()));
+        assert_eq!(out.rows[1][0], Value::Real(f64::INFINITY));
+        assert_eq!(out.rows[2][0], Value::Real(f64::NEG_INFINITY));
+    }
+}

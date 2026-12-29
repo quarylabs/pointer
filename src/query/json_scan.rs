@@ -292,7 +292,7 @@ impl Shape {
                 let v = match node {
                     Node::Bool(b) => Value::Bool(*b),
                     Node::String(s) => Value::Text(s.clone()),
-                    Node::Number(n) => Value::number(n)?,
+                    Node::Number(n) => number(n)?,
                     _ => Value::Text(node.to_string()),
                 };
                 match v.cast(*ty) {
@@ -328,6 +328,15 @@ impl Shape {
     }
 }
 
+fn number(token: &str) -> Result<Value> {
+    match token {
+        "NaN" => Ok(Value::Real(f64::NAN)),
+        "Infinity" => Ok(Value::Real(f64::INFINITY)),
+        "-Infinity" => Ok(Value::Real(f64::NEG_INFINITY)),
+        _ => Value::number(token),
+    }
+}
+
 fn infer(samples: &[&Node], threshold: usize, budget: &mut Budget) -> Result<Shape> {
     budget.charge(samples.len(), 0)?;
     let mut ty = Type::Null;
@@ -336,7 +345,7 @@ fn infer(samples: &[&Node], threshold: usize, budget: &mut Budget) -> Result<Sha
             Node::Null => continue,
             Node::String(_) => Type::Text,
             Node::Bool(_) => Type::Bool,
-            Node::Number(s) => Value::number(s)?.ty().common(Type::BigInt),
+            Node::Number(s) => number(s)?.ty().common(Type::BigInt),
             Node::Object(_) => Type::Struct,
             Node::Array(_) => Type::List,
         };
