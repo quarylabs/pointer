@@ -58,6 +58,21 @@ fn text_input_is_validated_before_append() {
 }
 
 #[test]
+fn bit_comparisons_cast_text_on_either_side() {
+    let mut db = Session::default();
+    db.execute("create table bits (b bit); insert into bits values ('0001')")
+        .unwrap();
+    let row = db
+        .execute_one("select b = '0001', 'x1' = b, b < '01', '1' = b, b = null from bits")
+        .unwrap();
+    assert_eq!(
+        row.rows,
+        [vec![Bool(true), Bool(true), Bool(true), Bool(false), Null]]
+    );
+    assert!(db.execute_one("select b = '2' from bits").is_err());
+}
+
+#[test]
 fn grouping_uses_all_digits_in_lexicographic_order() {
     let mut db = Session::default();
     db.execute(

@@ -222,6 +222,8 @@ impl Value {
         }
         match (self, other) {
             (Self::Bit(a), Self::Bit(b)) => Ok(a.cmp(b)),
+            (Self::Bit(a), Self::Text(_)) => Ok(a.cmp(&BitString::from_value(other.clone())?)),
+            (Self::Text(_), Self::Bit(b)) => Ok(BitString::from_value(self.clone())?.cmp(b)),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
