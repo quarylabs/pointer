@@ -261,3 +261,82 @@ fn exists_skips_only_unused_projections() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn ordered_exists_preserves_aggregate_slots() {
+    let result = Session::default()
+        .execute_one(
+            "select exists(select count(*), sum(i) from range(3) t(i) order by 2),
+                exists(select sum(cast('bad' as int)), count(*) as n from range(3) order by n)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+}
+
+#[test]
+fn grouped_exists_keeps_required_sort_keys() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select exists((select 1 as n, cast('bad' as int) order by 1) order by n)")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    assert_eq!(
+        db.execute_one("select exists((select 1, cast('bad' as int) order by 2) order by 1)")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    for sql in [
+        "select exists((select 1, cast('bad' as int) order by 2 limit 1) order by 1)",
+        "select exists((select 1, cast('bad' as int) order by 1) order by 2)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn exists_prunes_only_unreferenced_scalar_inputs() {
+    let mut db = Session::default();
+    let out = db.execute_one(
+        "select exists(select 1, (select 1 union all select 2) order by 1),
+                exists(select (select 1 union all select 2) as unused from range(1) qualify row_number() over()=1),
+                exists((select (select cast('bad' as int)) as x, 1 as n) order by n)"
+    ).unwrap();
+    assert_eq!(out.rows, [vec![Bool(true); 3]]);
+    for sql in [
+        "select exists(select 1, (select 1 union all select 2) order by 2)",
+        "select exists(select (select 1 union all select 2) as n order by n)",
+        "select exists(select (select 1 union all select 2) as n from range(1) qualify row_number() over()=1 and n=1)",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .contains("More than one row"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn exists_aggregate_order_ordinals() {
+    let mut db = Session::default();
+    for key in ["1", "2", "2 desc", "1, 2", "all"] {
+        let sql = format!("select exists(select count(*),count(*) order by {key})");
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [vec![Bool(true)]],
+            "{sql}"
+        );
+    }
+    for key in ["0", "3", "2, 3"] {
+        let sql = format!("select exists(select count(*),count(*) order by {key})");
+        assert!(
+            db.execute_one(&sql)
+                .unwrap_err()
+                .contains("ORDER BY position out of range"),
+            "{sql}"
+        );
+    }
+}

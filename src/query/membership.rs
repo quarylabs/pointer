@@ -17,14 +17,14 @@ enum Target {
 pub(crate) struct Input {
     query: Query,
     target: Target,
-    pub(super) projected: bool,
+    pub(super) projected: Option<usize>,
     pub(crate) unused: bool,
 }
 
 impl Input {
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
         let table = if self.unused || matches!(self.target, Target::Exists(_)) {
-            catalog.query_for_destination(self.query, Destination::Exists, None)?
+            catalog.query_for_destination(self.query, Destination::Exists(vec![]), None)?
         } else {
             catalog.query(self.query)?
         };
@@ -196,7 +196,7 @@ impl Parser {
         self.inputs.push(Input {
             query,
             target,
-            projected: false,
+            projected: None,
             unused: false,
         });
         Ok(Expr::Scalar(cell))
@@ -208,7 +208,7 @@ impl Parser {
         self.inputs.push(Input {
             query,
             target: Target::Membership(column.clone()),
-            projected: false,
+            projected: None,
             unused: false,
         });
         Ok(Candidates::Query(column, op))
