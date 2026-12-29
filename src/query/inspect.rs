@@ -286,6 +286,23 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::Literal(Value::List(list)) => {
+                let items = list
+                    .as_slice()
+                    .iter()
+                    .map(|v| Self::Literal(v.clone()).default_sql())
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ");
+                let mut leaf = &list.ty;
+                while let Type::List(child) = leaf {
+                    leaf = child;
+                }
+                if *leaf == Type::Null {
+                    format!("[{items}]")
+                } else {
+                    format!("CAST([{items}] AS {})", list.ty.sql_name()?)
+                }
+            }
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(Value::Timestamp(t)) => format!("TIMESTAMP '{t}'"),
