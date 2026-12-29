@@ -608,13 +608,14 @@ impl Input<'_> {
                     .names
                     .iter()
                     .filter(|b| b.visible.is_some())
-                    .map(|b| &b.name)
+                    .map(|b| b.name.to_ascii_lowercase())
                     .collect();
                 let keys: Vec<_> = self
                     .names
                     .iter()
-                    .filter(|b| b.visible.is_some() && candidates.contains(&b.name))
-                    .map(|b| b.name.clone())
+                    .filter(|b| b.visible.is_some())
+                    .map(|b| b.name.to_ascii_lowercase())
+                    .filter(|name| candidates.contains(name))
                     .collect();
                 if keys.is_empty() {
                     return Err("No columns found to join on in NATURAL JOIN".into());

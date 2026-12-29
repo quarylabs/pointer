@@ -21,6 +21,18 @@ fn shared_names_match_in_left_order_and_preserve_duplicates() {
 }
 
 #[test]
+fn case_preserving_window_aliases_are_also_shared_keys() {
+    let out = Session::default()
+        .execute_one(
+            "select k,rn,a.rn,b.rn from
+             (select 1 as k,row_number() over (order by i) as RN from range(2) t(i)) a
+             natural join (values (1,2)) b(k,rn)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1), Int(2), Int(2), Int(2)]]);
+}
+
+#[test]
 fn full_join_keeps_both_null_rows_and_qualified_keys() {
     let out = Session::default()
         .execute_one(
