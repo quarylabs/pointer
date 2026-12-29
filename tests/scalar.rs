@@ -290,6 +290,8 @@ fn grouped_exists_keeps_required_sort_keys() {
     );
     for sql in [
         "select exists((select 1, cast('bad' as int) order by 2 limit 1) order by 1)",
+        "select exists(((select 1, cast('bad' as int) order by 2) limit 1) order by 1)",
+        "select exists((((select 1, cast('bad' as int) order by 2)) offset 0) order by 1)",
         "select exists((select 1, cast('bad' as int) order by 1) order by 2)",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
