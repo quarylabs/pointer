@@ -191,7 +191,15 @@ fn extended_integer(n: BigInt) -> BigInt {
 }
 
 fn extended_average(sum: &BigInt, divisor: BigInt) -> f64 {
-    let mut n = extended_integer(sum.abs());
+    // Above signed HUGEINT, DuckDB builds the magnitude byte by byte.
+    // The ninth byte forces rounding to 64 bits. After that each new byte
+    // is below half an ulp, so the remaining bytes only shift the result.
+    let mut n = if sum.bits() > 127 {
+        let shift = (sum.bits().div_ceil(8) - 9) * 8;
+        extended_integer(sum.abs() >> shift) << shift
+    } else {
+        extended_integer(sum.abs())
+    };
     let mut d = extended_integer(divisor);
     let mut shift = 64 + d.bits() as i32 - n.bits() as i32;
     if shift >= 0 {

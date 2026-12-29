@@ -338,3 +338,13 @@ fn native_average_rounds_through_extended_precision() {
         ["7.378697629483821e19", "-7.378697629483821e19"]
     );
 }
+
+#[test]
+fn wide_average_rounds_the_accumulated_byte_prefix() {
+    assert_eq!(
+        row(
+            "select avg(i),avg(-i) from (values (170141183460469250630376607231319736321::decimal(39,0))) t(i)"
+        ),
+        ["1.7014118346046923e38", "-1.7014118346046923e38"]
+    );
+}
