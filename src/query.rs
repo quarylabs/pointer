@@ -1540,7 +1540,7 @@ impl Catalog {
                     **slot = Some(batch);
                     return Ok(output);
                 }
-                _ => batch.flush(self),
+                _ => batch.flush(self)?,
             }
         }
         match stmt {
@@ -1610,19 +1610,21 @@ impl Catalog {
                     conflict,
                     returning,
                 )?;
-                if !updates.is_empty() {
-                    Arc::make_mut(table).apply_upsert_updates(updates);
-                }
-                if rows.is_empty() {
+                if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
                 }
                 if let Some(slot) = pending
+                    && updates.is_empty()
                     && table.can_buffer_append()
                     && Arc::strong_count(table) > 1
                 {
                     *slot = Some(PendingAppend::new(name, rows));
                 } else {
-                    Arc::make_mut(table).append(rows);
+                    let table = Arc::make_mut(table);
+                    table.append(rows)?;
+                    if !updates.is_empty() {
+                        table.apply_upsert_updates(updates);
+                    }
                 }
                 return Ok(output);
             }
