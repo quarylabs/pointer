@@ -26,6 +26,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Text(Box<str>),
+    Bit(crate::BitString),
     TextList(Box<[Option<String>]>),
     Number(u64),
     Integer([u8; 16]),
@@ -41,6 +42,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
+            Value::Bit(bits) => return Self::Bit(bits.clone()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::Int(_) | Value::BigInt(_) | Value::HugeInt(_) => {
                 let n = value.integer().unwrap();
@@ -2337,4 +2339,11 @@ fn check_union_size(prior: usize, additional: usize) -> Result<()> {
         return Err("UNION ALL row limit".into());
     }
     Ok(())
+}
+
+#[test]
+fn bit_and_text_have_distinct_group_keys() {
+    let text = Value::Text("001".into());
+    let bits = text.clone().cast(Type::Bit).unwrap();
+    assert!(GroupKey::new(&text) != GroupKey::new(&bits));
 }

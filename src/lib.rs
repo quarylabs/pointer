@@ -19,7 +19,7 @@ use std::{
 };
 use transaction::{Command, Transaction};
 use value::Type;
-pub use value::Value;
+pub use value::{BitString, Value};
 
 type Result<T> = std::result::Result<T, String>;
 pub type Row = Vec<Value>;

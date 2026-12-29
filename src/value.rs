@@ -1,4 +1,6 @@
+mod bit;
 use super::{Result, Token};
+pub use bit::BitString;
 use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Type {
@@ -12,6 +14,7 @@ pub(crate) enum Type {
     Double,
     Text,
     TextList,
+    Bit,
 }
 impl Type {
     pub fn integer(self) -> bool {
@@ -45,6 +48,7 @@ impl Type {
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
             "double" => Ok(Self::Double),
+            "bit" | "bitstring" => Ok(Self::Bit),
             "varchar" | "text" | "string" => Ok(Self::Text),
             _ => Err(format!("unsupported type {s}")),
         }
@@ -61,6 +65,7 @@ pub enum Value {
     Real(f64),
     Text(String),
     TextList(Vec<Option<String>>),
+    Bit(BitString),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -72,6 +77,7 @@ impl fmt::Display for Value {
             Self::HugeInt(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
+            Self::Bit(bits) => bits.fmt(f),
             Self::Text(s) => write!(f, "{s}"),
             Self::TextList(items) => {
                 write!(f, "[")?;
@@ -107,6 +113,7 @@ impl Value {
             Self::HugeInt(_) => Type::HugeInt,
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
+            Self::Bit(_) => Type::Bit,
             Self::Text(_) => Type::Text,
             Self::TextList(_) => Type::TextList,
         }
@@ -154,6 +161,12 @@ impl Value {
         }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
+        }
+        if t == Type::Bit {
+            return BitString::from_value(self).map(Self::Bit);
+        }
+        if let Self::Bit(bits) = self {
+            return bits.cast(t);
         }
         if t.integer() {
             if let Some(n) = self.integer() {
@@ -208,6 +221,7 @@ impl Value {
             return Ok(a.cmp(&b));
         }
         match (self, other) {
+            (Self::Bit(a), Self::Bit(b)) => Ok(a.cmp(b)),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
