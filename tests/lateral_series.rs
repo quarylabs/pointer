@@ -102,3 +102,12 @@ fn lateral_binding_and_limits_apply_before_filtering() {
         assert_eq!(Session::default().execute_one(sql).unwrap_err(), reason);
     }
 }
+
+#[test]
+fn lateral_remains_a_table_name_outside_series_calls() {
+    let mut db = Session::default();
+    db.execute_one("create table lateral as select 1 as n")
+        .unwrap();
+    let out = db.execute_one("from lateral, lateral range(n)").unwrap();
+    assert_eq!(out.rows, [vec![Int(1), BigInt(0)]]);
+}

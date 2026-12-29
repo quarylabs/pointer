@@ -72,7 +72,8 @@ in its left position for * and bare references (right value for RIGHT,
 coalesced for FULL). Qualified columns and table.* retain both inputs.
 Integer range and generate_series arguments can reference earlier rows in comma
 products and the left input of CROSS, INNER and LEFT joins, with optional
-LATERAL. The product cap counts all generated candidates before ON filtering.
+LATERAL. Explicit joins bind within their own chain, not across earlier comma
+sources. The product cap counts all generated candidates before ON filtering.
 Only CROSS joins may follow a correlated comma source in the same join chain.
 No other lateral references, hash joins or filter pushdown.
 

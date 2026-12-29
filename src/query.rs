@@ -1338,7 +1338,11 @@ impl Parser {
         Ok(sources)
     }
     fn source(&mut self, depth: u8) -> Result<Source> {
-        let lateral = self.keyword("lateral");
+        if (self.at_keyword(1, "range") || self.at_keyword(1, "generate_series"))
+            && matches!(self.tokens.as_slice().get(2), Some(Token::LParen))
+        {
+            self.keyword("lateral");
+        }
         let relation = if self.eat(Token::LParen) {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
@@ -1365,9 +1369,6 @@ impl Parser {
         } else {
             Relation::Table(self.ident()?)
         };
-        if lateral && !matches!(relation, Relation::Range(..)) {
-            return Err("LATERAL requires range or generate_series".into());
-        }
         let alias = self.table_alias()?;
         let mut columns = vec![];
         if alias.is_some() && self.eat(Token::LParen) {
