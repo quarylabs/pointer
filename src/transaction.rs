@@ -84,6 +84,7 @@ impl Transaction {
                 return Err("transaction conflict: table created".into());
             }
         }
+        next.check_references(None, None)?;
         *committed = next;
         Ok(())
     }
@@ -171,20 +172,24 @@ impl Session {
     pub(super) fn with_catalog<T>(
         &mut self,
         read_only: bool,
-        run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
+        run: impl FnOnce(
+            &mut Catalog,
+            Option<&mut Option<super::query::PendingAppend>>,
+            Option<&Catalog>,
+        ) -> Result<T>,
     ) -> Result<T> {
         let Some(tx) = &mut self.transaction else {
             if read_only && Arc::strong_count(&self.committed) > 1 {
                 // Keep a consistent view without locking out other connections during evaluation.
                 let mut snapshot = self.committed.lock().unwrap().clone();
-                return run(&mut snapshot, None);
+                return run(&mut snapshot, None, None);
             }
-            return run(&mut self.committed.lock().unwrap(), None);
+            return run(&mut self.committed.lock().unwrap(), None, None);
         };
         if read_only && let Some(batch) = tx.pending.take() {
             batch.flush(&mut tx.working);
         }
-        run(&mut tx.working, Some(&mut tx.pending))
+        run(&mut tx.working, Some(&mut tx.pending), Some(&tx.base))
     }
 }
 

@@ -15,6 +15,8 @@ struct Snapshot {
 struct Schema {
     name: String,
     display_name: String,
+    identity: u64,
+    foreign_keys: Vec<super::foreign::ForeignKey>,
     names: Vec<String>,
     types: Vec<Type>,
     defaults: Vec<(Value, Option<String>)>,
@@ -203,6 +205,8 @@ impl Catalog {
             let schema = Schema {
                 name: name.clone(),
                 display_name: stored.display_name.clone(),
+                identity: stored.identity,
+                foreign_keys: stored.foreign_keys.clone(),
                 constraints: stored
                     .constraints
                     .iter()
@@ -309,6 +313,8 @@ impl Snapshot {
             let Schema {
                 name,
                 display_name,
+                identity,
+                foreign_keys,
                 names,
                 types,
                 defaults,
@@ -321,6 +327,8 @@ impl Snapshot {
                 data: Output { names, rows },
             };
             let mut stored = StoredTable::new(display_name, table, defaults);
+            stored.identity = identity;
+            stored.foreign_keys = foreign_keys;
             for constraint in constraints {
                 stored.add_constraint(constraint).map_err(storage_error)?;
             }

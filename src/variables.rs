@@ -186,10 +186,10 @@ impl Session {
         match action {
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
-                    });
+                return self.with_catalog(
+                    matches!(stmt, Statement::Read(_)),
+                    |catalog, pending, base| catalog.run(stmt, pending, base),
+                );
             }
             Action::Reset(name) => {
                 self.variables.remove(&name);
@@ -199,7 +199,7 @@ impl Session {
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
+                let mut table = self.with_catalog(true, |catalog, _, _| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());

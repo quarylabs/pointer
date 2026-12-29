@@ -168,6 +168,17 @@ data. Key columns can be renamed but not dropped or retyped. Constraint names
 are accepted but not stored. Writes check the final rows using temporary hash
 sets, not persistent indexes; repeated single-row inserts can be quadratic.
 Concurrent writes that would create duplicate keys fail at commit.
+
+CREATE TABLE also accepts inline REFERENCES and table-level FOREIGN KEY.
+Omitting the target columns selects the primary key; explicit columns must
+match a primary or unique key in order and type. Any NULL component skips
+the reference check. Self-references require a parent from before the
+statement. Referenced tables cannot be dropped or renamed, and participating
+columns cannot be renamed. Cascades and ALTER ADD FOREIGN KEY are unsupported.
+Writes scan the affected keys before publishing. Commit checks the combined
+tables again, rejecting concurrent changes that would orphan rows even when
+the pinned DuckDB version permits them.
+
 INSERT ... ON CONFLICT DO NOTHING skips rows conflicting with stored keys or
 earlier accepted rows in input order. It requires a PRIMARY KEY or UNIQUE
 constraint. Cast and NOT NULL failures still reject the whole statement.

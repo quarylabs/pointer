@@ -5,9 +5,18 @@ pub(crate) use conflict::ConflictClause;
 
 use std::sync::{Arc, OnceLock};
 
+// Stable across row and schema edits, unlike the schema revision.
+fn next_identity() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub(crate) struct StoredTable {
     schema: Arc<()>,
+    pub(super) identity: u64,
+    pub(super) foreign_keys: Vec<super::foreign::ForeignKey>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
@@ -232,6 +241,8 @@ impl StoredTable {
             table,
             defaults,
             constraints: vec![],
+            identity: next_identity(),
+            foreign_keys: vec![],
             schema: Arc::new(()),
             versions: OnceLock::new(),
             next_id,
@@ -331,7 +342,7 @@ impl StoredTable {
         Ok(())
     }
 
-    fn slot(&self, column: &str) -> Result<usize> {
+    pub(super) fn slot(&self, column: &str) -> Result<usize> {
         self.table
             .data
             .names
@@ -342,7 +353,9 @@ impl StoredTable {
 
     pub(super) fn can_buffer_append(&self) -> bool {
         // Key checks need the full post-edit row set before the statement returns.
-        !self.table.data.rows.is_empty() && self.constraints.is_empty()
+        !self.table.data.rows.is_empty()
+            && self.constraints.is_empty()
+            && self.foreign_keys.is_empty()
     }
 
     pub(super) fn prepare_insert(
