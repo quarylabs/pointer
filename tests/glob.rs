@@ -9,6 +9,7 @@ fn implicit_glob_alias_at_projection_boundaries() {
         "select 'a' glob, 1",
         "select 'a' glob from range(1)",
         "select 'a' glob order by 1",
+        "select 'a' glob qualify row_number() over () = 1",
         "select * from (select 'a' glob) t",
     ] {
         let result = db.execute_one(sql).unwrap();
@@ -96,4 +97,13 @@ fn row_patterns_nulls_and_binding() {
     );
     let result = db.execute_one("select s from t where s glob p").unwrap();
     assert_eq!(result.rows, [vec![Text("abc".into())]]);
+}
+
+#[test]
+fn describe_keeps_glob_default_expression() {
+    let mut db = Session::default();
+    db.execute_one("create table t(b boolean default ('🦆' glob '?'))")
+        .unwrap();
+    let result = db.execute_one("describe t").unwrap();
+    assert_eq!(result.rows[0][4], Text("('🦆' ~~~ '?')".into()));
 }

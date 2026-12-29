@@ -2,6 +2,16 @@ use super::{Expr, Result, Type, Value};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
+impl Expr {
+    pub(super) fn is_null_text_call(&self) -> bool {
+        matches!(self, Self::TextCall(_, args) if args.iter().any(|arg| match arg {
+            Self::Literal(Value::Null) => true,
+            Self::Cast(inner, _) => matches!(**inner, Self::Literal(Value::Null)),
+            _ => false,
+        }))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum TextFn {
     Prefix,
@@ -53,7 +63,7 @@ impl TextFn {
 
     pub fn check_type(self, i: usize, ty: Type) -> Result<()> {
         let valid = if matches!(self, Self::Repeat) && i == 1 {
-            ty.integer()
+            ty.integer() && ty != Type::HugeInt
         } else {
             ty == Type::Text
         };

@@ -6,7 +6,7 @@ fn narrow_casts_check_bounds_after_rounding() {
     assert_eq!(
         db.execute_one(
             "select (-128)::int1, '126.5'::tinyint, (-32768)::int2, 32767::short,
-                    2.5::int16, 128::int8, null::tinyint, concat((-12)::tinyint, 3::smallint)"
+                    2.5::double::int16, 128::int8, null::tinyint, concat((-12)::tinyint, 3::smallint)"
         )
         .unwrap()
         .rows,
@@ -69,7 +69,8 @@ fn arithmetic_binds_fitting_literals_but_widens_typed_operands() {
         "select 32767::smallint + 1::tinyint",
         "select (-128)::tinyint // -1",
         "select abs((-32768)::smallint)",
-        "select -((-128)::tinyint)",
+        "select -v from (values ((-128)::tinyint)) t(v)",
+        "select -((-170141183460469231731687303715884105728)::hugeint)",
     ] {
         assert_eq!(
             db.execute_one(sql).unwrap_err(),
@@ -115,6 +116,34 @@ fn narrow_columns_keep_width_and_reject_partial_writes() {
 }
 
 #[test]
+fn conditional_and_values_literals_adopt_narrow_widths() {
+    let mut db = Session::default();
+    for sql in [
+        "select coalesce(127::tinyint, 0) + 1",
+        "select if(true, 32767::smallint, 0) + 1",
+        "select x+1 from (values (127::tinyint),(0)) t(x)",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap_err(),
+            "integer overflow",
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("values (0, 0, 0::int), (1::tinyint, 1::smallint, 1::tinyint)")
+            .unwrap()
+            .rows,
+        [vec![Int(0), Int(0), Int(0)], vec![Int(1), Int(1), Int(1)]]
+    );
+    assert_eq!(
+        db.execute_one("select coalesce(1::tinyint, 128), if(false, 2::smallint, 3)")
+            .unwrap()
+            .rows,
+        [vec![Int(1), SmallInt(3)]]
+    );
+}
+
+#[test]
 fn derived_columns_widen_before_arithmetic() {
     let mut db = Session::default();
     assert_eq!(
@@ -136,5 +165,80 @@ fn derived_columns_widen_before_arithmetic() {
         .unwrap()
         .rows,
         [vec![SmallInt(1)], vec![SmallInt(2)]]
+    );
+}
+
+#[test]
+fn leading_literals_in_values_resolve_before_later_narrow_rows() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select x+1 from (values (0),(127::tinyint)) t(x)")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(128)]]
+    );
+    assert_eq!(
+        db.execute_one("select x+1 from (values (null),(0),(32767::smallint)) t(x)")
+            .unwrap()
+            .rows,
+        [vec![Null], vec![Int(1)], vec![Int(32768)]]
+    );
+    assert_eq!(
+        db.execute_one("select coalesce(null,0,127::tinyint), coalesce(0,127::tinyint)")
+            .unwrap()
+            .rows,
+        [vec![Int(0), TinyInt(0)]]
+    );
+}
+
+#[test]
+fn narrow_capture_indexes_widen_to_integer() {
+    let mut db = Session::default();
+    for ty in ["tinyint", "smallint"] {
+        assert_eq!(
+            db.execute_one(&format!("select regexp_extract('ab','(a)b',1::{ty}), regexp_extract_all('abab','(a)b',1::{ty})")).unwrap().rows,
+            [vec![Text("a".into()), TextList(vec![Some("a".into()), Some("a".into())])]]
+        );
+        assert!(
+            db.execute_one(&format!("select regexp_extract('a','(a)',10::{ty})"))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn narrow_thread_counts_keep_the_setting_limits() {
+    let mut db = Session::default();
+    db.execute_one("set threads=1::tinyint+1").unwrap();
+    assert!(db.execute_one("set threads=65::smallint").is_err());
+    assert_eq!(
+        db.execute_one("select current_setting('threads')")
+            .unwrap()
+            .rows,
+        [vec![Int(2)]]
+    );
+    db.execute_one("set threads=3::smallint").unwrap();
+}
+
+#[test]
+fn constant_minimum_negation_promotes_one_width() {
+    // test/sql/optimizer/expression/test_negation_limits.test
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select -((-128)::tinyint), -((-32768)::smallint),
+            -((-2147483648)::int), -((-9223372036854775808)::bigint),
+            -((-64)::tinyint + (-64)::tinyint), -((-100)::tinyint)"
+        )
+        .unwrap()
+        .rows,
+        [vec![
+            SmallInt(128),
+            Int(32768),
+            BigInt(2147483648),
+            HugeInt(9223372036854775808),
+            SmallInt(128),
+            TinyInt(100)
+        ]]
     );
 }
