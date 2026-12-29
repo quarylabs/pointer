@@ -604,7 +604,7 @@ pub(super) struct FromItem {
 
 enum Condition {
     Cross,
-    On(Expr),
+    On(Expr, Vec<membership::Input>),
     Using(Vec<String>),
 }
 
@@ -634,7 +634,13 @@ impl Input<'_> {
         }
     }
 
-    fn join(&mut self, kind: Join, mut right: Input<'_>, condition: Condition) -> Result<()> {
+    fn join(
+        &mut self,
+        catalog: &Catalog,
+        kind: Join,
+        mut right: Input<'_>,
+        condition: Condition,
+    ) -> Result<()> {
         let left_width = self.columns.len();
         let right_width = right.columns.len();
         let left_names = self.names.len();
@@ -642,9 +648,13 @@ impl Input<'_> {
         let mut predicates = vec![];
         let mut coalesce = vec![];
         self.columns.extend_from_slice(&right.columns);
+        let mut inputs = vec![];
         match condition {
             Condition::Cross => (),
-            Condition::On(expr) => predicates.push(expr),
+            Condition::On(expr, deferred) => {
+                predicates.push(expr);
+                inputs = deferred;
+            }
             Condition::Using(keys) => {
                 for key in keys {
                     let (li, l) = super::Binding::using_key(&self.names, &key)?;
@@ -672,6 +682,10 @@ impl Input<'_> {
         }
         self.names
             .extend(right.names.into_iter().map(|b| b.offset(left_width)));
+        for mut input in inputs {
+            input.resolve_fallback(&self.names, &self.columns)?;
+            input.prepare(catalog, true)?;
+        }
         for expr in &mut predicates {
             expr.bind(&self.names, &self.columns)?;
         }
@@ -1061,7 +1075,7 @@ impl Parser {
                     break;
                 }
             }
-            let sources = self.parse_from_clause(0)?;
+            let sources = self.parse_from_clause(0, true)?;
             if !sources.is_empty() {
                 let mut names = HashSet::from([alias.as_deref().unwrap_or(&name)]);
                 for item in &sources {
@@ -1135,7 +1149,7 @@ impl Parser {
             } else if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
-                let leading = self.parse_from_clause(depth)?;
+                let leading = self.parse_from_clause(depth, false)?;
                 let implicit_star = if leading.is_empty() {
                     self.require("select")?;
                     false
@@ -1181,7 +1195,7 @@ impl Parser {
                     }
                 }
                 let projection_end = self.inputs.len();
-                let sources = self.parse_from_clause(depth)?;
+                let sources = self.parse_from_clause(depth, false)?;
                 let filter_start = self.inputs.len();
                 let filter = self.filter()?;
                 let filter_end = self.inputs.len();
@@ -1356,7 +1370,7 @@ impl Parser {
         }
         Ok(Term::Values(rows))
     }
-    fn join_condition(&mut self, kind: Join) -> Result<Condition> {
+    fn join_condition(&mut self, kind: Join, update: bool) -> Result<Condition> {
         Ok(if kind == Join::Cross {
             Condition::Cross
         } else if self.keyword("using") {
@@ -1376,7 +1390,17 @@ impl Parser {
             Condition::Using(keys)
         } else {
             self.require("on")?;
-            Condition::On(self.expr(0, 0)?)
+            let start = self.inputs.len();
+            let expr = self.expr(0, 0)?;
+            // ON binds before UPDATE can build its target and FROM scope.
+            let deferred = if update {
+                self.inputs
+                    .extract_if(start.., |input| input.needs_fallback())
+                    .collect()
+            } else {
+                vec![]
+            };
+            Condition::On(expr, deferred)
         })
     }
     fn join_kind(&mut self) -> Result<Option<Join>> {
@@ -1402,7 +1426,7 @@ impl Parser {
         }
         Ok(None)
     }
-    fn parse_from_clause(&mut self, depth: u8) -> Result<Vec<FromItem>> {
+    fn parse_from_clause(&mut self, depth: u8, update: bool) -> Result<Vec<FromItem>> {
         let mut sources = vec![];
         if self.keyword("from") {
             loop {
@@ -1410,7 +1434,7 @@ impl Parser {
                 let mut joins = vec![];
                 while let Some(kind) = self.join_kind()? {
                     let right = self.source(depth)?;
-                    let condition = self.join_condition(kind)?;
+                    let condition = self.join_condition(kind, update)?;
                     joins.push((kind, right, condition));
                 }
                 sources.push(FromItem { first, joins });
@@ -2197,13 +2221,14 @@ impl Catalog {
             let mut chain = self.scan(source.first, &mut None, Destination::Read)?;
             for (kind, right, condition) in source.joins {
                 chain.join(
+                    self,
                     kind,
                     self.scan(right, &mut None, Destination::Read)?,
                     condition,
                 )?;
             }
             if let Some(left) = &mut input {
-                left.join(Join::Cross, chain, Condition::Cross)?;
+                left.join(self, Join::Cross, chain, Condition::Cross)?;
             } else {
                 input = Some(chain);
             }

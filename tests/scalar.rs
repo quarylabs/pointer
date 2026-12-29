@@ -1327,3 +1327,19 @@ fn update_resolves_coalesce_width_in_target_and_nested_scopes() {
         );
     }
 }
+
+#[test]
+fn update_join_resolves_scalar_fallback_before_binding_on() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x bigint); insert into t values (2);
+                create table s(x int); insert into s values (1);
+                create table r(y int); insert into r values (1);
+                update t set x=3 from s join r on coalesce(1,(select 2147483647+1),x)=r.y;",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t").unwrap().rows,
+        [[BigInt(3)]]
+    );
+}
