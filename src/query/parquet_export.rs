@@ -1,5 +1,5 @@
 use crate::{
-    Result, Session, Type, Value,
+    Command, Result, Session, Type, Value,
     query::{Statement, Table},
     variables::Action,
 };
@@ -16,11 +16,12 @@ impl Session {
     /// Write one query's single nullable INTEGER column as Snappy Parquet.
     /// Supply a fresh sink and discard its contents on error. SQL never selects the sink.
     pub fn export_parquet(&mut self, sql: &str, sink: impl Write + Send) -> Result<()> {
-        let command = self.single_command(sql)?;
-        let table = self.run_sql(command, |session, action| {
-            let Action::Statement(Statement::Read(query)) = action else {
-                return Err("expected a query".into());
-            };
+        let Command::Sql(Action::Statement(Statement::Read(query)), threads, order, lookups) =
+            self.single_command(sql)?
+        else {
+            return Err("expected a query".into());
+        };
+        let table = self.run_sql(threads, order, lookups, |session| {
             session.with_catalog(true, |catalog, _| {
                 let aliases = query.declared_aliases(catalog);
                 let mut table = catalog.query(query)?;

@@ -89,6 +89,21 @@ fn rejects_other_schemas_and_non_queries_before_writing() {
 }
 
 #[test]
+fn rejecting_non_queries_does_not_abort_pending_writes() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); begin; insert into t values (42)")
+        .unwrap();
+    for sql in ["set variable x = 1", "checkpoint", "delete from t"] {
+        assert!(db.export_parquet(sql, Vec::new()).is_err());
+    }
+    db.execute_one("commit").unwrap();
+    assert_eq!(
+        db.execute_one("from t").unwrap().rows,
+        [vec![pointer::Value::Int(42)]]
+    );
+}
+
+#[test]
 fn reports_sink_failure_on_close() {
     struct Sink;
     impl Write for Sink {

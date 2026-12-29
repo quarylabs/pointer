@@ -149,19 +149,22 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(..) => return self.run_sql(command, Self::execute_action),
+            Command::Sql(action, threads, order, lookups) => {
+                return self.run_sql(threads, order, lookups, |session| {
+                    session.execute_action(action)
+                });
+            }
         }
         Ok(Output::default())
     }
 
     pub(super) fn run_sql<T>(
         &mut self,
-        command: Command,
-        execute: impl FnOnce(&mut Self, Action) -> Result<T>,
+        current_threads: Option<Arc<std::sync::OnceLock<i32>>>,
+        current_null_order: Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
+        lookups: Vec<Lookup>,
+        execute: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        let Command::Sql(action, current_threads, current_null_order, lookups) = command else {
-            return Err("expected a query".into());
-        };
         if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
             return Err("transaction is aborted".into());
         }
@@ -173,7 +176,7 @@ impl Session {
             value.get_or_init(|| self.committed.lock().unwrap().threads.count());
         }
         self.resolve_variables(lookups)
-            .and_then(|()| execute(self, action))
+            .and_then(|()| execute(self))
             .inspect_err(|_| self.abort())
     }
 
