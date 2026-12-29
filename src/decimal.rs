@@ -171,6 +171,21 @@ fn parse(input: &str, width: u32, scale: u32) -> Option<BigInt> {
 }
 
 impl Decimal {
+    pub(crate) fn average(&self, count: usize) -> Result<f64> {
+        // Divide the coefficient before converting to DOUBLE. As in DuckDB's
+        // wide decimal AVG, retain guard digits and a sticky remainder digit.
+        let extra = 40 + count.ilog10() + 1;
+        let scaled = &self.coefficient * factor(extra);
+        let quotient = &scaled / count;
+        let sticky = u8::from(!(scaled % count).is_zero());
+        let scale = self.scale + extra + 1;
+        format!("{quotient}{sticky}e-{scale}")
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| Error::DecimalConversion("Decimal average out of DOUBLE range".into()))
+    }
+
     fn value(coefficient: BigInt, width: u32, scale: u32) -> Value {
         Value::Decimal(Box::new(Self {
             coefficient,

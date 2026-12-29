@@ -414,7 +414,26 @@ impl Distinct {
     }
 }
 
+fn same_numeric_input(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Slot(x), Expr::Slot(y)) => x == y,
+        (Expr::Literal(x), Expr::Literal(y)) => x == y,
+        (Expr::Abs(x), Expr::Abs(y)) | (Expr::Neg(x), Expr::Neg(y)) => same_numeric_input(x, y),
+        (Expr::Cast(x, t, f), Expr::Cast(y, u, g)) => t == u && f == g && same_numeric_input(x, y),
+        (Expr::Binary(l, op, r), Expr::Binary(x, other, y)) => {
+            op == other && same_numeric_input(l, x) && same_numeric_input(r, y)
+        }
+        _ => false,
+    }
+}
+
 impl Aggregate {
+    fn shares_average_input(&self, arg: &Expr) -> bool {
+        !self.distinct
+            && matches!(self.kind, AggregateKind::Sum | AggregateKind::Count)
+            && same_numeric_input(&self.arg, arg)
+    }
+
     // Direct column reductions can borrow values instead of evaluating and
     // cloning a scalar for each input row.
     fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
@@ -2509,13 +2528,7 @@ impl Catalog {
             Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
-        for (i, mut agg, _) in aggregates {
-            if let AggregateKind::Reduce(Reduction::Mad(mad)) = &mut agg.kind {
-                for (group, row) in out.rows.iter_mut().enumerate() {
-                    row[i] = mad.finish(group).unwrap_or(Value::Null);
-                }
-                continue;
-            }
+        for &(i, ref agg, _) in &aggregates {
             if matches!(agg.kind, AggregateKind::Sum) && matches!(types[i], Type::Decimal(..)) {
                 for row in &out.rows {
                     if let Value::Decimal(d) = &row[i]
@@ -2525,12 +2538,24 @@ impl Catalog {
                     }
                 }
             }
-            if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
+            if let AggregateKind::Reduce(Reduction::Avg { counts, sum_type }) = &agg.kind {
+                // DuckDB rewrites fixed-width AVG as DOUBLE(sum) / count globally,
+                // but only when it can share a SUM or COUNT in a grouped query.
+                let shared = || {
+                    aggregates
+                        .iter()
+                        .any(|(_, other, _)| other.shares_average_input(&agg.arg))
+                };
+                let native_decimal = matches!(sum_type, Type::Decimal(width, _)
+                    if *width > 38 || (group.is_some() && !shared()));
                 for (group, row) in out.rows.iter_mut().enumerate() {
                     row[i] = match row[i] {
                         Value::Null => continue,
                         Value::HugeInt(sum) => {
                             Value::Real(reduction::integer_average(sum, counts[group]))
+                        }
+                        Value::Decimal(ref sum) if native_decimal => {
+                            Value::Real(sum.average(counts[group])?)
                         }
                         Value::Real(_) | Value::Decimal(_) => {
                             Value::Real(row[i].real()? / counts[group] as f64)
@@ -2547,6 +2572,13 @@ impl Catalog {
             {
                 for row in &mut out.rows {
                     row[i] = row[i].clone().cast(Type::Double)?;
+                }
+            }
+        }
+        for (i, mut agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::Mad(mad)) = &mut agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    row[i] = mad.finish(group).unwrap_or(Value::Null);
                 }
             }
         }

@@ -261,6 +261,56 @@ fn direct_insert_sorts_exact_keys_before_destination_cast() {
 }
 
 #[test]
+fn grouped_average_only_rewrites_for_a_matching_sum_or_count() {
+    let input = "from (values (9007199254740993::decimal(38,0),1),(0,1),(0,1),(null,1)) t(i,g)";
+    let native = "3002399751580331.0";
+    let rewritten = "3002399751580330.5";
+    assert_eq!(
+        row(&format!("select avg(i),mean(i) {input}")),
+        [rewritten, rewritten]
+    );
+    assert_eq!(
+        row(&format!(
+            "select avg(i),mean(i),count(*),count(distinct i),sum(g) {input} group by g"
+        )),
+        [native, native, "4", "2", "4"]
+    );
+    for shared in ["count(i)", "sum(i)"] {
+        assert_eq!(
+            row(&format!(
+                "select mean(i),avg(i),{shared} {input} group by g"
+            ))[..2],
+            [rewritten, rewritten]
+        );
+    }
+    assert_eq!(
+        row(&format!(
+            "select avg(-i),count(-i),avg(i) {input} group by g"
+        )),
+        ["-3002399751580330.5", "3", native]
+    );
+}
+
+#[test]
+fn native_decimal_average_keeps_scale_and_null_groups() {
+    let input = "from (values (-9007199254740993::decimal(38,1),1),(0,1),(0,1),(null,2)) t(i,g)";
+    let out = Session::default()
+        .execute_one(&format!("select g,avg(i) {input} group by g order by g"))
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Value::Int(1), Value::Real(-3002399751580331.0)],
+            vec![Value::Int(2), Value::Null]
+        ]
+    );
+    assert_eq!(
+        row("select avg(i),count(i) from (values (9007199254740993::decimal(39,0)),(0),(0)) t(i)"),
+        ["3002399751580331.0", "3"]
+    );
+}
+
+#[test]
 fn mad_preserves_extreme_coefficients_and_interpolates_at_input_scale() {
     let max = "99999999999999999999999999999999999999";
     assert_eq!(
