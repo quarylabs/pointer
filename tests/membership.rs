@@ -38,6 +38,33 @@ fn only_in_can_continue_an_ungrouped_predicate_chain() {
 }
 
 #[test]
+fn null_tests_end_predicates_even_through_casts() {
+    let mut db = Session::default();
+    for expr in [
+        "1 BETWEEN 1 AND 2 IS NULL IN (true)",
+        "1 BETWEEN 1 AND 2 IS NULL NOT IN (true)",
+        "1 NOT BETWEEN 1 AND 2 IS NULL IN (true)",
+        "1 NOT BETWEEN 1 AND 2 IS NULL NOT IN (true)",
+        "1 IS NULL::boolean IN (false)",
+        "1 IS NOT NULL::boolean IN (true)",
+        "1 IS NULL::int + 1 IN (1)",
+        "'a' LIKE 'a' IS NULL IN (false)",
+    ] {
+        let err = db.execute_one(&format!("SELECT {expr}")).unwrap_err();
+        assert!(err.starts_with("Parser Error:"), "{expr}: {err}");
+    }
+    let result = db
+        .execute_one(
+            "SELECT (1 IS NULL)::boolean IN (false),
+                    (1 BETWEEN 1 AND 2 IS NULL) IN (false),
+                    1 BETWEEN 1 AND 2 IS NULL = true IN (false),
+                    1 IS NULL OR 2 IN (2)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true); 4]]);
+}
+
+#[test]
 fn tuple_membership_uses_three_valued_logic() {
     let result = Session::default()
         .execute_one(
