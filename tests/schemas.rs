@@ -328,7 +328,54 @@ fn nested_schema_writes_share_the_target_snapshot() {
     let mut peer = db.connect();
     db.execute("begin; create schema d.p.c.g; create schema d.p.c.g.x")
         .unwrap();
-    peer.execute("use d; create schema p.c.g").unwrap();
-    assert!(db.execute_one("commit").is_err());
-    peer.execute_one("create schema p.c.g.x").unwrap();
+    peer.execute_one("use d").unwrap();
+    assert!(
+        peer.execute_one("create schema p.c.g")
+            .unwrap_err()
+            .contains("write-write conflict")
+    );
+    db.execute_one("commit").unwrap();
+    peer.execute_one("create schema p.c.g.x.y").unwrap();
+}
+
+#[test]
+fn concurrent_nested_creation_rejects_the_second_writer_before_rollback() {
+    let mut db = Session::default();
+    db.execute("attach ':memory:' as d; create schema d.a; begin; create schema d.a.c")
+        .unwrap();
+    let mut peer = db.connect();
+    for sql in ["create schema d.a.c", "create schema if not exists D.A.C"] {
+        assert_eq!(
+            peer.execute_one(sql).unwrap_err(),
+            r#"TransactionContext Error: Catalog write-write conflict on create with "Schema\0a\0\0Schema\0a\0c""#
+        );
+    }
+    db.execute_one("rollback").unwrap();
+    assert_eq!(
+        db.execute_one("create schema d.a.c.z").unwrap_err(),
+        "Catalog Error: Schema with name c does not exist!"
+    );
+    peer.execute_one("create schema d.a.c").unwrap();
+}
+
+#[test]
+fn nested_schema_claims_are_path_local_and_released_on_disconnect() {
+    let mut db = Session::default();
+    db.execute("create schema p; create schema q; begin; create schema p.c; create schema if not exists p.C").unwrap();
+    let mut peer = db.connect();
+    peer.execute(r#"create schema "p.c"; create schema q.c; create schema p.other; begin"#)
+        .unwrap();
+    assert!(
+        peer.execute_one("create schema p.c")
+            .unwrap_err()
+            .contains("write-write conflict")
+    );
+    peer.execute_one("rollback").unwrap();
+    assert!(
+        db.execute_one("create schema p.other")
+            .unwrap_err()
+            .contains("write-write conflict")
+    );
+    drop(db);
+    peer.execute_one("create schema p.c").unwrap();
 }

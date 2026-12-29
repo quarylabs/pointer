@@ -5,7 +5,10 @@ mod mutation;
 mod reduction;
 mod storage;
 mod window;
-use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
+use super::{
+    Catalog, Expr, Output, Parser, Result, Token, Type, Value, attachment::SharedCatalog,
+    transaction::SchemaClaim,
+};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
 use reduction::Reduction;
@@ -1645,6 +1648,7 @@ impl Catalog {
         &mut self,
         stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
+        transaction: Option<(&SharedCatalog, &mut Vec<SchemaClaim>)>,
     ) -> Result<Output> {
         if let Some(slot) = &mut pending
             && let Some(mut batch) = slot.take()
@@ -1671,6 +1675,9 @@ impl Catalog {
                     && matches!(key.as_str(), "information_schema" | "pg_catalog");
                 path.push(key);
                 if !system && !self.has_schema(&path) {
+                    if !parents.is_empty() {
+                        SchemaClaim::check(self, &path, transaction)?;
+                    }
                     self.schemas.insert(path);
                 } else if !if_missing {
                     return Err(format!(

@@ -215,8 +215,9 @@ PREPARE validates syntax and stores tokens, not a cached query plan.
 EXECUTE binds scalar arguments as typed values and resolves tables and
 columns against the current transaction. Preparing the same name replaces it.
 
-Commits merge concurrent appends and changes to disjoint rows. Conflicting
-row or schema writes are checked optimistically at commit, not necessarily at
+Commits merge concurrent appends and changes to disjoint rows. Concurrent
+creation of the same nested schema conflicts immediately. Conflicting
+row or top-level schema writes are checked optimistically at commit, not necessarily at
 the statement where DuckDB reports them. No savepoints or durability.
 
 Session variables are local to the connection and survive rollback. For example,

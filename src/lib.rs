@@ -50,6 +50,7 @@ struct Catalog {
     schema_only: bool,
     threads: Arc<threads::Threads>,
     schemas: std::collections::HashSet<Vec<String>>,
+    pending_schemas: std::collections::HashSet<Vec<String>>,
     tables: HashMap<query::TableName, Arc<StoredTable>>,
 }
 

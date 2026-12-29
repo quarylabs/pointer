@@ -57,6 +57,53 @@ pub(super) struct Transaction {
     writer: Option<Writer>,
     pending: Option<super::query::PendingAppend>,
     aborted: bool,
+    schema_claims: Vec<SchemaClaim>,
+}
+
+// Claims live on the transaction, not its snapshot, so publication holds them
+// through commit and rollback or disconnect releases them automatically.
+pub(super) struct SchemaClaim {
+    target: SharedCatalog,
+    path: Vec<String>,
+}
+
+impl SchemaClaim {
+    pub(super) fn check(
+        catalog: &Catalog,
+        path: &[String],
+        transaction: Option<(&SharedCatalog, &mut Vec<Self>)>,
+    ) -> Result<()> {
+        let conflict = || {
+            let parent = path[..path.len() - 1].join(r"\0");
+            let child = path.join(r"\0");
+            format!(
+                r#"TransactionContext Error: Catalog write-write conflict on create with "Schema\0{parent}\0\0Schema\0{child}""#
+            )
+        };
+        if let Some((target, claims)) = transaction {
+            let mut live = target.lock().unwrap();
+            if live.schemas.contains(path) || !live.pending_schemas.insert(path.to_vec()) {
+                return Err(conflict());
+            }
+            claims.push(Self {
+                target: target.clone(),
+                path: path.to_vec(),
+            });
+        } else if catalog.pending_schemas.contains(path) {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SchemaClaim {
+    fn drop(&mut self) {
+        self.target
+            .lock()
+            .unwrap()
+            .pending_schemas
+            .remove(&self.path);
+    }
 }
 
 enum Writer {
@@ -174,6 +221,7 @@ impl Session {
                     writer: None,
                     pending: None,
                     aborted: false,
+                    schema_claims: Vec::new(),
                 });
             }
             Command::Commit | Command::Rollback => {
@@ -258,9 +306,19 @@ impl Session {
                     }
                 });
                 match writer {
-                    Writer::Active if local => {}
+                    Writer::Active if local => {
+                        return tx.active.working.run(
+                            stmt,
+                            Some(&mut tx.pending),
+                            Some((&target, &mut tx.schema_claims)),
+                        );
+                    }
                     Writer::Other(db, snapshot) if Arc::ptr_eq(db, &target) => {
-                        return snapshot.working.run(stmt, None);
+                        return snapshot.working.run(
+                            stmt,
+                            None,
+                            Some((&target, &mut tx.schema_claims)),
+                        );
                     }
                     _ => {
                         return Err(
@@ -270,10 +328,10 @@ impl Session {
                     }
                 }
             } else if !local {
-                return target.lock().unwrap().run(stmt, None);
+                return target.lock().unwrap().run(stmt, None, None);
             }
         }
-        self.with_catalog(read, |catalog, pending| catalog.run(stmt, pending))
+        self.with_catalog(read, |catalog, pending| catalog.run(stmt, pending, None))
     }
 
     pub(super) fn with_catalog<T>(
