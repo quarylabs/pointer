@@ -2102,11 +2102,29 @@ impl Catalog {
         }
         Ok(table)
     }
+    fn bind_filter(
+        &self,
+        filter: &mut Option<Expr>,
+        deferred: Vec<membership::Input>,
+        names: &[super::Binding],
+        types: &[Type],
+    ) -> Result<()> {
+        for mut input in deferred {
+            input.resolve_fallback(names, types)?;
+            input.materialize(self)?;
+        }
+        if let Some(predicate) = filter {
+            predicate.bind(names, types)?;
+        }
+        Ok(())
+    }
+
     fn scan(
         &self,
         source: Source,
         filter: &mut Option<Expr>,
         destination: Destination<'_>,
+        deferred: Vec<membership::Input>,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
@@ -2154,9 +2172,7 @@ impl Catalog {
                 )
             })
             .collect();
-        if let Some(predicate) = filter {
-            predicate.bind(&names, &table.types)?;
-        }
+        self.bind_filter(filter, deferred, &names, &table.types)?;
         if self.schema_only {
             return Ok(Input {
                 names,
@@ -2197,11 +2213,11 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None, Destination::Read)?;
+            let mut chain = self.scan(source.first, &mut None, Destination::Read, vec![])?;
             for (kind, right, condition) in source.joins {
                 chain.join(
                     kind,
-                    self.scan(right, &mut None, Destination::Read)?,
+                    self.scan(right, &mut None, Destination::Read, vec![])?,
                     condition,
                 )?;
             }
@@ -2232,7 +2248,6 @@ impl Catalog {
         let mut types = vec![];
         validate_star_sources(&items, &sources)?;
         let single = sources.len() == 1 && sources[0].joins.is_empty();
-        let early_filter = single && deferred.is_empty();
         let Input {
             names,
             columns,
@@ -2257,21 +2272,12 @@ impl Catalog {
             } else {
                 Destination::Read
             };
-            if early_filter {
-                self.scan(source, &mut filter, destination)?
-            } else {
-                self.scan(source, &mut None, destination)?
-            }
+            self.scan(source, &mut filter, destination, deferred)?
         } else {
-            self.scan_sources(sources)?
+            let input = self.scan_sources(sources)?;
+            self.bind_filter(&mut filter, deferred, &input.names, &input.columns)?;
+            input
         };
-        for mut input in deferred {
-            input.resolve_fallback(&names, &columns)?;
-            input.materialize(self)?;
-        }
-        if !early_filter && let Some(x) = &mut filter {
-            x.bind(&names, &columns)?;
-        }
         let group = if let Some(mut key) = group {
             key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {

@@ -344,6 +344,14 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
+    fn widened_negation(value: &Value) -> Option<Type> {
+        match value {
+            Value::Int(i32::MIN) => Some(Type::BigInt),
+            Value::BigInt(i64::MIN) => Some(Type::HugeInt),
+            _ => None,
+        }
+    }
+
     fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
         match self {
             Self::Case(case) => case.slots_match(allowed),
@@ -437,12 +445,8 @@ impl Expr {
                 // Only a constant minimum can change the result width at bind time.
                 if x.slots_match(None)
                     && let Ok(value) = x.eval(&[])
+                    && let Some(wider) = Self::widened_negation(&value)
                 {
-                    let wider = match value {
-                        Value::Int(i32::MIN) => Type::BigInt,
-                        Value::BigInt(i64::MIN) => Type::HugeInt,
-                        _ => return Ok(()),
-                    };
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }

@@ -1132,6 +1132,14 @@ fn coalesce_fallbacks_bind_to_their_own_select() {
 #[test]
 fn exists_resolves_coalesce_width_in_the_nearest_matching_scope() {
     let mut db = Session::default();
+    let sql = "select exists(select 1 where coalesce(1,(select 2147483647+1),v.i,-(-2147483648)::int)=1) from (values(1)) v(i)";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
+    assert_eq!(
+        db.execute_one(&sql.replace("2147483648", "2147483647"))
+            .unwrap()
+            .rows,
+        [[Bool(true)]]
+    );
     for sql in [
         "select exists(select 1 from (values(1::int)) v(i) where coalesce(1,(select 2147483647+1),i)=1)",
         "select exists(select 1 where coalesce(1,(select 2147483647+1),v.i)=1) from (values(1::int)) v(i)",
@@ -1144,4 +1152,103 @@ fn exists_resolves_coalesce_width_in_the_nearest_matching_scope() {
                 .contains("overflow")
         );
     }
+}
+
+#[test]
+fn single_row_scalar_with_explicit_zero_offset_can_fold() {
+    let mut db = Session::default();
+    for offset in ["0", "1-1", "null"] {
+        let sql =
+            format!("select (select 'bad'::int) where (select false limit 1 offset {offset})");
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+        assert!(
+            db.execute_one(&sql.replace("'bad'::int", "missing"))
+                .is_err()
+        );
+    }
+    for page in [
+        "offset 0",
+        "limit 2 offset 0",
+        "limit 1 offset 1",
+        "limit 1 offset -1",
+        "limit 1 offset missing",
+    ] {
+        let sql = format!("select (select 'bad'::int) where (select false {page})");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn first_rank_keeps_constant_siblings_live() {
+    let mut db = Session::default();
+    let sql = "select 7::bigint,row_number() over(order by i) r from (select (select 'bad'::int) i) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(7), Int(1)]]);
+    for live in [
+        sql.replace("7::bigint", "i::int"),
+        sql.replace("7::bigint", "missing"),
+        sql.replace("7::bigint", "2147483647+1"),
+        sql.replace("r=1", "r=2"),
+        sql.replace("by i", "by missing"),
+    ] {
+        assert!(db.execute_one(&live).is_err(), "{live}");
+    }
+}
+
+#[test]
+fn coalesce_respects_negation_and_conditional_fallback_widths() {
+    let mut db = Session::default();
+    for fallback in [
+        "(select -(-2147483648)::int)",
+        "-(-2147483648)::int",
+        "case when true then 1 else 2::bigint end",
+    ] {
+        let sql = format!("select coalesce(1,(select 2147483647+1),{fallback})");
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "integer overflow",
+            "{sql}"
+        );
+    }
+    for fallback in [
+        "(select -(-2147483647)::int)",
+        "(select 1)",
+        "case when true then 1 else 2 end",
+    ] {
+        let sql = format!("select coalesce(1,(select 2147483647+1),{fallback})");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]], "{sql}");
+    }
+}
+
+#[test]
+fn first_rank_preserves_membership_filters_without_evaluating_unused_keys() {
+    let mut db = Session::default();
+    let sql = "select row_number() over(order by i) r from (select (select 'bad'::int) i where 1 in (select 1)) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(1)]]);
+    assert!(
+        db.execute_one(&sql.replace("in (select 1)", "in (select 2)"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    for expr in ["missing", "'bad'::int"] {
+        assert!(
+            db.execute_one(&sql.replace("in (select 1)", &format!("in (select {expr})")))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn deferred_coalesce_keeps_selective_integer_filters() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values(1),(2),(3)")
+        .unwrap();
+    let sql = "select i,coalesce(1,(select 2147483647+1),i) from t where i=2";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(2), Int(1)]]);
+    assert!(
+        db.execute_one(&sql.replace("i=2", "i=4"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
 }

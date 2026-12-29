@@ -92,7 +92,7 @@ impl Qualify {
         use super::{Item, Relation, Term};
         let mut outputs = items
             .iter()
-            .filter(|item| !matches!(item, Item::Expression(Expr::Literal(_), _)));
+            .filter(|item| !matches!(item, Item::Expression(x, _) if x.literal_expression()));
         let Some(Item::Window(window, Some(alias))) = outputs.next() else {
             return false;
         };
@@ -108,7 +108,7 @@ impl Qualify {
         if query
             .inputs
             .iter()
-            .any(super::membership::Input::is_membership)
+            .any(|input| input.projected.is_some() && input.is_membership())
             || !matches!(window.function, Function::RowNumber)
             || window.partition_len != 0
             || !window
