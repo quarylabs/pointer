@@ -17,7 +17,7 @@ enum Target {
 pub(crate) struct Input {
     query: Query,
     target: Target,
-    pub(super) projected: bool,
+    pub(super) projected: Option<usize>,
     pub(crate) unused: bool,
 }
 
@@ -29,7 +29,7 @@ impl Input {
                 .map_err(|_| "repeated EXISTS input".into());
         }
         let table = if self.unused {
-            catalog.query_for_destination(self.query, Destination::Exists, None)?
+            catalog.query_for_destination(self.query, Destination::Exists(vec![]), None)?
         } else {
             catalog.query(self.query)?
         };
@@ -144,7 +144,7 @@ impl Parser {
             self.inputs.push(Input {
                 query,
                 target: Target::Exists(cell.clone()),
-                projected: false,
+                projected: None,
                 unused: false,
             });
             return Ok(Expr::Exists(cell));
@@ -154,7 +154,7 @@ impl Parser {
         self.inputs.push(Input {
             query,
             target,
-            projected: false,
+            projected: None,
             unused: false,
         });
         Ok(Expr::Scalar(cell))
@@ -173,7 +173,7 @@ impl Parser {
             self.inputs.push(Input {
                 query,
                 target: Target::Membership(column.clone()),
-                projected: false,
+                projected: None,
                 unused: false,
             });
             Candidates::Query(column)
@@ -458,11 +458,11 @@ impl Prepared {
             _ => false,
         };
         if !plain_select || !query.order.is_empty() || query.offset.is_some() {
-            let table = catalog.query_for_destination(query, Destination::Exists, None)?;
+            let table = catalog.query_for_destination(query, Destination::Exists(vec![]), None)?;
             return Ok(Self::Constant(!table.data.rows.is_empty()));
         }
         for mut input in query.inputs {
-            input.unused |= input.projected;
+            input.unused |= input.projected.is_some();
             input.materialize(catalog)?;
         }
         let Some(Term::Select {

@@ -184,16 +184,15 @@ pub(super) enum Statement {
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
-#[derive(Clone, Copy, PartialEq)]
-enum Destination {
+enum Destination<'a> {
     Read,
     Insert,
-    Exists,
+    Exists(Vec<&'a SortKey>),
 }
 
 enum Projection<'a> {
     All { prior_rows: usize },
-    Exists(&'a [SortKey]),
+    Exists(&'a [&'a SortKey]),
 }
 
 #[derive(Default)]
@@ -351,6 +350,17 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
+impl Item {
+    fn alias(&self) -> Option<&str> {
+        match self {
+            Self::Expression(_, alias) | Self::Window(_, alias) | Self::Aggregate(_, alias) => {
+                alias.as_deref()
+            }
+            Self::Star | Self::QualifiedStar(_) => None,
+        }
+    }
+}
+
 enum AggregateKind {
     Reduce(Reduction),
     Count,
@@ -1114,6 +1124,7 @@ impl Parser {
                 let projection_start = self.inputs.len();
                 let mut items = vec![];
                 loop {
+                    let start = self.inputs.len();
                     if implicit_star {
                         items.push(Item::Star);
                         break;
@@ -1135,11 +1146,15 @@ impl Parser {
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
+                    if !distinct {
+                        for input in &mut self.inputs[start..] {
+                            input.projected = Some(items.len() - 1);
+                        }
+                    }
                     if !self.eat(Token::Comma) {
                         break;
                     }
                 }
-                let projection_end = self.inputs.len();
                 let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
                 let sources = match (leading.is_empty(), sources.is_empty()) {
@@ -1153,10 +1168,25 @@ impl Parser {
                 } else {
                     None
                 };
+                // Until binding resolves aliases, conservatively retain inputs
+                // whose alias occurs in the QUALIFY predicate.
+                let mut references = vec![];
+                if self.at_keyword(0, "qualify") {
+                    for (index, input) in self.inputs.iter().enumerate().skip(projection_start) {
+                        if let Some(slot) = input.projected
+                            && let Some(alias) = items[slot].alias()
+                            && let Some(pos) = self.tokens.as_slice().iter().position(|token| {
+                                matches!(token, Token::Word(w) if w.value.eq_ignore_ascii_case(alias))
+                            })
+                        {
+                            references.push((index, self.tokens.len() - pos));
+                        }
+                    }
+                }
                 let qualify = self.qualify()?;
-                if !distinct && qualify.is_none() {
-                    for input in &mut self.inputs[projection_start..projection_end] {
-                        input.projected = true;
+                for (index, remaining) in references {
+                    if remaining > self.tokens.len() {
+                        self.inputs[index].projected = None;
                     }
                 }
                 terms.push(Term::Select {
@@ -1736,16 +1766,39 @@ impl Catalog {
     fn query_for_destination(
         &self,
         mut q: Query,
-        destination: Destination,
+        destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
+        let inserting = matches!(destination, Destination::Insert);
+        let required = match destination {
+            Destination::Exists(mut keys) if q.terms.len() == 1 => {
+                // Outer ordering supersedes an inner sort unless it selects a page.
+                // The inner ORDER BY still binds even if its keys are not evaluated.
+                if keys.is_empty() || q.limit.is_some() || q.offset.is_some() {
+                    keys.extend(&q.order);
+                }
+                Some(keys)
+            }
+            _ => None,
+        };
         for mut input in std::mem::take(&mut q.inputs) {
-            if destination == Destination::Exists
-                && q.order.is_empty()
-                && q.terms.len() == 1
-                && input.projected
+            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+                (&required, input.projected, q.terms.as_slice())
             {
-                input.unused = true;
+                let alias = items[index].alias();
+                // A preceding wildcard can shift the output ordinal.
+                let shifted = items[..index]
+                    .iter()
+                    .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                let ordered = keys.iter().any(|key| match &key.column {
+                    SortColumn::All => true,
+                    SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                    SortColumn::Name(name) => alias.map_or_else(
+                        || shifted || *name == format!("expr{index}"),
+                        |a| a.eq_ignore_ascii_case(name),
+                    ),
+                });
+                input.unused |= !ordered;
             }
             input.materialize(self)?;
         }
@@ -1811,12 +1864,9 @@ impl Catalog {
                 data,
             } = match term {
                 Term::Grouped(query) => {
-                    let inner =
-                        if !union && q.order.is_empty() && destination == Destination::Exists {
-                            Destination::Exists
-                        } else {
-                            Destination::Read
-                        };
+                    let inner = required
+                        .clone()
+                        .map_or(Destination::Read, Destination::Exists);
                     self.query_for_destination(*query, inner, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables => self.show_tables(),
@@ -1861,8 +1911,10 @@ impl Catalog {
                     group,
                     qualify,
                 } => {
-                    let projection = if destination == Destination::Exists && !distinct && !union {
-                        Projection::Exists(&q.order)
+                    let projection = if let Some(keys) = &required
+                        && !distinct
+                    {
+                        Projection::Exists(keys)
                     } else {
                         // DISTINCT only determines its contribution after deduplication.
                         Projection::All {
@@ -1946,7 +1998,7 @@ impl Catalog {
             data: result,
         };
         // Resolve UNION types before rounding DISTINCT results for reads.
-        if has_distinct && destination != Destination::Insert {
+        if has_distinct && !inserting {
             table.promote_wide_doubles()?;
         }
         Ok(table)
@@ -2313,6 +2365,7 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
+            && aggregates.len() == exprs.len()
             && let Some(values) = aggregates
                 .iter()
                 .map(|(_, agg, _)| agg.reduce(&rows, &columns))
