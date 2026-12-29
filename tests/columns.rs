@@ -220,6 +220,23 @@ fn create_as_suffixes_case_collisions_before_storing_columns() {
 }
 
 #[test]
+fn stored_alias_collisions_bind_filters_independently_of_projection() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select 1 a,2 b,3 b_1")
+        .unwrap();
+    for projection in ["*", "columns(*)"] {
+        let sql = format!("select {projection} from t s(b) where b_1 = ");
+        let out = db.execute_one(&format!("{sql}2")).unwrap();
+        assert_eq!(out.names, ["b", "b_1", "b_1_1"]);
+        assert_eq!(
+            out.rows,
+            [vec![Value::Int(1), Value::Int(2), Value::Int(3)]]
+        );
+        assert!(db.execute_one(&format!("{sql}3")).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
 fn stored_aliases_are_disambiguated_before_matching() {
     let mut db = Session::default();
     db.execute_one("create table t as select 1 a,2 b").unwrap();
