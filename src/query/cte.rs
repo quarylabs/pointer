@@ -155,7 +155,10 @@ impl Cte {
             return Err("too many column aliases".into());
         }
         names[..self.columns.len()].clone_from_slice(&self.columns);
-        let Some(step) = step else { return Ok(result) };
+        let Some(step) = step else {
+            result.promote_wide_doubles()?;
+            return Ok(result);
+        };
 
         for ty in &mut result.types {
             if *ty == Type::Null {

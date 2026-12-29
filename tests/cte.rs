@@ -217,3 +217,14 @@ fn recursive_distinct_casts_directly_to_bigint_anchor() {
         ]
     );
 }
+
+#[test]
+fn cte_filter_compares_double_values_like_a_derived_table() {
+    let out = Session::default()
+        .execute_one(
+            "with t(x) as (values(9007199254740993),(9007199254740992e0))
+         select count(*) from t where x=9007199254740992",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(2)]]);
+}
