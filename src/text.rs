@@ -23,8 +23,8 @@ fn overlay(mut s: String, replacement: &str, start: i64, count: i64) -> Result<S
 }
 
 impl Expr {
-    pub(super) fn is_null_text_call(&self) -> bool {
-        matches!(self, Self::TextCall(_, args) if args.iter().any(|arg| match arg {
+    pub(super) fn can_fold_text_null(&self) -> bool {
+        matches!(self, Self::TextCall(function, args) if function.ty() != Type::BigInt && args.iter().any(|arg| match arg {
             Self::Literal(Value::Null) => true,
             Self::Cast(inner, _) => matches!(**inner, Self::Literal(Value::Null)),
             _ => false,
@@ -101,6 +101,19 @@ impl TextFn {
 
     pub fn eval(self, args: &[Expr], row: &[Value]) -> Result<Value> {
         use Value::{BigInt, Bool, Null, Text};
+        if matches!(self, Self::Length | Self::BitLength) {
+            let value = match &args[0] {
+                Expr::Slot(i) => &row[*i],
+                Expr::Literal(v) => v,
+                arg => &arg.eval(row)?,
+            };
+            return match value {
+                Null => Ok(Null),
+                Text(s) if matches!(self, Self::Length) => Ok(BigInt(s.chars().count() as i64)),
+                Text(s) => Ok(BigInt(s.len() as i64 * 8)),
+                _ => Err(format!("invalid arguments to {self:?}")),
+            };
+        }
         let mut values = [Null, Null, Null];
         for (value, arg) in values.iter_mut().zip(args) {
             *value = arg.eval(row)?;
@@ -124,8 +137,6 @@ impl TextFn {
                 };
                 Text(overlay(s, &replacement, index(start)?, count)?)
             }
-            (Self::Length, [Text(s), ..]) => BigInt(s.chars().count() as i64),
-            (Self::BitLength, [Text(s), ..]) => BigInt(s.len() as i64 * 8),
             (Self::Upper, [Text(s), ..]) => Text(s.to_uppercase()),
             (Self::Lower, [Text(s), ..]) => Text(s.to_lowercase()),
             (Self::Repeat, [Text(s), count, _]) => {

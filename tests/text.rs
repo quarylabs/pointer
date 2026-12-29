@@ -22,6 +22,14 @@ fn describe_keeps_text_default_expression() {
 }
 
 #[test]
+fn null_length_keeps_bigint_width_in_conditionals() {
+    let result = Session::default()
+        .execute_one("select coalesce(upper(null), length(null), 2147483647) + 1")
+        .unwrap();
+    assert_eq!(result.rows, [vec![BigInt(2147483648)]]);
+}
+
+#[test]
 fn null_concat_allows_numeric_fallbacks() {
     let mut db = Session::default();
     let result = db
