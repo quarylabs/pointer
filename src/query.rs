@@ -21,7 +21,7 @@ pub(super) struct SelectAlias {
 }
 
 #[derive(Hash, PartialEq, Eq)]
-enum GroupKey {
+pub(super) enum GroupKey {
     Null,
     Bool(bool),
     Date(super::Date),
@@ -35,7 +35,7 @@ enum GroupKey {
 }
 
 impl GroupKey {
-    fn new(value: &Value) -> Self {
+    pub(super) fn new(value: &Value) -> Self {
         Self::typed(value, value.ty())
     }
 

@@ -32,6 +32,96 @@ fn constructors_have_a_shared_child_type_even_without_data() {
 }
 
 #[test]
+fn overlap_and_containment_ignore_null_elements_not_null_lists() {
+    use Value::{Bool, Null};
+    let result = Session::default()
+        .execute_one(
+            "select list_has_any(a,b), list_has_all(a,b), a && b, a @> b, a <@ b
+         from (values (1,[1,2],[2,3]), (2,[1,2],[2,2,null]), (3,[null],[null]),
+                      (4,[],[1]), (5,[1],[]), (6,null,[]), (7,[null],null)) t(i,a,b)
+         order by i",
+        )
+        .unwrap();
+    const T: Value = Bool(true);
+    const F: Value = Bool(false);
+    assert_eq!(
+        result.rows,
+        vec![
+            vec![T, F, T, F, F],
+            vec![T, T, T, T, F],
+            vec![F, T, F, T, T],
+            vec![F, F, F, F, T],
+            vec![F, T, F, T, F],
+            vec![Null; 5],
+            vec![Null; 5],
+        ]
+    );
+}
+
+#[test]
+fn membership_uses_typed_keys_and_operator_precedence() {
+    assert_eq!(
+        row(
+            "select true between [1] && [2] and true, true between false and [1] @> [1],
+             true between [1] <@ [1] and true"
+        ),
+        ["true", "true", "true"]
+    );
+    assert_eq!(
+        row("select array_has_any([[1,null]], [[1::bigint,null]]),
+             array_has_all([[1,2]], [[2,1]]), ['A'] && ['a'],
+             [9007199254740993] && [9007199254740992], [1.20] @> [1.2],
+             [true,false] @> [0,1], [16777216::float] && [16777217],
+             ['NaN'::double] && ['NaN'::double], [-0.0::double] && [0.0::double]"),
+        [
+            "true", "false", "false", "false", "true", "true", "true", "true", "true"
+        ]
+    );
+    assert_eq!(
+        row(
+            "select typeof(null && null), true = [1] && [1], null @> [1] is null,
+             [1] || [2] @> [2], not [1] && [1] or [2] @> [1]"
+        ),
+        ["BOOLEAN", "true", "true", "true", "false"]
+    );
+}
+
+#[test]
+fn membership_rejects_wrong_arity_and_incompatible_inputs_at_bind_time() {
+    for expr in [
+        "list_has_any([1])",
+        "list_has_all([1],[1],[1])",
+        "array_has_any([1],1)",
+        "[1] && ['1']",
+        "[[1]] @> [1]",
+        "[true] <@ [1::double]",
+    ] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select {expr} from range(0)"))
+                .is_err(),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn large_lists_can_be_disjoint_or_partially_contained() {
+    assert_eq!(
+        row("select a @> [], a && [null], a @> [null] from (select range(100000) a) t"),
+        ["true", "false", "true"]
+    );
+    assert_eq!(
+        row(
+            "select list_has_any(a,b), list_has_all(a,b), a && range(3000,6000),
+             a @> range(2000,3000), a <@ range(3001)
+             from (select range(3000) a, range(2999,3001) b) t"
+        ),
+        ["true", "false", "false", "true", "true"]
+    );
+}
+
+#[test]
 fn nullable_nested_table_and_atomic_casts() {
     let mut s = Session::default();
     s.execute(

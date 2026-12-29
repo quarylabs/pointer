@@ -194,6 +194,8 @@ impl Expr {
                     GenerateSeries => "generate_series",
                     Length => "array_length",
                     Contains => "list_contains",
+                    HasAny => "list_has_any",
+                    HasAll => "list_has_all",
                     Position => "list_position",
                     Append => "list_append",
                     Prepend => "list_prepend",

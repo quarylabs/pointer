@@ -49,7 +49,10 @@ Indexing starts at one; negative indexes count from the end. Slices include
 both endpoints (`a[2:4]`, `a[:-:-1]`). LENGTH, ARRAY_LENGTH, LIST_EXTRACT,
 LIST_SLICE, LIST_CONTAINS, LIST_POSITION, LIST_APPEND, LIST_PREPEND,
 LIST_REVERSE, FLATTEN and LIST_CONCAT are supported. CONCAT skips NULL
-lists while `||` propagates them. LIST and ARRAY_AGG collect rows in input
+lists while `||` propagates them. LIST_HAS_ANY (`&&`) checks overlap;
+LIST_HAS_ALL (`@>`, reversed by `<@`) checks containment. Both also accept
+ARRAY_HAS_* names, ignore NULL elements and duplicates, and propagate NULL
+lists. LIST and ARRAY_AGG collect rows in input
 order, including NULLs, and return NULL on empty input. Lists compare
 lexicographically with NULL children last. Nesting is limited to 64 levels;
 computed projections and individual LIST aggregates have a 32 MiB list
