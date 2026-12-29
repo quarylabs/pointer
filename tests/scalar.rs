@@ -467,3 +467,48 @@ fn empty_subqueries_still_validate_range_types() {
         );
     }
 }
+
+#[test]
+fn coalesce_skips_only_inline_scalar_arithmetic() {
+    let mut db = Session::default();
+    for (ty, max) in [
+        ("int", i32::MAX as i128),
+        ("bigint", i64::MAX as i128),
+        ("hugeint", i128::MAX),
+    ] {
+        let expr = format!("{max}::{ty}+1::{ty}");
+        for call in ["coalesce(1,", "coalesce(null, 1,", "ifnull(1,"] {
+            let sql = format!("select {call} (select {expr}))");
+            assert_eq!(
+                db.execute_one(&sql).unwrap().rows[0][0],
+                match ty {
+                    "int" => Int(1),
+                    "bigint" => BigInt(1),
+                    _ => HugeInt(1),
+                },
+                "{sql}"
+            );
+        }
+        for sql in [
+            format!("select coalesce(null, (select {expr}))"),
+            format!("select coalesce(1, (select {expr} from range(1)))"),
+            format!("select coalesce(1, (select {expr} order by 1))"),
+        ] {
+            assert_eq!(
+                db.execute_one(&sql).unwrap_err(),
+                "integer overflow",
+                "{sql}"
+            );
+        }
+    }
+    for sql in [
+        "select coalesce(1,(select 'bad'::int))",
+        "select coalesce(1,(select 2147483648::int))",
+        "select coalesce(1,(select missing+1))",
+        "select coalesce(1,(select 1+2,3))",
+        "select coalesce(1,(select 1+2 where 'bad'::int=1))",
+        "select coalesce(1,(select 1+2 from range(2)))",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
