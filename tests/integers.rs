@@ -266,16 +266,35 @@ fn derived_double_filters_use_the_group_key_width() {
 fn distinct_uses_the_inferred_double_width() {
     let mut db = Session::default();
     assert_eq!(
-        db.execute_one("select distinct x+9007199254740992 from (values (1),(0.0)) t(x)")
-            .unwrap()
-            .rows,
+        db.execute_one(
+            "select * from (select distinct x+9007199254740992 from (values (1),(0e0)) t(x)) d"
+        )
+        .unwrap()
+        .rows,
         [vec![Real(9007199254740992.)]]
     );
-    assert_eq!(db.execute_one("select count(distinct x+9007199254740992), sum(distinct x+9007199254740992) from (values (1),(0.0)) t(x)").unwrap().rows, [vec![BigInt(1),Real(9007199254740992.)]]);
+    assert_eq!(db.execute_one("select count(distinct x+9007199254740992), sum(distinct x+9007199254740992) from (values (1),(0e0)) t(x)").unwrap().rows, [vec![BigInt(1),Real(9007199254740992.)]]);
 }
 
 #[test]
 fn ranking_uses_the_inferred_double_width() {
     let mut db = Session::default();
-    assert_eq!(db.execute_one("select rank() over(order by x+9007199254740992),row_number() over(partition by x+9007199254740992) from (values (1),(0),(0.0)) t(x)").unwrap().rows, [vec![Int(1),Int(1)],vec![Int(1),Int(2)],vec![Int(1),Int(3)]]);
+    assert_eq!(db.execute_one("select rank() over(order by x+9007199254740992),row_number() over(partition by x+9007199254740992) from (values (1),(0),(0e0)) t(x)").unwrap().rows, [vec![Int(1),Int(1)],vec![Int(1),Int(2)],vec![Int(1),Int(3)]]);
+}
+
+#[test]
+fn distinct_preserves_wide_values_for_integer_destinations() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i bigint);
+                insert into t select distinct x+9007199254740992 from (values (1),(2.0)) t(x)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select i from t order by i").unwrap().rows,
+        [
+            vec![BigInt(9007199254740993)],
+            vec![BigInt(9007199254740994)]
+        ]
+    );
 }

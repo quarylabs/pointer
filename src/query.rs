@@ -29,6 +29,10 @@ enum GroupKey {
 
 impl GroupKey {
     fn new(value: &Value) -> Self {
+        Self::typed(value, value.ty())
+    }
+
+    fn typed(value: &Value, ty: Type) -> Self {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
@@ -36,7 +40,7 @@ impl GroupKey {
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::Int(_) | Value::BigInt(_) | Value::HugeInt(_) => {
                 let n = value.integer().unwrap();
-                if !(-(1_i128 << 53)..=(1_i128 << 53)).contains(&n) {
+                if ty != Type::Double && !(-(1_i128 << 53)..=(1_i128 << 53)).contains(&n) {
                     return Self::Integer(n.to_ne_bytes());
                 }
                 n as f64
@@ -474,19 +478,6 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
 }
 
 impl Table {
-    fn promote_wide_doubles(&mut self) -> Result<()> {
-        for (i, &ty) in self.types.iter().enumerate() {
-            if ty == Type::Double {
-                for row in &mut self.data.rows {
-                    if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
-                        row[i] = row[i].clone().cast(ty)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn range(kind: RangeKind, rows: Vec<super::Row>) -> Self {
         Self {
             types: vec![Type::BigInt],
@@ -1435,10 +1426,15 @@ impl Catalog {
                     let prior = if distinct { 0 } else { result.rows.len() };
                     let mut table = self.select(items, sources, filter, group, qualify, prior)?;
                     if distinct {
-                        table.promote_wide_doubles()?;
+                        // Normalize keys only: INSERT may still need the exact source integer.
                         let mut seen = HashSet::new();
                         table.data.rows.retain(|row| {
-                            seen.insert(row.iter().map(GroupKey::new).collect::<Vec<_>>())
+                            seen.insert(
+                                row.iter()
+                                    .zip(&table.types)
+                                    .map(|(value, &ty)| GroupKey::typed(value, ty))
+                                    .collect::<Vec<_>>(),
+                            )
                         });
                     }
                     table
@@ -1518,7 +1514,15 @@ impl Catalog {
             ),
             Relation::Derived(q) => {
                 let mut table = self.query(q)?;
-                table.promote_wide_doubles()?;
+                for (i, &ty) in table.types.iter().enumerate() {
+                    if ty == Type::Double {
+                        for row in &mut table.data.rows {
+                            if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
+                                row[i] = row[i].clone().cast(ty)?;
+                            }
+                        }
+                    }
+                }
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
