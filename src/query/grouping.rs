@@ -97,7 +97,11 @@ pub(super) fn aggregate_sets(
     project: impl Fn(&[Value]) -> Result<Row>,
     mut update: impl FnMut(usize, &mut Row, &Row) -> Result<()>,
 ) -> Result<Vec<Row>> {
+    let memory_error = |_| "not enough memory for grouping sets";
     let mut selected = vec![];
+    selected
+        .try_reserve_exact(rows.len())
+        .map_err(memory_error)?;
     for row in rows {
         if let Some(x) = filter
             && !x.matches_filter(row, true)?
@@ -114,6 +118,7 @@ pub(super) fn aggregate_sets(
         if set.is_empty() {
             let index = out.len();
             check_union_size(prior, index + 1)?;
+            out.try_reserve(1).map_err(memory_error)?;
             let mut state = project(&projected)?;
             for row in &selected {
                 update(index, &mut state, row)?;
@@ -123,10 +128,10 @@ pub(super) fn aggregate_sets(
         }
         let mut groups = HashMap::new();
         for &row in &selected {
-            let key: Vec<_> = set
-                .iter()
-                .map(|&i| GroupKey::typed(&row[i], columns[i]))
-                .collect();
+            let mut key = Vec::new();
+            key.try_reserve_exact(set.len()).map_err(memory_error)?;
+            key.extend(set.iter().map(|&i| GroupKey::typed(&row[i], columns[i])));
+            groups.try_reserve(1).map_err(memory_error)?;
             let index = match groups.entry(key) {
                 Entry::Occupied(e) => *e.get(),
                 Entry::Vacant(e) => {
@@ -138,6 +143,7 @@ pub(super) fn aggregate_sets(
                             row[i].clone()
                         };
                     }
+                    out.try_reserve(1).map_err(memory_error)?;
                     out.push(project(&projected)?);
                     *e.insert(out.len() - 1)
                 }
