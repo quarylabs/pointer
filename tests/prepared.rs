@@ -263,7 +263,9 @@ fn prepared_case_types_require_a_reusable_signature() {
          prepare f as select case when $flag then $v::int else $v::int end;
          prepare g as select case when $1 then 2 end where $1;
          prepare h as select case when true then ? end;
-         prepare i as select case when true then ? else 1 end",
+         prepare i as select case when true then ? else 1 end;
+         prepare j as select coalesce(?, 1) + 1.25;
+         prepare k as select coalesce(?, 1::double) + 1.25",
     )
     .unwrap();
     for source in [
@@ -286,6 +288,8 @@ fn prepared_case_types_require_a_reusable_signature() {
                 vec![Text("g".into()), Null],
                 vec![Text("h".into()), Null],
                 vec![Text("i".into()), types(&["INTEGER"])],
+                vec![Text("j".into()), Null],
+                vec![Text("k".into()), types(&["DOUBLE"])],
             ]
         );
     }

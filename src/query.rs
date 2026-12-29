@@ -211,6 +211,14 @@ impl Query {
         let [Term::Select { items, .. }] = self.terms.as_slice() else {
             return None;
         };
+        // Only seed the disposable PREPARE AST. EXECUTE instantiates fresh slots.
+        let signature = self.insert_parameter_types(slots)?;
+        for (name, _, input) in signature.reusable(tokens)? {
+            let InputType::Native(ty) = input? else {
+                return None;
+            };
+            slots.get(&name)?.set((ty, Value::Null)).ok()?;
+        }
         for item in items {
             let Item::Expression(expr, _) = item else {
                 return None;
@@ -219,14 +227,6 @@ impl Query {
             if matches!(InputType::of(expr, Type::Double), InputType::Decimal(..)) {
                 return None;
             }
-        }
-        // Only seed the disposable PREPARE AST. EXECUTE instantiates fresh slots.
-        let signature = self.insert_parameter_types(slots)?;
-        for (name, _, input) in signature.reusable(tokens)? {
-            let InputType::Native(ty) = input? else {
-                return None;
-            };
-            slots.get(&name)?.set((ty, Value::Null)).ok()?;
         }
         Some(())
     }

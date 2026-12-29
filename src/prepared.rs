@@ -61,6 +61,7 @@ impl InputType {
         match expr {
             Expr::Decimal(_, width, scale) => Self::Decimal(*width, *scale),
             Expr::Literal(value) => Self::Native(value.ty()),
+            Expr::Parameter(slot) => Self::Native(slot.get().map_or(runtime, |(ty, _)| *ty)),
             Expr::Cast(_, ty) => Self::Native(*ty),
             Expr::Neg(x) | Expr::Abs(x) | Expr::NullIf(x, _) => Self::of(x, runtime),
             Expr::Case(case) if runtime == Type::Double => {
