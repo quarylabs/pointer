@@ -361,7 +361,13 @@ impl RangeColumn {
             }
             let len = (end - first).div_ceil(stride);
             let start = self.start + first as i64 * self.step;
-            let step = self.step * stride as i64;
+            // A singleton has no second value. Its stride may be |BIGINT_MIN|,
+            // which cannot be negated as i64 on a descending source.
+            let step = if len == 1 {
+                self.step
+            } else {
+                self.step * stride as i64
+            };
             let last = i128::from(start) + (len - 1) as i128 * i128::from(step);
             parts.push(Self {
                 start,

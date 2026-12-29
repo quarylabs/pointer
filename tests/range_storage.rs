@@ -375,3 +375,19 @@ fn segmented_ctas_uses_bigint_bounds_and_divisors() {
         [vec![BigInt(3000000000)], vec![BigInt(3000000010)]]
     );
 }
+
+#[test]
+fn descending_sample_handles_minimum_bigint_divisor() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select * from range(2000000,-1,-1) r(i);
+        create table u as select * from t where i%(-9223372036854775808)=0 or i>5",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from u limit 2 offset 1999994")
+            .unwrap()
+            .rows,
+        [vec![BigInt(6)], vec![BigInt(0)]]
+    );
+}
