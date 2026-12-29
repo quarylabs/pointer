@@ -555,6 +555,24 @@ pub(super) struct FromItem {
     joins: Vec<(Join, Source, Condition)>,
 }
 
+impl FromItem {
+    fn qualifiers<'a>(&'a self, names: &mut Vec<&'a str>, visible_only: bool) {
+        let mut collect = |source: &'a Source| {
+            if let Some(name) = source.qualifier() {
+                names.push(name);
+            } else if let Relation::Group(group) = &source.relation {
+                group.qualifiers(names, visible_only);
+            }
+        };
+        collect(&self.first);
+        for (kind, right, _) in &self.joins {
+            if !visible_only || !matches!(kind, Join::Semi | Join::Anti) {
+                collect(right);
+            }
+        }
+    }
+}
+
 enum Condition {
     Cross,
     On(Expr),
@@ -579,6 +597,38 @@ struct Input<'a> {
 }
 
 impl Input<'_> {
+    fn alias_group(&mut self, alias: String, columns: Vec<String>) -> Result<()> {
+        // A group alias exposes only the star projection, including merged USING slots.
+        let mut aliases = columns.into_iter();
+        let mut used = HashMap::new();
+        self.names.retain_mut(|binding| {
+            let Some(slot) = binding.visible else {
+                return false;
+            };
+            let mut name = aliases
+                .next()
+                .unwrap_or_else(|| std::mem::take(&mut binding.name));
+            if let Some(mut suffix) = used.get(&name).copied() {
+                let base = name;
+                loop {
+                    name = format!("{base}_{suffix}");
+                    suffix += 1;
+                    if !used.contains_key(&name) {
+                        break;
+                    }
+                }
+                used.insert(base, suffix);
+            }
+            used.insert(name.clone(), 1);
+            *binding = super::Binding::new(Some(alias.clone()), name, slot);
+            true
+        });
+        if aliases.next().is_some() {
+            return Err("too many column aliases".into());
+        }
+        Ok(())
+    }
+
     fn into_owned(self) -> Input<'static> {
         Input {
             names: self.names,
@@ -707,11 +757,12 @@ impl Source {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
-            Relation::Derived(_) => None,
+            Relation::Derived(_) | Relation::Group(_) => None,
         })
     }
 }
 enum Relation {
+    Group(Box<FromItem>),
     Table(String),
     Derived(Query),
     DatabaseSize,
@@ -996,15 +1047,13 @@ impl Parser {
             let sources = self.parse_from_clause(0)?;
             if !sources.is_empty() {
                 let mut names = HashSet::from([alias.as_deref().unwrap_or(&name)]);
+                let mut qualifiers = vec![];
                 for item in &sources {
-                    for source in
-                        std::iter::once(&item.first).chain(item.joins.iter().map(|(_, s, _)| s))
-                    {
-                        if let Some(q) = source.qualifier()
-                            && !names.insert(q)
-                        {
-                            return Err(format!("duplicate table alias {q}"));
-                        }
+                    item.qualifiers(&mut qualifiers, false);
+                }
+                for q in qualifiers {
+                    if !names.insert(q) {
+                        return Err(format!("duplicate table alias {q}"));
                     }
                 }
             }
@@ -1295,31 +1344,16 @@ impl Parser {
         }
     }
     fn join_chain(&mut self, depth: u8, require_join: bool) -> Result<FromItem> {
-        // Only left-side groups preserve the evaluation order of a flat join chain.
-        let grouped = self.peek() == &Token::LParen && !self.starts_derived_query();
-        let mut chain = if grouped {
-            if depth >= Self::MAX_QUERY_DEPTH {
-                return Err("query depth limit".into());
-            }
-            self.tokens.next();
-            let previous_depth = std::mem::replace(&mut self.query_depth, depth + 1);
-            let chain = self.join_chain(depth + 1, true)?;
-            self.query_depth = previous_depth;
-            self.expect(Token::RParen)?;
-            chain
-        } else {
-            FromItem {
-                first: self.source(depth)?,
-                joins: vec![],
-            }
+        let mut chain = FromItem {
+            first: self.source(depth)?,
+            joins: vec![],
         };
-        let start = chain.joins.len();
         while let Some(kind) = self.join_kind()? {
             let right = self.source(depth)?;
             let condition = self.join_condition(kind)?;
             chain.joins.push((kind, right, condition));
         }
-        if require_join && chain.joins.len() == start {
+        if require_join && chain.joins.is_empty() {
             return Err("expected join".into());
         }
         Ok(chain)
@@ -1336,7 +1370,17 @@ impl Parser {
         Some(kind)
     }
     fn source(&mut self, depth: u8) -> Result<Source> {
-        let relation = if self.eat(Token::LParen) {
+        let relation = if self.peek() == &Token::LParen && !self.starts_derived_query() {
+            if depth >= Self::MAX_QUERY_DEPTH {
+                return Err("query depth limit".into());
+            }
+            self.tokens.next();
+            let previous_depth = std::mem::replace(&mut self.query_depth, depth + 1);
+            let chain = self.join_chain(depth + 1, true)?;
+            self.query_depth = previous_depth;
+            self.expect(Token::RParen)?;
+            Relation::Group(Box::new(chain))
+        } else if self.eat(Token::LParen) {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
@@ -1932,6 +1976,16 @@ impl Catalog {
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
+            Relation::Group(group) => {
+                let mut input = self.scan_chain(*group)?;
+                if let Some(alias) = qualifier {
+                    input.alias_group(alias, source.columns)?;
+                }
+                if let Some(predicate) = filter {
+                    predicate.bind(&input.names, &input.columns)?;
+                }
+                return Ok(input);
+            }
             Relation::Table(n) => Cow::Borrowed(
                 &self
                     .tables
@@ -2012,13 +2066,17 @@ impl Catalog {
             rows,
         })
     }
+    fn scan_chain(&self, source: FromItem) -> Result<Input<'_>> {
+        let mut chain = self.scan(source.first, &mut None)?;
+        for (kind, right, condition) in source.joins {
+            chain.join(kind, self.scan(right, &mut None)?, condition)?;
+        }
+        Ok(chain)
+    }
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None)?;
-            for (kind, right, condition) in source.joins {
-                chain.join(kind, self.scan(right, &mut None)?, condition)?;
-            }
+            let chain = self.scan_chain(source)?;
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, Condition::Cross)?;
             } else {
@@ -2043,18 +2101,11 @@ impl Catalog {
         let mut types = vec![];
         for item in &items {
             if let Item::QualifiedStar(table) = item {
-                let mut matches = sources
-                    .iter()
-                    .flat_map(|chain| {
-                        std::iter::once(&chain.first).chain(
-                            chain
-                                .joins
-                                .iter()
-                                .filter(|(kind, _, _)| !matches!(kind, Join::Semi | Join::Anti))
-                                .map(|(_, source, _)| source),
-                        )
-                    })
-                    .filter(|source| source.qualifier() == Some(table));
+                let mut qualifiers = vec![];
+                for source in &sources {
+                    source.qualifiers(&mut qualifiers, true);
+                }
+                let mut matches = qualifiers.into_iter().filter(|q| *q == table);
                 if matches.nth(1).is_some() {
                     return Err(format!("ambiguous table {table}"));
                 }

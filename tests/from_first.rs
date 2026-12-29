@@ -147,8 +147,8 @@ fn invalid_sources_do_not_replace_a_prepared_statement() {
         r#"from "range"()"#,
         r#"from "ran ge"(1)"#,
         "from ((u cross join range(1)))",
-        "from u cross join (range(1) cross join range(1))",
-        "from (u cross join range(1)) as g",
+        "from u cross join (range(1) cross join )",
+        "from (u cross join range(1)) as g(x,)",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
         assert!(
@@ -174,4 +174,78 @@ fn left_groups_share_the_query_depth_limit() {
     ] {
         assert_eq!(db.execute_one(&sql).unwrap_err(), "query depth limit");
     }
+}
+
+#[test]
+fn right_groups_finish_before_outer_padding_and_keep_qualified_slots() {
+    use pointer::Value::Null;
+    let mut db = Session::default();
+    let sql = "select * from (values(1)) a(i) left join
+        ((values(1)) b(j) join (values(2)) c(k) on j=k) on i=j";
+    assert_eq!(
+        db.execute_one(sql).unwrap().rows,
+        [vec![Int(1), Null, Null]]
+    );
+    let sql = "select i,a.i,b.i,c.i from (values(1),(2)) a(i) full join
+        ((values(2),(3)) b(i) full join (values(3),(4)) c(i) using(i))
+        using(i) order by 1";
+    let expected = [
+        vec![Int(1), Int(1), Null, Null],
+        vec![Int(2), Int(2), Int(2), Null],
+        vec![Int(3), Null, Int(3), Int(3)],
+        vec![Int(4), Null, Null, Int(4)],
+    ];
+    assert_eq!(db.execute_one(sql).unwrap().rows, expected);
+    db.execute_one(&format!("prepare p as {sql}")).unwrap();
+    assert_eq!(db.execute_one("execute p").unwrap().rows, expected);
+}
+
+#[test]
+fn group_aliases_expose_only_the_visible_projection() {
+    let mut db = Session::default();
+    for (sql, row) in [
+        (
+            "select g.* from ((values(1)) a(i) full join (values(2)) b(i) using(i)) as g where g.i=2",
+            vec![Int(2)],
+        ),
+        (
+            "select g.i,g.i_1 from ((values(1)) a(i) cross join (values(2)) b(i)) g",
+            vec![Int(1), Int(2)],
+        ),
+        (
+            "select g.x,g.y from (values(1)) a(i) join ((values(1)) b(i) cross join (values(2)) c(i)) g(x,y) on a.i=g.x",
+            vec![Int(1), Int(2)],
+        ),
+        (
+            "select 1 in (select x from range(1) a cross join ((select 1 x) b cross join range(1) c))",
+            vec![Bool(true)],
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [row], "{sql}");
+    }
+    db.execute_one("create table t(i int)").unwrap();
+    for sql in [
+        "from (t cross join range(1)) as g(x,y,z)",
+        "select a.i from ((values(1)) a(i) cross join (values(2)) b(i)) g",
+        "select c.* from (values(1)) a(i) cross join ((values(1)) b(i) semi join (values(1)) c(i) using(i))",
+        "select a.* from (values(1)) a(i) cross join ((values(1)) a(i) cross join (values(2)) c(i))",
+        "update t set i=1 from range(1) a cross join (range(1) t cross join range(1) b)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn right_groups_share_the_query_depth_limit() {
+    let mut db = Session::default();
+    let mut source = "range(1) a".to_string();
+    for i in 0..24 {
+        source = format!("(range(1) r{i} cross join {source})");
+    }
+    db.execute_one(&format!("from {source}")).unwrap();
+    assert_eq!(
+        db.execute_one(&format!("from (range(1) b cross join {source})"))
+            .unwrap_err(),
+        "query depth limit"
+    );
 }
