@@ -449,27 +449,29 @@ impl InferredType {
 }
 
 impl Expr {
-    fn depends_only_on(&self, slot: Option<usize>) -> bool {
+    fn depends_only_on(&self, slot: Option<usize>, names: &[(Option<String>, String)]) -> bool {
         match self {
-            Self::Case(case) => case.depends_only_on(slot),
+            Self::Case(case) => case.depends_only_on(slot, names),
             Self::ListCall(_, args, _)
             | Self::Calendar(_, args)
             | Self::Numeric(_, args, _)
-            | Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
+            | Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot, names)),
             Self::TextCall(_, args) | Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().all(|arg| arg.depends_only_on(slot))
+                args.iter().all(|arg| arg.depends_only_on(slot, names))
             }
-            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
+            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot, names)),
             Self::Slot(i) => Some(*i) == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::TypeOf(x, _) => x.depends_only_on(slot),
-            Self::Column(..) => false,
+            Self::TypeOf(x, _) => x.depends_only_on(slot, names),
+            Self::Column(table, name) => names
+                .iter()
+                .any(|(q, n)| n == name && (table.is_none() || table == q)),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
-                x.depends_only_on(slot)
+                x.depends_only_on(slot, names)
             }
-            Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
+            Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot, names)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
+                l.depends_only_on(slot, names) && r.depends_only_on(slot, names)
             }
         }
     }
@@ -483,7 +485,7 @@ impl Expr {
         offset: usize,
         columns: &[Type],
     ) -> Result<()> {
-        self.bind_visible(names, aliases, offset, names.len(), columns)
+        self.bind_visible(names, aliases, offset, names.len(), 0, columns)
     }
 
     // Qualified references can also access slots hidden from bare names.
@@ -493,39 +495,40 @@ impl Expr {
         aliases: &mut [query::SelectAlias],
         offset: usize,
         visible: usize,
+        outer: usize,
         columns: &[Type],
     ) -> Result<()> {
         match self {
             Self::Case(case) => case.bind(
-                |x| x.bind_visible(names, aliases, offset, visible, columns),
+                |x| x.bind_visible(names, aliases, offset, visible, outer, columns),
                 columns,
             )?,
             Self::TypeOf(x, ty) => {
-                x.bind_visible(names, aliases, offset, visible, columns)?;
+                x.bind_visible(names, aliases, offset, visible, outer, columns)?;
                 *ty = x.ty(columns);
                 ty.sql_name()?;
             }
             Self::Calendar(function, args) => {
                 for arg in args {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_visible(names, aliases, offset, visible, outer, columns)?;
                     function.check(arg.ty(columns))?;
                 }
             }
             Self::ListCall(function, args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_visible(names, aliases, offset, visible, outer, columns)?;
                 }
                 *ty = function.bind(args, columns)?;
             }
             Self::Numeric(function, args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_visible(names, aliases, offset, visible, outer, columns)?;
                 }
                 *ty = function.bind(args, columns)?;
             }
             Self::TextCall(function, args) => {
                 for arg in args.iter_mut() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_visible(names, aliases, offset, visible, outer, columns)?;
                 }
                 if args.iter().any(|x| matches!(x.ty(columns), Type::List(..))) {
                     let op = match function {
@@ -549,7 +552,7 @@ impl Expr {
             }
             Self::Concat(args) => {
                 for arg in args.iter_mut() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_visible(names, aliases, offset, visible, outer, columns)?;
                 }
                 if args.iter().any(|x| matches!(x.ty(columns), Type::List(..))) {
                     let ty = ListFn::Concat.bind(args, columns)?;
@@ -558,18 +561,18 @@ impl Expr {
             }
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_visible(names, aliases, offset, visible, outer, columns)?;
                 }
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
             Self::Regex(call) => {
                 call.bind_pattern()?;
                 for arg in &mut call.args {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_visible(names, aliases, offset, visible, outer, columns)?;
                 }
             }
             Self::Column(qualifier, name) => {
-                let mut slots = names.iter().enumerate().filter(|(i, (q, n))| {
+                let slots = names.iter().enumerate().filter(|(i, (q, n))| {
                     n == name
                         && if qualifier.is_none() {
                             *i < visible
@@ -577,7 +580,12 @@ impl Expr {
                             q == qualifier
                         }
                 });
+                // Explicit JOINs prefer their own chain over earlier comma sources.
+                let mut slots = slots.rev().peekable();
                 let slot = if let Some((i, _)) = slots.next() {
+                    if slots.peek().is_some_and(|(j, _)| *j >= outer || i < outer) {
+                        return Err(format!("ambiguous column {name}").into());
+                    }
                     i
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
                     let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
@@ -592,20 +600,17 @@ impl Expr {
                 } else {
                     return Err(format!("unknown column {name}").into());
                 };
-                if slots.next().is_some() {
-                    return Err(format!("ambiguous column {name}").into());
-                }
                 *self = Self::Slot(offset + slot);
             }
             Self::Like(_, args) => {
                 for arg in args {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_visible(names, aliases, offset, visible, outer, columns)?;
                 }
             }
             Self::Neg(x) => {
-                x.bind_visible(names, aliases, offset, visible, columns)?;
+                x.bind_visible(names, aliases, offset, visible, outer, columns)?;
                 // Only a constant minimum can change the result width at bind time.
-                if x.depends_only_on(None)
+                if x.depends_only_on(None, &[])
                     && let Ok(value) = x.eval(&[])
                 {
                     let wider = match value {
@@ -619,16 +624,16 @@ impl Expr {
                 }
             }
             Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Cast(x, ..) => {
-                x.bind_visible(names, aliases, offset, visible, columns)?
+                x.bind_visible(names, aliases, offset, visible, outer, columns)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_visible(names, aliases, offset, visible, columns)?;
+                    x.bind_visible(names, aliases, offset, visible, outer, columns)?;
                 }
             }
             Self::Binary(l, op, r) => {
-                l.bind_visible(names, aliases, offset, visible, columns)?;
-                r.bind_visible(names, aliases, offset, visible, columns)?;
+                l.bind_visible(names, aliases, offset, visible, outer, columns)?;
+                r.bind_visible(names, aliases, offset, visible, outer, columns)?;
                 let (a, b) = (l.ty(columns), r.ty(columns));
                 if matches!(a, Type::List(..)) || matches!(b, Type::List(..)) {
                     let ty = a.common(b);
@@ -710,8 +715,8 @@ impl Expr {
                 }
             }
             Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.bind_visible(names, aliases, offset, visible, columns)?;
-                r.bind_visible(names, aliases, offset, visible, columns)?;
+                l.bind_visible(names, aliases, offset, visible, outer, columns)?;
+                r.bind_visible(names, aliases, offset, visible, outer, columns)?;
             }
             _ => {}
         }

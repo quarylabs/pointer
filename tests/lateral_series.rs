@@ -207,3 +207,117 @@ fn timestamp_range_rejects_invalid_bounds_and_steps() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn mixed_joins_bind_local_and_earlier_comma_inputs() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one("from range(2) a(n), range(1) b(x) cross join lateral range(a.n+b.x) r(i)")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(1), BigInt(0), BigInt(0)]]);
+    let rows = db
+        .execute_one("from range(2) a(n), range(1) b(x) join generate_series(b.x) r(i) on r.i=a.n")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(0), BigInt(0), BigInt(0)]]);
+    let rows = db
+        .execute_one("from range(2) a(n), range(1) b(x) left join range(n) r(i) on i=x order by n")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![BigInt(0), BigInt(0), Null],
+            vec![BigInt(1), BigInt(0), BigInt(0)]
+        ]
+    );
+}
+
+#[test]
+fn correlated_comma_series_can_start_an_inner_or_left_chain() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one("from range(2) a(n), range(a.n) b(x) join range(2) c(i) on c.i=b.x")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(1), BigInt(0), BigInt(0)]]);
+    let rows = db.execute_one(
+        "from range(2) a(n), generate_series(a.n) b(x) left join range(1) c(i) on x=i order by all"
+    ).unwrap().rows;
+    assert_eq!(
+        rows,
+        [
+            vec![BigInt(0), BigInt(0), BigInt(0)],
+            vec![BigInt(1), BigInt(0), BigInt(0)],
+            vec![BigInt(1), BigInt(1), Null]
+        ]
+    );
+}
+
+#[test]
+fn mixed_join_scope_does_not_leak_into_projection() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one("from range(2) a(n), range(a.n) b(x) left join range(2) c(n) on n=0")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(1), BigInt(0), BigInt(0)]]);
+    for sql in [
+        "select n from range(2) a(n), range(a.n) b(n) join range(2) c(i) on true",
+        "from range(2) a(n), range(1) b(x) cross join range(missing) r(i)",
+        "from range(2) a(n), range(a.n) b(x) full join range(1) c(i) on true",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn mixed_joins_keep_product_limit_and_defer_independent_products() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select count(*) from range(1001) a(n), range(1000) b(n) cross join range(n-n) r(i)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(0)]]);
+    assert_eq!(
+        db.execute_one("from range(1001) a(n), range(1000) b(x) join range(a.n) r(i) on false")
+            .unwrap_err(),
+        "cross product limit"
+    );
+}
+
+#[test]
+fn timestamp_mixed_joins_resolve_outer_and_local_columns() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select a.n,b.x,y from range(3) a(n), range(2) b(x)
+         cross join lateral range(timestamp '2020-01-01',
+             timestamp '2020-01-01'+(case when a.n=0 then 1 else b.x end)*interval 1 day,
+             interval 1 day) r(y) order by all",
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 4);
+    assert_eq!(out.rows[3][..2], [BigInt(2), BigInt(1)]);
+    let out = db
+        .execute_one(
+            "select a.n,b.n from range(3) a(n),
+         generate_series(timestamp '2020-01-01',timestamp '2020-01-01'+a.n*interval 1 day,
+             interval 1 day) r(y)
+         left join range(2) b(n) on y=timestamp '2020-01-01'+n*interval 1 day order by all",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![BigInt(0), BigInt(0)],
+            vec![BigInt(1), BigInt(0)],
+            vec![BigInt(1), BigInt(1)],
+            vec![BigInt(2), BigInt(0)],
+            vec![BigInt(2), BigInt(1)],
+            vec![BigInt(2), Null],
+        ]
+    );
+}

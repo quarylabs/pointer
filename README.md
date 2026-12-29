@@ -70,7 +70,10 @@ Integer steps default to one and can be negative but not zero.
 The three-argument table calls also take DATE or TIMESTAMP bounds and a
 nonzero INTERVAL, returning TIMESTAMP rows. Each calendar step shifts the
 previous result. Both integer and timestamp calls can refer to earlier
-columns in comma, CROSS, INNER and LEFT joins, with or without LATERAL. Ranges and intermediate
+columns in comma, CROSS, INNER and LEFT joins, with or without LATERAL.
+Series bounds and their ON predicates prefer the current join chain over
+earlier comma sources. RIGHT and FULL joins after cross-chain correlation
+are unsupported. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.

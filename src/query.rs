@@ -645,17 +645,28 @@ impl Input<'_> {
 
     fn join(
         &mut self,
+        outer: usize,
         kind: Join,
         right: Input<'_>,
         mut on: Option<Expr>,
         lateral: Option<BoundRange>,
     ) -> Result<()> {
+        if outer > 0 && matches!(kind, Join::Right | Join::Full) {
+            return Err("unsupported outer join after correlated source".into());
+        }
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
         self.columns.extend(right.columns);
         if let Some(expr) = &mut on {
-            expr.bind(&self.names, &self.columns)?;
+            expr.bind_visible(
+                &self.names,
+                &mut [],
+                0,
+                self.names.len(),
+                outer,
+                &self.columns,
+            )?;
         }
         let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
@@ -734,7 +745,37 @@ struct Source {
 }
 impl Source {
     fn lateral_range(&self) -> bool {
-        matches!(&self.relation, Relation::Range(_, args) if args.iter().any(|arg| !arg.depends_only_on(None)))
+        self.range_needs_outer(&[])
+    }
+
+    fn range_needs_outer(&self, local: &[(Option<String>, String)]) -> bool {
+        matches!(&self.relation, Relation::Range(_, args) if args.iter().any(|arg| !arg.depends_only_on(None, local)))
+    }
+
+    fn range_binding(&self) -> (Option<String>, String) {
+        let Relation::Range(kind, _) = &self.relation else {
+            unreachable!()
+        };
+        let name = self
+            .columns
+            .first()
+            .cloned()
+            .unwrap_or_else(|| kind.name().into());
+        (self.qualifier().map(str::to_owned), name)
+    }
+
+    fn needs_prefix(&self, local: &[(Option<String>, String)], condition: &Option<Expr>) -> bool {
+        if self.range_needs_outer(local) {
+            return true;
+        }
+        if let Some(expr) = condition
+            && self.lateral_range()
+        {
+            let mut names = local.to_vec();
+            names.push(self.range_binding());
+            return !expr.depends_only_on(None, &names);
+        }
+        false
     }
 
     fn qualifier(&self) -> Option<&str> {
@@ -778,11 +819,12 @@ impl BoundRange {
     fn bind(
         kind: RangeKind,
         mut args: Vec<Expr>,
+        outer: usize,
         names: &[(Option<String>, String)],
         columns: &[Type],
     ) -> Result<Self> {
         for arg in &mut args {
-            arg.bind(names, columns)?;
+            arg.bind_visible(names, &mut [], 0, names.len(), outer, columns)?;
         }
         let types: Vec<_> = args.iter().map(|arg| arg.ty(columns)).collect();
         let ty = if types.iter().any(|t| t.temporal() || *t == Type::Interval) {
@@ -2110,7 +2152,7 @@ impl Catalog {
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
             Relation::Range(kind, args) => {
-                Cow::Owned(BoundRange::bind(kind, args, &[], &[])?.scan(self)?)
+                Cow::Owned(BoundRange::bind(kind, args, 0, &[], &[])?.scan(self)?)
             }
         };
         if source.columns.len() > table.data.names.len() {
@@ -2174,56 +2216,59 @@ impl Catalog {
     fn join_source(
         &self,
         left: &mut Input<'_>,
+        outer: usize,
         join: Join,
         source: Source,
         condition: Option<Expr>,
     ) -> Result<()> {
         if !source.lateral_range() {
-            return left.join(join, self.scan(source, &mut None)?, condition, None);
+            return left.join(outer, join, self.scan(source, &mut None)?, condition, None);
         }
         if !matches!(join, Join::Cross | Join::Inner | Join::Left) {
             return Err("unsupported lateral join type".into());
         }
-        let qualifier = source.qualifier().map(str::to_owned);
+        let binding = source.range_binding();
         let Relation::Range(kind, args) = source.relation else {
             unreachable!()
         };
         if source.columns.len() > 1 {
             return Err("too many column aliases".into());
         }
-        let series = BoundRange::bind(kind, args, &left.names, &left.columns)?;
-        let name = source
-            .columns
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| kind.name().into());
+        let series = BoundRange::bind(kind, args, outer, &left.names, &left.columns)?;
         let right = Input {
-            names: vec![(qualifier, name)],
+            names: vec![binding],
             columns: vec![series.ty],
             rows: Cow::Owned(vec![]),
         };
-        left.join(join, right, condition, Some(series))
+        left.join(outer, join, right, condition, Some(series))
     }
 
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
+            let mut outer = 0;
             let mut chain = if source.first.lateral_range()
                 && let Some(mut left) = input.take()
             {
-                if source.joins.iter().any(|(kind, _, _)| *kind != Join::Cross) {
-                    return Err("unsupported join chain after lateral comma source".into());
-                }
-                self.join_source(&mut left, Join::Cross, source.first, None)?;
+                outer = left.names.len();
+                self.join_source(&mut left, 0, Join::Cross, source.first, None)?;
                 left
             } else {
                 self.scan(source.first, &mut None)?
             };
             for (kind, right, condition) in source.joins {
-                self.join_source(&mut chain, kind, right, condition)?;
+                // Defer the comma product until the series actually needs it.
+                if let Some(mut left) =
+                    input.take_if(|_| right.needs_prefix(&chain.names, &condition))
+                {
+                    outer = left.names.len();
+                    left.join(0, Join::Cross, chain, None, None)?;
+                    chain = left;
+                }
+                self.join_source(&mut chain, outer, kind, right, condition)?;
             }
             if let Some(left) = &mut input {
-                left.join(Join::Cross, chain, None, None)?;
+                left.join(0, Join::Cross, chain, None, None)?;
             } else {
                 input = Some(chain);
             }
@@ -2383,7 +2428,7 @@ impl Catalog {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.depends_only_on(Some(slot))) {
+            if !exprs.iter().all(|x| x.depends_only_on(Some(slot), &[])) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {
