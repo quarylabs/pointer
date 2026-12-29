@@ -43,6 +43,16 @@ remaining rows. Both accept nonnegative integers, alone or in either order.
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
 
+`MATCH_RECOGNIZE` on an INT/BIGINT source accepts an optional single partition key,
+one order key, MEASURES with aliases and ordered DEFINE clauses. Patterns have one
+or two symbols; only the last may take greedy `+`. Matches skip past the last
+row. Empty matches, alternation, backtracking and overlapping skips are unsupported.
+DEFINE accepts TRUE or up to eight ANDed integer comparisons per symbol, including
+adjacent PREV/NEXT and FIRST/LAST of a unique preceding symbol. Measures include
+scoped columns, FIRST/LAST, FINAL LAST, COUNT(*), CLASSIFIER() and MATCH_NUMBER().
+Both ONE ROW and ALL ROWS PER MATCH are supported. After source materialization,
+limits are 32,768 rows, 64 columns, 16 measures and 262,144 potential output cells.
+
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
 `CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are
