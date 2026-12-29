@@ -478,6 +478,19 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
 }
 
 impl Table {
+    fn promote_wide_doubles(&mut self) -> Result<()> {
+        for (i, &ty) in self.types.iter().enumerate() {
+            if ty == Type::Double {
+                for row in &mut self.data.rows {
+                    if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
+                        row[i] = row[i].clone().cast(ty)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn range(kind: RangeKind, rows: Vec<super::Row>) -> Self {
         Self {
             types: vec![Type::BigInt],
@@ -1292,7 +1305,7 @@ impl Catalog {
             }
             Statement::Mutate(name, change) => return self.mutate(name, change),
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let data = self.query(q)?.data;
+                let data = self.query_for_destination(q, true)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1327,7 +1340,11 @@ impl Catalog {
         }
         Ok(Output::default())
     }
-    pub(super) fn query(&self, mut q: Query) -> Result<Table> {
+    pub(super) fn query(&self, q: Query) -> Result<Table> {
+        self.query_for_destination(q, false)
+    }
+
+    fn query_for_destination(&self, mut q: Query, inserting: bool) -> Result<Table> {
         let limit = q
             .limit
             .take()
@@ -1426,7 +1443,7 @@ impl Catalog {
                     let prior = if distinct { 0 } else { result.rows.len() };
                     let mut table = self.select(items, sources, filter, group, qualify, prior)?;
                     if distinct {
-                        // Normalize keys only: INSERT may still need the exact source integer.
+                        // Keep the exact integer payload until the destination cast.
                         let mut seen = HashSet::new();
                         table.data.rows.retain(|row| {
                             seen.insert(
@@ -1436,6 +1453,9 @@ impl Catalog {
                                     .collect::<Vec<_>>(),
                             )
                         });
+                        if !inserting {
+                            table.promote_wide_doubles()?;
+                        }
                     }
                     table
                 }
@@ -1514,15 +1534,7 @@ impl Catalog {
             ),
             Relation::Derived(q) => {
                 let mut table = self.query(q)?;
-                for (i, &ty) in table.types.iter().enumerate() {
-                    if ty == Type::Double {
-                        for row in &mut table.data.rows {
-                            if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
-                                row[i] = row[i].clone().cast(ty)?;
-                            }
-                        }
-                    }
-                }
+                table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
