@@ -1,4 +1,4 @@
-use super::{Error, Expr, Result, Token, Type, Value};
+use super::{Error, Expr, Result, Token, Type, Value, rounding::Mode};
 
 pub(super) fn arithmetic(name: &str) -> Option<Token> {
     Some(match name.to_ascii_lowercase().as_str() {
@@ -23,7 +23,7 @@ pub(super) enum NumericFn {
     DecimalDivision,
     Floor,
     Ceil,
-    Trunc,
+    Round(Mode),
     Even,
     Pow,
     Sqrt,
@@ -50,7 +50,9 @@ impl NumericFn {
             "decimal_division" => Self::DecimalDivision,
             "floor" => Self::Floor,
             "ceil" | "ceiling" => Self::Ceil,
-            "trunc" => Self::Trunc,
+            "trunc" => Self::Round(Mode::Trunc),
+            "round" => Self::Round(Mode::Away),
+            "round_even" | "roundbankers" => Self::Round(Mode::Even),
             "even" => Self::Even,
             "pow" | "power" => Self::Pow,
             "sqrt" => Self::Sqrt,
@@ -68,11 +70,20 @@ impl NumericFn {
     pub fn binary(self) -> bool {
         matches!(
             self,
-            Self::Binom | Self::Gcd | Self::Lcm | Self::Pow | Self::Atan2 | Self::DecimalDivision
+            Self::Binom
+                | Self::Gcd
+                | Self::Lcm
+                | Self::Pow
+                | Self::Atan2
+                | Self::DecimalDivision
+                | Self::Round(Mode::Even)
         )
     }
 
     pub fn bind(self, args: &[Expr], columns: &[Type]) -> Result<Type> {
+        if let Self::Round(mode) = self {
+            return mode.bind(args, columns);
+        }
         if matches!(self, Self::DecimalDivision) {
             let scale = match args.get(2) {
                 None => None,
@@ -109,14 +120,14 @@ impl NumericFn {
             Self::BitCount | Self::Sign => Type::TinyInt,
             Self::Gcd | Self::Lcm => ty.common(Type::BigInt),
             Self::Binom | Self::Factorial => Type::HugeInt,
-            Self::Floor | Self::Ceil | Self::Trunc if matches!(ty, Type::Decimal(..)) => {
+            Self::Floor | Self::Ceil if matches!(ty, Type::Decimal(..)) => {
                 let Type::Decimal(w, _) = ty else {
                     unreachable!()
                 };
                 Type::Decimal(w, 0)
             }
             Self::Floor | Self::Ceil if ty.integer() => Type::Double,
-            Self::Floor | Self::Ceil | Self::Trunc | Self::Positive => ty,
+            Self::Floor | Self::Ceil | Self::Positive => ty,
             _ => Type::Double,
         })
     }
@@ -128,7 +139,7 @@ impl NumericFn {
         }
         if let Value::Decimal(d) = &x {
             match self {
-                Self::Floor | Self::Ceil | Self::Trunc => return Ok(d.integral(self)),
+                Self::Floor | Self::Ceil => return Ok(d.integral(self)),
                 Self::Sign => {
                     return Ok(Value::TinyInt(match d.coefficient.sign() {
                         num_bigint::Sign::Minus => -1,
@@ -139,7 +150,7 @@ impl NumericFn {
                 _ => {}
             }
         }
-        let y = if self.binary() {
+        let y = if args.len() >= 2 {
             let y = args[1].eval(row)?;
             if y == Value::Null {
                 return Ok(Value::Null);
@@ -213,10 +224,9 @@ impl NumericFn {
                     -1
                 })
             }
-            Self::Trunc if ty.integer() => x.cast(ty)?,
+            Self::Round(mode) => mode.eval(x, y, ty)?,
             Self::Floor => Value::Real(x.real()?.floor()).cast(ty)?,
             Self::Ceil => Value::Real(x.real()?.ceil()).cast(ty)?,
-            Self::Trunc => Value::Real(x.real()?.trunc()).cast(ty)?,
             Self::Even => {
                 let n = x.real()?;
                 Value::Real(((n.abs().ceil() / 2.).ceil() * 2.).copysign(n))

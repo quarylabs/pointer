@@ -4,7 +4,7 @@ use num_traits::{FromPrimitive, Signed, Zero};
 use std::fmt;
 
 // Bound both declared precision and powers of ten derived from untrusted SQL.
-const MAX_WIDTH: u32 = 65_535;
+pub(crate) const MAX_WIDTH: u32 = 65_535;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Decimal {
@@ -122,7 +122,7 @@ impl Type {
     }
 }
 
-fn factor(power: u32) -> BigInt {
+pub(crate) fn factor(power: u32) -> BigInt {
     BigInt::from(10).pow(power)
 }
 
