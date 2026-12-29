@@ -108,7 +108,15 @@ pub(super) fn entries(ty: Type, map: Value) -> Result<Value> {
 
 const NULL_KEY: &str = "Map keys can not be NULL";
 
-pub(super) fn construct(ty: Type, mut args: Vec<Value>) -> Result<Value> {
+pub(super) fn construct(ty: Type, args: Vec<Value>) -> Result<Value> {
+    construct_with_key_error(ty, args, |msg| msg.into())
+}
+
+pub(super) fn construct_with_key_error(
+    ty: Type,
+    mut args: Vec<Value>,
+    key_error: fn(&'static str) -> crate::Error,
+) -> Result<Value> {
     let Type::Map(types) = ty else {
         return Err("expected map type".into());
     };
@@ -120,7 +128,7 @@ pub(super) fn construct(ty: Type, mut args: Vec<Value>) -> Result<Value> {
         1 => elements(args.pop().unwrap())?
             .into_iter()
             .map(|entry| match entry {
-                Value::Null => Err(NULL_KEY.into()),
+                Value::Null => Err(key_error(NULL_KEY)),
                 Value::Struct(s) => {
                     let [key, value] = s.values.as_slice() else {
                         return Err("expected two fields per map entry".into());
@@ -140,7 +148,7 @@ pub(super) fn construct(ty: Type, mut args: Vec<Value>) -> Result<Value> {
         }
         _ => unreachable!(),
     };
-    Map::build(types, entries, false)
+    Map::build_with_key_error(types, entries, false, key_error)
 }
 
 impl Map {
@@ -152,6 +160,15 @@ impl Map {
         types: Arc<(Type, Type)>,
         entries: Vec<(Value, Value)>,
         trying: bool,
+    ) -> Result<Value> {
+        Self::build_with_key_error(types, entries, trying, |msg| msg.into())
+    }
+
+    fn build_with_key_error(
+        types: Arc<(Type, Type)>,
+        entries: Vec<(Value, Value)>,
+        trying: bool,
+        key_error: fn(&'static str) -> crate::Error,
     ) -> Result<Value> {
         // Cast before checking uniqueness: distinct inputs can become the same stored key.
         let mut seen = HashSet::new();
@@ -176,7 +193,7 @@ impl Map {
                 return if trying {
                     Ok(Value::Null)
                 } else {
-                    Err(error.into())
+                    Err(key_error(error))
                 };
             }
             checked.push((key, cast(value, &types.1)?));

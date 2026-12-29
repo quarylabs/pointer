@@ -234,6 +234,10 @@ impl Parser {
             )
         {
             self.conditional_call(depth + 1)?
+        } else if self.function("variant_typeof") {
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::VariantTypeOf(Box::new(x))
         } else if self.function("typeof") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -360,7 +364,7 @@ impl Parser {
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
-                        Expr::Column(Some(name), self.ident()?)
+                        Expr::Column(Some(name), self.declared_name()?)
                     } else {
                         Expr::Column(None, name)
                     }
@@ -373,11 +377,17 @@ impl Parser {
             if self.eat(Token::LBracket) {
                 left = self.subscript(left, depth)?;
             } else if self.eat(Token::Period) {
-                left = Expr::StructCall(
-                    StructFn::Extract,
-                    vec![left, Expr::Literal(Value::Text(self.ident()?))],
-                    Type::Null,
-                );
+                let (op, key) = if self.function("variant_extract") {
+                    let key = self.expr(0, depth + 1)?;
+                    self.expect(Token::RParen)?;
+                    (StructFn::VariantExtract, key)
+                } else {
+                    (
+                        StructFn::Extract,
+                        Expr::Literal(Value::Text(self.declared_name()?)),
+                    )
+                };
+                left = Expr::StructCall(op, vec![left, key], Type::Null);
             } else if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?, false);
             } else if self.eat(Token::ExclamationMark) {
@@ -467,6 +477,7 @@ enum Expr {
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
     Concat(Vec<Expr>),
+    VariantTypeOf(Box<Expr>),
     TypeOf(Box<Expr>, Type),
     Numeric(NumericFn, Vec<Expr>, Type),
     Calendar(date::Calendar, Vec<Expr>),
@@ -529,7 +540,7 @@ impl Expr {
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => Some(*i) == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::TypeOf(x, _) => x.depends_only_on(slot),
+            Self::VariantTypeOf(x) | Self::TypeOf(x, _) => x.depends_only_on(slot),
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
                 x.depends_only_on(slot)
@@ -567,6 +578,12 @@ impl Expr {
                 |x| x.bind_visible(names, aliases, offset, visible, columns),
                 columns,
             )?,
+            Self::VariantTypeOf(x) => {
+                x.bind_visible(names, aliases, offset, visible, columns)?;
+                if !matches!(x.ty(columns), Type::Variant | Type::Null) {
+                    return Err("variant_typeof expects VARIANT".into());
+                }
+            }
             Self::TypeOf(x, ty) => {
                 x.bind_visible(names, aliases, offset, visible, columns)?;
                 *ty = x.ty(columns);
@@ -583,7 +600,7 @@ impl Expr {
                     arg.bind_visible(names, aliases, offset, visible, columns)?;
                 }
                 if matches!(function, StructFn::Subscript)
-                    && !matches!(args[0].ty(columns), Type::Struct(_))
+                    && !matches!(args[0].ty(columns), Type::Struct(_) | Type::Variant)
                 {
                     let ty = ListFn::Extract.bind(args, columns)?;
                     *self = Self::ListCall(ListFn::Extract, std::mem::take(args), ty);
@@ -653,7 +670,7 @@ impl Expr {
                     && base != "alias"
                     && !names
                         .iter()
-                        .any(|(q, n)| q.as_ref() == Some(base) && n == name)
+                        .any(|(q, n)| q.as_ref() == Some(base) && n.eq_ignore_ascii_case(name))
                 {
                     *self = Self::StructCall(
                         StructFn::Extract,
@@ -665,6 +682,7 @@ impl Expr {
                     );
                     return self.bind_visible(names, aliases, offset, visible, columns);
                 }
+                name.make_ascii_lowercase();
                 let mut slots = names.iter().enumerate().filter(|(i, (q, n))| {
                     n == name
                         && if qualifier.is_none() {
@@ -696,6 +714,9 @@ impl Expr {
             Self::Like(_, args) => {
                 for arg in args {
                     arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    if arg.ty(columns) == Type::Variant {
+                        arg.coerce(Type::Text);
+                    }
                 }
             }
             Self::Neg(x) => {
@@ -726,7 +747,9 @@ impl Expr {
                 l.bind_visible(names, aliases, offset, visible, columns)?;
                 r.bind_visible(names, aliases, offset, visible, columns)?;
                 let (a, b) = (l.ty(columns), r.ty(columns));
-                if matches!(a, Type::List(..) | Type::Struct(_) | Type::Map(_))
+                if a == Type::Variant
+                    || b == Type::Variant
+                    || matches!(a, Type::List(..) | Type::Struct(_) | Type::Map(_))
                     || matches!(b, Type::List(..) | Type::Struct(_) | Type::Map(_))
                 {
                     let ty = a.clone().common(b.clone());
@@ -823,7 +846,7 @@ impl Expr {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty.clone(),
             Self::Coalesce(_, ty) => ty.clone(),
-            Self::TypeOf(..) => Type::Text,
+            Self::VariantTypeOf(_) | Self::TypeOf(..) => Type::Text,
             Self::StructCall(_, _, ty) | Self::ListCall(_, _, ty) | Self::Numeric(_, _, ty) => {
                 ty.clone()
             }
@@ -963,6 +986,7 @@ impl Expr {
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::VariantTypeOf(x) => Ok(Value::Text(x.eval(row)?.variant_type()?)),
             Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?)),
             Self::StructCall(function, args, ty) => function.eval(args, ty, row),
             Self::ListCall(function, args, ty) => function.eval(args, ty.clone(), row),

@@ -27,6 +27,7 @@ pub(super) enum GroupKey {
     Timestamp(super::Timestamp),
     List(Box<[GroupKey]>),
     Struct(Box<[GroupKey]>),
+    Object(Box<[(String, GroupKey)]>),
     Map(Box<[(GroupKey, GroupKey)]>),
     Number(u64),
     Integer([u8; 16]),
@@ -35,12 +36,41 @@ pub(super) enum GroupKey {
 }
 
 impl GroupKey {
+    fn variant(value: &Value) -> Self {
+        match value {
+            Value::Variant(inner) => Self::variant(inner),
+            Value::Struct(s) => Self::Object(
+                s.fields()
+                    .map(|(k, v)| (k.unwrap_or_default().to_owned(), Self::variant(v)))
+                    .collect(),
+            ),
+            Value::List(l) => Self::List(l.values.iter().map(Self::variant).collect()),
+            Value::Decimal(d) => {
+                let mut n = d.coefficient.clone();
+                let mut scale = d.scale;
+                while scale > 0 && &n % 10 == 0.into() {
+                    n /= 10;
+                    scale -= 1;
+                }
+                Self::Decimal(Box::new(n), scale)
+            }
+            _ => match value.exact_integer() {
+                Some(n) => Self::Decimal(Box::new(n.into_owned()), 0),
+                None => Self::new(value),
+            },
+        }
+    }
+
     fn new(value: &Value) -> Self {
         Self::typed(value, value.ty())
     }
 
     pub(super) fn typed(value: &Value, ty: Type) -> Self {
+        if ty == Type::Variant {
+            return Self::variant(value);
+        }
         let n = match value {
+            Value::Variant(v) => return Self::variant(v),
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Date(d) => return Self::Date(*d),
@@ -889,7 +919,7 @@ impl Parser {
     pub(super) fn ident(&mut self) -> Result<String> {
         Ok(self.declared_name()?.to_ascii_lowercase())
     }
-    fn declared_name(&mut self) -> Result<String> {
+    pub(super) fn declared_name(&mut self) -> Result<String> {
         match self.tokens.next() {
             Some(Token::Word(w)) => Ok(w.value),
             _ => Err("expected identifier".into()),
@@ -1398,7 +1428,12 @@ fn order_by<'a>(
             // Direct inserts retain exact elements; sort by a common-typed hidden key.
             if matches!(
                 ty,
-                Type::List(..) | Type::Struct(_) | Type::Map(_) | Type::Date | Type::Timestamp
+                Type::List(..)
+                    | Type::Struct(_)
+                    | Type::Map(_)
+                    | Type::Variant
+                    | Type::Date
+                    | Type::Timestamp
             ) && untyped
                 .iter()
                 .any(|r| r[slot] != Value::Null && r[slot].ty() != ty)
@@ -1660,12 +1695,26 @@ impl Catalog {
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => return self.mutate(name, change),
-            Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let slots = self
+            Statement::Insert(name, columns, mut q, alias, conflict, returning) => {
+                let target = self
                     .tables
                     .get(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?
-                    .insert_slots(columns)?;
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                // Tag direct VALUES before common integer inference widens the column.
+                if let [Term::Values(rows)] = q.terms.as_mut_slice()
+                    && target.table.types.contains(&Type::Variant)
+                {
+                    for row in rows {
+                        for (i, expr) in row.iter_mut().enumerate() {
+                            let slot = slots.as_ref().map_or(Some(i), |s| s.get(i).copied());
+                            if slot.and_then(|j| target.table.types.get(j)) == Some(&Type::Variant)
+                            {
+                                expr.coerce(Type::Variant);
+                            }
+                        }
+                    }
+                }
                 let data = self.query_for_destination(q, true)?.data;
                 let table = self
                     .tables
@@ -1928,6 +1977,7 @@ impl Catalog {
                                 | Type::List(..)
                                 | Type::Struct(_)
                                 | Type::Map(_)
+                                | Type::Variant
                         ))
                     || (!inserting && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!inserting
@@ -2177,7 +2227,7 @@ impl Catalog {
                             alias
                                 .map(|a| a.to_ascii_lowercase())
                                 .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
+                                    Expr::Column(_, n) => n.to_ascii_lowercase(),
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
@@ -2249,7 +2299,10 @@ impl Catalog {
             for (i, expr) in exprs.iter().enumerate() {
                 let value = expr.eval(if i < input_end { row } else { &values })?;
                 if !matches!(expr, Expr::Slot(_))
-                    && matches!(value, Value::List(_) | Value::Struct(_) | Value::Map(_))
+                    && matches!(
+                        value,
+                        Value::List(_) | Value::Struct(_) | Value::Map(_) | Value::Variant(_)
+                    )
                 {
                     budget.lock().unwrap().charge(&value)?;
                 }

@@ -94,6 +94,39 @@ impl Schema {
     }
 }
 impl Struct {
+    pub(crate) fn variant_tuple(schema: Arc<Schema>, values: Vec<Value>) -> Result<Value> {
+        if schema.named || values.len() < schema.fields.len() {
+            return Err(crate::Error::Conversion(
+                "cannot convert VARIANT array to tuple",
+            ));
+        }
+        let values = values
+            .into_iter()
+            .zip(&schema.fields)
+            .map(|(value, (_, ty))| value.cast(ty.clone()))
+            .collect::<Result<_>>()?;
+        Ok(Value::Struct(Arc::new(Self { schema, values })))
+    }
+
+    // VARIANT objects use case-sensitive, sorted keys regardless of STRUCT declaration order.
+    pub(crate) fn variant_object(self) -> Result<Value> {
+        if !self.schema.named {
+            return crate::List::build(Type::Variant.list(), self.values);
+        }
+        let mut entries: Vec<_> = self.schema.fields.iter().zip(self.values).collect();
+        entries.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0));
+        let mut fields = Vec::with_capacity(entries.len());
+        let mut values = Vec::with_capacity(entries.len());
+        for ((name, _), value) in entries {
+            fields.push((name.clone(), Type::Variant));
+            values.push(value.cast(Type::Variant)?);
+        }
+        let Type::Struct(schema) = Schema::checked(true, fields)? else {
+            unreachable!()
+        };
+        Ok(Value::Struct(Arc::new(Self { schema, values })))
+    }
+
     pub fn fields(&self) -> impl Iterator<Item = (Option<&str>, &Value)> {
         self.schema
             .fields
@@ -162,6 +195,7 @@ pub(super) enum StructFn {
     Modify { replace: bool, slots: Vec<usize> },
     Extract,
     ExtractAt,
+    VariantExtract,
     Subscript,
     Field(usize),
     Concat(Vec<usize>),
@@ -203,6 +237,8 @@ impl Parser {
             StructFn::Pack(named, vec![])
         } else if self.function("struct_extract") {
             StructFn::Extract
+        } else if self.function("variant_extract") {
+            StructFn::VariantExtract
         } else if self.function("struct_extract_at") {
             StructFn::ExtractAt
         } else if self.function("struct_concat") {
@@ -320,6 +356,11 @@ impl StructFn {
                     named_fields(keys, changes)?
                 ))
             }
+            Self::VariantExtract => Ok(format!(
+                "variant_extract({}, {})",
+                args[0].default_sql()?,
+                args[1].default_sql()?
+            )),
             Self::Field(index) => Ok(format!(
                 "struct_extract_at({}, {})",
                 args[0].default_sql()?,
@@ -392,10 +433,17 @@ impl StructFn {
                 }
                 Schema::checked(named, fields)
             }
-            Self::Extract | Self::ExtractAt | Self::Subscript => {
+            Self::Extract | Self::ExtractAt | Self::Subscript | Self::VariantExtract => {
                 let [arg, key] = args else {
                     return Err("expected struct and field".into());
                 };
+                if arg.ty(columns) == Type::Variant && !matches!(self, Self::ExtractAt) {
+                    *self = Self::VariantExtract;
+                    return Ok(Type::Variant);
+                }
+                if matches!(self, Self::VariantExtract) {
+                    return Err("expected variant".into());
+                }
                 let Type::Struct(schema) = arg.ty(columns) else {
                     return Err("expected struct".into());
                 };
@@ -424,6 +472,9 @@ impl StructFn {
         }
     }
     pub(super) fn eval(&self, args: &[Expr], ty: &Type, row: &[Value]) -> Result<Value> {
+        if matches!(self, Self::VariantExtract) {
+            return args[0].eval(row)?.variant_extract(args[1].eval(row)?);
+        }
         if let Self::Field(index) = self {
             return match args[0].eval(row)? {
                 Value::Null => Ok(Value::Null),
