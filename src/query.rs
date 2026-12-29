@@ -2064,7 +2064,11 @@ impl Catalog {
                     || ((!inserting || union)
                         && matches!(
                             ty,
-                            Type::Date | Type::Timestamp | Type::List(..) | Type::Struct(_)
+                            Type::Date
+                                | Type::Timestamp
+                                | Type::List(..)
+                                | Type::Struct(_)
+                                | Type::Union(_)
                         ))
                     || (!inserting && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!inserting

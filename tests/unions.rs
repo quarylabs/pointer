@@ -45,6 +45,20 @@ fn union_value_preserves_the_named_member_even_for_null() {
 }
 
 #[test]
+fn union_value_combines_same_tag_integer_widths() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(u union(a bigint,b varchar));
+        insert into t select union_value(a:=1) union all select union_value(A:=2::bigint)",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut db, "select union_tag(u),u.a from t"),
+        [["a", "1"], ["a", "2"]]
+    );
+}
+
+#[test]
 fn union_value_casts_in_tuples_and_values() {
     let mut db = Session::default();
     assert_eq!(
