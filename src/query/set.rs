@@ -32,18 +32,28 @@ impl Parser {
 pub(super) fn evaluate(
     terms: Vec<Term>,
     ops: Vec<SetOp>,
-    mut run: impl FnMut(Term, usize) -> Result<Table>,
+    mut run: impl FnMut(Term, usize, &mut Vec<Vec<String>>) -> Result<Table>,
 ) -> Result<(Table, Vec<Vec<String>>)> {
+    // UNION ALL alone defers floating and mixed casts to the destination.
+    let compare = ops
+        .iter()
+        .any(|op| !matches!(op, SetOp::Union { all: true }));
     let mut names = Vec::new();
     let mut terms = terms.into_iter();
     let mut next = |prior| -> Result<Table> {
-        let mut table = run(terms.next().expect("operand for each operator"), prior)?;
+        let mut nested = vec![];
+        let mut table = run(
+            terms.next().expect("operand for each operator"),
+            prior,
+            &mut nested,
+        )?;
         // VALUES can carry integers in a DOUBLE column. Stage the operand's
         // declared type before a wider set cast (e.g. to VARCHAR).
-        if !ops.is_empty() {
+        if compare {
             Table::cast_set(&table.types, &mut table.data.rows)?;
         }
         names.push(std::mem::take(&mut table.data.names));
+        names.append(&mut nested);
         Ok(table)
     };
     if ops.is_empty() {
@@ -69,10 +79,10 @@ pub(super) fn evaluate(
             SetOp::Union { all } => {
                 let right = group(result.data.rows.len(), &mut ops)?;
                 check_union_size(result.data.rows.len(), right.data.rows.len())?;
-                result.set_types(&right)?;
+                result.set_types(&right, compare)?;
                 result.data.rows.extend(right.data.rows);
                 // Like-kind UNION chains share one type resolution and distinct pass.
-                if ops.first() != Some(&op) {
+                if compare && ops.first() != Some(&op) {
                     Table::cast_set(&result.types, &mut result.data.rows)?;
                     if !all {
                         let mut seen = HashSet::new();
@@ -92,16 +102,17 @@ fn key(row: &[Value]) -> Vec<GroupKey> {
 }
 
 impl Table {
-    fn set_types(&mut self, other: &Self) -> Result<()> {
+    fn set_types(&mut self, other: &Self, compare: bool) -> Result<()> {
         if self.types.len() != other.types.len() {
             return Err("set operation width mismatch".into());
         }
         for (left, right) in self.types.iter_mut().zip(&other.types) {
             *left = match (*left, *right) {
+                (a, b) if !compare => a.common(b),
                 (Type::Mixed, _) | (_, Type::Mixed) => return Err("mixed set operand".into()),
                 (Type::Text, _) | (_, Type::Text) => Type::Text,
                 (Type::Bool, t) | (t, Type::Bool) if t != Type::Null => t,
-                (Type::Float, Type::Int) | (Type::Int, Type::Float) => Type::Float,
+                (Type::Float, t) | (t, Type::Float) if t.integer() => Type::Float,
                 (a, b) => a.common(b),
             };
         }
@@ -126,7 +137,7 @@ impl Table {
     }
 
     fn filter_set(&mut self, mut right: Self, intersect: bool, all: bool) -> Result<()> {
-        self.set_types(&right)?;
+        self.set_types(&right, true)?;
         Self::cast_set(&self.types, &mut self.data.rows)?;
         Self::cast_set(&self.types, &mut right.data.rows)?;
         let mut counts = HashMap::new();

@@ -57,10 +57,12 @@ fn precedence_parentheses_and_branch_ordering() {
         .unwrap();
     assert_eq!(out.names, ["x"]);
     assert_eq!(out.rows, [vec![Int(1)]]);
-    assert!(
-        db.execute_one("select 1 as x, 2 union (select 3,4 union select 5,6 as x) order by x")
-            .is_err()
-    );
+    for sql in [
+        "select 9 as x, 1 union (select 3,4 union select 5,6 as x) order by x limit 1",
+        "select 3 as a, 4 except select 2, 1 as a order by a",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(3), Int(4)]]);
+    }
 }
 
 #[test]
@@ -96,6 +98,27 @@ fn common_types_before_comparison() {
 }
 
 #[test]
+fn set_comparisons_preserve_wide_keys_and_branch_distinct() {
+    let mut db = Session::default();
+    for (sql, expected) in [
+        (
+            "select 9007199254740993::hugeint except select 9007199254740992::bigint",
+            vec![vec![HugeInt(9007199254740993)]],
+        ),
+        (
+            "select distinct i from (values (1),(1)) t(i) except all select 1",
+            vec![],
+        ),
+        (
+            "select 16777216::float intersect select 16777217::bigint",
+            vec![vec![Float(16777216.0)]],
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, expected, "{sql}");
+    }
+}
+
+#[test]
 fn insert_distinguishes_columns_from_set_operands() {
     let mut db = Session::default();
     db.execute(
@@ -118,7 +141,6 @@ fn invalid_set_inputs_fail_before_limit_or_write() {
         "insert into t select 1 except select 1,2 where false",
         "select 1 intersect select 2,3 limit 0",
         "select 1 union distinct all select 2",
-        "select 1 as a, 2 except select 2, 1 as a order by a",
         "select 1 union (select 2",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
