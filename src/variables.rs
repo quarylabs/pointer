@@ -161,7 +161,14 @@ impl Parser {
 impl Session {
     pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
         for mut lookup in lookups {
-            let value = match lookup.name.eval_constant()? {
+            lookup.name.bind(&[], &[])?;
+            // A SQLNULL name determines the lookup result without evaluation.
+            let name = if lookup.name.ty(&[]) == Type::Null {
+                Value::Null
+            } else {
+                lookup.name.eval(&[])?
+            };
+            let value = match name {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
                     None if lookup.required => {

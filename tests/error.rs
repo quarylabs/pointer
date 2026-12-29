@@ -26,6 +26,19 @@ fn error_is_null_typed_and_only_evaluates_selected_messages() {
 }
 
 #[test]
+fn null_typed_variable_names_bind_without_evaluating() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one("select if(true, 1, getvariable(error('dead'))), getvariable(error('unused'))")
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(1), Null]]);
+    assert!(
+        db.execute_one("select getvariable(error(missing))")
+            .is_err()
+    );
+}
+
+#[test]
 fn projected_errors_follow_input_filters() {
     let mut db = Session::default();
     let result = db
