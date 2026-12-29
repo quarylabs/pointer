@@ -424,6 +424,20 @@ impl Expr {
             }
             _ => {}
         }
+        // A floating derived column can still contain integer rows.
+        if let Self::Binary(l, Token::Mod, r) = self {
+            let (a, b) = (l.ty(columns), r.ty(columns));
+            let target = match (a, b) {
+                (Type::Float, t) | (t, Type::Float) if t.integer() => Type::Float,
+                _ => a.common(b),
+            };
+            if matches!(target, Type::Float | Type::Double) {
+                for operand in [l, r] {
+                    let inner = std::mem::replace(operand.as_mut(), Self::Literal(Value::Null));
+                    **operand = Self::Cast(Box::new(inner), target);
+                }
+            }
+        }
         Ok(())
     }
     fn ty(&self, columns: &[Type]) -> Type {
