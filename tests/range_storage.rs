@@ -173,6 +173,12 @@ fn small_delete_survivors_resume_ordinary_table_operations() {
         db.execute_one("select x from c").unwrap().rows,
         [vec![BigInt(1)]]
     );
+    db.execute_one("create table flags as select i in [true,2,3::double] as x from t")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select x from flags").unwrap().rows,
+        [vec![Bool(false)]]
+    );
     db.execute_one("insert into t values (2)").unwrap();
     assert_eq!(
         db.execute_one("select min(i),max(i) from t").unwrap().rows,

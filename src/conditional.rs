@@ -184,7 +184,7 @@ impl Case {
 
     pub(super) fn null_mask(&self) -> Option<&Expr> {
         if self.operand.is_none()
-            && matches!(self.fallback, Expr::Slot(0))
+            && matches!(self.fallback, Expr::Column(..) | Expr::Slot(0))
             && let [arm] = self.arms.as_slice()
             && matches!(arm.result, Expr::Literal(Value::Null))
             && let [(_, predicate)] = arm.tests.as_slice()
