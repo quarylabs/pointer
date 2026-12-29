@@ -1,6 +1,65 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn variant_map_cast_uses_named_fields_and_target_types() {
+    let row = Session::default()
+        .execute_one(
+            "select map(['01','2'],['127',null])::variant::map(integer,tinyint),
+             [{'VALUE':'0x10','key':'3','extra':0}]::variant::map(integer,smallint),
+             [{'key':42}]::variant::map(tinyint,int), []::variant::map(varchar,int)",
+        )
+        .unwrap()
+        .rows
+        .remove(0);
+    let [Map(a), Map(b), Map(c), Map(d)] = row.as_slice() else {
+        panic!("{row:?}");
+    };
+    assert_eq!(a.entries(), &[(Int(1), TinyInt(127)), (Int(2), Null)]);
+    assert_eq!(b.entries(), &[(Int(3), SmallInt(16))]);
+    assert_eq!(c.entries(), &[(TinyInt(42), Null)]);
+    assert!(d.entries().is_empty());
+}
+
+#[test]
+fn variant_map_cast_fails_per_row_not_per_child() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select try_cast(map(['k'],[i])::variant as map(varchar,tinyint))
+             from (values (127),(128),(-129),(-128)) t(i)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0][0].to_string(), "{k=127}");
+    assert_eq!(rows[1..3], [vec![Null], vec![Null]]);
+    assert_eq!(rows[3][0].to_string(), "{k=-128}");
+
+    for (source, target) in [
+        (
+            "[{'key':'01','value':1},{'key':'1','value':2}]",
+            "map(int,int)",
+        ),
+        ("[{'value':1}]", "map(int,int)"),
+        ("[{'key':null,'value':1}]", "map(int,int)"),
+        ("[null]", "map(varchar,int)"),
+        ("[{'key':1,'value':['1','bad']}]", "map(int,int[])"),
+        ("map(['k'],[128])", "map(varchar,tinyint)"),
+        ("1", "map(int,int)"),
+    ] {
+        let cast = format!("cast({source}::variant as {target})");
+        let err = db
+            .execute_one_detailed(&format!("select {cast}"))
+            .unwrap_err();
+        assert!(
+            matches!(err, pointer::Error::Conversion(_)),
+            "{cast}: {err}"
+        );
+        let result = db.execute_one(&format!("select try_{cast}")).unwrap();
+        assert_eq!(result.rows, [vec![Null]], "{cast}");
+    }
+}
+
+#[test]
 fn stored_variant_tags_and_nulls() {
     let mut db = Session::default();
     db.execute(
@@ -233,4 +292,18 @@ fn quoted_list_elements_round_trip() {
         )
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(true)]]);
+}
+
+#[test]
+fn variant_map_failure_does_not_append_partial_rows() {
+    let mut db = Session::default();
+    db.execute("create table dest(m map(varchar,tinyint))")
+        .unwrap();
+    assert!(db.execute_one("insert into dest select map(['k'],[i])::variant::map(varchar,tinyint) from range(129) t(i)").is_err());
+    assert_eq!(
+        db.execute_one("select count(*) from dest").unwrap().rows,
+        [vec![BigInt(0)]]
+    );
+    let out = db.execute_one("select count(try_cast(map(['k'],[i])::variant as map(varchar,tinyint))) from range(129) t(i)").unwrap();
+    assert_eq!(out.rows, [vec![BigInt(128)]]);
 }

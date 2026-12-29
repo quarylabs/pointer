@@ -58,6 +58,14 @@ impl Value {
             (v, Type::Bool) if v.ty().integer() || matches!(v, Self::Float(_) | Self::Real(_)) => {
                 Ok(Self::Bool(v.real()? != 0.0))
             }
+            (list @ Self::List(_), ty @ Type::Map(_)) => {
+                // MAP payloads are arrays of objects. Cast the entire array strictly
+                // before constructing the map, even for an outer TRY_CAST.
+                let entries =
+                    crate::maps::bind(crate::ListFn::MapEntries, std::slice::from_ref(&ty))?;
+                let entries = list.cast_payload(entries)?;
+                crate::maps::construct_with_key_error(ty, vec![entries], Error::Conversion)
+            }
             (Self::Struct(s), Type::Struct(schema)) => Arc::unwrap_or_clone(s)
                 .convert(schema, false)
                 .map_err(|_| invalid),

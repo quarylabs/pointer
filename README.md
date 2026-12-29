@@ -78,6 +78,8 @@ VARIANT retains scalar types, including integer widths and decimal scales.
 Lists and tuples become one-based arrays, named STRUCTs become objects with
 sorted case-sensitive keys, and MAPs become arrays of key/value objects.
 Use `variant_extract(v, 'key')`, `v.key` or `v[1]` for a single step.
+Casting an array of key/value objects back to MAP checks key uniqueness
+after conversion. A missing or NULL key invalidates the whole row.
 Text stays VARCHAR until cast: `'[1,2]'::VARIANT::INT[]` parses a list and
 `'0xff'::VARIANT::INT` returns 255. A failed element conversion makes
 `TRY_CAST` of the entire VARIANT NULL. No JSON parsing, full path grammar,
