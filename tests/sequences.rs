@@ -314,3 +314,16 @@ fn quoted_default_can_be_reused() {
     };
     scalar(&mut s, &format!("select {sql}"), 1);
 }
+
+#[test]
+fn variable_names_must_not_consume_sequences() {
+    let mut s = Session::default();
+    s.execute("create sequence s; set variable v1='ok'")
+        .unwrap();
+    assert!(
+        s.execute_one("select getvariable(concat('v',nextval('s')))")
+            .unwrap_err()
+            .contains("constant")
+    );
+    scalar(&mut s, "select nextval('s')", 1);
+}

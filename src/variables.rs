@@ -161,6 +161,9 @@ impl Parser {
 impl Session {
     pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
         for mut lookup in lookups {
+            if lookup.name.has_sequence() {
+                return Err("getvariable requires a constant VARCHAR name".into());
+            }
             let value = match lookup.name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
