@@ -1,4 +1,5 @@
 mod constraint;
+mod extrema;
 mod inspect;
 mod mutation;
 mod storage;
@@ -375,6 +376,7 @@ enum AggregateKind {
 
 pub(super) struct Aggregate {
     kind: AggregateKind,
+    counted: Option<Box<extrema::Counted>>,
     budget: super::list::Budget,
     arg: Expr,
     distinct: bool,
@@ -419,6 +421,9 @@ impl Aggregate {
     // Direct column reductions can borrow values instead of evaluating and
     // cloning a scalar for each input row.
     fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
+        if self.counted.is_some() {
+            return None;
+        }
         let result = match (&self.kind, &self.arg, self.distinct) {
             (AggregateKind::Count, Expr::Literal(Value::Int(1)), false) => {
                 Value::BigInt(rows.len() as i64)
@@ -493,8 +498,12 @@ impl Aggregate {
             return Err("unsupported mixed DISTINCT types".into());
         }
         match self.kind {
-            List if input.list() == Type::Mixed => Err("invalid LIST element type".into()),
-            List => Ok(input.list()),
+            List | Min | Max if self.kind == List || self.counted.is_some() => {
+                if input.list() == Type::Mixed {
+                    return Err("invalid LIST element type".into());
+                }
+                Ok(input.list())
+            }
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
             Sum if let Type::Decimal(w, s) = input => Type::decimal_sum(w, s),
@@ -854,9 +863,19 @@ impl Parser {
         } else {
             self.expr(0, 0)?
         };
+        let counted = if matches!(kind, Min | Max) && self.eat(Token::Comma) {
+            Some(Box::new(extrema::Counted::new(
+                self.expr(0, 0)?,
+                kind == Max,
+                distinct,
+            )))
+        } else {
+            None
+        };
         self.expect(Token::RParen)?;
         Ok(Some(Aggregate {
             kind,
+            counted,
             budget: Default::default(),
             arg,
             distinct,
@@ -2136,13 +2155,16 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names, &columns)?;
+                    if let Some(counted) = &mut agg.counted {
+                        counted.bind(&names, &columns)?;
+                    }
                     types.push(agg.result_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
                         Value::BigInt(0)
                     } else {
                         Value::Null
                     }));
-                    // Extrema are duplicate-insensitive, so don't retain their inputs.
+                    // Scalar extrema ignore duplicates; counted extrema deduplicate pairs.
                     let seen = (agg.distinct
                         && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))
                     .then(|| (Distinct::default(), agg.arg.ty(&columns)));
@@ -2340,6 +2362,17 @@ impl Catalog {
             };
             for (i, agg, seen) in &mut aggregates {
                 let mut value = agg.arg.eval(&row)?;
+                if let Some(counted) = &mut agg.counted {
+                    counted.update(
+                        index,
+                        &row,
+                        value,
+                        &mut out.rows[index][*i],
+                        types[*i],
+                        &mut agg.budget,
+                    )?;
+                    continue;
+                }
                 if value == Value::Null && agg.kind != AggregateKind::List {
                     continue;
                 }
@@ -2355,6 +2388,11 @@ impl Catalog {
             }
         }
         for (i, agg, _) in aggregates {
+            if let Some(counted) = agg.counted {
+                for row in &mut out.rows {
+                    counted.finish(&mut row[i])?;
+                }
+            }
             if agg.kind == AggregateKind::Sum && matches!(types[i], Type::Decimal(..)) {
                 for row in &out.rows {
                     if let Value::Decimal(d) = &row[i]
