@@ -383,7 +383,7 @@ impl Expr {
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
                 let (ty, value) = slot.get().ok_or("invalid column default")?;
-                if matches!(value, Value::Null) && matches!(ty, Type::Struct(_) | Type::List(_)) {
+                if matches!(value, Value::Null) && *ty != Type::Null {
                     return Ok(format!("CAST(NULL AS {})", ty.sql_name()?));
                 }
                 match ty {

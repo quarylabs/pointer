@@ -261,6 +261,18 @@ fn tuple_search_rejects_non_tuples_and_wrong_arity_at_bind_time() {
 }
 
 #[test]
+fn tuple_position_default_keeps_typed_null_needle() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = null::date;
+         create table t(p int default struct_position(row(null::int, null::date), getvariable('v')))",
+    )
+    .unwrap();
+    let sql = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(row(&format!("select {sql}")), ["2"]);
+}
+
+#[test]
 fn tuple_search_defaults_replay_after_restart() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
