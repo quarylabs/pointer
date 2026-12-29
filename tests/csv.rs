@@ -40,10 +40,12 @@ fn consistent_delimiter_takes_priority_over_skipping_a_preamble() {
 #[test]
 fn preamble_detection_requires_consistent_data_and_an_implicit_delimiter() {
     let sql = "from read_csv_auto('test', header=false)";
-    assert_eq!(
-        csv("notes\n1,2\n3,4").execute_one(sql).unwrap().rows,
-        vec![vec![Int(1), Int(2)], vec![Int(3), Int(4)]]
-    );
+    for input in ["notes\n1,2\n3,4", "\nnotes\n1,2\n3,4"] {
+        assert_eq!(
+            csv(input).execute_one(sql).unwrap().rows,
+            vec![vec![Int(1), Int(2)], vec![Int(3), Int(4)]]
+        );
+    }
     assert!(csv("notes\n1,2\n3,4,5").execute_one(sql).is_err());
     assert!(
         csv("notes\n1,2\n3,4")

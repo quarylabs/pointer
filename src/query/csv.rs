@@ -243,8 +243,11 @@ impl Scan {
                 delim = DELIMITERS.into_iter().find(|&c| self.separator(c, None));
             }
             if preamble {
+                if blank {
+                    continue;
+                }
                 preamble = false;
-                if blank || row.len() != 1 {
+                if row.len() != 1 {
                     return Err("expected single-field CSV preamble".into());
                 }
                 continue;

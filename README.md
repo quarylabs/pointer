@@ -252,8 +252,9 @@ set `new_line` to `\n`, `\r` or `\r\n`. Other options are `header`, `delim`
 `all_varchar`, `columns={'id':'int','name':'varchar'}` and `auto_detect`.
 Detection starts with the first unquoted comma, semicolon, pipe or tab
 in the first nonempty record. At most one space can precede an opening
-quote. If scanning fails without a specified delimiter, schema, positive
-skip or forced header, detection can recognize a single-field preamble
+quote. If scanning fails without a specified delimiter, detection retries
+other separators before skipping any records. Without a schema, positive
+skip or forced header, it can recognize a single-field preamble
 followed by at least two consistent multi-column records. This is not
 DuckDB's full dialect search. Header inference treats an all-text/null
 first row as a header, followed by whole-column INT, DOUBLE, BOOLEAN
