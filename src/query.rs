@@ -254,7 +254,7 @@ impl Catalog {
     }
 
     pub(super) fn has_schema(&self, schema: &str) -> bool {
-        schema == "main" || self.schemas.contains(schema)
+        schema == "main" || self.schemas.contains_key(schema)
     }
 
     fn creation_key(&self, mut name: TableName) -> Result<(TableName, String)> {
@@ -429,6 +429,7 @@ impl<C> SortKey<C> {
 pub(super) enum Term {
     Grouped(Box<Query>),
     ShowTables,
+    ShowAllTables,
     Describe(TableName),
     Values(Vec<Vec<Expr>>),
     Select {
@@ -1724,7 +1725,7 @@ impl Catalog {
                     return Err("Binder Error: Cannot create schema in system catalog".into());
                 }
                 if !system && !self.has_schema(&key) {
-                    self.schemas.insert(key);
+                    self.schemas.insert(key, name);
                 } else if !if_missing {
                     return Err(format!(
                         "Catalog Error: Schema with name \"{name}\" already exists!"
@@ -1921,6 +1922,7 @@ impl Catalog {
                     self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables => self.show_tables(),
+                Term::ShowAllTables => self.show_all_tables()?,
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();

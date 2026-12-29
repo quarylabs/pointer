@@ -80,8 +80,13 @@ impl Snapshot {
     fn publish(self, committed: &mut Catalog) -> Result<()> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
-        for schema in self.working.schemas.difference(&self.base.schemas) {
-            if !next.schemas.insert(schema.clone()) {
+        for (schema, display) in &self.working.schemas {
+            if !self.base.schemas.contains_key(schema)
+                && next
+                    .schemas
+                    .insert(schema.clone(), display.clone())
+                    .is_some()
+            {
                 return Err("transaction conflict: schema created".into());
             }
         }
@@ -252,7 +257,17 @@ impl Session {
             .chain(schema_db.clone().map(Prefix::Catalog))
         {
             let required = matches!(prefix, Prefix::Catalog(_));
-            let (Prefix::Either(db) | Prefix::Catalog(db)) = prefix;
+            let (Prefix::Either(db) | Prefix::Catalog(db)) = prefix else {
+                let root = self
+                    .committed
+                    .lock()
+                    .unwrap()
+                    .database_name()
+                    .to_ascii_lowercase();
+                catalogs.insert(root, self.committed.clone());
+                catalogs.extend(self.attachments.lock().unwrap().clone());
+                continue;
+            };
             let Some(catalog) = self.lookup_catalog(&db) else {
                 if required {
                     return Err(format!(
