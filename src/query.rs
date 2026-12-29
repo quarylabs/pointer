@@ -3,6 +3,7 @@ mod inspect;
 mod mutation;
 mod reduction;
 mod storage;
+mod unpivot;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -238,6 +239,14 @@ impl RowCount {
 struct SelectContext<'a> {
     prior_rows: usize,
     order: &'a mut [SortKey],
+    preserve_names: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Destination {
+    Result,
+    Insert,
+    Declared,
 }
 
 struct SortKey<C = SortColumn> {
@@ -299,7 +308,9 @@ impl SortKey {
                 let mut slot = None;
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
-                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
+                        if n.eq_ignore_ascii_case(name)
+                            && slot.replace(i).is_some_and(|old| old != i)
+                        {
                             return Err(format!("ambiguous ORDER BY column {name}").into());
                         }
                     }
@@ -779,11 +790,12 @@ impl Source {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
-            Relation::Derived(_) => None,
+            Relation::Derived(_) | Relation::Unpivot(_) => None,
         })
     }
 }
 enum Relation {
+    Unpivot(Box<unpivot::Unpivot>),
     Table(String),
     Derived(Query),
     DatabaseSize,
@@ -1138,6 +1150,8 @@ impl Parser {
         loop {
             if self.keyword("values") {
                 terms.push(self.values()?)
+            } else if self.keyword("unpivot") {
+                terms.push(Term::all_from(self.simple_unpivot(depth)?, vec![]));
             } else {
                 let leading = self.parse_from_clause(depth)?;
                 let implicit_star = if leading.is_empty() {
@@ -1345,20 +1359,46 @@ impl Parser {
         let mut sources = vec![];
         if self.keyword("from") {
             loop {
-                let first = self.source(depth)?;
-                let mut joins = vec![];
-                while let Some(kind) = self.join_kind()? {
-                    let right = self.source(depth)?;
-                    let condition = self.join_condition(kind)?;
-                    joins.push((kind, right, condition));
-                }
-                sources.push(FromItem { first, joins });
+                sources.push(self.parse_from_item(depth)?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
             }
         }
         Ok(sources)
+    }
+    fn parse_from_item(&mut self, depth: u8) -> Result<FromItem> {
+        let mut item = FromItem {
+            first: self.source(depth)?,
+            joins: vec![],
+        };
+        let mut nesting = depth;
+        loop {
+            if self.keyword("unpivot") {
+                item = FromItem {
+                    first: self.standard_unpivot(item, &mut nesting)?,
+                    joins: vec![],
+                };
+                continue;
+            }
+            let Some(kind) = self.join_kind()? else { break };
+            let mut right = self.source(depth)?;
+            // CROSS JOIN is complete immediately; other joins still need ON/USING.
+            if kind != Join::Cross {
+                while self.keyword("unpivot") {
+                    right = self.standard_unpivot(
+                        FromItem {
+                            first: right,
+                            joins: vec![],
+                        },
+                        &mut nesting,
+                    )?;
+                }
+            }
+            let condition = self.join_condition(kind)?;
+            item.joins.push((kind, right, condition));
+        }
+        Ok(item)
     }
     fn source(&mut self, depth: u8) -> Result<Source> {
         let relation = if self.eat(Token::LParen) {
@@ -1386,11 +1426,14 @@ impl Parser {
         } else {
             Relation::Table(self.ident()?)
         };
+        self.source_alias(relation)
+    }
+    fn source_alias(&mut self, relation: Relation) -> Result<Source> {
         let alias = self.table_alias()?;
         let mut columns = vec![];
         if alias.is_some() && self.eat(Token::LParen) {
             loop {
-                columns.push(self.ident()?);
+                columns.push(self.declared_name()?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -1535,7 +1578,13 @@ impl Query {
 
 impl Catalog {
     // Page a simple column projection by row index, cloning only the winners.
-    fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
+    fn projected_page(
+        &self,
+        q: &Query,
+        offset: usize,
+        limit: usize,
+        preserve_names: bool,
+    ) -> Option<Table> {
         let [
             Term::Select {
                 distinct: false,
@@ -1558,7 +1607,8 @@ impl Catalog {
         if !from.joins.is_empty() || !from.first.columns.is_empty() {
             return None;
         }
-        let table = &self.tables.get(name)?.table;
+        let stored = self.tables.get(name)?;
+        let table = &stored.table;
         let rows = &table.data.rows;
         if rows.len() > MAX_PRODUCT_ROWS {
             return None;
@@ -1579,7 +1629,11 @@ impl Catalog {
             if matches.next().is_some() || table.types[slot] == Type::Mixed {
                 return None;
             }
-            names.push(column.clone());
+            names.push(if preserve_names {
+                stored.column_names[slot].clone()
+            } else {
+                column.clone()
+            });
             slots.push(slot);
         }
         let mut keys = vec![];
@@ -1647,24 +1701,36 @@ impl Catalog {
                     }
                     return Err(format!("table {name} already exists").into());
                 }
-                let aliases = q.declared_aliases(self);
-                let mut table = self.query(q)?;
-                let mut seen = HashSet::new();
-                for col in &table.data.names {
-                    if !seen.insert(col) {
-                        return Err(format!("duplicate column {col}").into());
+                let expands_star = matches!(q.terms.first(), Some(Term::Select { items, .. })
+                    if items.iter().any(|item| matches!(item, Item::Star | Item::QualifiedStar(_))));
+                let mut table = if expands_star {
+                    let mut table = self.query_for_destination(q, Destination::Declared)?;
+                    let mut used = HashSet::new();
+                    for name in &mut table.data.names {
+                        *name = unpivot::unique(std::mem::take(name), &mut used);
                     }
-                }
+                    table
+                } else {
+                    let aliases = q.declared_aliases(self);
+                    let mut table = self.query(q)?;
+                    let mut seen = HashSet::new();
+                    for col in &table.data.names {
+                        if !seen.insert(col) {
+                            return Err(format!("duplicate column {col}").into());
+                        }
+                    }
+                    for name in &mut table.data.names {
+                        if let Some(alias) = aliases.get(name) {
+                            name.clone_from(alias);
+                        }
+                    }
+                    table
+                };
                 for ty in &mut table.types {
                     match ty {
                         Type::Null => *ty = Type::Int,
                         Type::Mixed => return Err("unsupported mixed column types".into()),
                         _ => {}
-                    }
-                }
-                for name in &mut table.data.names {
-                    if let Some(alias) = aliases.get(name) {
-                        name.clone_from(alias);
                     }
                 }
                 Table::cast_rows(&table.types, &mut table.data.rows)?;
@@ -1708,7 +1774,7 @@ impl Catalog {
                     .get(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?
                     .insert_slots(columns)?;
-                let data = self.query_for_destination(q, true)?.data;
+                let data = self.query_for_destination(q, Destination::Insert)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1744,10 +1810,12 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, false)
+        self.query_for_destination(q, Destination::Result)
     }
 
-    fn query_for_destination(&self, mut q: Query, inserting: bool) -> Result<Table> {
+    fn query_for_destination(&self, mut q: Query, destination: Destination) -> Result<Table> {
+        let inserting = destination == Destination::Insert;
+        let preserve_names = destination == Destination::Declared;
         let limit = q
             .limit
             .take()
@@ -1760,7 +1828,7 @@ impl Catalog {
         if !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
-            && let Some(page) = self.projected_page(&q, offset, n)
+            && let Some(page) = self.projected_page(&q, offset, n, preserve_names)
         {
             return Ok(page);
         }
@@ -1788,7 +1856,11 @@ impl Catalog {
             return Ok(Table {
                 types: table.types.clone(),
                 data: Output {
-                    names: table.data.names.clone(),
+                    names: if preserve_names {
+                        stored.column_names.clone()
+                    } else {
+                        table.data.names.clone()
+                    },
                     rows: top_n(rows.iter(), k, |a, b| compare(a, b))
                         .into_iter()
                         .skip(offset)
@@ -1886,6 +1958,7 @@ impl Catalog {
                         group,
                         qualify,
                         SelectContext {
+                            preserve_names,
                             prior_rows: prior,
                             order,
                         },
@@ -2001,9 +2074,19 @@ impl Catalog {
         }
         Ok(table)
     }
-    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
+    fn scan(
+        &self,
+        source: Source,
+        filter: &mut Option<Expr>,
+        preserve_names: bool,
+    ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
+        let declared = match &source.relation {
+            Relation::Table(key) if preserve_names => self.tables.get(key).map(|t| &t.column_names),
+            _ => None,
+        };
         let table = match source.relation {
+            Relation::Unpivot(spec) => Cow::Owned(self.unpivot(*spec)?),
             Relation::Table(n) => Cow::Borrowed(
                 &self
                     .tables
@@ -2012,7 +2095,12 @@ impl Catalog {
                     .table,
             ),
             Relation::Derived(q) => {
-                let mut table = self.query(q)?;
+                let destination = if preserve_names {
+                    Destination::Declared
+                } else {
+                    Destination::Result
+                };
+                let mut table = self.query_for_destination(q, destination)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
@@ -2039,7 +2127,19 @@ impl Catalog {
             .map(|(i, name)| {
                 super::Binding::new(
                     qualifier.clone(),
-                    source.columns.get(i).unwrap_or(name).clone(),
+                    if preserve_names {
+                        source
+                            .columns
+                            .get(i)
+                            .or_else(|| declared.and_then(|cols| cols.get(i)))
+                            .unwrap_or(name)
+                            .clone()
+                    } else {
+                        source
+                            .columns
+                            .get(i)
+                            .map_or_else(|| name.clone(), |n| n.to_ascii_lowercase())
+                    },
                     i,
                 )
             })
@@ -2090,11 +2190,22 @@ impl Catalog {
         })
     }
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
+        self.scan_sources_named(sources, false)
+    }
+    fn scan_sources_named(
+        &self,
+        sources: Vec<FromItem>,
+        preserve_names: bool,
+    ) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None)?;
+            let mut chain = self.scan(source.first, &mut None, preserve_names)?;
             for (kind, right, condition) in source.joins {
-                chain.join(kind, self.scan(right, &mut None)?, condition)?;
+                chain.join(
+                    kind,
+                    self.scan(right, &mut None, preserve_names)?,
+                    condition,
+                )?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, Condition::Cross)?;
@@ -2115,7 +2226,11 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        SelectContext { prior_rows, order }: SelectContext<'_>,
+        SelectContext {
+            prior_rows,
+            order,
+            preserve_names,
+        }: SelectContext<'_>,
     ) -> Result<Table> {
         let mut types = vec![];
         for item in &items {
@@ -2142,9 +2257,9 @@ impl Catalog {
             columns,
             rows,
         } = if sources.len() == 1 && sources[0].joins.is_empty() {
-            self.scan(sources.pop().unwrap().first, &mut filter)?
+            self.scan(sources.pop().unwrap().first, &mut filter, preserve_names)?
         } else {
-            let input = self.scan_sources(sources)?;
+            let input = self.scan_sources_named(sources, preserve_names)?;
             if let Some(x) = &mut filter {
                 x.bind(&input.names, &input.columns)?;
             }
@@ -2164,6 +2279,12 @@ impl Catalog {
         let mut aggregates = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
+        let output_alias = |mut name: String| {
+            if !preserve_names {
+                name.make_ascii_lowercase();
+            }
+            name
+        };
         for item in items {
             if qualify.is_some()
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
@@ -2188,7 +2309,7 @@ impl Catalog {
                 Item::Aggregate(mut agg, alias) => {
                     out.names.push(
                         alias
-                            .map(|a| a.to_ascii_lowercase())
+                            .map(output_alias)
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names, &columns)?;
@@ -2227,15 +2348,16 @@ impl Catalog {
                     }
                 }
                 Item::Expression(mut x, alias) => {
-                    out.names
-                        .push(
-                            alias
-                                .map(|a| a.to_ascii_lowercase())
-                                .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
-                                    _ => format!("expr{}", exprs.len()),
-                                }),
-                        );
+                    let name = match (alias, &x) {
+                        (Some(a), _) => output_alias(a),
+                        (_, Expr::Column(q, n)) if preserve_names => {
+                            super::Binding::lookup(&names, q, n)?
+                                .map_or_else(|| n.clone(), |(i, _)| names[i].name.clone())
+                        }
+                        (_, Expr::Column(_, n)) => n.clone(),
+                        _ => format!("expr{}", exprs.len()),
+                    };
+                    out.names.push(name);
                     x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
@@ -2246,7 +2368,7 @@ impl Catalog {
         if group.is_none() && aggregates.is_empty() {
             for key in order {
                 if let SortColumn::Name(name) = &key.column
-                    && !out.names.contains(name)
+                    && !out.names.iter().any(|n| n.eq_ignore_ascii_case(name))
                 {
                     let mut expr = Expr::Column(None, name.clone());
                     expr.bind(&names, &columns)?;
