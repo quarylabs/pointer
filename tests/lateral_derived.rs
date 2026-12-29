@@ -283,3 +283,20 @@ fn lateral_from_defers_unused_comma_product() {
         &["0,0,0"],
     );
 }
+
+#[test]
+fn empty_lateral_input_binds_without_executing_inner_joins() {
+    check(
+        "select count(*) from range(0) a(i), lateral (select i as x
+        from (values ('bad')) b(k) join range(1) c(l) on k::int=l) s",
+        &["0"],
+    );
+    assert!(
+        Session::default()
+            .execute_one(
+                "from range(0) a(i), lateral
+        (select i as x from range(1) b(k) join range(1) c(l) on missing=l) s"
+            )
+            .is_err()
+    );
+}

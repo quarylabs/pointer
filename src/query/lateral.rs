@@ -316,6 +316,16 @@ impl Projection {
         input.columns.push(Type::Int);
         let prefix = input.names.len();
 
+        let schema;
+        let catalog = if left.rows.is_empty() && !catalog.schema_only {
+            schema = super::Catalog {
+                schema_only: true,
+                ..catalog.clone()
+            };
+            &schema
+        } else {
+            catalog
+        };
         let input = catalog.scan_chain(Some(input), chain)?;
         let scope = input.join_names(prefix);
         if let Some(predicate) = &mut filter {
