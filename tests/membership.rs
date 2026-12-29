@@ -235,6 +235,19 @@ fn quantified_row_mismatch_overrides_unknown() {
 }
 
 #[test]
+fn unequal_rows_ignore_variation_in_null_probe_fields() {
+    let out = Session::default()
+        .execute_one(
+            "select (1,2) <> any(values (1,2),(1,3)),
+                (1,null) <> any(values (1,2),(1,3)),
+                (null,2) = all(values (1,2),(1,3)),
+                (null,2) = all(select 1,3 where false)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Null, Bool(false), Bool(true)]]);
+}
+
+#[test]
 fn quantified_rows_check_types_and_arity_before_lookup() {
     let mut db = Session::default();
     assert_eq!(
