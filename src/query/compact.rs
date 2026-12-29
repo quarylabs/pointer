@@ -265,7 +265,7 @@ impl Aggregate {
         rows: &[crate::Row],
         columns: &[Type],
         len: usize,
-    ) -> Result<Value> {
+    ) -> Option<Value> {
         if let (AggregateKind::Sum, Expr::Slot(i)) = (&self.kind, &self.arg)
             && columns[*i] == Type::Double
         {
@@ -275,14 +275,14 @@ impl Aggregate {
                 match row[*i] {
                     Value::Null => continue,
                     Value::Real(x) => sum = Some(sum.map_or(x, |s: f64| s + x)),
-                    _ => return Err("expected DOUBLE".into()),
+                    _ => return None,
                 }
             }
-            return Ok(sum.map_or(Value::Null, Value::Real));
+            return Some(sum.map_or(Value::Null, Value::Real));
         }
-        let value = self.reduce(rows, columns).ok_or("cross product limit")?;
+        let value = self.reduce(rows, columns)?;
         let copies = len / rows.len();
-        Ok(match (&self.kind, value) {
+        Some(match (&self.kind, value) {
             (AggregateKind::Count, Value::BigInt(n)) => Value::BigInt(n * copies as i64),
             (AggregateKind::Sum, Value::HugeInt(n)) => Value::HugeInt(n * copies as i128),
             (_, Value::Null) => Value::Null,
@@ -292,7 +292,7 @@ impl Aggregate {
                 | AggregateKind::Reduce(Reduction::Avg { .. }),
                 value,
             ) => value,
-            _ => return Err("cross product limit".into()),
+            _ => return None,
         })
     }
 }

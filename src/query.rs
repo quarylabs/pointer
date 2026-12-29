@@ -1499,12 +1499,12 @@ impl Catalog {
             return None;
         }
         let stored = self.tables.get(name)?;
-        if stored.batch.is_some() {
+        if stored.batch.is_some() && !stored.repeated() {
             return None;
         }
         let table = &stored.table;
         let rows = &table.data.rows;
-        if rows.len() > MAX_PRODUCT_ROWS {
+        if stored.len() > MAX_PRODUCT_ROWS {
             return None;
         }
         let mut names = vec![];
@@ -1535,9 +1535,10 @@ impl Catalog {
                 keys.push((slots[i], key));
             }
         }
-        let page = page_indices(rows.len(), offset, limit, |&a, &b| {
+        let row = |i: usize| &rows[i % rows.len()];
+        let page = page_indices(stored.len(), offset, limit, |&a, &b| {
             for &(i, key) in &keys {
-                let ord = key.compare_as(&rows[a][i], &rows[b][i], table.types[i]);
+                let ord = key.compare_as(&row(a)[i], &row(b)[i], table.types[i]);
                 if !ord.is_eq() {
                     return ord;
                 }
@@ -1548,7 +1549,7 @@ impl Catalog {
         let types = slots.iter().map(|&i| table.types[i]).collect();
         let rows = page
             .iter()
-            .map(|&i| slots.iter().map(|&j| rows[i][j].clone()).collect())
+            .map(|&i| slots.iter().map(|&j| row(i)[j].clone()).collect())
             .collect();
         Some(Table {
             types,
@@ -2072,7 +2073,6 @@ impl Catalog {
                 .all(|item| matches!(item, Item::Aggregate(agg, _) if !agg.distinct))
             && let Relation::Table(name) = &source.first.relation
             && let Some(stored) = self.tables.get(name)
-            && stored.len() > MAX_PRODUCT_ROWS
             && stored.repeated()
         {
             Some(stored)
@@ -2246,12 +2246,6 @@ impl Catalog {
         if self.schema_only {
             return Ok(Table { types, data: out });
         }
-        if let Some(table) = repeated {
-            for (slot, agg, _) in &aggregates {
-                out.rows[0][*slot] = agg.reduce_period(&rows, &columns, table.len())?;
-            }
-            return Ok(Table { types, data: out });
-        }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
@@ -2326,11 +2320,17 @@ impl Catalog {
             && filter.is_none()
             && let Some(values) = aggregates
                 .iter()
-                .map(|(_, agg, _)| agg.reduce(&rows, &columns))
+                .map(|(_, agg, _)| match repeated {
+                    Some(table) => agg.reduce_period(&rows, &columns, table.len()),
+                    None => agg.reduce(&rows, &columns),
+                })
                 .collect::<Option<_>>()
         {
             out.rows[0] = values;
             return Ok(Table { types, data: out });
+        }
+        if repeated.is_some_and(|table| table.len() > MAX_PRODUCT_ROWS) {
+            return Err("cross product limit".into());
         }
         let mut groups = HashMap::new();
         let mut visit = |row: &super::Row| -> Result<()> {
@@ -2377,6 +2377,9 @@ impl Catalog {
             Ok(())
         };
         match rows {
+            Cow::Borrowed(rows) if let Some(table) = repeated => {
+                rows.iter().cycle().take(table.len()).try_for_each(visit)?
+            }
             Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }

@@ -245,3 +245,25 @@ fn unmatched_edits_preserve_repeated_counts() {
         );
     }
 }
+
+#[test]
+fn narrow_reads_bind_logical_rows_and_keep_ordered_ties() {
+    let mut db = Session::default();
+    db.execute("create table t(i int, j int, s varchar); insert into t values (2,1,'a'),(1,2,'b'),(1,3,'c'); insert into t select * from t").unwrap();
+    assert_eq!(
+        db.execute_one("select i,j from t order by i limit 3 offset 1")
+            .unwrap()
+            .rows,
+        [
+            vec![Int(1), Int(3)],
+            vec![Int(1), Int(2)],
+            vec![Int(1), Int(3)]
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select count(*),sum(i+1) from t")
+            .unwrap()
+            .rows,
+        [vec![BigInt(6), HugeInt(14)]]
+    );
+}
