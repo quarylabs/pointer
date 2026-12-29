@@ -6,6 +6,9 @@ use super::{
 use crate::{Binding, Output};
 use std::sync::Arc;
 
+// Even an edited range must fit in one bitmap word per ordinary row limit.
+const MAX_RANGE_ROWS: i128 = MAX_PRODUCT_ROWS as i128 * 64;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct RangeColumn {
     start: i64,
@@ -29,14 +32,43 @@ impl RangeColumn {
         }
     }
 
-    pub(super) fn with_nulls(&self, predicate: Option<&Expr>) -> Result<(Arc<Batch>, usize)> {
+    fn extend(&self, start: i128, step: i128, len: i128) -> Result<Arc<Batch>> {
+        let total = self.len as i128 + len;
+        if total > MAX_RANGE_ROWS
+            || step != i128::from(self.step)
+            || start != i128::from(self.start) + self.len as i128 * step
+        {
+            return Err("range limit".into());
+        }
+        let nulls = if self.nulls.is_empty() {
+            vec![]
+        } else {
+            self.copy_mask(total as usize)?
+        };
+        let last = start + (len - 1) * step;
+        Ok(Self {
+            len: total as usize,
+            count: self.count + len as usize,
+            sum: self.sum + (start + last) * len / 2,
+            nulls,
+            ..*self
+        }
+        .batch())
+    }
+
+    fn copy_mask(&self, len: usize) -> Result<Vec<u64>> {
         let mut nulls = Vec::new();
-        let words = self.len.div_ceil(64);
+        let words = len.div_ceil(64);
         nulls
             .try_reserve_exact(words)
             .map_err(|_| "not enough memory for range mask")?;
         nulls.extend_from_slice(&self.nulls);
         nulls.resize(words, 0);
+        Ok(nulls)
+    }
+
+    pub(super) fn with_nulls(&self, predicate: Option<&Expr>) -> Result<(Arc<Batch>, usize)> {
+        let nulls = self.copy_mask(self.len)?;
         let mut next = Self { nulls, ..*self };
         let mut affected = 0;
         for i in 0..self.len {
@@ -79,10 +111,10 @@ impl StoredTable {
     }
 }
 
-impl Catalog {
-    pub(super) fn range_ctas(&self, display: &str, q: &mut Query) -> Result<Option<StoredTable>> {
-        if self.schema_only || !q.order.is_empty() || q.limit.is_some() || q.offset.is_some() {
-            return Ok(None);
+impl Query {
+    fn range_projection(&mut self) -> Option<(&mut Item, &mut super::Source)> {
+        if !self.order.is_empty() || self.limit.is_some() || self.offset.is_some() {
+            return None;
         }
         let [
             Term::Select {
@@ -93,12 +125,12 @@ impl Catalog {
                 group: None,
                 qualify: None,
             },
-        ] = q.terms.as_mut_slice()
+        ] = self.terms.as_mut_slice()
         else {
-            return Ok(None);
+            return None;
         };
         let [from] = sources.as_mut_slice() else {
-            return Ok(None);
+            return None;
         };
         if !from.joins.is_empty()
             || from.first.columns.len() > 1
@@ -107,17 +139,55 @@ impl Catalog {
                 [Item::Star | Item::QualifiedStar(_) | Item::Expression(..)]
             )
         {
+            return None;
+        }
+        Some((&mut items[0], &mut from.first))
+    }
+}
+
+impl Catalog {
+    pub(super) fn append_range(&mut self, name: &str, q: &mut Query) -> Result<Option<Output>> {
+        if self.schema_only || !q.inputs.is_empty() {
             return Ok(None);
         }
-        let qualifier = from.first.qualifier().map(str::to_owned);
-        let (column, batch) = match &mut from.first.relation {
+        let Some(table) = self.tables.get_mut(name) else {
+            return Ok(None);
+        };
+        let Some(range) = table.range_batch() else {
+            return Ok(None);
+        };
+        let Some((Item::Star, source)) = q.range_projection() else {
+            return Ok(None);
+        };
+        let Relation::Range(kind, args) = &mut source.relation else {
+            return Ok(None);
+        };
+        let (start, step, len) = range_bounds(*kind, args)?;
+        if len != 0 {
+            let batch = range.extend(start, step, len)?;
+            Arc::make_mut(table).replace_range(batch);
+        }
+        Ok(Some(Output {
+            names: vec!["Count".into()],
+            rows: vec![vec![Value::BigInt(len as i64)]],
+        }))
+    }
+
+    pub(super) fn range_ctas(&self, display: &str, q: &mut Query) -> Result<Option<StoredTable>> {
+        if self.schema_only {
+            return Ok(None);
+        }
+        let Some((item, source)) = q.range_projection() else {
+            return Ok(None);
+        };
+        let qualifier = source.qualifier().map(str::to_owned);
+        let (column, batch) = match &mut source.relation {
             Relation::Range(kind, args) => {
                 let (start, step, len) = range_bounds(*kind, args)?;
                 if len <= MAX_PRODUCT_ROWS as i128 {
                     return Ok(None);
                 }
-                // Even an edited range must fit in one bitmap word per ordinary row limit.
-                if len > MAX_PRODUCT_ROWS as i128 * 64 {
+                if len > MAX_RANGE_ROWS {
                     return Err("range limit".into());
                 }
                 let last = start + (len - 1) * step;
@@ -146,11 +216,11 @@ impl Catalog {
             }
             _ => return Ok(None),
         };
-        let column = from.first.columns.first().cloned().unwrap_or(column);
-        let (name, batch) = match items.as_mut_slice() {
-            [Item::Star] => (column, batch),
-            [Item::QualifiedStar(q)] if Some(&*q) == qualifier.as_ref() => (column, batch),
-            [Item::Expression(expr, alias)] => {
+        let column = source.columns.first().cloned().unwrap_or(column);
+        let (name, batch) = match item {
+            Item::Star => (column, batch),
+            Item::QualifiedStar(q) if Some(&*q) == qualifier.as_ref() => (column, batch),
+            Item::Expression(expr, alias) => {
                 let bindings = [Binding::new(qualifier, column.to_ascii_lowercase(), 0)];
                 expr.bind(&bindings, &[Type::BigInt])?;
                 match expr {

@@ -140,7 +140,9 @@ CREATE TABLE AS can store up to 64 million rows as bounds and an optional
 NULL bitmap. Identity copies share the snapshot. A projection of the form
 `CASE WHEN predicate THEN NULL ELSE i END` or an `UPDATE ... SET i=NULL`
 creates a new bitmap. These tables support direct COUNT and SUM, and
-`SELECT *` pages with a bounded LIMIT. Other scans and edits that require
+`SELECT *` pages with a bounded LIMIT. A plain `INSERT INTO t SELECT * FROM range(...)`
+or `generate_series` can extend the snapshot at the next value with the same
+step, up to the same total row cap. Other scans and edits that require
 expansion still fail rather than bypassing the materialization limit.
 
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
