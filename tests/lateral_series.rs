@@ -134,6 +134,18 @@ fn lateral_remains_a_table_name_outside_series_calls() {
 
 #[test]
 fn mixed_joins_bind_local_and_earlier_comma_inputs() {
+    let out = Session::default()
+        .execute_one(
+            "from range(2) a(n), range(1) b(x) join lateral range(2) r(i) on r.i=a.n order by all",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![BigInt(0), BigInt(0), BigInt(0)],
+            vec![BigInt(1), BigInt(0), BigInt(1)]
+        ]
+    );
     let mut db = Session::default();
     let rows = db
         .execute_one("from range(2) a(n), range(1) b(x) cross join lateral range(a.n+b.x) r(i)")

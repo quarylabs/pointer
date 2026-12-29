@@ -773,7 +773,7 @@ impl Source {
             return true;
         }
         if let Condition::On(expr) = condition
-            && self.lateral_range()
+            && matches!(self.relation, Relation::Range(..))
         {
             let mut names = local.to_vec();
             names.push(self.range_binding());
