@@ -367,3 +367,14 @@ fn replacement_targets_fold_for_lookup_but_keep_declared_spelling() {
         );
     }
 }
+
+#[test]
+fn create_as_suffixes_case_collisions_before_storing_columns() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select columns(*) as X,2 x from (select 1 a)")
+        .unwrap();
+    let out = db.execute_one("select columns(*) from t").unwrap();
+    assert_eq!(out.names, ["X", "x_1"]);
+    let out = db.execute_one("select x,x_1 from t").unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(1), Value::Int(2)]]);
+}
