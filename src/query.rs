@@ -1738,7 +1738,8 @@ impl Catalog {
                 let count = i64::try_from(table.data.rows.len())
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
-                let defaults = vec![(Value::Null, None); table.types.len()];
+                let defaults =
+                    vec![(mutation::DefaultConstant::Null(Type::Null), None); table.types.len()];
                 self.tables.insert(
                     name,
                     Arc::new(StoredTable::new(display_name, table, defaults)),

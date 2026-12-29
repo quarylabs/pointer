@@ -150,3 +150,35 @@ fn altering_to_union_rebinds_typed_and_bare_null_defaults() {
         [["i", "i"], ["i", "NULL"]]
     );
 }
+
+#[test]
+fn migrations_reuse_original_default_constants_without_reparsing() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(k int, n int default 1, d double default 1e0,
+        threads int default current_setting('threads'), z int default null::int)",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute(
+        "alter table t alter column n type union(i int,s varchar);
+        alter table t alter column d type union(d double,n decimal(2,1));
+        alter table t alter column threads type union(i int,s varchar);
+        alter table t alter column z type union(i int,s varchar);
+        insert into t(k) values (1)",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(
+            &mut db,
+            "select union_tag(n),union_tag(d),union_tag(threads),union_tag(z) from t"
+        ),
+        [["i", "d", "i", "i"]]
+    );
+    db.execute(
+        "alter table t alter column n type int using union_extract(n,'i');
+        insert into t(k) values (2)",
+    )
+    .unwrap();
+    assert_eq!(rows(&mut db, "select n from t"), [["1"], ["1"]]);
+}
