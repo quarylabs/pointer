@@ -7,7 +7,9 @@ use super::{
 use crate::{Binding, Token};
 use std::{borrow::Cow, collections::HashMap, fmt::Write, sync::Arc};
 
-#[derive(serde::Serialize, serde::Deserialize)]
+mod checkpoint;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Column {
     prefix: Option<String>,
     vector: usize,
@@ -15,9 +17,33 @@ struct Column {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Batch {
-    vectors: Vec<Vec<i64>>,
-    columns: Vec<Column>,
+    body: Body,
     pub(super) len: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Body {
+    Computed {
+        vectors: Vec<Vec<i64>>,
+        columns: Vec<Column>,
+    },
+    #[serde(skip)]
+    Sealed(checkpoint::Sealed),
+}
+
+impl Column {
+    fn render(&self, n: i64) -> Result<Value> {
+        if let Some(prefix) = &self.prefix {
+            let mut text = String::new();
+            text.try_reserve_exact(prefix.len() + 20)
+                .map_err(|_| MEMORY)?;
+            text.push_str(prefix);
+            write!(text, "{n}").unwrap();
+            Ok(Value::Text(text))
+        } else {
+            Ok(Value::BigInt(n))
+        }
+    }
 }
 
 const MEMORY: &str = "not enough memory for computed rows";
@@ -144,14 +170,25 @@ impl Catalog {
             rows: vec![vec![Value::BigInt(len as i64)]],
         };
         let batch = Arc::new(Batch {
-            columns,
-            vectors,
+            body: Body::Computed { columns, vectors },
             len,
         });
         let dest = Arc::get_mut(self.tables.get_mut(target).unwrap()).unwrap();
         dest.install_batch(batch);
         Ok(Some(result))
     }
+}
+
+fn copy_value(value: &Value) -> Result<Value> {
+    Ok(match value {
+        Value::Text(s) => {
+            let mut text = String::new();
+            text.try_reserve_exact(s.len()).map_err(|_| MEMORY)?;
+            text.push_str(s);
+            Value::Text(text)
+        }
+        other => other.clone(),
+    })
 }
 
 impl StoredTable {
@@ -175,30 +212,18 @@ impl StoredTable {
                 .map_err(|_| MEMORY)?;
             if let Some(original) = base.get(index) {
                 for value in original {
-                    row.push(match value {
-                        Value::Text(s) => {
-                            let mut text = String::new();
-                            text.try_reserve_exact(s.len()).map_err(|_| MEMORY)?;
-                            text.push_str(s);
-                            Value::Text(text)
-                        }
-                        other => other.clone(),
-                    });
+                    row.push(copy_value(value)?);
                 }
             } else {
                 let batch = self.batch.as_ref().unwrap();
-                for column in &batch.columns {
-                    let n = batch.vectors[column.vector][index - base.len()];
-                    row.push(if let Some(prefix) = &column.prefix {
-                        let mut text = String::new();
-                        text.try_reserve_exact(prefix.len() + 20)
-                            .map_err(|_| MEMORY)?;
-                        text.push_str(prefix);
-                        write!(text, "{n}").unwrap();
-                        Value::Text(text)
-                    } else {
-                        Value::BigInt(n)
-                    });
+                let i = index - base.len();
+                match &batch.body {
+                    Body::Computed { columns, vectors } => {
+                        for column in columns {
+                            row.push(column.render(vectors[column.vector][i])?);
+                        }
+                    }
+                    Body::Sealed(sealed) => sealed.read(i, &mut row)?,
                 }
             }
             data.rows.push(row);

@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
+    Compression(bool),
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
@@ -84,6 +85,10 @@ impl Parser {
             if global {
                 return Err("global null order is not supported".into());
             }
+        } else if name == "force_compression" {
+            if session {
+                return Err("force_compression is a global setting".into());
+            }
         } else {
             super::threads::check_name(&name)?;
             if session {
@@ -94,6 +99,23 @@ impl Parser {
             self.expect(Token::Eq)?;
         }
         let default = reset || (!pragma && self.keyword("default"));
+        if name == "force_compression" {
+            if default {
+                return Ok(Action::Compression(false));
+            }
+            let method = match self.tokens.next() {
+                Some(Token::SingleQuotedString(s)) => s,
+                Some(Token::Word(w)) => w.value,
+                _ => return Err("expected compression method".into()),
+            };
+            return Ok(Action::Compression(
+                match method.to_ascii_lowercase().as_str() {
+                    "auto" | "none" => false,
+                    "uncompressed" => true,
+                    _ => return Err("unsupported compression method".into()),
+                },
+            ));
+        }
         if null_order {
             let order = if default {
                 NullOrder::default()
@@ -184,6 +206,13 @@ impl Session {
     ) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::Compression(raw) => {
+                let mut catalog = self.committed.lock().unwrap();
+                if catalog.checkpoint.is_some() {
+                    return Err("force_compression requires an in-memory database".into());
+                }
+                catalog.raw_checkpoint = raw;
+            }
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
                 return self

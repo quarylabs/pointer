@@ -1560,6 +1560,11 @@ impl Catalog {
         stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
+        if matches!(&stmt, Statement::Mutate(_, Mutation::Update { .. }, _))
+            || matches!(&stmt, Statement::Insert(_, _, _, _, Some(c), _) if c.updates_rows())
+        {
+            self.updates.start_update();
+        }
         if let Some(slot) = &mut pending
             && let Some(mut batch) = slot.take()
         {
@@ -1666,18 +1671,37 @@ impl Catalog {
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
+                // Key validation and ON CONFLICT need the full statement snapshot.
+                let mut expanded = None;
+                if table.batch.is_some() && !table.constraints.is_empty() {
+                    let mut copy = (**table).clone();
+                    copy.expand(0)?;
+                    expanded = Some(copy);
+                }
                 let mutation::PreparedInsert {
                     rows,
+                    rewrites_key,
                     updates,
                     output,
-                } = table.prepare_insert(
+                } = expanded.as_ref().unwrap_or(table).prepare_insert(
                     alias.as_deref().unwrap_or(&name),
                     columns,
                     data,
                     conflict,
                     returning,
                 )?;
+                if (!updates.is_empty() || !rows.is_empty())
+                    && let Some(copy) = expanded
+                {
+                    *table = Arc::new(copy);
+                }
                 if !updates.is_empty() {
+                    let committed = table.committed_len(self.updates.committed_end(&name));
+                    if updates.iter().any(|(&i, row)| {
+                        i < committed && (rewrites_key || table.table.data.rows[i] != *row)
+                    }) {
+                        self.updates.changed_rows();
+                    }
                     Arc::make_mut(table).apply_upsert_updates(updates);
                 }
                 if rows.is_empty() {

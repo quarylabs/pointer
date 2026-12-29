@@ -8,6 +8,9 @@ pub(crate) struct ConflictClause {
 }
 
 impl ConflictClause {
+    pub(in crate::query) fn updates_rows(&self) -> bool {
+        self.update.is_some()
+    }
     pub(super) fn ignore_all_keys(&self) -> bool {
         self.target.is_empty() && self.update.is_none()
     }
@@ -174,6 +177,9 @@ impl StoredTable {
         }
         projection.set_count(updates.len() + inserts.len())?;
         Ok(PreparedInsert {
+            rewrites_key: assignments
+                .iter()
+                .any(|(slot, _)| self.constraints.iter().any(|key| key.indexes(*slot))),
             rows: inserts,
             updates,
             output: projection.result,
