@@ -321,7 +321,19 @@ impl Binding {
     }
 }
 
+struct ProjectionAlias {
+    item: usize,
+    slot: Option<usize>,
+}
+
+enum Aliases<'a> {
+    None,
+    Qualify(&'a mut [query::SelectAlias]),
+    Projection(&'a HashMap<String, ProjectionAlias>, &'a mut [Expr]),
+}
+
 enum Expr {
+    Alias(Arc<Expr>),
     Random(Box<random::Stream>),
     SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
@@ -349,6 +361,30 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
+    fn references_alias(&self) -> bool {
+        !self.all_nodes(&|node| !matches!(node, Self::Column(Some(q), _) if q == "alias"))
+    }
+
+    fn alias_reference(&mut self, name: &str) -> Result<Self> {
+        // Chaining can double the expanded tree at every projection, even with shared nodes.
+        let nodes = std::cell::Cell::new(0);
+        if !self.all_nodes(&|_| {
+            nodes.set(nodes.get() + 1);
+            nodes.get() <= 128
+        }) {
+            return Err("alias expansion limit".into());
+        }
+        if self.is_volatile() {
+            return Err(format!("alias {name} has side effects"));
+        }
+        if let Self::Alias(expr) = self {
+            return Ok(Self::Alias(expr.clone()));
+        }
+        let expr = Arc::new(std::mem::replace(self, Self::Literal(Value::Null)));
+        *self = Self::Alias(expr.clone());
+        Ok(Self::Alias(expr))
+    }
+
     fn depends_only_on(&self, slot: usize) -> bool {
         self.all_nodes(&|node| match node {
             Self::Slot(i) => *i == slot,
@@ -366,6 +402,7 @@ impl Expr {
             return false;
         }
         match self {
+            Self::Alias(expr) => expr.all_nodes(check),
             Self::Case(case) => case.all_nodes(check),
             Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
@@ -384,7 +421,7 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0, columns.len(), columns)?;
+        self.bind_scope(names, &mut Aliases::None, 0, columns.len(), columns)?;
         self.initialize_random();
         Ok(())
     }
@@ -400,7 +437,7 @@ impl Expr {
     fn bind_scope(
         &mut self,
         names: &[Binding],
-        aliases: &mut [query::SelectAlias],
+        aliases: &mut Aliases,
         offset: usize,
         input_width: usize,
         columns: &[Type],
@@ -439,7 +476,18 @@ impl Expr {
             Self::Column(qualifier, name) => {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
-                } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
+                } else if qualifier.as_deref() == Some("alias")
+                    && let Aliases::Projection(slots, exprs) = aliases
+                    && let Some(alias) = slots.get(name)
+                {
+                    let i = alias
+                        .slot
+                        .ok_or_else(|| format!("alias {name} referenced before definition"))?;
+                    *self = exprs[i].alias_reference(name)?;
+                    return Ok(());
+                } else if qualifier.as_deref().is_none_or(|q| q == "alias")
+                    && let Aliases::Qualify(aliases) = aliases
+                {
                     let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
                     let alias = matches
                         .next()
@@ -484,6 +532,7 @@ impl Expr {
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
+            Self::Alias(expr) => expr.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
@@ -650,6 +699,7 @@ impl Expr {
                     Ok(value)
                 }
             }
+            Self::Alias(expr) => expr.eval(row),
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),

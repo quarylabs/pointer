@@ -1,0 +1,116 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn chained_quoted_aliases_and_input_order() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            r#"select a+1 as "MiXeD", "ALIAS".mixed*2 as y
+               from (values (3),(1),(2)) t(a)
+               where alias."Y" between 6 and 8 order by a"#,
+        )
+        .unwrap();
+    assert_eq!(result.names.len(), 2);
+    assert_eq!(result.rows, [vec![Int(3), Int(6)], vec![Int(4), Int(8)]]);
+    assert_eq!(
+        db.execute_one(
+            r#"select a as "a.b" from (values (2),(1),(null)) t(a)
+               order by alias."A.B" desc nulls first limit 2"#,
+        )
+        .unwrap()
+        .rows,
+        [vec![Null], vec![Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            r#"select row_number() over() as "Foo" from range(2) order by alias.foo desc"#
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(2)], vec![Int(1)]]
+    );
+}
+
+#[test]
+fn where_prefers_real_columns_but_order_prefers_output() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select -x as x, alias.x as original from (values (1),(2),(-3)) alias(x)
+             where alias.x>0 order by alias.x",
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(-2), Int(2)], vec![Int(-1), Int(1)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select -x as y from (values (2),(1)) alias(x)
+             where alias.y<0 order by alias.x",
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(-1)], vec![Int(-2)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select x as a, -x as a from (values (1),(2)) t(x)
+             where alias.a<0 order by alias.a",
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(2), Int(-2)], vec![Int(1), Int(-1)]]
+    );
+}
+
+#[test]
+fn reject_unknown_forward_and_cyclic_references() {
+    for sql in [
+        "select alias.x as x",
+        "select 1 as x, alias.x as y, 2 as x",
+        "select alias.y as x, alias.x as y",
+        "select x from (values (1)) t(x) where alias.x=1",
+        "select x as y from (values (1)) t(x) order by alias.x",
+        "select 1 as x where other.x=1",
+        "select count(*) as n from range(3) where alias.n>0",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn volatile_output_is_sorted_once_and_never_expanded() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.42)").unwrap();
+    for sql in [
+        "select abs(random()) as r where alias.r>0",
+        "select random() as r, alias.r as s",
+        "select setseed(1) as r where alias.r is null",
+    ] {
+        assert!(db.execute_one(sql).unwrap_err().contains("side effects"));
+    }
+    assert_eq!(
+        db.execute_one("select random() as r from range(3) order by alias.r")
+            .unwrap()
+            .rows,
+        [
+            vec![Real(0.6039073183711521)],
+            vec![Real(0.6736244023239688)],
+            vec![Real(0.747204143391125)],
+        ]
+    );
+}
+
+#[test]
+fn bound_repeated_alias_expansion() {
+    let mut sql = String::from("select 1 as x0");
+    for i in 0..30 {
+        sql.push_str(&format!(", alias.x{i}+alias.x{i} as x{}", i + 1));
+    }
+    assert!(
+        Session::default()
+            .execute_one(&sql)
+            .unwrap_err()
+            .contains("expansion limit")
+    );
+}

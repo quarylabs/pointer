@@ -267,6 +267,7 @@ impl NullOrder {
 
 enum SortColumn {
     Hidden(usize),
+    Alias(String),
     All,
     Name(String),
     Position(usize),
@@ -279,11 +280,17 @@ impl SortKey {
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
-            SortColumn::Name(name) => {
+            SortColumn::Alias(name) if branches.len() == 1 => branches[0]
+                .iter()
+                .rposition(|n| n.eq_ignore_ascii_case(name))
+                .ok_or_else(|| format!("unknown ORDER BY column {name}"))?,
+            SortColumn::Alias(name) | SortColumn::Name(name) => {
                 let mut slot = None;
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
-                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
+                        if n.eq_ignore_ascii_case(name)
+                            && slot.replace(i).is_some_and(|old| old != i)
+                        {
                             return Err(format!("ambiguous ORDER BY column {name}"));
                         }
                     }
@@ -1147,7 +1154,12 @@ impl Parser {
                 } else if matches!(self.peek(), Token::Number(..)) {
                     SortColumn::Position(self.nonnegative_integer()?)
                 } else {
-                    SortColumn::Name(self.ident()?)
+                    let name = self.ident()?;
+                    if name == "alias" && self.eat(Token::Period) {
+                        SortColumn::Alias(self.ident()?)
+                    } else {
+                        SortColumn::Name(name)
+                    }
                 };
                 let all = matches!(column, SortColumn::All);
                 order.push(self.sort_key(column)?);
@@ -2046,6 +2058,8 @@ impl Catalog {
                 }
             }
         }
+        // Ordinary filters still bind during the scan for integer equality pushdown.
+        let deferred = filter.take_if(|x| x.references_alias());
         let Input {
             names,
             columns,
@@ -2073,7 +2087,26 @@ impl Catalog {
         let mut aggregates = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
-        for item in items {
+        let mut projections = HashMap::new();
+        // The last declaration shadows earlier ones even before it can be referenced.
+        if deferred.is_some()
+            || items
+                .iter()
+                .any(|item| matches!(item, Item::Expression(x, _) if x.references_alias()))
+        {
+            for (item, projection) in items.iter().enumerate() {
+                if let Item::Expression(_, Some(name))
+                | Item::Window(_, Some(name))
+                | Item::Aggregate(_, Some(name)) = projection
+                {
+                    projections.insert(
+                        name.to_ascii_lowercase(),
+                        crate::ProjectionAlias { item, slot: None },
+                    );
+                }
+            }
+        }
+        for (index, item) in items.into_iter().enumerate() {
             if qualify.is_some()
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
             {
@@ -2150,28 +2183,51 @@ impl Catalog {
                     }
                 }
                 Item::Expression(mut x, alias) => {
-                    out.names
-                        .push(
-                            alias
-                                .map(|a| a.to_ascii_lowercase())
-                                .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
-                                    _ => format!("expr{}", exprs.len()),
-                                }),
-                        );
-                    x.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
+                    let name = alias
+                        .as_ref()
+                        .map(|a| a.to_ascii_lowercase())
+                        .unwrap_or_else(|| match &x {
+                            Expr::Column(_, n) => n.clone(),
+                            _ => format!("expr{}", exprs.len()),
+                        });
+                    x.bind_scope(
+                        &names,
+                        &mut crate::Aliases::Projection(&projections, &mut exprs),
+                        0,
+                        columns.len(),
+                        &columns,
+                    )?;
+                    if let Some(target) = projections.get_mut(&name)
+                        && target.item == index
+                    {
+                        target.slot = Some(exprs.len());
+                    }
+                    out.names.push(name);
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
             }
         }
+        if let Some(mut predicate) = deferred {
+            predicate.bind_scope(
+                &names,
+                &mut crate::Aliases::Projection(&projections, &mut exprs),
+                0,
+                columns.len(),
+                &columns,
+            )?;
+            predicate.initialize_random();
+            filter = Some(predicate);
+        }
         // Keep input sort keys out of the visible schema and positional ORDER BY.
         if group.is_none() && aggregates.is_empty() {
             for key in order {
-                if let SortColumn::Name(name) = &key.column
-                    && !out.names.contains(name)
+                if let SortColumn::Name(name) | SortColumn::Alias(name) = &key.column
+                    && !out.names.iter().any(|n| n.eq_ignore_ascii_case(name))
                 {
-                    let mut expr = Expr::Column(None, name.clone());
+                    let qualifier =
+                        matches!(key.column, SortColumn::Alias(_)).then(|| "alias".to_owned());
+                    let mut expr = Expr::Column(qualifier, name.clone());
                     expr.bind(&names, &columns)?;
                     key.column = SortColumn::Hidden(exprs.len());
                     types.push(expr.ty(&columns));
