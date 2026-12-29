@@ -53,13 +53,13 @@ fn physical_navigation_and_nonoverlap() {
 #[test]
 fn reject_unsupported_patterns_even_without_rows() {
     for clause in [
-        "pattern(A*)",
-        "pattern((A+)+)",
+        "pattern(A**)",
+        "pattern(((A{64}){64})+)",
         "pattern(A{999999999})",
-        "pattern(A|A)",
-        "pattern(A+ A)",
+        "pattern(A|)",
+        "pattern(A{3,2})",
         "after match skip to next row pattern(A)",
-        "pattern(A A A)",
+        "pattern(A{0,1025})",
     ] {
         let err = Session::default().execute_one(&format!(
             "from range(0) t(i) match_recognize(order by i measures i as x {clause} define A as true)"
@@ -215,7 +215,7 @@ fn bounded_text_and_repetition_guards() {
     for clause in [
         "pattern(A{0}) define A as true",
         "pattern(A{65}) define A as true",
-        "pattern(A{1,2}) define A as true",
+        "pattern(A{,}) define A as true",
         "pattern(A B+ $) define A as true,B as i>first(A.i)",
         "pattern(A) define A as i='a'",
     ] {
@@ -246,4 +246,141 @@ fn end_only_pattern_has_no_scoped_measure_variables() {
         err.to_string().contains("unknown pattern variable"),
         "{err}"
     );
+}
+
+#[test]
+fn ordered_choices_restore_classifiers_and_scoped_values() {
+    let run = |pattern| {
+        Session::default()
+            .execute_one(&format!(
+                "from range(3) t(i) match_recognize(order by i
+        measures classifier() as c,A.i as a,B.i as b all rows per match
+        pattern({pattern}) define A as A.i>=0,B as true)"
+            ))
+            .unwrap()
+            .rows
+    };
+    let a = |i| vec![BigInt(i), Text("A".into()), BigInt(i), Null];
+    let b = |i, last_a| vec![BigInt(i), Text("B".into()), BigInt(last_a), BigInt(i)];
+    assert_eq!(run("A | A B"), [a(0), a(1), a(2)]);
+    assert_eq!(run("A+ B+"), [a(0), a(1), b(2, 1)]);
+    assert_eq!(run("A+? B+"), [a(0), b(1, 0), b(2, 0)]);
+    assert_eq!(run("^ (A A A | A) B{2,} $"), [a(0), b(1, 0), b(2, 0)]);
+}
+
+#[test]
+fn empty_matches_keep_source_rows_and_advance_once() {
+    let out = Session::default()
+        .execute_one(
+            "from (values(1,4),(2,5),(3,6)) t(i,v) match_recognize(order by i
+         measures match_number() as m,count(*) as n,classifier() as c,
+         first(i) as f,final last(i) as l,A.i as a all rows per match
+         pattern((A*)*) define A as i=2)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![
+                Int(1),
+                UBigInt(1),
+                BigInt(0),
+                Null,
+                Null,
+                Null,
+                Null,
+                Int(4)
+            ],
+            vec![
+                Int(2),
+                UBigInt(2),
+                BigInt(1),
+                Text("A".into()),
+                Int(2),
+                Int(2),
+                Int(2),
+                Int(5)
+            ],
+            vec![
+                Int(3),
+                UBigInt(3),
+                BigInt(0),
+                Null,
+                Null,
+                Null,
+                Null,
+                Int(6)
+            ],
+        ]
+    );
+    let empty = Session::default()
+        .execute_one(
+            "from range(3) t(i) match_recognize(order by i measures count(*) as n pattern(()))",
+        )
+        .unwrap();
+    assert_eq!(empty.rows, vec![vec![BigInt(0)]; 3]);
+}
+
+#[test]
+fn nested_failure_and_optional_prefix_are_bounded() {
+    for pattern in ["(A+)+ B", "(A*)* B", "(A*?)*? B", "(A | A A)* B"] {
+        let out = Session::default()
+            .execute_one(&format!(
+                "from range(32768) t(i) match_recognize(order by i measures count(*) as n
+             pattern({pattern}) define A as true,B as B.i=32768)"
+            ))
+            .unwrap();
+        assert!(out.rows.is_empty());
+    }
+    let out = Session::default()
+        .execute_one(
+            "from range(50) t(i) match_recognize(order by i measures count(*) as n
+         pattern((A{0,1}){50} A{50}) define A as true)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(50)]]);
+}
+
+#[test]
+fn lookahead_is_not_reused_for_a_new_match_number() {
+    let out = Session::default()
+        .execute_one(
+            "from range(3) t(i) match_recognize(order by i measures count(*) as n
+         pattern(A* B | C) define A as true,B as match_number()=2,C as true)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(1)], vec![BigInt(2)]]);
+}
+
+#[test]
+fn reject_capture_dependent_branches_and_unbounded_expansion() {
+    for clause in [
+        "pattern((A|B) C) define A as true,B as true,C as i>first(B.i)",
+        "pattern(A+ B) define A as true,B as i>last(A.i)",
+        "pattern(A B) define A as true,B as A.i<i",
+        "pattern(((()){64}){64})",
+        "pattern()",
+    ] {
+        assert!(
+            Session::default()
+                .execute_one(&format!(
+                    "from range(0) t(i) match_recognize(order by i measures count(*) as n {clause})"
+                ))
+                .is_err(),
+            "{clause}"
+        );
+    }
+}
+
+#[test]
+fn mandatory_empty_iterations_do_not_block_the_greedy_loop() {
+    for pattern in ["(() | A)*", "(() | A)+", "(() | A){2,}", "(A??)+"] {
+        let out = Session::default()
+            .execute_one(&format!(
+                "from range(3) t(i) match_recognize(order by i measures count(*) as n
+             pattern({pattern}) define A as true)"
+            ))
+            .unwrap();
+        assert_eq!(out.rows, [vec![BigInt(3)]], "{pattern}");
+    }
 }

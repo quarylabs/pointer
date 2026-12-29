@@ -1,6 +1,9 @@
 use super::{Input, Output, Parser, Result, SortKey, Table, Token, Type, Value};
 use crate::Row;
 
+mod program;
+use program::Program;
+
 const MAX_ROWS: usize = 32768;
 const MAX_CELLS: usize = 262144;
 
@@ -10,8 +13,7 @@ pub(super) struct Pattern {
     measures: Vec<(String, Measure)>,
     all: bool,
     symbols: Vec<String>,
-    minimum: usize,
-    repeat_last: bool,
+    program: Program,
     anchored_start: bool,
     anchored_end: bool,
     definitions: Vec<Vec<Test>>,
@@ -38,7 +40,7 @@ enum Operand {
 struct Test(Operand, Token, Operand);
 
 impl Parser {
-    fn pattern_operand(&mut self, start: Option<&str>) -> Result<Operand> {
+    fn pattern_operand(&mut self, start: Option<&str>, current: &str) -> Result<Operand> {
         let op = if self.function("prev") {
             Operand::Previous(self.ident()?)
         } else if self.function("next") {
@@ -63,6 +65,13 @@ impl Parser {
             self.tokens.next();
             return Ok(Operand::Literal(value));
         } else {
+            let name = self.ident()?;
+            if !self.eat(Token::Period) {
+                return Ok(Operand::Column(name));
+            }
+            if !name.eq_ignore_ascii_case(current) {
+                return Err("expected current pattern variable".into());
+            }
             return Ok(Operand::Column(self.ident()?));
         };
         self.expect(Token::RParen)?;
@@ -140,26 +149,7 @@ impl Parser {
         let anchored_start = self.eat(Token::Caret);
         let end = Token::Placeholder("$".into());
         let mut symbols = vec![];
-        if anchored_start || self.peek() != &end {
-            symbols.push(self.declared_name()?);
-        }
-        if matches!(self.peek(), Token::Word(_)) {
-            symbols.push(self.declared_name()?);
-        }
-        if symbols.iter().any(|s| s.is_empty() || s.len() > 64) {
-            return Err("pattern symbol length".into());
-        }
-        let repeat_last = self.eat(Token::Plus);
-        let minimum = if symbols.len() == 1 && !repeat_last && self.eat(Token::LBrace) {
-            let n = self.nonnegative_integer()?;
-            self.expect(Token::RBrace)?;
-            if !(1..=64).contains(&n) {
-                return Err("pattern repetition limit".into());
-            }
-            n
-        } else {
-            symbols.len()
-        };
+        let program = Program::parse(self, &mut symbols, anchored_start)?;
         let anchored_end = self.eat(end);
         self.expect(Token::RParen)?;
         if !symbols.is_empty() {
@@ -167,10 +157,6 @@ impl Parser {
         }
         let mut definitions = vec![];
         for index in 0..symbols.len() {
-            if index == 1 && symbols[1].eq_ignore_ascii_case(&symbols[0]) {
-                symbols[1] = symbols[0].clone();
-                break;
-            }
             if index != 0 {
                 self.expect(Token::Comma)?;
             }
@@ -180,11 +166,11 @@ impl Parser {
             }
             symbols[index] = variable;
             self.require("as")?;
-            let start = (index == 1).then_some(symbols[0].as_str());
+            let start = (index == 1 && program.unique_start).then_some(symbols[0].as_str());
             let mut tests = vec![];
             if !self.keyword("true") {
                 loop {
-                    let left = self.pattern_operand(start)?;
+                    let left = self.pattern_operand(start, &symbols[index])?;
                     let Some(
                         op @ (Token::Eq
                         | Token::Neq
@@ -196,7 +182,11 @@ impl Parser {
                     else {
                         return Err("unsupported pattern comparison".into());
                     };
-                    tests.push(Test(left, op, self.pattern_operand(start)?));
+                    tests.push(Test(
+                        left,
+                        op,
+                        self.pattern_operand(start, &symbols[index])?,
+                    ));
                     if !self.keyword("and") {
                         break;
                     }
@@ -214,8 +204,7 @@ impl Parser {
             measures,
             all,
             symbols,
-            minimum,
-            repeat_last,
+            program,
             anchored_start,
             anchored_end,
             definitions,
@@ -296,7 +285,8 @@ enum Field {
     Input(usize),
     First(usize),
     Last(usize),
-    Tail(usize),
+    Scoped(usize, usize),
+    Source(usize),
     Number,
     Classifier,
     Count,
@@ -322,13 +312,11 @@ impl Pattern {
         {
             return Err("pattern text limit".into());
         }
-        if self.anchored_end
-            && !self.anchored_start
-            && self.repeat_last
-            && self.definitions.iter().flatten().any(|Test(a, _, b)| {
+        let reads_start =
+            self.definitions.iter().flatten().any(|Test(a, _, b)| {
                 matches!(a, Operand::Start(_)) || matches!(b, Operand::Start(_))
-            })
-        {
+            });
+        if self.anchored_end && !self.anchored_start && self.program.repeated_tail && reads_start {
             return Err("end-anchored repetition with start-dependent tests".into());
         }
         for (i, binding) in input.names.iter().enumerate() {
@@ -363,9 +351,11 @@ impl Pattern {
                 suffix += 1;
             }
             types.push(match field {
-                Field::Input(i) | Field::First(i) | Field::Last(i) | Field::Tail(i) => {
-                    input.columns[i]
-                }
+                Field::Input(i)
+                | Field::First(i)
+                | Field::Last(i)
+                | Field::Scoped(_, i)
+                | Field::Source(i) => input.columns[i],
                 Field::Count => Type::BigInt,
                 Field::Number => Type::UBigInt,
                 Field::Classifier => Type::Text,
@@ -374,36 +364,22 @@ impl Pattern {
             fields.push(field);
         };
         if let Some(i) = part {
-            add(&input.names[i].name, Field::Input(i));
+            add(&input.names[i].name, Field::Source(i));
         }
         if self.all && part != Some(key) {
-            add(&input.names[key].name, Field::Input(key));
+            add(&input.names[key].name, Field::Source(key));
         }
         for (name, m) in &self.measures {
             add(
                 name,
                 match m {
                     Measure::Scoped(s, n) => {
-                        let j = slot(&input, n)?;
-                        if self
+                        let id = self
                             .symbols
-                            .first()
-                            .is_some_and(|v| v.eq_ignore_ascii_case(s))
-                        {
-                            if self.definitions.len() == 1 {
-                                Field::Input(j)
-                            } else {
-                                Field::First(j)
-                            }
-                        } else if self
-                            .symbols
-                            .get(1)
-                            .is_some_and(|v| v.eq_ignore_ascii_case(s))
-                        {
-                            Field::Tail(j)
-                        } else {
-                            return Err("unknown pattern variable".into());
-                        }
+                            .iter()
+                            .position(|v| v.eq_ignore_ascii_case(s))
+                            .ok_or("unknown pattern variable")?;
+                        Field::Scoped(id, slot(&input, n)?)
                     }
                     Measure::First(n) => Field::First(slot(&input, n)?),
                     Measure::Last(n, true) => Field::Last(slot(&input, n)?),
@@ -417,7 +393,7 @@ impl Pattern {
         if self.all {
             for (i, binding) in input.names.iter().enumerate() {
                 if Some(i) != part && i != key {
-                    add(&binding.name, Field::Input(i));
+                    add(&binding.name, Field::Source(i));
                 }
             }
         }
@@ -425,10 +401,7 @@ impl Pattern {
             return Err("pattern cell limit".into());
         }
         let mut rows: Vec<_> = input.rows.iter().collect();
-        // A lone $ cannot start a match: there is no row after the partition.
-        if self.minimum == 0 {
-            return Ok(Table { types, data });
-        }
+        let mut steps = program::MAX_STEPS;
         let group = |a: &Row, b: &Row| {
             let Some(i) = part else {
                 return std::cmp::Ordering::Equal;
@@ -450,54 +423,47 @@ impl Pattern {
                 pos: 0,
                 number: 1,
             };
-            let accepts = |c: &Cursor| {
-                let symbol = usize::from(c.pos != c.start && definitions.len() == 2);
-                c.pos < partition.len() && definitions[symbol].iter().all(|test| test(c))
-            };
-            // Only the last symbol may repeat; no choices or backtracking.
-            while c.start + self.minimum <= partition.len()
-                && (!self.anchored_start || c.start == 0)
-            {
-                c.pos = c.start;
-                while c.pos - c.start < self.minimum && accepts(&c) {
-                    c.pos += 1;
-                }
-                if c.pos - c.start < self.minimum {
+            let mut search = self.program.search(partition.len(), reads_start);
+            let accepts = |id: usize, c: &Cursor| definitions[id].iter().all(|test| test(c));
+            let mut captured = vec![None; self.symbols.len()];
+            while c.start < partition.len() && (!self.anchored_start || c.start == 0) {
+                let Some(path) = search.run(&mut c, self.anchored_end, &mut steps, accepts)? else {
                     c.start += 1;
                     continue;
-                }
-                if self.repeat_last {
-                    while accepts(&c) {
-                        c.pos += 1;
+                };
+                captured.fill(None);
+                for offset in 0..path.len().max(1) {
+                    let i = c.start + offset;
+                    let symbol = path.get(offset).copied();
+                    if let Some(id) = symbol {
+                        captured[id] = Some(i);
+                        if !self.all && i + 1 != c.pos {
+                            continue;
+                        }
                     }
-                }
-                if self.anchored_end && c.pos != partition.len() {
-                    // No earlier restart can cross the failed tail row: its
-                    // predicate is independent of the start, and the match
-                    // number hasn't changed. Avoid rescanning long runs.
-                    c.start = if self.repeat_last { c.pos } else { c.start + 1 };
-                    continue;
-                }
-                let first = if self.all { c.start } else { c.pos - 1 };
-                for i in first..c.pos {
-                    let symbol = usize::from(i > c.start && self.symbols.len() == 2);
                     data.rows.push(
                         fields
                             .iter()
                             .map(|f| match *f {
+                                Field::Source(j) => partition[i][j].clone(),
+                                Field::Count => {
+                                    Value::BigInt((i + 1 - c.start).min(path.len()) as i64)
+                                }
+                                Field::Number => Value::UBigInt(c.number),
+                                Field::Scoped(id, j) => captured[id]
+                                    .map_or(Value::Null, |row| partition[row][j].clone()),
+                                Field::Classifier => symbol.map_or(Value::Null, |id| {
+                                    Value::Text(self.symbols[id].clone())
+                                }),
+                                _ if path.is_empty() => Value::Null,
                                 Field::Input(j) => partition[i][j].clone(),
-                                Field::Tail(_) if i == c.start => Value::Null,
-                                Field::Tail(j) => partition[i][j].clone(),
                                 Field::First(j) => partition[c.start][j].clone(),
                                 Field::Last(j) => partition[c.pos - 1][j].clone(),
-                                Field::Count => Value::BigInt((i - c.start + 1) as i64),
-                                Field::Number => Value::UBigInt(c.number),
-                                Field::Classifier => Value::Text(self.symbols[symbol].clone()),
                             })
                             .collect(),
                     );
                 }
-                c.start = c.pos;
+                c.start = c.pos.max(c.start + 1);
                 c.number += 1;
             }
         }

@@ -44,16 +44,21 @@ Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
 
 `MATCH_RECOGNIZE` on an INT/BIGINT/VARCHAR source accepts an optional single partition key,
-one order key, MEASURES with aliases and ordered DEFINE clauses. Patterns have one
-or two symbols; only the last may take greedy `+`. A single symbol also accepts
-exact `{n}` repetition (1–64) instead of `+`. Optional leading `^` and trailing
-`$` assert sorted partition boundaries without consuming rows. Lone `$` never
-matches. An end-only anchored greedy tail cannot depend on FIRST/LAST of the
-preceding symbol. Matches skip past the last row. Empty matches, alternation,
-backtracking and overlapping skips are unsupported.
+one order key, MEASURES with aliases and ordered DEFINE clauses. Patterns support concatenation,
+ordered alternatives (`|`), groups (including empty `()`), and greedy or reluctant
+`+`, `*`, `?`, `{n}`, `{n,}`, `{,m}` and `{n,m}` (append `?` for reluctant).
+Exact counts are 1–64; ranges allow a minimum of 0–64 and maximum of 1–1,024.
+Optional outer `^` and `$` assert sorted partition boundaries; group alternatives
+inside anchors. Matches skip past the last row. Empty matches report zero count
+and NULL classifier and advance one row, with no start after the partition.
+Patterns are limited to 128 atoms including groups, 16 nesting levels, 8,192
+compiler visits, 2,048 instructions, 262,144 pending choices and 8,388,608
+search steps per operator. Overlapping skips are unsupported.
 DEFINE accepts TRUE or up to eight ANDed comparisons per symbol (integer
 with integer or text with text, including single-quoted literals). Use
-adjacent PREV/NEXT and FIRST/LAST of a unique preceding symbol. Measures include
+current-symbol qualifiers or adjacent PREV/NEXT. DEFINE navigation to
+FIRST/LAST of A is limited to B in `A B` and `A B+` (not end-only anchored
+`A B+ $`); no capture-dependent backtracking. Measures include
 scoped columns, FIRST/LAST, FINAL LAST, COUNT(*), CLASSIFIER() and MATCH_NUMBER().
 Both ONE ROW and ALL ROWS PER MATCH are supported. After source materialization,
 limits are 32,768 rows, 64 columns, 16 measures, 64 bytes per input text value
