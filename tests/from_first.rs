@@ -1,4 +1,7 @@
-use pointer::{Session, Value::Int};
+use pointer::{
+    Session,
+    Value::{Bool, Int},
+};
 
 #[test]
 fn from_first_matches_select_first() {
@@ -96,8 +99,40 @@ fn series_names_and_left_groups_preserve_source_semantics() {
     db.execute_one(r#"create table "range"(i int)"#).unwrap();
     db.execute_one(r#"select i from "range""#).unwrap();
     db.execute_one("select i from range").unwrap();
-    db.execute_one("select 1 in (select * from ((select 1) union all select 2) q)")
-        .unwrap();
+}
+
+#[test]
+fn membership_distinguishes_join_groups_from_grouped_queries() {
+    let mut db = Session::default();
+    for (source, expected) in [
+        (r#"((select 1 x) d cross join "range"(1) r)"#, true),
+        ("((select 1 x) d cross join range(0) r)", false),
+        (
+            "((range(2) a(x) cross join range(1) b) cross join range(1) c)",
+            true,
+        ),
+        (
+            "((select 2 x) union all select 1 order by x limit 1) q",
+            true,
+        ),
+        (
+            "(((select 1 x) union all select 2) q cross join range(1) r)",
+            true,
+        ),
+    ] {
+        let sql = format!("select 1 in (select x from {source})");
+        let rows = [vec![Bool(expected)]];
+        assert_eq!(db.execute_one(&sql).unwrap().rows, rows, "{source}");
+        db.execute_one(&format!("prepare p as {sql}")).unwrap();
+        assert_eq!(db.execute_one("execute p").unwrap().rows, rows, "{source}");
+    }
+    db.execute_one("prepare p as select 7").unwrap();
+    for source in ["((select 1 x) d)", "((select 1 x) d cross join )"] {
+        let sql = format!("select 1 in (select x from {source})");
+        assert!(db.execute_one(&sql).is_err());
+        assert!(db.execute_one(&format!("prepare p as {sql}")).is_err());
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(7)]]);
+    }
 }
 
 #[test]

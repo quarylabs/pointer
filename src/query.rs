@@ -1284,14 +1284,19 @@ impl Parser {
         }
         Ok(sources)
     }
+    fn starts_derived_query(&self) -> bool {
+        const STARTERS: &[&str] = &["select", "from", "values", "show", "describe", "desc"];
+        if self.outer_depth > 0 {
+            // In membership queries, distinguish ((SELECT ...) UNION ...) from
+            // ((SELECT ...) d JOIN ...) by what follows the inner query.
+            self.starts_query(1, STARTERS)
+        } else {
+            STARTERS.iter().any(|kw| self.at_keyword(1, kw))
+        }
+    }
     fn join_chain(&mut self, depth: u8, require_join: bool) -> Result<FromItem> {
         // Only left-side groups preserve the evaluation order of a flat join chain.
-        let grouped = self.peek() == &Token::LParen
-            && !["select", "from", "values", "show", "describe", "desc"]
-                .iter()
-                .any(|kw| self.at_keyword(1, kw))
-            && !(self.outer_depth > 0
-                && matches!(self.tokens.as_slice().get(1), Some(Token::LParen)));
+        let grouped = self.peek() == &Token::LParen && !self.starts_derived_query();
         let mut chain = if grouped {
             if depth >= Self::MAX_QUERY_DEPTH {
                 return Err("query depth limit".into());

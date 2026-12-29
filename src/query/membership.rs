@@ -37,16 +37,13 @@ pub(crate) struct Predicate {
 }
 
 impl Parser {
-    pub(crate) fn starts_query(&self, offset: usize) -> bool {
+    pub(super) fn starts_query(&self, offset: usize, starters: &[&str]) -> bool {
         let tokens = self.tokens.as_slice();
         let mut first = offset;
         while tokens.get(first) == Some(&Token::LParen) {
             first += 1;
         }
-        if !["select", "from", "values"]
-            .iter()
-            .any(|k| self.at_keyword(first, k))
-        {
+        if !starters.iter().any(|k| self.at_keyword(first, k)) {
             return false;
         }
 
@@ -83,7 +80,7 @@ impl Parser {
         if !list {
             self.expect(Token::LParen)?;
         }
-        let candidates = if !list && self.starts_query(0) {
+        let candidates = if !list && self.starts_query(0, &["select", "from", "values"]) {
             self.outer_depth += depth + 1;
             let windows = self.qualify_windows.take();
             let query = self.query(self.query_depth + 1)?;
