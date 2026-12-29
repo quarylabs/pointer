@@ -1834,11 +1834,7 @@ impl Catalog {
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
-                    let order = if union || distinct {
-                        &mut [][..]
-                    } else {
-                        &mut q.order[..]
-                    };
+                    let order = if union { &mut [][..] } else { &mut q.order[..] };
                     let mut table = self.select(
                         items,
                         sources,
@@ -1852,10 +1848,13 @@ impl Catalog {
                     )?;
                     if distinct {
                         has_distinct = true;
+                        // Hidden sort keys are not part of the DISTINCT projection.
+                        let visible = table.data.names.len();
                         let mut seen = HashSet::new();
                         table.data.rows.retain(|row| {
                             seen.insert(
-                                row.iter()
+                                row[..visible]
+                                    .iter()
                                     .zip(&table.types)
                                     .map(|(value, ty)| GroupKey::typed(value, ty.clone()))
                                     .collect::<Vec<_>>(),

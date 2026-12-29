@@ -251,3 +251,21 @@ fn alias_sort_keys_see_computed_ranks() {
         assert_eq!(row(&sql), ["[2, -2]", "2"]);
     }
 }
+
+#[test]
+fn distinct_sorts_fields_but_only_deduplicates_visible_columns() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one("select distinct {x:i} as s from (values(2),(1),(2)) t(i) order by (s).x")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0].to_string(), "{'x': 1}");
+    let rows = db
+        .execute_one(
+            "select distinct i from (values(1,{x:1}),(1,{x:3}),(2,{x:2})) t(i,s) order by s.x",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [[Value::Int(1)], [Value::Int(2)]]);
+}
