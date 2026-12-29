@@ -186,3 +186,11 @@ fn variant_paths_preserve_case_without_changing_column_binding() {
         ]]
     );
 }
+
+#[test]
+fn qualified_projection_names_still_fold() {
+    let out = Session::default()
+        .execute_one("select a from (select t.A from (values (42)) t(a))")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(42)]]);
+}

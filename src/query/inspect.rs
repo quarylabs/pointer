@@ -28,7 +28,7 @@ impl Query {
                                 .skip(source.first.columns.len())
                                 .find(|n| n.eq_ignore_ascii_case(name))
                             {
-                                aliases.insert(name.clone(), column.clone());
+                                aliases.insert(name.to_ascii_lowercase(), column.clone());
                             }
                         }
                         _ => {}
