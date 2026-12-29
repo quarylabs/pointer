@@ -2196,9 +2196,12 @@ impl Catalog {
                 }
                 n as usize - 1
             } else if let Expr::Column(None, name) = &key
-                && let Some(i) = out.names.iter().position(|n| n == name)
+                && let Some(i) = out.names.iter().position(|n| n.eq_ignore_ascii_case(name))
             {
-                if out.names[i + 1..].contains(name) {
+                if out.names[i + 1..]
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(name))
+                {
                     return Err(format!("ambiguous DISTINCT ON column {name}"));
                 }
                 i

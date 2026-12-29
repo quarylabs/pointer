@@ -195,6 +195,20 @@ fn distinct_on_orders_before_selection_and_outer_filtering() {
 }
 
 #[test]
+fn distinct_on_resolves_mixed_case_window_aliases_before_inputs() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select distinct on (Rn) k, row_number() over (order by k) as Rn
+                        from (values (1,0),(1,0)) t(k,rn) order by 2"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(1), Int(1)], vec![Int(1), Int(2)]]
+    );
+}
+
+#[test]
 fn distinct_on_binds_hidden_keys_without_exposing_them() {
     let mut db = Session::default();
     let result = db
