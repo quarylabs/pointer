@@ -571,3 +571,22 @@ fn skipped_ctas_binds_the_visible_prepared_view() {
         .unwrap();
     assert!(db.execute_one(sql).is_err());
 }
+
+#[test]
+fn returning_metadata_uses_the_execution_target_alias() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int);
+        prepare p as insert into t as a values (1) returning a.i;
+        prepare q as insert into t as a values (2) returning t.i",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select result_types from duckdb_prepared_statements() order by name")
+            .unwrap()
+            .rows,
+        [vec![types(&["INTEGER"])], vec![Null]]
+    );
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(1)]]);
+    assert!(db.execute_one("execute q").is_err());
+}

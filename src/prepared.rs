@@ -250,9 +250,9 @@ impl Entry {
                 _,
                 Mutation::Update { returning, .. } | Mutation::Delete(_, returning),
             ) if returning.is_empty() => Some(vec!["BIGINT".into()]),
-            Statement::Insert(name, .., returning) => {
+            Statement::Insert(name, _, _, alias, _, returning) => {
                 let (table, dropped) = session.prepared_target(&name)?;
-                table.returning_types(&name, returning, dropped)
+                table.returning_types(alias.as_deref().unwrap_or(&name), returning, dropped)
             }
             Statement::Read(query) if count == 0 => {
                 // A scan of mutable database state must rebind on EXECUTE.
