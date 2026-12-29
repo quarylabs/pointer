@@ -149,7 +149,7 @@ impl Parser {
                         && !source.reads_table()
                         && params.returning_lookup_start == 0
                     {
-                        signature
+                        signature.and_then(|signature| signature.reusable(&template.tokens))
                     } else {
                         None
                     };

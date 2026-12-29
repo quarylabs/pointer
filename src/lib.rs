@@ -325,34 +325,6 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    // Only a cast directly on the parameter determines its input type.
-    fn visit_cast_parameters(&self, visit: &mut impl FnMut(&prepared::Slot, Type)) {
-        let mut descend = |expr: &Expr| expr.visit_cast_parameters(visit);
-        match self {
-            Self::Cast(inner, ty) => match inner.as_ref() {
-                Self::Parameter(slot) => visit(slot, *ty),
-                arg => descend(arg),
-            },
-            Self::Case(case) => case.for_each_expr(descend),
-            Self::Coalesce(args, _) | Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().for_each(descend)
-            }
-            Self::Regex(call) => call.args.iter().for_each(descend),
-            Self::Between(args) => args.iter().for_each(descend),
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) => descend(x),
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                descend(l);
-                descend(r);
-            }
-            Self::Slot(_)
-            | Self::Variable(_)
-            | Self::Parameter(_)
-            | Self::Literal(_)
-            | Self::Threads(_)
-            | Self::Column(..) => {}
-        }
-    }
-
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
