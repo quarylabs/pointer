@@ -16,7 +16,7 @@ pub(super) fn scan(
         selected.clear();
         let result = batch.iter().try_for_each(|row| -> Result<()> {
             if let Some(predicate) = filter
-                && !predicate.matches_filter(row)?
+                && !predicate.matches_filter(row, true)?
             {
                 return Ok(());
             }
@@ -101,22 +101,30 @@ mod tests {
         assert_eq!(
             query("select j,i,j from t where i >= 2047 and i < 2050"),
             vec![
-                vec![Value::Int(2048), Value::Int(2047), Value::Int(2048)],
-                vec![Value::Null, Value::Int(2048), Value::Null],
-                vec![Value::Int(2050), Value::Int(2049), Value::Int(2050)]
+                vec![
+                    Value::BigInt(2048),
+                    Value::BigInt(2047),
+                    Value::BigInt(2048)
+                ],
+                vec![Value::Null, Value::BigInt(2048), Value::Null],
+                vec![
+                    Value::BigInt(2050),
+                    Value::BigInt(2049),
+                    Value::BigInt(2050)
+                ]
             ]
         );
         assert_eq!(
             query("select i + 1 from t where j is null"),
-            vec![vec![Value::Int(2049)], vec![Value::Int(4099)]]
+            vec![vec![Value::BigInt(2049)], vec![Value::BigInt(4099)]]
         );
         assert_eq!(
             query("select count(*),count(j) from t where i >= 2047"),
-            vec![vec![Value::Int(2052), Value::Int(2050)]]
+            vec![vec![Value::BigInt(2052), Value::BigInt(2050)]]
         );
         assert_eq!(
             query("select count(distinct i % 2048) from t where i < 3 or i >= 4096"),
-            vec![vec![Value::Int(3)]]
+            vec![vec![Value::BigInt(3)]]
         );
         assert!(query("select i from t where i < 0").is_empty());
     }
@@ -129,7 +137,7 @@ mod tests {
         let result = db
             .execute_one("select i from t where i % 2048 = 0")
             .unwrap();
-        let expected: Vec<Row> = (0..=16).map(|i| vec![Value::Int(i * 2048)]).collect();
+        let expected: Vec<Row> = (0..=16).map(|i| vec![Value::BigInt(i * 2048)]).collect();
         assert_eq!(result.rows, expected);
     }
 }
