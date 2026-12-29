@@ -331,24 +331,33 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    fn depends_only_on(&self, slot: usize) -> bool {
+    fn matches_group_key(&self, key: &Expr) -> bool {
+        match (self, key) {
+            (Self::Slot(i), Self::Slot(j)) => i == j,
+            (Self::Collate(x, a), Self::Collate(y, b)) => a == b && x.matches_group_key(y),
+            _ => false,
+        }
+    }
+
+    fn depends_only_on(&self, key: &Expr) -> bool {
         match self {
-            Self::Case(case) => case.depends_only_on(slot),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
+            Self::Case(case) => case.depends_only_on(key),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(key)),
             Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().all(|arg| arg.depends_only_on(slot))
+                args.iter().all(|arg| arg.depends_only_on(key))
             }
-            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
-            Self::Slot(i) => *i == slot,
-            Self::ComparisonKey(x, _) | Self::Collate(x, _) => x.depends_only_on(slot),
+            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(key)),
+            Self::Slot(_) => self.matches_group_key(key),
+            Self::Collate(..) if self.matches_group_key(key) => true,
+            Self::ComparisonKey(x, _) | Self::Collate(x, _) => x.depends_only_on(key),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(slot)
+                x.depends_only_on(key)
             }
-            Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
+            Self::Between(args) => args.iter().all(|x| x.depends_only_on(key)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r, _) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
+                l.depends_only_on(key) && r.depends_only_on(key)
             }
         }
     }

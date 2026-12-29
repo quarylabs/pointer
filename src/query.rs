@@ -1962,7 +1962,7 @@ impl Catalog {
         items: Vec<Item>,
         mut sources: Vec<FromItem>,
         mut filter: Option<Expr>,
-        group: Option<Expr>,
+        mut group_key: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
         prior_rows: usize,
     ) -> Result<Table> {
@@ -1999,10 +1999,10 @@ impl Catalog {
             }
             input
         };
-        let (group, group_type) = if let Some(mut key) = group {
+        let (group, group_type) = if let Some(key) = &mut group_key {
             key.bind(&names, &columns)?;
             let ty = key.ty(&columns);
-            let mut column = &key;
+            let mut column = &*key;
             while let Expr::Collate(inner, _) = column {
                 column = inner;
             }
@@ -2120,11 +2120,11 @@ impl Catalog {
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
             return Err("ranking over grouped results requires a derived table".into());
         }
-        if let Some(slot) = group {
+        if let (Some(slot), Some(key)) = (group, &group_key) {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.depends_only_on(slot)) {
+            if !exprs.iter().all(|x| x.depends_only_on(key)) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {

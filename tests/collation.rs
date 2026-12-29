@@ -155,9 +155,28 @@ fn explicit_grouping_uses_its_own_key() {
         ),
         [["A", "2"]]
     );
+    for projection in [
+        "*",
+        "t.*",
+        "s",
+        "s COLLATE C",
+        "concat(s, 1)",
+        "s, count(*)",
+    ] {
+        let sql = format!("SELECT {projection} FROM t GROUP BY s COLLATE nocase");
+        assert!(
+            db.execute_one(&sql)
+                .unwrap_err()
+                .contains("ungrouped column"),
+            "{sql}"
+        );
+    }
     assert_eq!(
-        rows(&mut db, "SELECT * FROM t GROUP BY s COLLATE nocase"),
-        [["A"]]
+        rows(
+            &mut db,
+            "SELECT concat(s COLLATE nocase, 1) FROM t GROUP BY s COLLATE nocase"
+        ),
+        [["A1"]]
     );
     assert_eq!(
         rows(&mut db, "SELECT * FROM t GROUP BY s ORDER BY s"),
@@ -210,5 +229,29 @@ fn projected_page_honors_explicit_sort_collation() {
     assert!(
         db.execute_one("SELECT i FROM t ORDER BY i COLLATE nocase LIMIT 1")
             .is_err()
+    );
+}
+
+#[test]
+fn declared_collation_does_not_change_which_expression_is_grouped() {
+    let mut db = Session::default();
+    db.execute_one("CREATE TABLE t(s VARCHAR COLLATE nocase)")
+        .unwrap();
+    assert!(
+        db.execute_one("SELECT * FROM t GROUP BY s COLLATE nocase")
+            .is_err()
+    );
+    db.execute_one("INSERT INTO t VALUES ('A'), ('a')").unwrap();
+    assert_eq!(rows(&mut db, "SELECT * FROM t GROUP BY s"), [["A"]]);
+    assert_eq!(
+        rows(&mut db, "SELECT s COLLATE C, count(*) FROM t GROUP BY s"),
+        [["A", "2"]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s COLLATE C FROM t GROUP BY s COLLATE C ORDER BY 1"
+        ),
+        [["A"], ["a"]]
     );
 }
