@@ -163,12 +163,14 @@ constant-unit DATE_PART support calendar queries, including ISO weeks.
 DATE_DIFF counts year, quarter and month boundaries, whole weeks, or fixed
 units from days through microseconds. DATE casts validate an optional clock
 (e.g. 1:00:00 or 12:00:00Z) and retain the written day. Numeric offsets and
-named zones aren't supported for DATE. TIMESTAMP (alias DATETIME) stores
-signed microseconds from the Unix epoch. Excess fractional digits round to
-nearest, ties to even. TIMESTAMP keeps the local clock for accepted zone
-suffixes such as Z or +05:30. DATE converts to midnight; converting back
-drops the time. Calendar functions also accept TIMESTAMP. TIME, TIMESTAMPTZ,
-other timestamp precisions and INTERVAL arithmetic aren't supported.
+named zones aren't supported for DATE.
+
+TIMESTAMP (alias DATETIME) stores signed microseconds
+from the Unix epoch. Excess fractional digits round to nearest, ties to even.
+The local clock is preserved for accepted zone suffixes such as Z or +05:30.
+DATE converts to midnight; converting back drops the time. Calendar functions
+also accept TIMESTAMP. TIME, TIMESTAMPTZ, other timestamp precisions and
+INTERVAL arithmetic aren't supported.
 
 In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
