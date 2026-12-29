@@ -294,3 +294,35 @@ fn null_in_empty_tuple_differs_from_empty_list() {
         .unwrap();
     assert_eq!(out.rows, [vec![Null, Null, Bool(false), Bool(true)]]);
 }
+
+#[test]
+fn values_string_literals_adopt_an_established_input_type() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select 2 in (values (1), ('2')), 2 in (values (null), (1), ('2.4')),
+                2 in (values (1), ('2.5'), (2.5::double)),
+                '2' in (values (1), ('02') union all select '3'),
+                true in (values (false), ('yes'))",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Bool(true),
+            Bool(true),
+            Bool(false),
+            Bool(true),
+            Bool(true)
+        ]]
+    );
+    for sql in [
+        "select 2 in (values ('2'), (1))",
+        "select 2 in (values (1), ('2'::varchar))",
+        "select 1 in (values (1), ('bad'))",
+        "select 1 in (values (1), ('bad') limit 1)",
+        "select 'x' in (values (1), ('bad') union all select 'x')",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}

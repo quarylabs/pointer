@@ -143,3 +143,21 @@ fn from_first_scalar_keeps_qualify_windows_local() {
         .unwrap();
     assert_eq!(result.rows, [vec![Int(1)]]);
 }
+
+#[test]
+fn exists_coerces_trailing_string_literals_but_not_varchar_columns() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select exists(values (1), ('2'))")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    for sql in [
+        "select exists(values ('2'), (1))",
+        "select exists(values (1), ('bad'))",
+        "select exists(values (1), ('2'::varchar))",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
