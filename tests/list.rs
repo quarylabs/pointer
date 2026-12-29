@@ -7,6 +7,18 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn reduce_does_not_hoist_windows_out_of_lambda_scope() {
+    assert!(
+        Session::default()
+            .execute_one(
+                "select x from (values(2),(1)) t(x) qualify
+         reduce([1],lambda a,x:a+row_number() over(order by x),0)=1"
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn reduce_grouping_checks_captures_but_not_parameters() {
     assert_eq!(
         row("select k,reduce([1,2],lambda a,x:a+x+k,0)

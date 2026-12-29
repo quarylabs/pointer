@@ -34,7 +34,10 @@ impl Parser {
             return Err("lambda nesting limit".into());
         }
         self.lambda_depth += 1;
+        // QUALIFY windows bind outside the lambda and cannot see its parameters.
+        let windows = self.qualify_windows.take();
         let body = self.expr(0, depth);
+        self.qualify_windows = windows;
         self.lambda_depth -= 1;
         let body = body?;
         let seed = self
