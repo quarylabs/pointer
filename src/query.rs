@@ -417,6 +417,14 @@ impl Distinct {
 fn same_numeric_input(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
         (Expr::Slot(x), Expr::Slot(y)) => x == y,
+        (Expr::Coalesce(xs, t), Expr::Coalesce(ys, u)) => {
+            t == u
+                && xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| same_numeric_input(x, y))
+        }
+        (Expr::NullIf(l, r), Expr::NullIf(x, y)) => {
+            same_numeric_input(l, x) && same_numeric_input(r, y)
+        }
         (Expr::Literal(x), Expr::Literal(y)) => x == y,
         (Expr::Abs(x), Expr::Abs(y)) | (Expr::Neg(x), Expr::Neg(y)) => same_numeric_input(x, y),
         (Expr::Cast(x, t, f), Expr::Cast(y, u, g)) => t == u && f == g && same_numeric_input(x, y),

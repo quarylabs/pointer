@@ -287,6 +287,12 @@ fn grouped_average_only_rewrites_for_a_matching_sum_or_count() {
             expected
         );
     }
+    assert_eq!(
+        row(&format!(
+            "select avg(coalesce(i,0)),count(coalesce(i,0)),avg(coalesce(i,1)) {input} where i is not null group by g"
+        )),
+        [rewritten, "3", native]
+    );
     for shared in ["count(i)", "sum(i)"] {
         assert_eq!(
             row(&format!(
