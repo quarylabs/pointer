@@ -307,7 +307,8 @@ impl Predicate {
                     } else if probe != Value::Null {
                         matched |= probe.compare(&value)?.is_eq();
                         // Constant probes and filters can stop at the first match.
-                        if (filter || matches!(self.probe, Expr::Literal(_)))
+                        if (filter
+                            || matches!(self.probe, Expr::Literal(_) | Expr::DecimalLiteral(_)))
                             && matched
                             && matches!(self.candidates, Candidates::Expressions(_))
                         {

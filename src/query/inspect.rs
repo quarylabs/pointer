@@ -169,6 +169,7 @@ impl Expr {
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(v) => v.to_string(),
+            Self::DecimalLiteral(n) => Value::Real(*n).to_string(),
             Self::Like(op, args) => {
                 let input = args[0].default_sql()?;
                 let pattern = args[1].default_sql()?;

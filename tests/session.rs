@@ -755,6 +755,41 @@ fn float_operations_keep_single_precision() {
 }
 
 #[test]
+fn float_division_distinguishes_decimal_literals_from_double() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select 2e38::float / 0.1, 2e38::float / 0.1::double, 2e38::float / 1e-1,
+                1::float / -0.3, 0.1 / 3::float, 1.0 / 2.0",
+        )
+        .unwrap();
+    let finite = Real(f64::from(2e38_f32) / 0.1);
+    assert_eq!(
+        out.rows,
+        [vec![
+            Float(f32::INFINITY),
+            finite.clone(),
+            finite,
+            Float(1. / -0.3),
+            Float(0.1 / 3.),
+            Real(0.5),
+        ]]
+    );
+}
+
+#[test]
+fn float_division_keeps_its_type_through_materialization() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x float); insert into t values (1), (null);
+                create table u as select x / 0.3 as y from t",
+    )
+    .unwrap();
+    let out = db.execute_one("select y from u order by y").unwrap();
+    assert_eq!(out.rows, [vec![Float(1. / 0.3)], vec![Null]]);
+}
+
+#[test]
 fn projected_page_rejects_list_sort_keys() {
     let mut db = Session::default();
     db.execute_one("create table lists as select regexp_extract_all('ab','.') as xs from range(2)")

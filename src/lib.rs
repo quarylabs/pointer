@@ -113,9 +113,9 @@ impl Parser {
             if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
                 && !matches!(rest.first(), Some(Token::DoubleColon))
             {
-                let value = Value::number(&format!("-{n}"))?;
+                let literal = Expr::number(&format!("-{n}"))?;
                 self.tokens.next();
-                Expr::Literal(value)
+                literal
             } else {
                 Expr::Neg(Box::new(self.expr(7, depth + 1)?))
             }
@@ -177,7 +177,7 @@ impl Parser {
         } else {
             match self.tokens.next() {
                 Some(Token::Placeholder(key)) => self.placeholder(&key)?,
-                Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
+                Some(Token::Number(n, false)) => Expr::number(&n)?,
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
@@ -321,6 +321,7 @@ enum Expr {
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
+    DecimalLiteral(f64),
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
@@ -334,6 +335,22 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
+    fn number(text: &str) -> Result<Self> {
+        match Value::number(text)? {
+            Value::Real(n) if !text.contains(['e', 'E']) => Ok(Self::DecimalLiteral(n)),
+            value => Ok(Self::Literal(value)),
+        }
+    }
+
+    fn bind_division_operand(&mut self, other: &Self, columns: &[Type]) {
+        // Fixed-point literals can bind to FLOAT; exponent literals and DOUBLE casts cannot.
+        if let Self::DecimalLiteral(n) = self
+            && other.ty(columns) == Type::Float
+        {
+            *self = Self::Cast(Box::new(Self::Literal(Value::Real(*n))), Type::Float);
+        }
+    }
+
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
@@ -343,7 +360,11 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::DecimalLiteral(_)
+            | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -418,6 +439,12 @@ impl Expr {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
+            Self::Binary(l, Token::Div, r) => {
+                l.bind_scope(names, aliases, offset, input_width, columns)?;
+                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                l.bind_division_operand(r, columns);
+                r.bind_division_operand(l, columns);
+            }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
@@ -435,6 +462,7 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
+            Self::DecimalLiteral(_) => Type::Double,
             Self::Threads(_) => Type::Int,
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
@@ -605,6 +633,7 @@ impl Expr {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
+            Self::DecimalLiteral(n) => Ok(Value::Real(*n)),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
