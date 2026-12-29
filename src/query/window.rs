@@ -106,6 +106,9 @@ impl Qualify {
                 .iter()
                 .all(|key| matches!(key.column, Expr::Column(..)))
             || !items.iter().enumerate().all(|(i, item)| {
+                if matches!(item, Item::Star | Item::QualifiedStar(_)) {
+                    return false;
+                }
                 source
                     .columns
                     .get(i)

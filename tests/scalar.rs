@@ -735,3 +735,15 @@ fn trailing_integer_literals_must_fit_the_scalar_width() {
     let sql = "select coalesce(1,(select 2147483647+1),2147483648)";
     assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
 }
+
+#[test]
+fn qualify_source_alias_after_wildcard_takes_precedence_over_rank() {
+    let mut db = Session::default();
+    for star in ["*", "v.*"] {
+        let sql = format!(
+            "select row_number() over(order by i) as r \
+             from (select {star}, 1 as r from (values (1,2),(2,3)) v(i,j)) t(i,k) qualify r=1"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)], [Int(2)]]);
+    }
+}
