@@ -754,6 +754,13 @@ impl Expr {
                     && let Ok(value) = v.clone().cast(ty.clone())
                 {
                     *self = Self::Literal(value);
+                } else if *ty == Type::Date
+                    && let Self::Cast(source, Type::Text, _) = x.as_ref()
+                    && let Self::Slot(i) = source.as_ref()
+                    && columns[*i] == Type::Date
+                {
+                    // Canonical DATE text is lossless, including BC and both infinities.
+                    *self = Self::Slot(*i);
                 }
             }
             Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) => {
@@ -820,6 +827,13 @@ impl Expr {
                         )
                     {
                         return Err("incompatible nested operands".into());
+                    }
+                    if a == b
+                        && a == ty
+                        && let Some(expr) = date::Calendar::comparison(l, op, r, columns)
+                    {
+                        *self = expr;
+                        return Ok(());
                     }
                     if a != ty {
                         l.coerce(ty.clone())

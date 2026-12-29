@@ -28,6 +28,9 @@ impl Schema {
             fields,
         }))
     }
+    pub(crate) fn field_names(&self) -> impl Iterator<Item = &str> {
+        self.fields.iter().filter_map(|(name, _)| name.as_deref())
+    }
     fn find(&self, name: &str) -> Option<usize> {
         self.fields
             .iter()
@@ -256,7 +259,7 @@ impl Parser {
     }
 }
 impl Schema {
-    fn checked(named: bool, fields: Vec<(Option<String>, Type)>) -> Result<Type> {
+    pub(super) fn checked(named: bool, fields: Vec<(Option<String>, Type)>) -> Result<Type> {
         let mut seen = std::collections::HashSet::new();
         for (key, _) in &fields {
             if let Some(name) = key

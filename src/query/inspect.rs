@@ -216,6 +216,20 @@ impl Expr {
                     Calendar::Finite => format!("isfinite({args})"),
                     Calendar::Infinite => format!("isinf({args})"),
                     Calendar::LastDay => format!("last_day({args})"),
+                    Calendar::DayName => format!("dayname({args})"),
+                    Calendar::MonthName => format!("monthname({args})"),
+                    Calendar::Strftime(pattern) => {
+                        let pattern = pattern.as_ref().map_or_else(
+                            || "NULL".to_string(),
+                            |s| format!("'{}'", s.replace('\'', "''")),
+                        );
+                        format!("strftime({args}, {pattern})")
+                    }
+                    Calendar::Parts(_, schema) => {
+                        let names = schema.field_names().collect::<Vec<_>>().join("', '");
+                        format!("date_part(['{names}'], {args})")
+                    }
+                    Calendar::Compare(..) => return Err("column comparison in default".into()),
                     Calendar::Part(unit) => format!("date_part('{}', {args})", unit.sql_name()),
                     Calendar::Diff(unit) => format!("date_diff('{}', {args})", unit.sql_name()),
                 }
