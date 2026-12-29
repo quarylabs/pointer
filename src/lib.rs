@@ -137,6 +137,12 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Expr::Concat(args)
+        } else if self.function("get_bit") {
+            let bits = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let index = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::GetBit(Box::new(bits), Box::new(index))
         } else if self.function("getvariable") {
             // Resolve names before rows exist, never against QUALIFY window slots.
             let windows = self.qualify_windows.take();
@@ -312,6 +318,7 @@ enum Expr {
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
+    GetBit(Box<Expr>, Box<Expr>),
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
@@ -350,9 +357,11 @@ impl Expr {
             }
             Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
-            }
+            Self::GetBit(l, r)
+            | Self::Binary(l, _, r)
+            | Self::And(l, r)
+            | Self::Or(l, r)
+            | Self::NullIf(l, r) => l.depends_only_on(slot) && r.depends_only_on(slot),
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
@@ -371,6 +380,20 @@ impl Expr {
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
             )?,
+            Self::GetBit(bits, index) => {
+                for (arg, expected) in [(bits, Type::Bit), (index, Type::Int)] {
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    let ty = arg.ty(columns);
+                    if ty != expected
+                        && ty != Type::Null
+                        && !matches!(**arg, Self::Literal(Value::Text(_)))
+                    {
+                        return Err(
+                            "Binder Error: No function matches get_bit(BIT, INTEGER)".into()
+                        );
+                    }
+                }
+            }
             Self::Case(case) => case.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -432,6 +455,7 @@ impl Expr {
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
+            Self::GetBit(..) => Type::Int,
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
@@ -586,6 +610,16 @@ impl Expr {
                     }
                 }
                 Ok(Value::Null)
+            }
+            Self::GetBit(bits, index) => {
+                match (
+                    bits.eval(row)?.cast(Type::Bit)?,
+                    index.eval(row)?.cast(Type::Int)?,
+                ) {
+                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                    (Value::Bit(bits), Value::Int(index)) => bits.get_bit(index).map(Value::Int),
+                    _ => Err("get_bit expects BIT and INTEGER".into()),
+                }
             }
             Self::NullIf(x, y) => {
                 let value = x.eval(row)?;

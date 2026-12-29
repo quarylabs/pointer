@@ -66,6 +66,19 @@ impl BitString {
         Ok(Self(digits.into_boxed_str()))
     }
 
+    pub(crate) fn get_bit(&self, index: i32) -> Result<i32> {
+        let digit = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.0.as_bytes().get(i))
+            .ok_or_else(|| {
+                format!(
+                    "Out of Range Error: bit index {index} out of valid range (0..{})",
+                    self.0.len() - 1
+                )
+            })?;
+        Ok(i32::from(*digit - b'0'))
+    }
+
     fn word(&self, width: usize, name: &str) -> Result<u128> {
         if self.0.len() > width {
             return Err(format!("Bitstring doesn't fit inside of {name}"));

@@ -167,6 +167,7 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::GetBit(x, i) => format!("get_bit({}, {})", x.default_sql()?, i.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bit(bits)) => format!("CAST('{bits}' AS BIT)"),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),

@@ -143,3 +143,55 @@ fn mixed_sort_keys_are_rejected_before_sorting() {
         assert!(db.execute_one(sql).is_err());
     }
 }
+
+#[test]
+fn get_bit_reads_from_the_left_and_propagates_nulls() {
+    let mut db = Session::default();
+    db.execute(
+        "create table bits (b bit, i integer);
+         insert into bits values ('101001111', 8), ('00111', 0),
+             ('100101010110000000000001', 4), ('111111010100', 4),
+             (null, -1), ('1', null)",
+    )
+    .unwrap();
+    let out = db.execute_one("select get_bit(b, i) from bits").unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1)],
+            vec![Int(0)],
+            vec![Int(0)],
+            vec![Int(1)],
+            vec![Null],
+            vec![Null]
+        ]
+    );
+    let out = db
+        .execute_one(
+            "select get_bit('101010101010101010'::bit, 6), get_bit('110'::bit, 2),
+                get_bit('1010000'::bit, 0), get_bit('0', '0'), get_bit(null, null)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1), Int(0), Int(1), Int(0), Null]]);
+}
+
+#[test]
+fn get_bit_checks_bounds_and_argument_types() {
+    let mut db = Session::default();
+    for index in [-1, 3, 6, i32::MAX] {
+        let sql = format!("select get_bit('001'::bit, {index})");
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            format!("Out of Range Error: bit index {index} out of valid range (0..2)")
+        );
+    }
+    for args in [
+        "'1'::varchar, 0",
+        "1, 0",
+        "'1'::bit, 0::bigint",
+        "'1', true",
+    ] {
+        let sql = format!("select get_bit({args})");
+        assert!(db.execute_one(&sql).unwrap_err().contains("Binder Error"));
+    }
+}
