@@ -270,12 +270,24 @@ fn parse_time(time: &str, target: Type) -> std::result::Result<(i64, i64), Parse
 pub struct Timestamp(i64);
 
 impl Timestamp {
+    pub(crate) fn now() -> Result<Self> {
+        use std::time::SystemTime;
+        let micros = match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_micros() as i128,
+            Err(before) => -(before.duration().as_micros() as i128),
+        };
+        Self::from_micros(micros)
+    }
+
     pub(crate) fn new(date: Date, clock: i64) -> Result<Self> {
         if !date.finite() {
             return Ok(Self(i64::from(date.0.signum()) * i64::MAX));
         }
         // Midnight of the first representable day is below i64::MIN.
         let n = i128::from(date.0) * i128::from(DAY) + i128::from(clock);
+        Self::from_micros(n)
+    }
+    fn from_micros(n: i128) -> Result<Self> {
         i64::try_from(n)
             .ok()
             .filter(|n| n.unsigned_abs() != i64::MAX as u64)
@@ -528,6 +540,18 @@ impl Parser {
             return Ok(None);
         }
         let name = w.value.to_ascii_lowercase();
+        if let Some(function) = ["now", "transaction_timestamp", "get_current_timestamp"]
+            .into_iter()
+            .find(|&function| function == name)
+        {
+            self.tokens.next();
+            self.tokens.next();
+            self.expect(Token::RParen)?;
+            return Ok(Some(Expr::CurrentTimestamp(
+                function,
+                self.clock.get_or_insert_default().clone(),
+            )));
+        }
         let function = match name.as_str() {
             "make_date" => Make,
             "isfinite" => Finite,

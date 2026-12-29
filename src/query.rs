@@ -2296,15 +2296,11 @@ impl Catalog {
                     }
                 }
                 Item::Expression(mut x, alias) => {
-                    out.names
-                        .push(
-                            alias
-                                .map(|a| a.to_ascii_lowercase())
-                                .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
-                                    _ => format!("expr{}", exprs.len()),
-                                }),
-                        );
+                    out.names.push(
+                        alias
+                            .map(|a| a.to_ascii_lowercase())
+                            .unwrap_or_else(|| x.output_name(exprs.len())),
+                    );
                     x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);

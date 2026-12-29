@@ -2,6 +2,8 @@ use super::variables::{Action, Lookup};
 use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
+pub(super) type Clock = Arc<std::sync::OnceLock<super::Timestamp>>;
+
 pub(super) enum Command {
     Prepared(super::prepared::Action),
     Begin,
@@ -10,6 +12,7 @@ pub(super) enum Command {
     Rollback,
     Sql(
         Action,
+        Option<Clock>,
         Option<Arc<std::sync::OnceLock<i32>>>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Vec<Lookup>,
@@ -40,6 +43,7 @@ impl Parser {
     pub(super) fn sql_command(&mut self) -> Result<Command> {
         Ok(Command::Sql(
             self.action()?,
+            self.clock.take(),
             self.current_threads.take(),
             self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
@@ -48,6 +52,7 @@ impl Parser {
 }
 
 pub(super) struct Transaction {
+    started: super::Timestamp,
     base: Catalog,
     working: Catalog,
     pending: Option<super::query::PendingAppend>,
@@ -112,6 +117,19 @@ impl Session {
         }
     }
 
+    pub(super) fn initialize_clock(&self, clock: &Option<Clock>) -> Result<()> {
+        if let Some(clock) = clock
+            && clock.get().is_none()
+        {
+            let start = match &self.transaction {
+                Some(tx) => tx.started,
+                None => super::Timestamp::now()?,
+            };
+            clock.get_or_init(|| start);
+        }
+        Ok(())
+    }
+
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
             Command::Checkpoint => {
@@ -132,8 +150,10 @@ impl Session {
                     self.abort();
                     return Err("transaction already active".into());
                 }
+                let started = super::Timestamp::now()?;
                 let base = self.committed.lock().unwrap().clone();
                 self.transaction = Some(Transaction {
+                    started,
                     working: base.clone(),
                     base,
                     pending: None,
@@ -149,10 +169,11 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(action, current_threads, current_null_order, lookups) => {
+            Command::Sql(action, clock, current_threads, current_null_order, lookups) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
                 }
+                self.initialize_clock(&clock)?;
                 // Batches parse up front, but settings are stable only within a statement.
                 if let Some(value) = current_null_order {
                     value.get_or_init(|| self.default_null_order);

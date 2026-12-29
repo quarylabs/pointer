@@ -368,6 +368,7 @@ impl Expr {
                 x.default_sql()?,
                 if *not { "NOT " } else { "" }
             ),
+            Self::CurrentTimestamp(..) => return Err("nonconstant timestamp default".into()),
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
                 let (ty, value) = slot.get().ok_or("invalid column default")?;
