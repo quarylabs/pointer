@@ -2266,6 +2266,12 @@ impl Catalog {
                         key.bind(&names, &columns)?;
                     }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
+                    if let AggregateKind::Reduce(Reduction::ApproxQuantile(q)) = &agg.kind
+                        && q.type_only()
+                    {
+                        // Keep aggregate cardinality but do not evaluate TYPEOF's operand.
+                        agg.arg = Expr::Literal(Value::Null);
+                    }
                     exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
                         Value::BigInt(0)
                     } else {

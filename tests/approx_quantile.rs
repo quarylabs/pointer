@@ -122,3 +122,15 @@ fn fractions_bind_after_parameters_and_variables_are_available() {
             .is_err()
     );
 }
+
+#[test]
+fn type_inspection_binds_without_evaluating_row_casts() {
+    assert_eq!(
+        rows(
+            "select typeof(approx_quantile(d::decimal(4,1),0.5)),
+                     typeof(approx_quantile(d::decimal(4,1),[0.5])), count(*)
+              from (values ('bad'),('worse')) t(d)"
+        ),
+        [["DECIMAL(4,1)", "DECIMAL(4,1)[]", "2"]]
+    );
+}

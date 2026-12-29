@@ -58,7 +58,7 @@ impl Quantiles {
         };
         self.width = width;
         self.scale = scale;
-        Ok(if self.projection == Projection::TypeOf {
+        Ok(if self.type_only() {
             Type::Text
         } else if self.projection == Projection::IsNull {
             Type::Bool
@@ -67,10 +67,11 @@ impl Quantiles {
         })
     }
 
+    pub(super) fn type_only(&self) -> bool {
+        self.projection == Projection::TypeOf
+    }
+
     pub(super) fn add(&mut self, group: usize, value: Value) -> Result<()> {
-        if self.projection == Projection::TypeOf {
-            return Ok(());
-        }
         // Fixed-size DECIMAL sketches store unscaled integers. Wider BIGNUM
         // decimals instead sketch the scaled value to avoid double overflow.
         let x = if self.width <= 38 {
@@ -91,7 +92,7 @@ impl Quantiles {
     }
 
     pub(super) fn finish(&mut self, group: usize) -> Result<Value> {
-        if self.projection == Projection::TypeOf {
+        if self.type_only() {
             return Ok(Value::Text(self.output_type().sql_name()?));
         }
         let ty = self.output_type();
