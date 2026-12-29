@@ -343,7 +343,7 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
+    fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
         match self {
             Self::Case(case) => case.slots_match(allowed),
             Self::Coalesce(args, _) => args.iter().all(|x| x.slots_match(allowed)),
@@ -351,14 +351,12 @@ impl Expr {
                 args.iter().all(|arg| arg.slots_match(allowed))
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.slots_match(allowed)),
-            Self::Slot(i) => allowed(*i),
-            Self::Scalar(_)
-            | Self::Variable(_)
-            | Self::Parameter(_)
-            | Self::Literal(_)
-            | Self::Threads(_) => true,
+            Self::Slot(i) => allowed.is_some_and(|accept| accept(*i)),
+            // Scalars are independent of the group key but not foldable constants.
+            Self::Scalar(_) => allowed.is_some(),
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) | Self::Subquery(_) => false,
-            Self::Probe(p) => p.slots_match(allowed),
+            Self::Probe(p) => allowed.is_some_and(|accept| p.slots_match(accept)),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.slots_match(allowed)
             }
@@ -430,7 +428,21 @@ impl Expr {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::Neg(x) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                // Only a constant minimum can change the result width at bind time.
+                if x.slots_match(None)
+                    && let Ok(value) = x.eval(&[])
+                {
+                    let wider = match value {
+                        Value::Int(i32::MIN) => Type::BigInt,
+                        Value::BigInt(i64::MIN) => Type::HugeInt,
+                        _ => return Ok(()),
+                    };
+                    **x = Self::Literal(value.cast(wider)?);
+                }
+            }
+            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Between(args) => {

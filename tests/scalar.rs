@@ -254,6 +254,29 @@ fn nested_scopes_shadow_columns_and_aliases_independently() {
 }
 
 #[test]
+fn correlated_exists_binds_without_running_unused_inputs() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select i, exists(select i from (select 2147483648::int) s),
+                exists(select i where (select 1 from range(2))=1 limit 0)
+             from range(2) t(i) order by i",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![BigInt(0), Bool(true), Bool(false)],
+            vec![BigInt(1), Bool(true), Bool(false)]
+        ]
+    );
+    assert!(
+        db.execute_one("select exists(select t.missing limit 0) from range(2) t(i)")
+            .is_err()
+    );
+}
+
+#[test]
 fn correlated_exists_skips_projected_scalar_cardinality_checks() {
     let rows = Session::default()
         .execute_one(
@@ -499,6 +522,181 @@ fn exists_skips_only_unused_projections() {
         "select exists(select distinct cast('bad' as int))",
         "select exists(select cast('bad' as int) as n from range(2) qualify row_number() over()=1 and n=1)",
         "select exists(select 1 where (select 1 union all select 2)=1)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn ordered_exists_preserves_aggregate_slots() {
+    let result = Session::default()
+        .execute_one(
+            "select exists(select count(*), sum(i) from range(3) t(i) order by 2),
+                exists(select sum(cast('bad' as int)), count(*) as n from range(3) order by n)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+}
+
+#[test]
+fn grouped_exists_keeps_required_sort_keys() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select exists((select 1 as n, cast('bad' as int) order by 1) order by n)")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    assert_eq!(
+        db.execute_one("select exists((select 1, cast('bad' as int) order by 2) order by 1)")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    for sql in [
+        "select exists((select 1, cast('bad' as int) order by 2 limit 1) order by 1)",
+        "select exists(((select 1, cast('bad' as int) order by 2) limit 1) order by 1)",
+        "select exists((((select 1, cast('bad' as int) order by 2)) offset 0) order by 1)",
+        "select exists((select 1, cast('bad' as int) order by 1) order by 2)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn exists_prunes_only_unreferenced_scalar_inputs() {
+    let mut db = Session::default();
+    let out = db.execute_one(
+        "select exists(select 1, (select 1 union all select 2) order by 1),
+                exists(select (select 1 union all select 2) as unused from range(1) qualify row_number() over()=1),
+                exists((select (select cast('bad' as int)) as x, 1 as n) order by n)"
+    ).unwrap();
+    assert_eq!(out.rows, [vec![Bool(true); 3]]);
+    for sql in [
+        "select exists(select 1, (select 1 union all select 2) order by 2)",
+        "select exists(select (select 1 union all select 2) as n order by n)",
+        "select exists(select (select 1 union all select 2) as n from range(1) qualify row_number() over()=1 and n=1)",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .contains("More than one row"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn exists_aggregate_order_ordinals() {
+    let mut db = Session::default();
+    for key in ["1", "2", "2 desc", "1, 2", "all"] {
+        let sql = format!("select exists(select count(*),count(*) order by {key})");
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [vec![Bool(true)]],
+            "{sql}"
+        );
+    }
+    for key in ["0", "3", "2, 3"] {
+        let sql = format!("select exists(select count(*),count(*) order by {key})");
+        assert!(
+            db.execute_one(&sql)
+                .unwrap_err()
+                .contains("ORDER BY position out of range"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn negation_widens_constants_but_not_scalar_inputs() {
+    let mut db = Session::default();
+    for (ty, min) in [
+        ("int", i32::MIN as i128),
+        ("bigint", i64::MIN as i128),
+        ("hugeint", i128::MIN),
+    ] {
+        let value = format!("({min})::{ty}");
+        for arg in [
+            format!("(select {value})"),
+            format!("(select a from (values ({value})) t(a))"),
+            format!("((select {value}) + 0::{ty})"),
+        ] {
+            let sql = format!("select -{arg}");
+            assert_eq!(
+                db.execute_one(&sql).unwrap_err(),
+                "integer overflow",
+                "{sql}"
+            );
+        }
+        let sql = format!("select -(select {value} where false), exists(select -(select {value}))");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Null, Bool(true)]]);
+    }
+    let out = db
+        .execute_one(
+            "select -(-2147483648)::int, -(-9223372036854775808)::bigint, -(select -2147483647)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            BigInt(2147483648),
+            HugeInt(9223372036854775808),
+            Int(i32::MAX)
+        ]]
+    );
+}
+
+#[test]
+fn constant_casts_and_empty_scalars_bind_without_executing_dead_inputs() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select if(1::int, 1, (select 1 from range(2))),
+                if(0::int, (select 2147483648::int), 2),
+                (select (select 2147483648::int) where false),
+                (select (select 1 from range(2)) where 1=2),
+                (select 2147483648::int limit 0),
+                (select count(*) where false)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Int(1), Int(2), Null, Null, Null, BigInt(0)]]
+    );
+    for sql in [
+        "select if(0::int, 1, (select 1 from range(2)))",
+        "select if(1::int, 1, (select missing))",
+        "select (select (select missing) where false)",
+        "select (select (select 1,2) where false)",
+        "select (select missing limit 0)",
+        "select (select (select 2147483648::int) where true)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn exists_prunes_derived_values_but_keeps_source_dependencies() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select exists(select 1 from (select 2147483648::int) s),
+                exists(select * from (select (select 1 from range(2))) s),
+                exists(select 1 from (select 2147483648::int) s where false),
+                exists(select 1 from (select 2147483648::int where false) s)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Bool(true), Bool(true), Bool(false), Bool(false)]]
+    );
+    for sql in [
+        "select exists(select 1 from (select missing) s)",
+        "select exists(select 1 from (select 2147483648::int as a) s where a>0)",
+        "select exists(select 1 from (select 2147483648::int order by 1) s)",
+        "select exists(select 1 from (select 1 where 2147483648::int>0) s)",
+        "select exists(select a from (select 2147483648::int as a) s order by 1)",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }

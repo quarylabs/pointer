@@ -184,16 +184,27 @@ pub(super) enum Statement {
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
-#[derive(Clone, Copy, PartialEq)]
-enum Destination {
+enum Destination<'a> {
     Read,
     Insert,
-    Exists,
+    Exists {
+        keys: Vec<&'a SortKey>,
+        needs_order: bool,
+    },
+}
+
+impl Destination<'_> {
+    fn exists() -> Self {
+        Self::Exists {
+            keys: vec![],
+            needs_order: true,
+        }
+    }
 }
 
 enum Projection<'a> {
     All { prior_rows: usize },
-    Exists(&'a [SortKey]),
+    Exists(&'a [&'a SortKey]),
 }
 
 #[derive(Default)]
@@ -351,6 +362,17 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
+impl Item {
+    fn alias(&self) -> Option<&str> {
+        match self {
+            Self::Expression(_, alias) | Self::Window(_, alias) | Self::Aggregate(_, alias) => {
+                alias.as_deref()
+            }
+            Self::Star | Self::QualifiedStar(_) => None,
+        }
+    }
+}
+
 enum AggregateKind {
     Reduce(Reduction),
     Count,
@@ -1114,6 +1136,7 @@ impl Parser {
                 let projection_start = self.inputs.len();
                 let mut items = vec![];
                 loop {
+                    let start = self.inputs.len();
                     if implicit_star {
                         items.push(Item::Star);
                         break;
@@ -1135,11 +1158,15 @@ impl Parser {
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
+                    if !distinct {
+                        for input in &mut self.inputs[start..] {
+                            input.projected = Some(items.len() - 1);
+                        }
+                    }
                     if !self.eat(Token::Comma) {
                         break;
                     }
                 }
-                let projection_end = self.inputs.len();
                 let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
                 let sources = match (leading.is_empty(), sources.is_empty()) {
@@ -1153,10 +1180,25 @@ impl Parser {
                 } else {
                     None
                 };
+                // Until binding resolves aliases, conservatively retain inputs
+                // whose alias occurs in the QUALIFY predicate.
+                let mut references = vec![];
+                if self.at_keyword(0, "qualify") {
+                    for (index, input) in self.inputs.iter().enumerate().skip(projection_start) {
+                        if let Some(slot) = input.projected
+                            && let Some(alias) = items[slot].alias()
+                            && let Some(pos) = self.tokens.as_slice().iter().position(|token| {
+                                matches!(token, Token::Word(w) if w.value.eq_ignore_ascii_case(alias))
+                            })
+                        {
+                            references.push((index, self.tokens.len() - pos));
+                        }
+                    }
+                }
                 let qualify = self.qualify()?;
-                if !distinct && qualify.is_none() {
-                    for input in &mut self.inputs[projection_start..projection_end] {
-                        input.projected = true;
+                for (index, remaining) in references {
+                    if remaining > self.tokens.len() {
+                        self.inputs[index].projected = None;
                     }
                 }
                 terms.push(Term::Select {
@@ -1473,6 +1515,17 @@ fn top_n<T>(
 }
 
 impl Query {
+    fn guaranteed_empty(&self) -> bool {
+        if matches!(&self.limit, Some(RowCount::Expression(x)) if matches!(**x, Expr::Literal(Value::Int(0))))
+        {
+            return true;
+        }
+        // A global aggregate still produces a row over empty input.
+        matches!(self.terms.as_slice(), [Term::Select {filter: Some(filter), group, items, ..}]
+            if filter.constant_filter() == Some(false)
+                && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
+    }
+
     fn direct_scan(&self) -> Option<&str> {
         if let [
             Term::Select {
@@ -1736,16 +1789,48 @@ impl Catalog {
     fn query_for_destination(
         &self,
         mut q: Query,
-        destination: Destination,
+        destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
+        if !self.schema_only && q.membership && q.guaranteed_empty() {
+            let mut scope = self.clone();
+            scope.schema_only = true;
+            return scope.query_for_destination(q, destination, outer_aliases);
+        }
+        let inserting = matches!(destination, Destination::Insert);
+        let (required, needs_order) = match destination {
+            Destination::Exists {
+                mut keys,
+                needs_order,
+            } if q.terms.len() == 1 => {
+                // Outer ordering supersedes an inner sort unless it selects a page.
+                // The inner ORDER BY still binds even if its keys are not evaluated.
+                let needs_order = needs_order || q.limit.is_some() || q.offset.is_some();
+                if needs_order {
+                    keys.extend(&q.order);
+                }
+                (Some(keys), needs_order && q.order.is_empty())
+            }
+            _ => (None, false),
+        };
         for mut input in std::mem::take(&mut q.inputs) {
-            if destination == Destination::Exists
-                && q.order.is_empty()
-                && q.terms.len() == 1
-                && input.projected
+            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+                (&required, input.projected, q.terms.as_slice())
             {
-                input.unused = true;
+                let alias = items[index].alias();
+                // A preceding wildcard can shift the output ordinal.
+                let shifted = items[..index]
+                    .iter()
+                    .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                let ordered = keys.iter().any(|key| match &key.column {
+                    SortColumn::All => true,
+                    SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                    SortColumn::Name(name) => alias.map_or_else(
+                        || shifted || *name == format!("expr{index}"),
+                        |a| a.eq_ignore_ascii_case(name),
+                    ),
+                });
+                input.unused |= !ordered;
             }
             input.materialize(self)?;
         }
@@ -1811,12 +1896,13 @@ impl Catalog {
                 data,
             } = match term {
                 Term::Grouped(query) => {
-                    let inner =
-                        if !union && q.order.is_empty() && destination == Destination::Exists {
-                            Destination::Exists
-                        } else {
-                            Destination::Read
-                        };
+                    let inner = match &required {
+                        Some(keys) => Destination::Exists {
+                            keys: keys.clone(),
+                            needs_order,
+                        },
+                        None => Destination::Read,
+                    };
                     self.query_for_destination(*query, inner, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables => self.show_tables(),
@@ -1861,8 +1947,10 @@ impl Catalog {
                     group,
                     qualify,
                 } => {
-                    let projection = if destination == Destination::Exists && !distinct && !union {
-                        Projection::Exists(&q.order)
+                    let projection = if let Some(keys) = &required
+                        && !distinct
+                    {
+                        Projection::Exists(keys)
                     } else {
                         // DISTINCT only determines its contribution after deduplication.
                         Projection::All {
@@ -1946,12 +2034,17 @@ impl Catalog {
             data: result,
         };
         // Resolve UNION types before rounding DISTINCT results for reads.
-        if has_distinct && destination != Destination::Insert {
+        if has_distinct && !inserting {
             table.promote_wide_doubles()?;
         }
         Ok(table)
     }
-    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
+    fn scan(
+        &self,
+        source: Source,
+        filter: &mut Option<Expr>,
+        destination: Destination<'_>,
+    ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
@@ -1962,7 +2055,7 @@ impl Catalog {
                     .table,
             ),
             Relation::Derived(q) => {
-                let mut table = self.query(q)?;
+                let mut table = self.query_for_destination(q, destination, None)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
@@ -2037,9 +2130,13 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None)?;
+            let mut chain = self.scan(source.first, &mut None, Destination::Read)?;
             for (kind, right, condition) in source.joins {
-                chain.join(kind, self.scan(right, &mut None)?, condition)?;
+                chain.join(
+                    kind,
+                    self.scan(right, &mut None, Destination::Read)?,
+                    condition,
+                )?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, Condition::Cross)?;
@@ -2069,7 +2166,21 @@ impl Catalog {
             columns,
             rows,
         } = if sources.len() == 1 && sources[0].joins.is_empty() {
-            self.scan(sources.pop().unwrap().first, &mut filter)?
+            // A single derived source can discard values when the outer
+            // EXISTS needs only its row count, not any input columns.
+            let destination = if matches!(projection, Projection::Exists([]))
+                && filter
+                    .as_ref()
+                    .is_none_or(|x| x.constant_filter().is_some())
+                && group.is_none()
+                && qualify.is_none()
+                && !items.iter().any(|item| matches!(item, Item::Window(..)))
+            {
+                Destination::exists()
+            } else {
+                Destination::Read
+            };
+            self.scan(sources.pop().unwrap().first, &mut filter, destination)?
         } else {
             let input = self.scan_sources(sources)?;
             if let Some(x) = &mut filter {
@@ -2214,7 +2325,7 @@ impl Catalog {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.slots_match(&|i| i == slot)) {
+            if !exprs.iter().all(|x| x.slots_match(Some(&|i| i == slot))) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {
@@ -2313,6 +2424,7 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
+            && aggregates.len() == exprs.len()
             && let Some(values) = aggregates
                 .iter()
                 .map(|(_, agg, _)| agg.reduce(&rows, &columns))

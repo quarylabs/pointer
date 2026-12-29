@@ -22,7 +22,7 @@ enum Target {
 pub(crate) struct Input {
     query: Query,
     target: Target,
-    pub(super) projected: bool,
+    pub(super) projected: Option<usize>,
     pub(crate) unused: bool,
 }
 
@@ -47,7 +47,7 @@ impl Input {
             Target::Membership(column) => column,
         };
         let table = if self.unused {
-            catalog.query_for_destination(self.query, Destination::Exists, None)?
+            catalog.query_for_destination(self.query, Destination::exists(), None)?
         } else {
             catalog.query(self.query)?
         };
@@ -134,7 +134,7 @@ impl Parser {
         self.inputs.push(Input {
             query,
             target: Target::Subquery(cell.clone(), kind),
-            projected: false,
+            projected: None,
             unused: false,
         });
         Ok(Expr::Subquery(cell))
@@ -153,7 +153,7 @@ impl Parser {
             self.inputs.push(Input {
                 query,
                 target: Target::Membership(column.clone()),
-                projected: false,
+                projected: None,
                 unused: false,
             });
             Candidates::Query(column)
@@ -273,7 +273,7 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
+    pub(crate) fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
         self.probe.slots_match(allowed)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
@@ -456,7 +456,7 @@ impl Prepared {
         let skip_projection = unused || kind == Kind::Exists;
         if !plain_select || !query.order.is_empty() || query.offset.is_some() {
             let mut table = if skip_projection {
-                catalog.query_for_destination(query, Destination::Exists, None)?
+                catalog.query_for_destination(query, Destination::exists(), None)?
             } else {
                 catalog.query(query)?
             };
@@ -481,13 +481,18 @@ impl Prepared {
                 .unwrap_or(Value::Null);
             return Self::scalar(*ty, value);
         }
+        if !catalog.schema_only && (outer_limit == 0 || query.guaranteed_empty()) {
+            let mut scope = catalog.clone();
+            scope.schema_only = true;
+            return Self::new(&scope, query, kind, update, unused);
+        }
         for mut input in query.inputs {
-            input.unused |= skip_projection && input.projected;
+            input.unused |= skip_projection && input.projected.is_some();
             input.prepare(catalog, update)?;
         }
         let Some(Term::Select {
             items,
-            sources,
+            mut sources,
             filter,
             ..
         }) = query.terms.pop()
@@ -499,7 +504,20 @@ impl Prepared {
             names,
             columns,
             rows,
-        } = catalog.scan_sources(sources)?;
+        } = if sources.len() == 1
+            && sources[0].joins.is_empty()
+            && filter
+                .as_ref()
+                .is_none_or(|x| x.constant_filter().is_some())
+        {
+            catalog.scan(
+                sources.pop().unwrap().first,
+                &mut None,
+                Destination::exists(),
+            )?
+        } else {
+            catalog.scan_sources(sources)?
+        };
         let mut projection = vec![];
         for item in items {
             match item {
@@ -525,11 +543,11 @@ impl Prepared {
                 .map(|n| n.count(usize::MAX, catalog.schema_only))
                 .transpose()?
                 .unwrap_or(usize::MAX)
-                .min(outer_limit),
+                .min(if catalog.schema_only { 0 } else { outer_limit }),
         };
         // Release a self-contained scan before materializing sibling inputs.
         // A failed local bind is retried with the enclosing scope at bind time.
-        let skip_scan = catalog.schema_only || (unused && probe.limit == 0);
+        let skip_scan = probe.limit == 0;
         if let Ok(local) = probe.bound(&names, &columns) {
             return local.materialize(if skip_scan { &[] } else { &rows }, skip_projection);
         }
@@ -627,7 +645,7 @@ impl Probe {
         self.filter
             .iter()
             .chain(&self.projection)
-            .all(|x| x.slots_match(&|i| i < self.width || allowed(i - self.width)))
+            .all(|x| x.slots_match(Some(&|i| i < self.width || allowed(i - self.width))))
     }
 
     fn matches(&self, row: &[Value]) -> Result<bool> {
