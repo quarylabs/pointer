@@ -38,6 +38,13 @@ fn floored_modulo() {
             .rows,
         [vec![Real(-2.)], vec![Real(2.)], vec![Null]]
     );
+    assert_eq!(
+        row(
+            &mut db,
+            "select regexp_extract('ab','(a)(b)',fmod(16777217,3::float)::int)"
+        ),
+        [Text("a".into())]
+    );
     assert!(db.execute_one("select fmod(true,2)").is_err());
 }
 
