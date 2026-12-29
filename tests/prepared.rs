@@ -1,6 +1,69 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn prepare_binds_reads_before_replacing_a_statement() {
+    let mut db = Session::default();
+    db.execute(
+        "begin; create table t(i int, s varchar);
+         prepare p as select sum(i) from t;
+         insert into t values (7, 'seven'); commit",
+    )
+    .unwrap();
+    for query in [
+        "select sum('bad')",
+        "select sum(s) from t",
+        "from t select sum(missing)",
+        "select missing from (values (1)) t(i)",
+        "select sum(i) from absent",
+        "select sum(i) from (select missing from t) d(i)",
+    ] {
+        let error = db.execute_one(query).unwrap_err();
+        assert_eq!(
+            db.execute_one(&format!("prepare p as {query}"))
+                .unwrap_err()
+                .to_string(),
+            error.to_string(),
+            "{query}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![HugeInt(7)]]
+    );
+    db.execute_one("drop table t").unwrap();
+    assert!(db.execute_one("execute p").is_err());
+}
+
+#[test]
+fn prepare_defers_values_and_runtime_types() {
+    let mut db = Session::default();
+    for query in [
+        "select sum('bad'::int)",
+        "select sum(i) from (values ('bad'::int)) t(i)",
+        "select sum(i) from range('bad'::int) t(i)",
+        "select 1 limit 'bad'::int",
+    ] {
+        db.execute_one(&format!("prepare p as {query}")).unwrap();
+        assert!(db.execute_one("execute p").is_err(), "{query}");
+    }
+    db.execute(
+        "prepare p as select sum(?);
+         prepare q as select sum(getvariable('v'));
+         set variable v = 3",
+    )
+    .unwrap();
+    assert!(db.execute_one("execute p('bad')").is_err());
+    assert_eq!(
+        db.execute_one("execute p(2)").unwrap().rows,
+        [vec![HugeInt(2)]]
+    );
+    assert_eq!(
+        db.execute_one("execute q").unwrap().rows,
+        [vec![HugeInt(3)]]
+    );
+}
+
+#[test]
 fn values_are_typed_and_not_reparsed() {
     let mut db = Session::default();
     let batch = db
@@ -116,6 +179,12 @@ fn settings_are_fresh_for_both_arguments_and_body() {
         .unwrap();
     assert_eq!(out[2].rows, [vec![Int(1), Int(1)]]);
     assert_eq!(out[4].rows, [vec![Int(2), Int(2)]]);
+    db.execute("prepare q as select sum(-current_setting('threads')); set threads=1")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("execute q").unwrap().rows,
+        [vec![HugeInt(-1)]]
+    );
 }
 
 #[test]

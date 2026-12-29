@@ -1,4 +1,5 @@
-use super::variables::Lookup;
+use super::query::{Query, Statement};
+use super::variables::{Action as SqlAction, Lookup};
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
@@ -14,7 +15,7 @@ pub(super) struct Parameters {
 }
 
 pub(super) enum Action {
-    Prepare(String, Template),
+    Prepare(String, Template, Option<Box<Query>>),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -99,8 +100,17 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
-            return Ok(Some(Action::Prepare(name, template)));
+            let (command, params) = template.instantiate()?;
+            // Leave runtime slots unbound until EXECUTE initializes them.
+            let query = match command {
+                Command::Sql(SqlAction::Statement(Statement::Read(query)), None, _, lookups)
+                    if params.slots.is_empty() && lookups.is_empty() =>
+                {
+                    Some(Box::new(query))
+                }
+                _ => None,
+            };
+            return Ok(Some(Action::Prepare(name, template, query)));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -139,7 +149,10 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template) => {
+            Action::Prepare(name, template, query) => {
+                if let Some(query) = query {
+                    self.with_catalog(true, |catalog, _| catalog.bind_query(*query))?;
+                }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {

@@ -1581,9 +1581,7 @@ impl Catalog {
                 if self.tables.contains_key(&name) {
                     if if_missing {
                         // DuckDB binds a skipped CTAS but does not execute its source.
-                        let mut scope = self.clone();
-                        scope.schema_only = true;
-                        scope.query(q)?;
+                        self.bind_query(q)?;
                         return Ok(result);
                     }
                     return Err(format!("table {name} already exists"));
@@ -1684,6 +1682,13 @@ impl Catalog {
         }
         Ok(Output::default())
     }
+    pub(super) fn bind_query(&self, q: Query) -> Result<()> {
+        let mut scope = self.clone();
+        scope.schema_only = true;
+        scope.query(q)?;
+        Ok(())
+    }
+
     pub(super) fn query(&self, q: Query) -> Result<Table> {
         self.query_for_destination(q, false, None)
     }
