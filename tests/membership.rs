@@ -465,3 +465,14 @@ fn correlated_membership_checks_width_types_and_outer_dependencies_before_execut
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn mixed_case_derived_alias_shadows_outer_column() {
+    let result = Session::default()
+        .execute_one(
+            "select i in (select x from (select 2 as X where t.i=1) d)
+         from (values (1,1)) t(i,x)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(false)]]);
+}

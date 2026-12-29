@@ -164,7 +164,9 @@ impl Select {
         let mut expanded = vec![];
         for item in self.items.iter() {
             match item {
-                Item::Expression(x, alias) => expanded.push((x.clone(), alias.clone())),
+                Item::Expression(x, alias) => {
+                    expanded.push((x.clone(), alias.as_ref().map(|a| a.to_ascii_lowercase())))
+                }
                 Item::Star | Item::QualifiedStar(_) => {
                     let qualifier = if let Item::QualifiedStar(t) = item {
                         Some(t.clone())
