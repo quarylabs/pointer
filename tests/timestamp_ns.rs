@@ -15,6 +15,83 @@ fn rows(db: &mut Session, sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn nanosecond_ticks_round_trip_without_microsecond_conversion() {
+    let db = &mut Session::default();
+    assert_eq!(
+        rows(
+            db,
+            "select epoch_ns(make_timestamp_ns(i)) from (values
+            (-9223372036854775807::bigint - 1), (-9223372036854775806),
+            (-1), (0), (1), (9223372036854775806), (null)) v(i)"
+        ),
+        [
+            "-9223372036854775808",
+            "-9223372036854775806",
+            "-1",
+            "0",
+            "1",
+            "9223372036854775806",
+            "NULL"
+        ]
+    );
+    assert_eq!(
+        rows(
+            db,
+            "select epoch_ns(timestamp_ns 'infinity'), epoch_ns(timestamp_ns '-infinity'),
+            epoch_ns(null::timestamp_ns), make_timestamp_ns(null),
+            typeof(make_timestamp_ns(1::uinteger)), typeof(epoch_ns(make_timestamp_ns('1')))"
+        ),
+        ["NULL|NULL|NULL|NULL|TIMESTAMP_NS|BIGINT"]
+    );
+    assert_eq!(
+        rows(
+            db,
+            "select make_timestamp_ns(9223372036854775806::bigint)::timestamp_s,
+            make_timestamp_ns(-9223372036854775807::bigint - 1)::timestamp_s"
+        ),
+        ["2262-04-11 23:47:17|1677-09-21 00:12:43"]
+    );
+    assert_eq!(
+        rows(
+            db,
+            "select bool_and(t::timestamp_s = t::timestamp_ms::timestamp_s)
+            from (select make_timestamp_ns(i * 250000000) as t from range(-20, 20) r(i))"
+        ),
+        ["true"]
+    );
+}
+
+#[test]
+fn nanosecond_functions_reject_reserved_ticks_and_wrong_types() {
+    let db = &mut Session::default();
+    for n in [-i64::MAX, i64::MAX] {
+        assert_eq!(
+            db.execute_one_detailed(&format!("select make_timestamp_ns({n})"))
+                .unwrap_err()
+                .to_string(),
+            format!("Conversion Error: Timestamp microseconds out of range: {n}")
+        );
+    }
+    for expr in [
+        "make_timestamp_ns(1::hugeint)",
+        "make_timestamp_ns(1::ubigint)",
+        "make_timestamp_ns(1.0)",
+        "make_timestamp_ns(true)",
+        "make_timestamp_ns('1'::varchar)",
+        "epoch_ns(1)",
+        "epoch_ns(null)",
+        "epoch_ns('1970-01-01')",
+        "epoch_ns()",
+        "make_timestamp_ns(1, 2)",
+    ] {
+        assert!(
+            db.execute_one(&format!("select typeof({expr})")).is_err(),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
 fn text_rounds_at_nine_digits_and_casts_round_once_from_signed_ticks() {
     let db = &mut Session::default();
     assert_eq!(

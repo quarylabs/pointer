@@ -449,6 +449,8 @@ impl fmt::Display for Date {
 #[derive(Clone, Copy)]
 pub(super) enum Calendar {
     Make,
+    MakeTimestampNs,
+    EpochNs,
     Finite,
     Infinite,
     LastDay,
@@ -632,6 +634,8 @@ impl Parser {
         let name = w.value.to_ascii_lowercase();
         let function = match name.as_str() {
             "make_date" => Make,
+            "make_timestamp_ns" => MakeTimestampNs,
+            "epoch_ns" => EpochNs,
             "isfinite" => Finite,
             "isinf" => Infinite,
             "last_day" => LastDay,
@@ -681,7 +685,14 @@ impl Parser {
             self.tokens.next();
             self.expect(Token::Comma)?;
         }
-        let mut args = vec![self.expr(0, depth + 1)?];
+        let first = self.expr(0, depth + 1)?;
+        let first = match (function, first) {
+            (MakeTimestampNs, literal @ Expr::Literal(Value::Text(_))) => {
+                Expr::Cast(Box::new(literal), Type::BigInt, false)
+            }
+            (_, arg) => arg,
+        };
+        let mut args = vec![first];
         if matches!(function, Diff(_)) {
             self.expect(Token::Comma)?;
             args.push(self.expr(0, depth + 1)?);
@@ -700,6 +711,7 @@ impl Calendar {
         match self {
             Self::Finite | Self::Infinite => Type::Bool,
             Self::Make | Self::LastDay => Type::Date,
+            Self::MakeTimestampNs => Type::TimestampNs,
             Self::Part(Part::Epoch | Part::Julian) => Type::Double,
             _ => Type::BigInt,
         }
@@ -708,9 +720,20 @@ impl Calendar {
     pub(super) fn check(self, t: Type) -> Result<()> {
         let valid = match self {
             Self::Make => t.integer(),
+            Self::MakeTimestampNs => matches!(
+                t,
+                Type::TinyInt
+                    | Type::SmallInt
+                    | Type::Int
+                    | Type::BigInt
+                    | Type::UTinyInt
+                    | Type::USmallInt
+                    | Type::UInt
+            ),
+            Self::EpochNs => t == Type::TimestampNs,
             _ => t.temporal(),
         };
-        if t == Type::Null || valid {
+        if valid || (t == Type::Null && !matches!(self, Self::EpochNs)) {
             Ok(())
         } else {
             Err("invalid calendar argument".into())
@@ -721,6 +744,26 @@ impl Calendar {
         let first = args[0].eval(row)?;
         if first == Value::Null {
             return Ok(Value::Null);
+        }
+        if matches!(self, Self::MakeTimestampNs) {
+            let ticks = first.integer().ok_or("expected BIGINT")?;
+            return TimestampNs::finite_ticks(ticks)
+                .map(Value::TimestampNs)
+                .ok_or_else(|| {
+                    Error::IntegerConversion(format!(
+                        "Timestamp microseconds out of range: {ticks}"
+                    ))
+                });
+        }
+        if matches!(self, Self::EpochNs) {
+            let Value::TimestampNs(TimestampNs(ticks)) = first else {
+                return Err("expected TIMESTAMP_NS".into());
+            };
+            return Ok(if ticks.unsigned_abs() == i64::MAX as u64 {
+                Value::Null
+            } else {
+                Value::BigInt(ticks)
+            });
         }
         if matches!(self, Self::Make) {
             let integer = |v: Value| {
@@ -779,7 +822,7 @@ impl Calendar {
                 let (y, m, d) = civil(end);
                 Value::Date(Date::new(y, m, d).ok_or(Error::Range("Date out of range"))?)
             }
-            Self::Make => unreachable!(),
+            Self::Make | Self::MakeTimestampNs | Self::EpochNs => unreachable!(),
         })
     }
 }

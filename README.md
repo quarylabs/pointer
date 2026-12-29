@@ -172,6 +172,8 @@ through TIMESTAMP(6)). TIMESTAMP_NS (TIMESTAMP(7) through TIMESTAMP(10)) stores
 signed nanoseconds, parsing directly at nine digits. Conversions to coarser
 types round once, ties away from the epoch. Mixed timestamp types
 promote to the finer precision.
+MAKE_TIMESTAMP_NS constructs a finite timestamp from signed BIGINT ticks.
+EPOCH_NS on TIMESTAMP_NS returns those ticks, or NULL for infinity.
 The local clock is preserved for accepted zone suffixes such as Z or +05:30.
 DATE converts to midnight; converting back drops the time. Calendar functions
 also accept all four timestamp types. TIME, TIMESTAMPTZ and

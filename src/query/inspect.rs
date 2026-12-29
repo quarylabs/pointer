@@ -214,6 +214,8 @@ impl Expr {
                     .join(", ");
                 match function {
                     Calendar::Make => format!("make_date({args})"),
+                    Calendar::MakeTimestampNs => format!("make_timestamp_ns({args})"),
+                    Calendar::EpochNs => format!("epoch_ns({args})"),
                     Calendar::Finite => format!("isfinite({args})"),
                     Calendar::Infinite => format!("isinf({args})"),
                     Calendar::LastDay => format!("last_day({args})"),
