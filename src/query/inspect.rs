@@ -106,12 +106,21 @@ pub(super) fn table_info_name(mut arg: Expr) -> Result<String> {
 }
 
 impl Parser {
+    pub(super) fn table_info_arg(&mut self) -> Result<Expr> {
+        let start = self.inputs.len();
+        let arg = self.expr(0, 0)?;
+        if self.inputs.len() != start {
+            return Err("pragma_table_info cannot contain subqueries".into());
+        }
+        Ok(arg)
+    }
+
     pub(crate) fn table_info_pragma(&mut self) -> Result<super::Statement> {
         let assignment = self.eat(Token::Eq);
         if !assignment {
             self.expect(Token::LParen)?;
         }
-        let arg = self.expr(0, 0)?;
+        let arg = self.table_info_arg()?;
         if !assignment {
             self.expect(Token::RParen)?;
         }

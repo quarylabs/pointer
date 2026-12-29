@@ -398,3 +398,17 @@ fn table_info_respects_qualified_names_and_rejects_invalid_arguments() {
         );
     }
 }
+
+#[test]
+fn table_info_rejects_subqueries_in_both_forms() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    for prefix in ["pragma table_info", "from pragma_table_info"] {
+        let sql = format!("{prefix}(if(1 in (select 1), 't', 'missing'))");
+        assert!(
+            db.execute_one(&sql)
+                .unwrap_err()
+                .contains("cannot contain subqueries")
+        );
+    }
+}

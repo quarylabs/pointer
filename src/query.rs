@@ -1386,7 +1386,7 @@ impl Parser {
             self.expect(Token::RParen)?;
             Relation::Derived(q)
         } else if self.function("pragma_table_info") {
-            let arg = self.expr(0, 0)?;
+            let arg = self.table_info_arg()?;
             self.expect(Token::RParen)?;
             Relation::TableInfo(arg, depth)
         } else if self.function("pragma_database_size") {
