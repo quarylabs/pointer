@@ -1966,7 +1966,10 @@ impl Catalog {
         Ok(table)
     }
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
-        let qualifier = source.qualifier().map(str::to_owned);
+        let qualifier = source.qualifier().map(|table| super::Qualifier {
+            schema: source.schema().map(Into::into),
+            table: table.into(),
+        });
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
                 &self
@@ -2182,7 +2185,7 @@ impl Catalog {
                 }
                 Item::Star | Item::QualifiedStar(_) => {
                     let qualifier = if let Item::QualifiedStar(table) = item {
-                        Some(table)
+                        Some(super::Qualifier::local(table))
                     } else {
                         None
                     };

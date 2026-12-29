@@ -113,3 +113,23 @@ fn update_distinguishes_unaliased_sources_by_schema() {
     assert_eq!(db.execute_one("from a.t").unwrap().rows, [vec![Int(2)]]);
     assert!(db.execute_one("update a.t set v=3 from a.t").is_err());
 }
+
+#[test]
+fn schema_qualified_columns_disambiguate_join_inputs() {
+    let mut db = Session::default();
+    db.execute(
+        "create schema a; create schema b;
+        create table a.t as select 1 as id, 3 as v;
+        create table b.t as select 1 as id, 9 as v;
+        update a.t set v=b.t.v from b.t where a.t.id=b.t.id",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select a.t.v,b.t.id from a.t join b.t on a.t.id=b.t.id")
+            .unwrap()
+            .rows,
+        [vec![Int(9), Int(1)]]
+    );
+    assert!(db.execute_one("select a.t.id from b.t").is_err());
+    assert!(db.execute_one("select a.t.id from a.t x").is_err());
+}
