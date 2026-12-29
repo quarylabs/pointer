@@ -2308,6 +2308,7 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
+            && aggregates.len() == exprs.len()
             && let Some(values) = aggregates
                 .iter()
                 .map(|(_, agg, _)| agg.reduce(&rows, &columns))

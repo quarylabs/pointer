@@ -261,3 +261,14 @@ fn exists_skips_only_unused_projections() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn ordered_exists_preserves_aggregate_slots() {
+    let result = Session::default()
+        .execute_one(
+            "select exists(select count(*), sum(i) from range(3) t(i) order by 2),
+                exists(select sum(cast('bad' as int)), count(*) as n from range(3) order by n)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+}
