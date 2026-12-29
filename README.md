@@ -22,7 +22,7 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
 UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), BIGNUM (VARINT), DECIMAL, FLOAT, DOUBLE,
-DATE, TIMESTAMP, TIMESTAMP_S, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+DATE, TIMESTAMP, TIMESTAMP_S, TIMESTAMP_MS, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (zero divisor errors for unsigned pairs, DECIMAL and BIGNUM integer arithmetic, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
@@ -164,12 +164,14 @@ DATE_DIFF counts year, quarter and month boundaries, whole weeks, or fixed
 units from days through microseconds. A text cast can include a local clock
 (HH:MM[:SS[.fraction]]). TIMESTAMP (alias DATETIME) stores signed microseconds
 from the Unix epoch. Excess fractional digits round to nearest, ties to even.
-TIMESTAMP_S (TIMESTAMP(0)) stores whole seconds. It rounds TIMESTAMP values
-to nearest, ties away from the epoch, and rejects results outside TIMESTAMP
-range. Text first parses at TIMESTAMP precision. Both preserve infinity.
+TIMESTAMP_S (TIMESTAMP(0)) stores whole seconds and TIMESTAMP_MS (TIMESTAMP(1)
+through TIMESTAMP(3)) stores whole milliseconds. Both round to nearest, ties
+away from the epoch, reject results outside TIMESTAMP range and preserve
+infinity. Text first parses at TIMESTAMP precision. Mixed timestamp types
+promote to the finer precision.
 The local clock is preserved for accepted zone suffixes such as Z or +05:30.
 DATE converts to midnight; converting back drops the time. Calendar functions
-also accept TIMESTAMP and TIMESTAMP_S. TIME, TIMESTAMPTZ, other timestamp precisions and
+also accept all three timestamp types. TIME, TIMESTAMPTZ, other timestamp precisions and
 INTERVAL arithmetic aren't supported.
 
 In fixed-width integer arithmetic a

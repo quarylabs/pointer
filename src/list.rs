@@ -58,6 +58,7 @@ impl fmt::Display for List {
                 write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?;
             } else if matches!(v, Value::Timestamp(t) if t.date().finite())
                 || matches!(v, Value::TimestampS(t) if t.timestamp().date().finite())
+                || matches!(v, Value::TimestampMs(t) if t.timestamp().date().finite())
             {
                 write!(f, "'{v}'")?;
             } else {

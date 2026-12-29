@@ -284,38 +284,41 @@ impl Timestamp {
     }
 }
 
-/// Whole seconds from the Unix epoch; finite values must widen back to TIMESTAMP.
+pub type TimestampS = ReducedTimestamp<SECOND>;
+pub type TimestampMs = ReducedTimestamp<1_000>;
+
+/// Whole ticks from the Unix epoch; finite values must widen back to TIMESTAMP.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
-pub struct TimestampS(i64);
+pub struct ReducedTimestamp<const MICROS_PER_TICK: i64>(i64);
 
-impl TimestampS {
+impl<const UNIT: i64> ReducedTimestamp<UNIT> {
     pub(crate) fn round(Timestamp(us): Timestamp) -> Result<Self> {
         if us.unsigned_abs() == i64::MAX as u64 {
             return Ok(Self(us));
         }
         // Round the signed remainder, without adding a bias to a near-limit timestamp.
-        let mut seconds = us / SECOND;
-        if (us % SECOND).abs() >= SECOND / 2 {
-            seconds += us.signum();
+        let mut ticks = us / UNIT;
+        if (us % UNIT).abs() >= UNIT / 2 {
+            ticks += us.signum();
         }
-        seconds.checked_mul(SECOND).ok_or(Error::Conversion(
-            "timestamp can't be cast to TIMESTAMP_S: out of range",
+        ticks.checked_mul(UNIT).ok_or(Error::Conversion(
+            "timestamp can't be cast to lower precision: out of range",
         ))?;
-        Ok(Self(seconds))
+        Ok(Self(ticks))
     }
 
     pub(crate) fn timestamp(self) -> Timestamp {
         if self.0.unsigned_abs() == i64::MAX as u64 {
             Timestamp(self.0)
         } else {
-            Timestamp(self.0 * SECOND)
+            Timestamp(self.0 * UNIT)
         }
     }
 }
 
-impl fmt::Display for TimestampS {
+impl<const UNIT: i64> fmt::Display for ReducedTimestamp<UNIT> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.timestamp().fmt(f)
     }
@@ -657,7 +660,7 @@ impl Calendar {
         let parts = |value| -> Result<(Date, i64)> {
             match value {
                 Value::Date(d) => Ok((d, 0)),
-                Value::Timestamp(_) | Value::TimestampS(_) => {
+                Value::Timestamp(_) | Value::TimestampS(_) | Value::TimestampMs(_) => {
                     let t = value.as_timestamp()?;
                     Ok((t.date(), t.clock()))
                 }
