@@ -1639,41 +1639,6 @@ fn parenthesized_limit_applies_after_correlated_reduction() {
 }
 
 #[test]
-fn correlated_average_resets_per_row_and_limits_the_result() {
-    let mut db = Session::default();
-    db.execute_one(
-        "create table samples as from (values (1,1),(1,null),(1,6),(2,8),(3,null)) i(k,v)",
-    )
-    .unwrap();
-    let rows = db
-        .execute_one(
-            "select o.k, o.v from (values (1,3),(1,4),(2,7),(3,4)) o(k,v)
-         where o.v <= ((select avg(i.v) from samples i where i.k=o.k) limit 1)
-         order by 1",
-        )
-        .unwrap()
-        .rows;
-    assert_eq!(rows, [vec![Int(1), Int(3)], vec![Int(2), Int(7)]]);
-    let rows = db
-        .execute_one(
-            "select o.k, (select avg(v) from samples i where i.k=o.k limit 1),
-            (select avg(v) from samples i where i.k=o.k limit 0)
-            from (values (1),(2),(3),(4)) o(k) order by 1",
-        )
-        .unwrap()
-        .rows;
-    assert_eq!(
-        rows,
-        [
-            vec![Int(1), Real(3.5), Null],
-            vec![Int(2), Real(8.0), Null],
-            vec![Int(3), Null, Null],
-            vec![Int(4), Null, Null],
-        ]
-    );
-}
-
-#[test]
 fn derived_union_sum_binds_every_arm_per_row() {
     let mut db = Session::default();
     for arms in [
@@ -1739,5 +1704,40 @@ fn derived_union_uses_arm_scopes_and_limits_the_sum_not_the_inputs() {
         .unwrap_err()
         .to_string()
         .contains("unknown column missing")
+    );
+}
+
+#[test]
+fn correlated_average_resets_per_row_and_limits_the_result() {
+    let mut db = Session::default();
+    db.execute_one(
+        "create table samples as from (values (1,1),(1,null),(1,6),(2,8),(3,null)) i(k,v)",
+    )
+    .unwrap();
+    let rows = db
+        .execute_one(
+            "select o.k, o.v from (values (1,3),(1,4),(2,7),(3,4)) o(k,v)
+         where o.v <= ((select avg(i.v) from samples i where i.k=o.k) limit 1)
+         order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1), Int(3)], vec![Int(2), Int(7)]]);
+    let rows = db
+        .execute_one(
+            "select o.k, (select avg(v) from samples i where i.k=o.k limit 1),
+            (select avg(v) from samples i where i.k=o.k limit 0)
+            from (values (1),(2),(3),(4)) o(k) order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![Int(1), Real(3.5), Null],
+            vec![Int(2), Real(8.0), Null],
+            vec![Int(3), Null, Null],
+            vec![Int(4), Null, Null],
+        ]
     );
 }
