@@ -331,13 +331,25 @@ impl StoredTable {
         Ok(())
     }
 
-    pub(crate) fn slot(&self, column: &str) -> Result<usize> {
+    fn slot(&self, column: &str) -> Result<usize> {
         self.table
             .data
             .names
             .iter()
             .position(|n| n == column)
             .ok_or_else(|| format!("unknown column {column}"))
+    }
+
+    pub(crate) fn insert_slots(&self, columns: &[String]) -> Result<Vec<usize>> {
+        let mut slots = Vec::with_capacity(columns.len());
+        for column in columns {
+            let slot = self.slot(column)?;
+            if slots.contains(&slot) {
+                return Err(format!("duplicate column {column}"));
+            }
+            slots.push(slot);
+        }
+        Ok(slots)
     }
 
     pub(super) fn can_buffer_append(&self) -> bool {
@@ -365,14 +377,7 @@ impl StoredTable {
             if columns.len() != data.names.len() {
                 return Err("wrong insert width".into());
             }
-            let mut slots = vec![];
-            for column in columns {
-                let slot = self.slot(&column)?;
-                if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}"));
-                }
-                slots.push(slot);
-            }
+            let slots = self.insert_slots(&columns)?;
             for row in &mut data.rows {
                 let values = std::mem::replace(row, self.defaults.clone());
                 for (&slot, value) in slots.iter().zip(values) {

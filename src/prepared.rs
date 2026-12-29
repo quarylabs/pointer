@@ -16,7 +16,7 @@ pub(super) struct Parameters {
     slots: HashMap<String, Slot>,
 }
 
-pub(super) struct InsertReturning {
+pub(super) struct InsertBinding {
     table: String,
     alias: Option<String>,
     items: Vec<Returning>,
@@ -28,7 +28,7 @@ pub(super) struct InsertReturning {
 }
 
 pub(super) enum Action {
-    Prepare(String, Template, Option<Box<InsertReturning>>),
+    Prepare(String, Template, Option<Box<InsertBinding>>),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -126,7 +126,7 @@ impl Parser {
                 returning: None,
             };
             let (command, params) = template.instantiate()?;
-            let returning = match command {
+            let insert = match command {
                 Command::Sql(
                     SqlAction::Statement(Statement::Insert(
                         table,
@@ -139,8 +139,9 @@ impl Parser {
                     threads,
                     _,
                     mut lookups,
-                ) if !items.is_empty() => {
-                    let source_types = if conflict.is_none()
+                ) if columns.is_some() || !items.is_empty() => {
+                    let source_types = if !items.is_empty()
+                        && conflict.is_none()
                         && !source.reads_table()
                         && params.returning_lookup_start == 0
                     {
@@ -148,12 +149,16 @@ impl Parser {
                     } else {
                         None
                     };
-                    Some(Box::new(InsertReturning {
+                    Some(Box::new(InsertBinding {
                         columns,
                         source_types,
                         threads,
                         // Source and conflict lookups can still depend on EXECUTE arguments.
-                        lookups: lookups.split_off(params.returning_lookup_start),
+                        lookups: if items.is_empty() {
+                            vec![]
+                        } else {
+                            lookups.split_off(params.returning_lookup_start)
+                        },
                         table,
                         alias,
                         items,
@@ -162,7 +167,7 @@ impl Parser {
                 }
                 _ => None,
             };
-            return Ok(Some(Action::Prepare(name, template, returning)));
+            return Ok(Some(Action::Prepare(name, template, insert)));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -199,10 +204,7 @@ impl Parser {
 }
 
 impl Session {
-    fn bind_insert_returning(
-        &mut self,
-        insert: InsertReturning,
-    ) -> Result<Option<Arc<BoundReturning>>> {
+    fn bind_insert(&mut self, insert: InsertBinding) -> Result<Option<Arc<BoundReturning>>> {
         if insert.has_parameter {
             return Err(
                 "Unexpected prepared parameter. This type of statement can't be prepared!".into(),
@@ -222,6 +224,14 @@ impl Session {
                 .tables
                 .get(&insert.table)
                 .ok_or_else(|| format!("unknown table {}", insert.table))?;
+            let slots = insert
+                .columns
+                .as_deref()
+                .map(|cols| table.insert_slots(cols))
+                .transpose()?;
+            if insert.items.is_empty() {
+                return Ok(None);
+            }
             table.bind_returning(
                 insert.alias.as_deref().unwrap_or(&insert.table),
                 insert.items,
@@ -231,8 +241,8 @@ impl Session {
             };
             let mut types = HashMap::new();
             for (key, index, cast) in source {
-                let slot = match &insert.columns {
-                    Some(columns) => table.slot(columns.get(index).ok_or("wrong insert width")?)?,
+                let slot = match &slots {
+                    Some(slots) => *slots.get(index).ok_or("wrong insert width")?,
                     None => index,
                 };
                 let ty = cast
@@ -252,10 +262,9 @@ impl Session {
 
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, mut template, returning) => {
-                if let Some(insert) = returning {
-                    let insert = *insert;
-                    template.returning = self.bind_insert_returning(insert)?;
+            Action::Prepare(name, mut template, insert) => {
+                if let Some(insert) = insert {
+                    template.returning = self.bind_insert(*insert)?;
                 }
                 self.prepared.insert(name, template);
             }

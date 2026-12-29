@@ -151,6 +151,55 @@ fn anonymous_positions_follow_the_highest_explicit_position() {
 }
 
 #[test]
+fn invalid_insert_destinations_do_not_replace_a_prepared_statement() {
+    let mut db = Session::default();
+    db.execute("create table t(i int, j int default 12); prepare p as insert into t(i) values (?)")
+        .unwrap();
+    for (sql, error) in [
+        (
+            "prepare p as insert into t(missing) values (?)",
+            "unknown column missing",
+        ),
+        (
+            "prepare p as insert into t(i, I) values (?, ?)",
+            "duplicate column i",
+        ),
+        (
+            "prepare p as insert into t(j, missing) select ?, 1",
+            "unknown column missing",
+        ),
+        (
+            "prepare p as insert into t(missing) values (?) returning i",
+            "unknown column missing",
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap_err(), error, "{sql}");
+    }
+    db.execute("execute p(10); prepare p as insert into t(j) values (?); execute p(70)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by j").unwrap().rows,
+        [vec![Int(10), Int(12)], vec![Null, Int(70)]]
+    );
+}
+
+#[test]
+fn insert_destinations_use_the_visible_schema_without_freezing_slots_or_source() {
+    let mut db = Session::default();
+    db.execute(
+        "begin; create table t(i int, j int);
+         prepare p as insert into t(j) values (getvariable($key));
+         rollback; create table t(j int, i int);
+         set variable x = 42; execute p(key := 'x')",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(42), Null]]
+    );
+}
+
+#[test]
 fn insert_returning_binds_before_registration_without_running_the_insert() {
     let mut db = Session::default();
     db.execute(
