@@ -278,9 +278,9 @@ fn qualify_disjunction_skips_alias_behind_false_guard() {
 }
 
 #[test]
-fn windows_compare_exact_mixed_numeric_keys() {
+fn windows_compare_mixed_numeric_keys() {
     check(
-        "select i, row_number() over(order by x) from (values (2::bignum,1),(1::decimal(4,1),2)) t(x,i) order by i",
-        &["1,2", "2,1"],
+        "select i, row_number() over(order by x), typeof(x) from (values (2::bignum,1),(1::decimal(4,1),2)) t(x,i) order by i",
+        &["1,2,DOUBLE", "2,1,DOUBLE"],
     );
 }

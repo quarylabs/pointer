@@ -1,6 +1,26 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn constant_integer_reductions_respect_partial_and_null_matches() {
+    for (ty, one) in [
+        ("tinyint", TinyInt(1)),
+        ("smallint", SmallInt(1)),
+        ("integer", Int(1)),
+        ("bigint", BigInt(1)),
+        ("hugeint", HugeInt(1)),
+    ] {
+        let mut db = Session::default();
+        db.execute_one(&format!("create table a as select 1::{ty} i from range(5)"))
+            .unwrap();
+        let query = "select min(i), max(i), avg(i), count(*), count(i) from a where i=1";
+        let expected = [vec![one.clone(), one, Real(1.0), BigInt(5), BigInt(5)]];
+        assert_eq!(db.execute_one(query).unwrap().rows, expected);
+        db.execute_one("insert into a values (null), (2)").unwrap();
+        assert_eq!(db.execute_one(query).unwrap().rows, expected);
+    }
+}
+
+#[test]
 fn narrow_casts_check_bounds_after_rounding() {
     let mut db = Session::default();
     assert_eq!(
