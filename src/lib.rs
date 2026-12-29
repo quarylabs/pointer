@@ -387,6 +387,63 @@ impl Parser {
         Ok(left)
     }
 }
+#[derive(Clone)]
+struct Binding {
+    table: Option<String>,
+    name: String,
+    slot: usize,
+    // USING keeps the qualified slot, but redirects or hides the bare name and *.
+    visible: Option<usize>,
+}
+
+impl Binding {
+    fn new(table: Option<String>, name: String, slot: usize) -> Self {
+        Self {
+            table,
+            name,
+            slot,
+            visible: Some(slot),
+        }
+    }
+
+    fn offset(mut self, width: usize) -> Self {
+        self.slot += width;
+        self.visible = self.visible.map(|slot| slot + width);
+        self
+    }
+
+    fn lookup(
+        names: &[Self],
+        qualifier: &Option<String>,
+        name: &str,
+    ) -> Result<Option<(usize, usize)>> {
+        let mut matches = names
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.name == name)
+            .filter_map(|(i, b)| b.resolve(qualifier).map(|slot| (i, slot)));
+        let found = matches.next();
+        if matches.next().is_some() {
+            return Err(format!("ambiguous column {name}").into());
+        }
+        Ok(found)
+    }
+
+    fn using_key(names: &[Self], name: &str) -> Result<(usize, usize)> {
+        Self::lookup(names, &None, name)?.ok_or_else(|| format!("unknown column {name}").into())
+    }
+
+    fn resolve(&self, qualifier: &Option<String>) -> Option<usize> {
+        if qualifier.is_none() {
+            self.visible
+        } else if qualifier == &self.table {
+            Some(self.slot)
+        } else {
+            None
+        }
+    }
+}
+
 enum Expr {
     ListCall(ListFn, Vec<Expr>, Type),
     Case(Box<Case>),
@@ -477,59 +534,53 @@ impl Expr {
             }
         }
     }
-    fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0, columns)
+    fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
+        self.bind_scope(names, &mut [], 0, columns.len(), columns)
     }
     fn bind_scope(
         &mut self,
-        names: &[(Option<String>, String)],
+        names: &[Binding],
         aliases: &mut [query::SelectAlias],
         offset: usize,
-        columns: &[Type],
-    ) -> Result<()> {
-        self.bind_visible(names, aliases, offset, names.len(), columns)
-    }
-
-    // Qualified references can also access slots hidden from bare names.
-    fn bind_visible(
-        &mut self,
-        names: &[(Option<String>, String)],
-        aliases: &mut [query::SelectAlias],
-        offset: usize,
-        visible: usize,
+        input_width: usize,
         columns: &[Type],
     ) -> Result<()> {
         match self {
             Self::Case(case) => case.bind(
-                |x| x.bind_visible(names, aliases, offset, visible, columns),
+                |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
             )?,
             Self::TypeOf(x, ty) => {
-                x.bind_visible(names, aliases, offset, visible, columns)?;
+                // Resolve QUALIFY aliases without scheduling their values for evaluation.
+                let used: Vec<_> = aliases.iter().map(|alias| alias.used).collect();
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                for (alias, was_used) in aliases.iter_mut().zip(used) {
+                    alias.used = was_used;
+                }
                 *ty = x.ty(columns);
                 ty.sql_name()?;
             }
             Self::Calendar(function, args) => {
                 for arg in args {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                     function.check(arg.ty(columns))?;
                 }
             }
             Self::ListCall(function, args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 *ty = function.bind(args, columns)?;
             }
             Self::Numeric(function, args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 *ty = function.bind(args, columns)?;
             }
             Self::TextCall(function, args) => {
                 for arg in args.iter_mut() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 if args.iter().any(|x| matches!(x.ty(columns), Type::List(..))) {
                     let op = match function {
@@ -553,7 +604,7 @@ impl Expr {
             }
             Self::Concat(args) => {
                 for arg in args.iter_mut() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 if args.iter().any(|x| matches!(x.ty(columns), Type::List(..))) {
                     let ty = ListFn::Concat.bind(args, columns)?;
@@ -562,27 +613,19 @@ impl Expr {
             }
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
             Self::Regex(call) => {
                 call.bind_pattern()?;
                 for arg in &mut call.args {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 call.check_types(columns)?;
             }
             Self::Column(qualifier, name) => {
-                let mut slots = names.iter().enumerate().filter(|(i, (q, n))| {
-                    n == name
-                        && if qualifier.is_none() {
-                            *i < visible
-                        } else {
-                            q == qualifier
-                        }
-                });
-                let slot = if let Some((i, _)) = slots.next() {
+                let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
                     let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
@@ -593,22 +636,19 @@ impl Expr {
                         return Err(format!("ambiguous alias {name}").into());
                     }
                     alias.used = true;
-                    names.len() + alias.slot
+                    input_width + alias.slot
                 } else {
                     return Err(format!("unknown column {name}").into());
                 };
-                if slots.next().is_some() {
-                    return Err(format!("ambiguous column {name}").into());
-                }
                 *self = Self::Slot(offset + slot);
             }
             Self::Like(_, args) => {
                 for arg in args {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
             Self::Neg(x) => {
-                x.bind_visible(names, aliases, offset, visible, columns)?;
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Only a constant minimum can change the result width at bind time.
                 if x.depends_only_on(None)
                     && let Ok(value) = x.eval(&[])
@@ -623,17 +663,56 @@ impl Expr {
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Cast(x, ..) => {
-                x.bind_visible(names, aliases, offset, visible, columns)?
+            Self::Cast(x, ty, _) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                // Keep explicit INT casts distinct from untyped integer literals.
+                if ty.integer()
+                    && *ty != Type::Int
+                    && let Self::Literal(v) = x.as_ref()
+                    && v.ty().integer()
+                    && let Ok(value) = v.clone().cast(*ty)
+                {
+                    *self = Self::Literal(value);
+                }
+            }
+            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_visible(names, aliases, offset, visible, columns)?;
+                    x.bind_scope(names, aliases, offset, input_width, columns)?;
+                }
+                let types = args.each_ref().map(|arg| arg.ty(columns));
+                if types
+                    .iter()
+                    .any(|ty| matches!(ty, Type::BigNum | Type::Decimal(..)))
+                    && types
+                        .iter()
+                        .any(|ty| matches!(ty, Type::Float | Type::Double))
+                {
+                    let target = if types.contains(&Type::Double) || types.contains(&Type::BigNum) {
+                        Type::Double
+                    } else {
+                        Type::Float
+                    };
+                    for (arg, ty) in args.iter_mut().zip(types) {
+                        if ty.integer()
+                            || matches!(
+                                ty,
+                                Type::BigNum | Type::Decimal(..) | Type::Float | Type::Double
+                            )
+                        {
+                            arg.bind_as_float(target);
+                        }
+                    }
                 }
             }
             Self::Binary(l, op, r) => {
-                l.bind_visible(names, aliases, offset, visible, columns)?;
-                r.bind_visible(names, aliases, offset, visible, columns)?;
+                // Binding can fold an explicit cast into a typed literal.
+                let left_literal = matches!(**l, Self::Literal(_));
+                let right_literal = matches!(**r, Self::Literal(_));
+                l.bind_scope(names, aliases, offset, input_width, columns)?;
+                r.bind_scope(names, aliases, offset, input_width, columns)?;
                 let (a, b) = (l.ty(columns), r.ty(columns));
                 if matches!(a, Type::List(..)) || matches!(b, Type::List(..)) {
                     let ty = a.common(b);
@@ -694,8 +773,7 @@ impl Expr {
                     _ => None,
                 };
                 if let Some(expr) = floating {
-                    let input = std::mem::replace(expr, Self::Literal(Value::Null));
-                    *expr = Self::Cast(Box::new(input), Type::Double, false);
+                    expr.bind_as_float(Type::Double);
                     return Ok(());
                 }
                 // A fitting integer literal takes the other operand's narrow width.
@@ -703,17 +781,25 @@ impl Expr {
                     op,
                     Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
                 ) {
-                    l.bind_integer_literal(r, columns);
-                    r.bind_integer_literal(l, columns);
+                    if left_literal {
+                        l.bind_integer_literal(r, columns);
+                    }
+                    if right_literal {
+                        r.bind_integer_literal(l, columns);
+                    }
                 }
             }
             Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.bind_visible(names, aliases, offset, visible, columns)?;
-                r.bind_visible(names, aliases, offset, visible, columns)?;
+                l.bind_scope(names, aliases, offset, input_width, columns)?;
+                r.bind_scope(names, aliases, offset, input_width, columns)?;
             }
             _ => {}
         }
         Ok(())
+    }
+    fn bind_as_float(&mut self, target: Type) {
+        let input = std::mem::replace(self, Self::Literal(Value::Null));
+        *self = Self::Cast(Box::new(input), target, false);
     }
     fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
         let ty = other.ty(columns);

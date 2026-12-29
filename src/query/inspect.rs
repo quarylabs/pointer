@@ -15,7 +15,7 @@ impl Query {
             {
                 for item in items {
                     match item {
-                        Item::Star => {
+                        Item::Star | Item::QualifiedStar(_) => {
                             for column in table.column_names.iter().skip(source.first.columns.len())
                             {
                                 aliases.insert(column.to_ascii_lowercase(), column.clone());
@@ -287,6 +287,9 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::Literal(Value::Float(n)) if n.is_finite() => format!("CAST({n:?} AS FLOAT)"),
+            Self::Literal(Value::Float(n)) => format!("CAST('{n}' AS FLOAT)"),
+            Self::Literal(Value::Real(n)) if !n.is_finite() => format!("CAST('{n}' AS DOUBLE)"),
             Self::Literal(Value::List(list)) => {
                 let items = list
                     .as_slice()
@@ -368,9 +371,11 @@ impl Expr {
             ),
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
-                let (_, value) = slot.get().ok_or("invalid column default")?;
-                match value {
-                    Value::Float(_) => format!("CAST({value} AS FLOAT)"),
+                let (ty, value) = slot.get().ok_or("invalid column default")?;
+                match ty {
+                    Type::TinyInt | Type::SmallInt | Type::BigInt | Type::HugeInt => {
+                        format!("CAST({value} AS {})", ty.sql_name()?)
+                    }
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }

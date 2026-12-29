@@ -63,6 +63,13 @@ fn expansion_precedes_order_and_limit_and_preserves_nested_children() {
 fn table_sources_expand_independently_and_bind_left_columns() {
     assert_eq!(
         rows(
+            "select id, u.* from (values (1)) a(id) full join (values (2)) b(id)
+            using (id) cross join unnest([id+1]) u(x) order by id"
+        ),
+        ["1|2", "2|3"]
+    );
+    assert_eq!(
+        rows(
             "select t.id, u.x, v.y from (values (1,[2,null]),(2,[]),(3,null)) t(id,xs),
               unnest(t.xs) as u(x), unnest([10,20]) as v(y)"
         ),
