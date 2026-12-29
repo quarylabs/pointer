@@ -279,3 +279,12 @@ fn exhausted_backfill_preserves_original_rows() {
     );
     s.execute("drop sequence s").unwrap();
 }
+
+#[test]
+fn temporary_tables_survive_rejected_sequence_ddl() {
+    let mut s = Session::default().load_temporary().unwrap();
+    s.execute("create table t(i bigint); insert into t values (42)")
+        .unwrap();
+    assert!(s.execute_one("create sequence s").is_err());
+    scalar(&mut s.restart().unwrap(), "select i from t", 42);
+}

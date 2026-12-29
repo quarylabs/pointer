@@ -277,6 +277,9 @@ impl Catalog {
                 optional,
                 replace,
             } => {
+                if self.checkpoint.is_some() {
+                    return Err("sequences require an in-memory database".into());
+                }
                 if self.sequences.contains_key(&name) {
                     if optional {
                         return Ok(());

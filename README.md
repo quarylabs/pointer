@@ -177,7 +177,7 @@ returns 100 and 102. The name must be constant. NEXTVAL, CURRVAL and SETVAL
 return BIGINT. Sequence calls in column defaults run when the default is used;
 drop dependent defaults before dropping or replacing a sequence.
 DDL rolls back, but changes to an existing counter are visible to other
-connections immediately and survive rollback. No temporary sequences, custom
+connections immediately and survive rollback. Checkpoint-backed databases reject CREATE SEQUENCE. No temporary sequences, custom
 schemas, CASCADE or disk persistence.
 
 Each `Session::default()` creates an isolated database. `session.connect()`
