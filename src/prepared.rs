@@ -140,7 +140,10 @@ impl Parser {
                     _,
                     mut lookups,
                 ) if !items.is_empty() => {
-                    let source_types = if conflict.is_none() && params.returning_lookup_start == 0 {
+                    let source_types = if conflict.is_none()
+                        && !source.reads_table()
+                        && params.returning_lookup_start == 0
+                    {
                         source.insert_parameter_types(&params.slots)
                     } else {
                         None

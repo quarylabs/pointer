@@ -192,7 +192,7 @@ pub(super) struct Query {
 }
 
 impl Query {
-    fn reads_table(&self) -> bool {
+    pub(super) fn reads_table(&self) -> bool {
         self.terms.iter().any(|term| {
             let Term::Select { sources, .. } = term else {
                 return false;
@@ -215,9 +215,6 @@ impl Query {
         &self,
         slots: &HashMap<String, crate::prepared::Slot>,
     ) -> Option<Vec<(String, usize, Option<Type>)>> {
-        if self.reads_table() {
-            return None;
-        }
         if slots.is_empty() {
             return Some(vec![]);
         }
