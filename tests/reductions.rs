@@ -146,6 +146,72 @@ fn numeric_winners_use_the_declared_double_type() {
 }
 
 #[test]
+fn wide_integer_averages_round_after_division() {
+    let result = Session::default()
+        .execute_one(
+            "select avg(i), avg(-i::hugeint), avg(i+2)
+             from (values (9007199254740993),(0),(0)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Real(3002399751580331.),
+            Real(-3002399751580331.),
+            Real(3002399751580333.)
+        ]]
+    );
+}
+
+#[test]
+fn wide_integer_averages_preserve_precision_until_division() {
+    let result = Session::default()
+        .execute_one(
+            "select avg(i), avg(i::hugeint), avg(i::double), count(distinct i), sum(i), arg_max(i,-i)
+             from (values (9007199254740992),(1),(-9007199254740992)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Real(1. / 3.),
+            Real(1. / 3.),
+            Real(0.),
+            BigInt(3),
+            HugeInt(1),
+            BigInt(-9007199254740992)
+        ]]
+    );
+}
+
+#[test]
+fn direct_integer_reductions_match_filtered_scan() {
+    let mut db = Session::default();
+    db.execute("create table numbers(i bigint); insert into numbers values (NULL), (-4), (9007199254740993), (4)").unwrap();
+    let query = "select min(i), max(i), avg(i), count(*), count(i), sum(i) from numbers";
+    for suffix in ["", " where i is null or i is not null"] {
+        let result = db.execute_one(&format!("{query}{suffix}")).unwrap();
+        assert_eq!(
+            result.rows,
+            [vec![
+                BigInt(-4),
+                BigInt(9007199254740993),
+                Real(3002399751580331.),
+                BigInt(4),
+                BigInt(3),
+                HugeInt(9007199254740993)
+            ]]
+        );
+    }
+    let nulls = db
+        .execute_one(
+            "select min(i), max(i), avg(i), count(*), count(i) from (values (null),(null)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(nulls.rows, [vec![Null, Null, Null, BigInt(2), BigInt(0)]]);
+}
+
+#[test]
 fn positional_keys_are_independent_with_nulls_and_ties() {
     let result = Session::default()
         .execute_one(
