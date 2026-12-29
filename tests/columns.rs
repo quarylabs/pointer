@@ -269,3 +269,101 @@ fn repeated_selectors_compare_syntax_not_runtime_values() {
     let result = db.execute_one("select columns(* replace(i in (select 0/0) as i)) and columns(* replace(i in (select 0/0) as i)) as both_false from (select 1 i)").unwrap();
     assert_eq!(result.rows, [vec![Value::Bool(false)]]);
 }
+
+#[test]
+fn declared_names_are_disambiguated_before_regex_matching() {
+    let mut db = Session::default();
+    for (sql, names, values) in [
+        (
+            r#"select * from (select columns(*) as x from (select 1 a,2 b,3 c)) t(y)"#,
+            &["y", "x", "x_1"][..],
+            &["1", "2", "3"][..],
+        ),
+        (
+            r#"select columns('^C')::varchar from (select 42 Col1,13 Col2)"#,
+            &["Col1", "Col2"][..],
+            &["42", "13"][..],
+        ),
+        (
+            r#"select columns(*)::varchar from (select 42 Col1,13 Col2)"#,
+            &["Col1", "Col2"][..],
+            &["42", "13"][..],
+        ),
+        (
+            r#"select columns('^a$') from (select 1 a, 2 a)"#,
+            &["a"][..],
+            &["1"][..],
+        ),
+        (
+            r#"select columns(*) from (select 1 a,2 a,3 a_1)"#,
+            &["a", "a_1", "a_1_1"][..],
+            &["1", "2", "3"][..],
+        ),
+        (
+            r#"select columns('col([12])') as "Item_\1" from (select 1 col1,2 col2)"#,
+            &["Item_1", "Item_2"][..],
+            &["1", "2"][..],
+        ),
+        (
+            r#"select columns(*) from (select 1 as "A",2 as "a")"#,
+            &["A", "a_1"][..],
+            &["1", "2"][..],
+        ),
+        (
+            r#"select a_1 from (select columns(*) from (select 1 a,2 a))"#,
+            &["a_1"][..],
+            &["2"][..],
+        ),
+    ] {
+        let out = db.execute_one(sql).unwrap();
+        assert_eq!(out.names, names, "{sql}");
+        assert_eq!(out.rows.len(), 1);
+        assert_eq!(
+            out.rows[0]
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            values,
+            "{sql}"
+        );
+    }
+    assert!(
+        db.execute_one("select columns('^c')::varchar from (select 42 Col1,13 Col2)")
+            .is_err()
+    );
+}
+
+#[test]
+fn replacement_targets_fold_for_lookup_but_keep_declared_spelling() {
+    let mut db = Session::default();
+    for (sql, names, values) in [
+        (
+            "select columns(* replace(123 as A_1)) from (select 1 A,2 a,3 a_1)",
+            vec!["A", "A_1", "a_1_1"],
+            vec![1, 123, 3],
+        ),
+        (
+            "select columns(* replace(123 as a)) from (select 1 A,2 B) t,(select 3 a,4 D) u",
+            vec!["a", "B", "D"],
+            vec![123, 2, 4],
+        ),
+        (
+            "select columns(* replace(B as A)) from (select 1 a,2 B)",
+            vec!["A", "B"],
+            vec![2, 2],
+        ),
+        (
+            "select min(columns(* replace(A+B as a))) from (select 1 a,2 B)",
+            vec!["min((A + B))", "B"],
+            vec![3, 2],
+        ),
+    ] {
+        let out = db.execute_one(sql).unwrap();
+        assert_eq!(out.names, names, "{sql}");
+        assert_eq!(
+            out.rows,
+            [values.into_iter().map(Value::Int).collect::<Vec<_>>()],
+            "{sql}"
+        );
+    }
+}

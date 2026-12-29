@@ -41,7 +41,8 @@ or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
 
 SELECT expressions and aggregate arguments can expand COLUMNS using `*`,
 `table.*`, `EXCLUDE`, a literal regex (search) or a literal list of names.
-Expansion follows visible input order, using Pointer's ASCII-folded names.
+Expansion follows visible input order. Regexes match declared spelling;
+name lists and EXCLUDE bind case-insensitively.
 For example, `SELECT CAST(COLUMNS(*) AS VARCHAR) FROM (SELECT 42 AS a, 'x' AS b)`
 returns two text columns named a and b. Identical selectors in one expression
 pair by slot. Quoted aliases can use `\0` for the name and `\1`–`\9` for

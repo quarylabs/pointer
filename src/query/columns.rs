@@ -15,6 +15,7 @@ pub(crate) enum Selector {
 
 #[derive(Clone)]
 pub(crate) struct Replacement {
+    target: String,
     expr: Expr,
     syntax: Vec<Token>,
 }
@@ -131,13 +132,24 @@ impl Parser {
                 }
                 // Replacements are ordinary expressions, not another expansion.
                 let projection = self.projection_columns.take();
+                let outer = self.replacement_depth.replace(self.query_depth);
                 loop {
                     let syntax = self.replacement_syntax()?;
                     let expr = self.expr(0, depth)?;
                     self.require("as")?;
-                    let name = self.ident()?;
+                    let target = self.declared_name()?;
+                    let name = target.to_ascii_lowercase();
                     if exclude.contains(&name)
-                        || replace.insert(name, Replacement { expr, syntax }).is_some()
+                        || replace
+                            .insert(
+                                name,
+                                Replacement {
+                                    target,
+                                    expr,
+                                    syntax,
+                                },
+                            )
+                            .is_some()
                     {
                         return Err("duplicate or excluded REPLACE column".into());
                     }
@@ -145,6 +157,7 @@ impl Parser {
                         break;
                     }
                 }
+                self.replacement_depth = outer;
                 self.projection_columns = projection;
                 if list {
                     self.expect(Token::RParen)?;
@@ -196,18 +209,19 @@ fn visit(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> Result<()>) -> Result
 pub(super) fn unique_names(names: &mut [String]) {
     let mut seen = HashMap::new();
     for name in names {
-        if seen.contains_key(name) {
+        let folded = name.to_ascii_lowercase();
+        if seen.contains_key(&folded) {
             loop {
-                let suffix = seen.get_mut(name).unwrap();
+                let suffix = seen.get_mut(&folded).unwrap();
                 *suffix += 1;
                 let candidate = format!("{name}_{suffix}");
-                if !seen.contains_key(&candidate) {
+                if !seen.contains_key(&candidate.to_ascii_lowercase()) {
                     *name = candidate;
                     break;
                 }
             }
         }
-        seen.insert(name.clone(), 0usize);
+        seen.insert(name.to_ascii_lowercase(), 0usize);
     }
 }
 
@@ -379,40 +393,45 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
                 continue;
             };
             let name = &binding.name;
-            let listed = required.contains(name);
-            if listed {
-                found.insert(name);
+            let folded = name.to_ascii_lowercase();
+            let listed = required.get(&folded);
+            if let Some(key) = listed {
+                found.insert(key.clone());
             }
-            if listed != include || regex.as_ref().is_some_and(|r| !r.is_match(name)) {
+            if listed.is_some() != include || regex.as_ref().is_some_and(|r| !r.is_match(name)) {
                 continue;
             }
-            let mut replacement = replacements.get_mut(name).map(|r| &mut r.expr);
+            let replacement = replacements.get_mut(&folded);
             // A replacement consumes its name once even across multiple sources.
-            if replacement.is_some() && !found.insert(name) {
+            if replacement.is_some() && !found.insert(folded) {
                 continue;
             }
             remaining = remaining.checked_sub(1).ok_or("COLUMNS expansion limit")?;
             let mut copy_cost = cost;
-            if let Some(expr) = replacement.as_deref_mut() {
-                visit(expr, &mut |x| {
+            let original = Expr::Slot(slot);
+            let (value, target) = if let Some(r) = replacement {
+                visit(&mut r.expr, &mut |x| {
                     copy_cost += occurrences * node_cost(x);
                     Ok(())
                 })?;
-            }
+                (&r.expr, &r.target)
+            } else {
+                (&original, name)
+            };
             bytes = bytes
                 .checked_sub(copy_cost)
                 .ok_or("COLUMNS expansion limit")?;
-            let original = Expr::Slot(slot);
-            let value = replacement.as_deref().unwrap_or(&original);
             let mut output = item.substitute(value)?;
             // A bare replacement keeps its target. Wrapped expressions inherit a
             // column reference's name, or render the substituted expression.
             let label = match (value, alias.as_deref()) {
                 (Expr::Slot(_), _) => output_name(alias.as_deref(), name, regex.as_ref())?,
-                (_, None) if matches!(item, Item::Expression(Expr::Columns(_), _)) => name.clone(),
+                (_, None) if matches!(item, Item::Expression(Expr::Columns(_), _)) => {
+                    target.clone()
+                }
                 (Expr::Column(_, column), alias) => output_name(alias, column, None)?,
                 (_, Some(alias)) => alias.to_owned(),
-                (_, None) => output.replacement_label().unwrap_or_else(|| name.clone()),
+                (_, None) => output.replacement_label().unwrap_or_else(|| target.clone()),
             };
             bytes = bytes
                 .checked_sub(label.len())
@@ -420,7 +439,7 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
             *output.projection_alias() = Some(label);
             expanded.push(output);
         }
-        if let Some(missing) = replacements.keys().find(|n| !found.contains(n)) {
+        if let Some(missing) = replacements.keys().find(|n| !found.contains(*n)) {
             return Err(format!("unknown REPLACE column {missing}"));
         }
         required.retain(|n| !found.contains(n));
