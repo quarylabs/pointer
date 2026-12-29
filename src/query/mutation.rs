@@ -262,15 +262,9 @@ impl StoredTable {
         projection.set_count(affected)?;
         if affected != 0 {
             // Replace the entire snapshot, including its dense ID space.
-            let mut next = self.clone();
-            next.schema = Arc::new(());
-            next.next_id = remaining as u64;
-            next.batch = batch;
-            if remaining <= super::MAX_PRODUCT_ROWS {
-                next.table = next.page(0, remaining)?;
-                next.batch = None;
-            }
-            *self = next;
+            self.schema = Arc::new(());
+            self.next_id = remaining as u64;
+            self.batch = batch;
         }
         Ok(projection.result)
     }
@@ -728,7 +722,10 @@ impl Catalog {
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
-        if stored.range_batch().is_some() && source.is_none() {
+        if stored.range_batch().is_some()
+            && stored.len() > super::MAX_PRODUCT_ROWS
+            && source.is_none()
+        {
             if let Mutation::Delete(filter, returning) = change {
                 if !returning.is_empty() {
                     return Err("cross product limit".into());

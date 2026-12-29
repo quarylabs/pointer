@@ -160,10 +160,14 @@ fn small_delete_survivors_resume_ordinary_table_operations() {
     let mut db = Session::default();
     db.execute(
         "create table t as select * from range(1000001) r(i);
-                delete from t where i>0;
-                insert into t values (2)",
+                delete from t where i>0",
     )
     .unwrap();
+    assert_eq!(
+        db.execute_one("select min(i) from t").unwrap().rows,
+        [vec![BigInt(0)]]
+    );
+    db.execute_one("insert into t values (2)").unwrap();
     assert_eq!(
         db.execute_one("select min(i),max(i) from t").unwrap().rows,
         [vec![BigInt(0), BigInt(2)]]

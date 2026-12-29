@@ -2065,6 +2065,7 @@ impl Catalog {
             && let Relation::Table(name) = &from.first.relation
             && let Some(table) = self.tables.get(name)
             && let Some(range) = table.range_batch()
+            && range.len > MAX_PRODUCT_ROWS
         {
             Some((table, range))
         } else {

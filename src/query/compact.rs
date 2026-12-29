@@ -240,7 +240,7 @@ impl StoredTable {
 
     pub(super) fn expand(&mut self, additional: usize) -> Result<()> {
         if let Some(batch) = &self.batch {
-            if matches!(**batch, Batch::Range(_)) {
+            if matches!(**batch, Batch::Range(_)) && self.len() > MAX_PRODUCT_ROWS {
                 return Err("cross product limit".into());
             }
             let tail = self.page(self.table.data.rows.len(), batch.len())?;
@@ -254,6 +254,20 @@ impl StoredTable {
         }
         Ok(())
     }
+}
+
+#[test]
+fn compact_delete_defers_expansion_until_an_ordinary_write() {
+    let mut db = crate::Session::default();
+    db.execute(
+        "create table t as select * from range(1000001) r(i);
+                delete from t where i = 0",
+    )
+    .unwrap();
+    let catalog = db.committed.lock().unwrap();
+    let stored = &catalog.tables["t"];
+    assert_eq!(stored.range_batch().unwrap().len, MAX_PRODUCT_ROWS);
+    assert!(stored.table.data.rows.is_empty());
 }
 
 #[test]
