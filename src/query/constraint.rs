@@ -86,7 +86,7 @@ impl Parser {
                     tokens.push(token);
                 }
                 // Reject malformed batches before any statement executes.
-                parse_check(&tokens)?;
+                parse_check(tokens.clone())?;
                 checks.push(tokens);
                 continue;
             }
@@ -126,9 +126,9 @@ pub(super) struct Checks {
     predicates: Vec<Expr>,
 }
 
-fn parse_check(tokens: &[Token]) -> Result<Expr> {
+fn parse_check(tokens: Vec<Token>) -> Result<Expr> {
     let mut parser = Parser {
-        tokens: tokens.to_vec().into_iter(),
+        tokens: tokens.into_iter(),
         ..Default::default()
     };
     let expr = parser.expr(0, 0)?;
@@ -151,7 +151,7 @@ impl CheckSource {
             .collect();
         let mut predicates = vec![];
         for tokens in &self.expressions {
-            let mut expr = parse_check(tokens)?;
+            let mut expr = parse_check(tokens.clone())?;
             expr.bind(&bindings, types)?;
             predicates.push(expr);
         }
