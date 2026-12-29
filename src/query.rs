@@ -577,6 +577,13 @@ enum Join {
 }
 
 impl Join {
+    fn is_existence(self) -> bool {
+        matches!(
+            self,
+            Self::Semi | Self::Anti | Self::AsofSemi | Self::AsofAnti
+        )
+    }
+
     fn is_asof(self) -> bool {
         matches!(
             self,
@@ -739,10 +746,7 @@ impl Input<'_> {
         let left_width = self.columns.len();
         let right_width = right.columns.len();
         let left_names = self.names.len();
-        let existence = matches!(
-            kind,
-            Join::Semi | Join::Anti | Join::AsofSemi | Join::AsofAnti
-        );
+        let existence = kind.is_existence();
         let mut predicates = vec![];
         let mut coalesce = vec![];
         self.columns.extend_from_slice(&right.columns);
@@ -2194,7 +2198,7 @@ impl Catalog {
                             chain
                                 .joins
                                 .iter()
-                                .filter(|(kind, _, _)| !matches!(kind, Join::Semi | Join::Anti))
+                                .filter(|(kind, _, _)| !kind.is_existence())
                                 .map(|(_, source, _)| source),
                         )
                     })

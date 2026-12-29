@@ -164,6 +164,20 @@ fn existence_binds_both_inputs_but_exposes_only_the_left() {
 }
 
 #[test]
+fn hidden_right_alias_can_be_reused_for_a_qualified_star() {
+    for (kind, y) in [("semi", 1), ("anti", 3)] {
+        let sql = format!(
+            "select r.* from (values (2)) l(x)
+             asof {kind} join (values ({y})) r(y) on x > y
+             cross join (values (4)) r(z)"
+        );
+        let result = Session::default().execute_one(&sql).unwrap();
+        assert_eq!(result.names, ["z"]);
+        assert_eq!(result.rows, [vec![Int(4)]]);
+    }
+}
+
+#[test]
 fn require_one_cross_input_ordering_even_without_rows() {
     for condition in ["x = y", "x > 0 and y <= 1", "x + y < 1", "x > y and y < x"] {
         let sql = format!(
