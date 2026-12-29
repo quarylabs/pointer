@@ -324,11 +324,11 @@ pub(super) enum Term {
     Describe(String),
     Values(Vec<Vec<Expr>>),
     Select {
-        distinct: bool,
+        distinct: Option<Vec<Expr>>,
         items: Vec<Item>,
         sources: Vec<FromItem>,
         filter: Option<Expr>,
-        group: Option<Expr>,
+        group: Option<Box<Expr>>,
         qualify: Option<Box<Qualify>>,
     },
 }
@@ -1072,10 +1072,22 @@ impl Parser {
                 } else {
                     !self.keyword("select")
                 };
-                let distinct = !implicit_star && self.keyword("distinct");
-                if distinct && self.keyword("on") {
-                    return Err("DISTINCT ON is not supported".into());
-                }
+                let distinct = if !implicit_star && self.keyword("distinct") {
+                    let mut keys = vec![];
+                    if self.keyword("on") {
+                        self.expect(Token::LParen)?;
+                        loop {
+                            keys.push(self.expr(0, 0)?);
+                            if !self.eat(Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(Token::RParen)?;
+                    }
+                    Some(keys)
+                } else {
+                    None
+                };
                 let mut items = vec![];
                 loop {
                     if implicit_star {
@@ -1112,7 +1124,7 @@ impl Parser {
                 };
                 let group = if self.keyword("group") {
                     self.require("by")?;
-                    Some(self.expr(0, 0)?)
+                    Some(Box::new(self.expr(0, 0)?))
                 } else {
                     None
                 };
@@ -1335,6 +1347,12 @@ impl Parser {
     }
 }
 
+struct SelectContext {
+    prior_rows: usize,
+    on: Vec<Expr>,
+    slots: Vec<usize>,
+}
+
 const MAX_TOP_N: usize = 64;
 
 fn page_indices(
@@ -1433,7 +1451,7 @@ impl Query {
     fn direct_scan(&self) -> Option<&str> {
         if let [
             Term::Select {
-                distinct: false,
+                distinct: None,
                 items,
                 sources,
                 filter: None,
@@ -1477,7 +1495,7 @@ impl Catalog {
     fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
         let [
             Term::Select {
-                distinct: false,
+                distinct: None,
                 items,
                 sources,
                 filter: None,
@@ -1804,19 +1822,51 @@ impl Catalog {
                     qualify,
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
-                    let prior = if distinct { 0 } else { result.rows.len() };
-                    let mut table = self.select(items, sources, filter, group, qualify, prior)?;
-                    if distinct {
+                    let deduplicate = distinct.is_some();
+                    let mut context = SelectContext {
+                        prior_rows: if deduplicate { 0 } else { result.rows.len() },
+                        on: distinct.unwrap_or_default(),
+                        slots: vec![],
+                    };
+                    let ordered_distinct = !context.on.is_empty() && !union && !q.order.is_empty();
+                    let mut table = self.select(
+                        items,
+                        sources,
+                        filter,
+                        group.map(|key| *key),
+                        qualify,
+                        &mut context,
+                    )?;
+                    if ordered_distinct {
+                        // A UNION's ORDER BY belongs to the combined result, not its branches.
+                        let compare = order_by(
+                            &q.order,
+                            std::slice::from_ref(&table.data.names),
+                            &table.data.rows,
+                            &table.types,
+                        )?;
+                        table.data.rows.sort_by(compare);
+                        q.order.clear();
+                    }
+                    if deduplicate {
                         has_distinct = true;
+                        let width = table.data.names.len();
+                        if context.slots.is_empty() {
+                            context.slots.extend(0..width);
+                        }
                         let mut seen = HashSet::new();
-                        table.data.rows.retain(|row| {
-                            seen.insert(
-                                row.iter()
-                                    .zip(&table.types)
-                                    .map(|(value, &ty)| GroupKey::typed(value, ty))
+                        table.data.rows.retain_mut(|row| {
+                            let keep = seen.insert(
+                                context
+                                    .slots
+                                    .iter()
+                                    .map(|&i| GroupKey::typed(&row[i], table.types[i]))
                                     .collect::<Vec<_>>(),
-                            )
+                            );
+                            row.truncate(width);
+                            keep
                         });
+                        table.types.truncate(width);
                     }
                     table
                 }
@@ -1995,8 +2045,9 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        prior_rows: usize,
+        context: &mut SelectContext,
     ) -> Result<Table> {
+        let prior_rows = context.prior_rows;
         let mut types = vec![];
         for item in &items {
             if let Item::QualifiedStar(table) = item {
@@ -2134,6 +2185,30 @@ impl Catalog {
                     exprs.push(x);
                 }
             }
+        }
+        // Keep non-projected keys alongside each row until representative selection.
+        for mut key in context.on.drain(..) {
+            let slot = if let Expr::Literal(v) = &key
+                && let Some(n) = v.integer()
+            {
+                if !(1..=out.names.len() as i128).contains(&n) {
+                    return Err("DISTINCT ON position out of range".into());
+                }
+                n as usize - 1
+            } else if let Expr::Column(None, name) = &key
+                && let Some(i) = out.names.iter().position(|n| n == name)
+            {
+                if out.names[i + 1..].contains(name) {
+                    return Err(format!("ambiguous DISTINCT ON column {name}"));
+                }
+                i
+            } else {
+                key.bind(&names, &columns)?;
+                types.push(key.ty(&columns));
+                exprs.push(key);
+                exprs.len() - 1
+            };
+            context.slots.push(slot);
         }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();

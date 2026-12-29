@@ -150,7 +150,75 @@ fn distinct_precedes_top_n_and_stays_local_to_each_select() {
             .rows,
         [vec![Int(2)]]
     );
-    assert!(db.execute_one("select distinct on (x) x from t").is_err());
+    assert_eq!(
+        db.execute_one("select distinct on (x) x from t order by x")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)], vec![Int(3)]]
+    );
+}
+
+#[test]
+fn distinct_on_orders_before_selection_and_outer_filtering() {
+    let mut db = Session::default();
+    db.execute("create table foo(a int, b int); insert into foo values (1,1),(2,1),(2,2)")
+        .unwrap();
+    let inner = "select distinct on (a) a,b from foo order by a,b desc";
+    assert_eq!(
+        db.execute_one(&format!("select * from ({inner}) sub"))
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(1)], vec![Int(2), Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one(&format!("select * from ({inner}) sub where b <> 2"))
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(1)]]
+    );
+    assert_eq!(
+        db.execute_one("select distinct on (1) * from foo order by a desc,b desc limit 1 offset 1")
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(1)]]
+    );
+    assert_eq!(
+        db.execute_one("select distinct on (a) * from foo union all select 3,3 order by b desc,a")
+            .unwrap()
+            .rows,
+        [
+            vec![Int(3), Int(3)],
+            vec![Int(1), Int(1)],
+            vec![Int(2), Int(1)]
+        ]
+    );
+}
+
+#[test]
+fn distinct_on_binds_hidden_keys_without_exposing_them() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select * from (select distinct on (t.k+1, label) v, tag as label
+         from (select * from (values (1,1,0),(1,2,0),(1,3,1)) s(k,v,tag) order by v desc) t
+         ) d order by v",
+        )
+        .unwrap();
+    assert_eq!(result.names, ["v", "label"]);
+    assert_eq!(result.rows, [vec![Int(2), Int(0)], vec![Int(3), Int(1)]]);
+    assert_eq!(
+        db.execute_one("select distinct on (k) * from (values(null,1),(null,null),(2,5),(2,4)) t(k,v) order by 2 nulls first")
+            .unwrap().rows,
+        [vec![Null, Null], vec![Int(2), Int(4)]]
+    );
+    for sql in [
+        "select distinct on () 1",
+        "select distinct on (2) 1",
+        "select distinct on (missing) 1",
+        "select distinct on (k) v from (values(1,2)) t(k,v) order by 2",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
 }
 
 #[test]

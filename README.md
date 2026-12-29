@@ -33,6 +33,10 @@ override the setting per key. This also applies to window ORDER BY.
 Pointer has only a session default, so unlike DuckDB, unqualified assignments
 and resets affect the same setting as SET SESSION and RESET SESSION.
 Quote "all" to sort by a column of that name.
+SELECT DISTINCT ON (keys) retains the first row per key after the SELECT's
+ORDER BY, or in input order without one. Keys can be output names, one-based
+positions or input expressions. Unselected keys stay hidden. A UNION ALL's
+final ORDER BY does not affect which rows its branches keep.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
