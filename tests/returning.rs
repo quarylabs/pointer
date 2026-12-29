@@ -224,3 +224,20 @@ fn direct_values_binds_order_names_in_insert_column_order() {
         assert_eq!(db.execute_one(&sql).unwrap().rows, [expected]);
     }
 }
+
+#[test]
+fn boolean_values_sort_after_numeric_conversion() {
+    let mut db = Session::default();
+    db.execute("create table t(b boolean)").unwrap();
+    let out = db
+        .execute_one("insert into t values (false),(2) order by 1 limit 1 returning *")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(false)]]);
+    let out = db
+        .execute_one("insert into t values (-2),(0),(0.1) order by 1 returning *")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Bool(false)], vec![Bool(true)], vec![Bool(true)]]
+    );
+}
