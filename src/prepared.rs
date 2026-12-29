@@ -1,4 +1,5 @@
-use super::variables::Lookup;
+use super::query::{Returning, Statement};
+use super::variables::{Action as SqlAction, Lookup};
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
@@ -10,12 +11,24 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 #[derive(Default)]
 pub(super) struct Parameters {
     occurrences: Vec<String>,
+    pub(super) returning_lookup_start: usize,
+    pub(super) returning_parameter: bool,
     highest_position: usize,
     slots: HashMap<String, Slot>,
 }
 
+pub(super) struct InsertReturning {
+    table: String,
+    alias: Option<String>,
+    items: Vec<Returning>,
+    has_parameter: bool,
+    cache_types: bool,
+    threads: Option<Arc<OnceLock<i32>>>,
+    lookups: Vec<Lookup>,
+}
+
 pub(super) enum Action {
-    Prepare(String, Box<Pending>),
+    Prepare(String, Box<Entry>, Option<Box<InsertReturning>>),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -26,12 +39,6 @@ pub(super) enum Action {
 }
 
 struct Template(Vec<Token>);
-
-pub(super) struct Pending {
-    template: Template,
-    statement: super::query::Statement,
-    params: Parameters,
-}
 
 impl Parameters {
     fn named(&self) -> bool {
@@ -107,19 +114,43 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            let (Command::Sql(super::variables::Action::Statement(statement), ..), params) =
-                template.instantiate()?
-            else {
-                unreachable!("templates only contain SQL statements");
+            let (command, params) = template.instantiate()?;
+            let mut result_types = None;
+            let returning = match command {
+                Command::Sql(
+                    SqlAction::Statement(Statement::Insert(
+                        table,
+                        _,
+                        source,
+                        alias,
+                        conflict,
+                        items,
+                    )),
+                    threads,
+                    _,
+                    mut lookups,
+                    _,
+                ) if !items.is_empty() => {
+                    Some(Box::new(InsertReturning {
+                        threads,
+                        // Source and conflict lookups can still depend on EXECUTE arguments.
+                        lookups: lookups.split_off(params.returning_lookup_start),
+                        table,
+                        alias,
+                        items,
+                        has_parameter: params.returning_parameter,
+                        cache_types: conflict.is_none()
+                            && (params.slots.is_empty() || source.is_values()),
+                    }))
+                }
+                Command::Sql(SqlAction::Statement(stmt), threads, _, _, _) => {
+                    result_types = Entry::result_types(stmt, params.slots.len(), threads.is_some());
+                    None
+                }
+                _ => unreachable!("templates only contain SQL statements"),
             };
-            return Ok(Some(Action::Prepare(
-                name,
-                Box::new(Pending {
-                    template,
-                    statement,
-                    params,
-                }),
-            )));
+            let entry = Entry::new(template, params, result_types);
+            return Ok(Some(Action::Prepare(name, Box::new(entry), returning)));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -158,10 +189,31 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, pending) => {
-                // A preceding statement in this batch may have created the target.
-                let entry = Entry::new(*pending, self);
-                self.prepared.insert(name, entry);
+            Action::Prepare(name, mut entry, returning) => {
+                if let Some(insert) = returning {
+                    let insert = *insert;
+                    if insert.has_parameter {
+                        return Err("Unexpected prepared parameter. This type of statement can't be prepared!".into());
+                    }
+                    if let Some(value) = insert.threads {
+                        value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                    }
+                    self.resolve_variables(insert.lookups)?;
+                    let types = self.with_catalog(true, |catalog, _| {
+                        let table = catalog
+                            .tables
+                            .get(&insert.table)
+                            .ok_or_else(|| format!("unknown table {}", insert.table))?;
+                        table.bind_returning(
+                            insert.alias.as_deref().unwrap_or(&insert.table),
+                            insert.items,
+                        )
+                    })?;
+                    if insert.cache_types {
+                        entry.result_types = type_list(types);
+                    }
+                }
+                self.prepared.insert(name, *entry);
             }
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
@@ -214,18 +266,17 @@ pub(super) struct Entry {
     result_types: Value,
 }
 
+fn type_list(types: Option<Vec<String>>) -> Value {
+    types.map_or(Value::Null, |types| {
+        Value::TextList(types.into_iter().map(Some).collect())
+    })
+}
+
 impl Entry {
-    fn new(pending: Pending, session: &Session) -> Self {
-        let Pending {
-            template,
-            statement: stmt,
-            params,
-        } = pending;
+    fn new(template: Template, params: Parameters, types: Option<Vec<String>>) -> Self {
         let count = params.slots.len();
         let statement = render(&template.0, params.occurrences);
-        let result_types = Self::result_types(stmt, count, session).map_or(Value::Null, |types| {
-            Value::TextList(types.into_iter().map(Some).collect())
-        });
+        let result_types = type_list(types);
         Entry {
             template,
             statement,
@@ -241,20 +292,17 @@ impl Entry {
     fn result_types(
         stmt: super::query::Statement,
         count: usize,
-        session: &Session,
+        depends_on_threads: bool,
     ) -> Option<Vec<String>> {
         use super::query::{Mutation, Statement};
         match stmt {
-            Statement::Insert(.., returning)
-            | Statement::Mutate(
+            Statement::Insert(_, _, source, ..) if count > 0 && !source.is_values() => None,
+            Statement::Insert(..) => Some(vec!["BIGINT".into()]),
+            Statement::Mutate(
                 _,
                 Mutation::Update { returning, .. } | Mutation::Delete(_, returning),
             ) if returning.is_empty() => Some(vec!["BIGINT".into()]),
-            Statement::Insert(name, _, _, alias, _, returning) => {
-                let (table, dropped) = session.prepared_target(&name)?;
-                table.returning_types(alias.as_deref().unwrap_or(&name), returning, dropped)
-            }
-            Statement::Read(query) if count == 0 => {
+            Statement::Read(query) if count == 0 && !depends_on_threads => {
                 // A scan of mutable database state must rebind on EXECUTE.
                 // Bind against an empty catalog: no stored rows or external readers.
                 let schema = super::Catalog {

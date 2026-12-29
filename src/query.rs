@@ -5,7 +5,7 @@ mod reduction;
 mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, QueryMode, Result, Token, Type, Value};
-pub(super) use mutation::{Mutation, PendingAppend, StoredTable};
+pub(super) use mutation::{Mutation, PendingAppend, Returning, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -971,6 +971,19 @@ impl Parser {
             };
             let query = self.query(0)?;
             let conflict = self.conflict_clause()?;
+            // Only ON CONFLICT introduces the target alias into DuckDB's binder.
+            let alias = alias.filter(|_| conflict.is_some());
+            if self.at_keyword(0, "returning")
+                && let Some(params) = &mut self.parameters
+            {
+                params.returning_lookup_start = self.lookups.len();
+                // RETURNING ends the single-statement template. Count repeated slots too.
+                params.returning_parameter = self
+                    .tokens
+                    .as_slice()
+                    .iter()
+                    .any(|t| matches!(t, Token::Placeholder(_)));
+            }
             Ok(Statement::Insert(
                 name,
                 columns,
@@ -2343,6 +2356,12 @@ fn prepared_table(snapshot: super::prepared::Snapshot, pg: bool) -> Table {
     }
 }
 
+impl Query {
+    pub(super) fn is_values(&self) -> bool {
+        matches!(self.terms.as_slice(), [Term::Values(_)])
+    }
+}
+
 impl Catalog {
     pub(super) fn prepared_types(&self, query: Query) -> Option<Vec<String>> {
         self.query(query)
@@ -2357,7 +2376,7 @@ impl Catalog {
 impl Type {
     fn prepared_name(self) -> Option<String> {
         match self {
-            Type::Null => Some("INTEGER".into()),
+            Type::Null => Some(r#""NULL""#.into()),
             _ => self.sql_name().ok(),
         }
     }

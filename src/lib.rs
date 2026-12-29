@@ -440,6 +440,7 @@ impl Expr {
                 slot.get().map_or(Type::Mixed, |bound| bound.0)
             }
             Self::Literal(v) => v.ty(),
+            Self::Threads(_) if metadata => Type::BigInt,
             Self::Threads(_) => Type::Int,
             Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
@@ -458,8 +459,7 @@ impl Expr {
                     r.infer_type(columns, metadata),
                 ) {
                     (Type::Float, Type::Float) => Type::Float,
-                    // Only two FLOAT operands preserve FLOAT. Metadata cannot
-                    // assume a mixed input or unbound argument excludes FLOAT.
+                    (Type::Float, t) | (t, Type::Float) if metadata && t.integer() => Type::Float,
                     (Type::Mixed, Type::Mixed | Type::Float) | (Type::Float, Type::Mixed)
                         if metadata && *op == Token::Div =>
                     {

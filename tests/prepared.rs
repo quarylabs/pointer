@@ -329,9 +329,7 @@ fn insert_returning_binds_the_transaction_schema_without_writing_or_evaluating()
     db.execute(
         "begin; create table t(i int, label varchar);
          prepare p as insert into t values (?, 'ok') returning t.*, i+1 as next_i, i>0;
-         prepare bad as insert into t values (2, 'bad') returning cast(label as integer);
-         prepare unknown_result as insert into t values (3, 'x') returning ?;
-         prepare unresolved as insert into missing values (4) returning *",
+         prepare bad as insert into t values (2, 'bad') returning cast(label as integer)",
     )
     .unwrap();
     for source in [
@@ -350,8 +348,6 @@ fn insert_returning_binds_the_transaction_schema_without_writing_or_evaluating()
                     Text("p".into()),
                     types(&["INTEGER", "VARCHAR", "INTEGER", "BOOLEAN"])
                 ],
-                vec![Text("unknown_result".into()), Null],
-                vec![Text("unresolved".into()), Null],
             ]
         );
     }
@@ -365,6 +361,26 @@ fn insert_returning_binds_the_transaction_schema_without_writing_or_evaluating()
         [vec![Int(1)]]
     );
     assert!(db.execute_one("execute bad").is_err());
+}
+
+#[test]
+fn failed_insert_binding_does_not_publish_metadata() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int, label varchar)")
+        .unwrap();
+    for sql in [
+        "prepare unknown_result as insert into t values (3, 'x') returning ?",
+        "prepare unresolved as insert into missing values (4) returning *",
+    ] {
+        assert!(db.execute_one(sql).is_err());
+    }
+    assert!(
+        db.execute_one("select * from duckdb_prepared_statements()")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
 }
 
 #[test]
@@ -398,12 +414,15 @@ fn metadata_does_not_promise_double_for_mixed_float_division() {
 }
 
 #[test]
-fn integer_division_is_double_even_before_parameter_binding() {
+fn integer_division_metadata_accepts_source_not_projection_parameters() {
     let mut db = Session::default();
-    db.execute(
-        "create table t(i int); prepare p as insert into t values (4) returning i / ?, ? / i",
-    )
-    .unwrap();
+    db.execute_one("create table t(i int)").unwrap();
+    assert!(
+        db.execute_one("prepare p as insert into t values (4) returning i / ?, ? / i")
+            .is_err()
+    );
+    db.execute_one("prepare p as insert into t values (?) returning i / 2, 8 / i")
+        .unwrap();
     assert_eq!(
         db.execute_one("select result_types from duckdb_prepared_statements()")
             .unwrap()
@@ -411,7 +430,7 @@ fn integer_division_is_double_even_before_parameter_binding() {
         [vec![types(&["DOUBLE", "DOUBLE"])]]
     );
     assert_eq!(
-        db.execute_one("execute p(2::float, 8)").unwrap().rows,
+        db.execute_one("execute p(4)").unwrap().rows,
         [vec![Real(2.), Real(2.)]]
     );
 }
@@ -451,23 +470,24 @@ fn fixed_aggregate_types_survive_mixed_float_division() {
 }
 
 #[test]
-fn returning_division_depends_on_the_bound_parameter_type() {
+fn returning_division_binds_float_and_double_without_projection_parameters() {
     let mut db = Session::default();
-    db.execute("create table t(f float); prepare p as insert into t values (4) returning f / ?")
+    db.execute_one("create table t(f float)").unwrap();
+    assert!(
+        db.execute_one("prepare p as insert into t values (4) returning f / ?")
+            .is_err()
+    );
+    db.execute_one("prepare p as insert into t values (?) returning f / 2::float, f / 2::double")
         .unwrap();
     assert_eq!(
         db.execute_one("select result_types from duckdb_prepared_statements()")
             .unwrap()
             .rows,
-        [vec![Null]]
+        [vec![types(&["FLOAT", "DOUBLE"])]]
     );
     assert_eq!(
-        db.execute_one("execute p(2::float)").unwrap().rows,
-        [vec![Float(2.)]]
-    );
-    assert_eq!(
-        db.execute_one("execute p(2::double)").unwrap().rows,
-        [vec![Real(2.)]]
+        db.execute_one("execute p(4)").unwrap().rows,
+        [vec![Float(2.), Real(2.)]]
     );
 }
 
@@ -573,48 +593,87 @@ fn skipped_ctas_binds_the_visible_prepared_view() {
 }
 
 #[test]
-fn returning_metadata_uses_the_execution_target_alias() {
+fn returning_metadata_uses_the_execution_target_scope() {
     let mut db = Session::default();
+    db.execute_one("create table t(i int primary key)").unwrap();
+    assert!(
+        db.execute_one("prepare p as insert into t as a values (1) returning a.i")
+            .is_err()
+    );
     db.execute(
-        "create table t(i int);
-        prepare p as insert into t as a values (1) returning a.i;
-        prepare q as insert into t as a values (2) returning t.i",
+        "prepare p as insert into t as a values (1) returning t.i;
+                prepare q as insert into t as a values (2) on conflict do nothing returning a.i",
     )
     .unwrap();
     assert_eq!(
-        db.execute_one(
-            "select result_types from (select * from duckdb_prepared_statements() order by name) m"
-        )
-        .unwrap()
-        .rows,
-        [vec![types(&["INTEGER"])], vec![Null]]
+        db.execute_one("select name,result_types from duckdb_prepared_statements() order by name")
+            .unwrap()
+            .rows,
+        [
+            vec![Text("p".into()), types(&["INTEGER"])],
+            vec![Text("q".into()), Null]
+        ]
     );
     assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(1)]]);
-    assert!(db.execute_one("execute q").is_err());
+    assert_eq!(db.execute_one("execute q").unwrap().rows, [vec![Int(2)]]);
 }
 
 #[test]
-fn conditional_returning_keeps_unbound_float_width_unknown() {
+fn conditional_returning_rejects_nested_parameters_without_replacing_metadata() {
+    let mut db = Session::default();
+    db.execute("create table t(f float); prepare p as insert into t values (?) returning f")
+        .unwrap();
     for expr in [
         "nullif(f / ?,0)",
         "case when true then f / ? end",
         "coalesce(f / ?,null)",
     ] {
-        let mut db = Session::default();
-        db.execute(&format!(
-            "create table t(f float); prepare p as insert into t values (4) returning {expr}"
-        ))
-        .unwrap();
+        assert!(
+            db.execute_one(&format!(
+                "prepare p as insert into t values (4) returning {expr}"
+            ))
+            .is_err()
+        );
         assert_eq!(
             db.execute_one("select result_types from duckdb_prepared_statements()")
                 .unwrap()
                 .rows,
-            [vec![Null]],
+            [vec![types(&["FLOAT"])]],
             "{expr}"
         );
+    }
+    assert_eq!(
+        db.execute_one("execute p(2::float)").unwrap().rows,
+        [vec![Float(2.)]]
+    );
+}
+
+#[test]
+fn returning_metadata_distinguishes_unresolved_lists_and_sql_null_types() {
+    let mut db = Session::default();
+    db.execute("create table t(i int);
+        prepare a as insert into t select ? returning i;
+        prepare b as insert into t select 3 returning i;
+        prepare c as insert into t values (?) returning current_setting('threads'), i / 2::float, null,
+            getvariable('absent'), coalesce(i,getvariable('absent'))").unwrap();
+    for source in [
+        "pg_catalog.pg_prepared_statements",
+        "duckdb_prepared_statements()",
+    ] {
         assert_eq!(
-            db.execute_one("execute p(2::float)").unwrap().rows,
-            [vec![Float(2.)]]
+            db.execute_one(&format!(
+                "select name,result_types from {source} order by name"
+            ))
+            .unwrap()
+            .rows,
+            [
+                vec![Text("a".into()), Null],
+                vec![Text("b".into()), types(&["INTEGER"])],
+                vec![
+                    Text("c".into()),
+                    types(&["BIGINT", "FLOAT", r#""NULL""#, r#""NULL""#, "INTEGER"])
+                ],
+            ]
         );
     }
 }
@@ -628,4 +687,106 @@ fn skipped_ctas_binds_nested_conditionals_like_execution() {
     db.execute_one(sql).unwrap();
     db.execute_one(sql).unwrap();
     assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 1);
+}
+
+#[test]
+fn insert_returning_binds_before_registration_without_running_the_insert() {
+    let mut db = Session::default();
+    db.execute(
+        "begin; create table t(i integer primary key);
+         prepare p as insert into t as a select ? returning t.i, t.*, '?', i+1",
+    )
+    .unwrap();
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
+    db.execute_one("commit").unwrap();
+
+    for expr in [
+        "a.i",
+        "a.*",
+        "missing",
+        "getvariable(missing)",
+        "getvariable(12)",
+        "case when true then i else a.i end",
+    ] {
+        let sql = format!("prepare p as insert into t as a values (1) returning {expr}");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("execute p(3)").unwrap().rows,
+        [[Int(3), Int(3), Text("?".into()), Int(4)]]
+    );
+
+    db.execute_one("prepare b as insert into t values (5) returning 'bad'::integer")
+        .unwrap();
+    assert!(db.execute_one("execute b").is_err());
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(3)]]);
+}
+
+#[test]
+fn insert_returning_rejects_even_nested_and_reused_parameters_at_prepare() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i integer)").unwrap();
+    for expr in [
+        "?",
+        "i / ?",
+        "? / i",
+        "i, ?::integer",
+        "nullif(i, ?)",
+        "coalesce(i, ?)",
+        "case when true then i else ? end",
+        "case when ? then i else 0 end",
+        "getvariable(?)",
+        "$1",
+        "$x",
+    ] {
+        let sql = format!("prepare bad as insert into t values (1) returning {expr}");
+        let err = db.execute_one(&sql).unwrap_err();
+        assert!(
+            err.contains("Unexpected prepared parameter"),
+            "{sql}: {err}"
+        );
+    }
+    for slot in ["$1", "$x"] {
+        let sql = format!("prepare bad as insert into t values ({slot}) returning i + {slot}");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+    assert!(db.execute_one("execute bad(x := 1)").is_err());
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
+}
+
+#[test]
+fn insert_returning_uses_the_alias_only_with_on_conflict() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i integer primary key)")
+        .unwrap();
+    assert!(
+        db.execute_one("insert into t as a values (1) returning a.i")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("insert into t as a values (1) returning t.i")
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+    let sql = "prepare p as insert into t as a values (?) on conflict do nothing returning";
+    assert!(db.execute_one(&format!("{sql} t.i")).is_err());
+    db.execute_one(&format!("{sql} a.*")).unwrap();
+    assert!(db.execute_one("execute p(1)").unwrap().rows.is_empty());
+    assert_eq!(db.execute_one("execute p(2)").unwrap().rows, [[Int(2)]]);
+}
+
+#[test]
+fn insert_returning_uses_fresh_variable_values_at_execute() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i integer);
+         prepare p as insert into t values (getvariable($x)) returning coalesce(i, getvariable('fallback'));
+         set variable fallback = 7",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p(x := 'absent')").unwrap().rows,
+        [[Int(7)]]
+    );
 }

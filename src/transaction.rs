@@ -92,24 +92,6 @@ impl Transaction {
 }
 
 impl Session {
-    pub(super) fn prepared_target(
-        &self,
-        name: &str,
-    ) -> Option<(Arc<super::query::StoredTable>, Option<usize>)> {
-        if let Some(tx) = &self.transaction {
-            let dropped = tx
-                .pending
-                .as_ref()
-                .and_then(|batch| batch.dropped_column(name));
-            Some((tx.working.tables.get(name)?.clone(), dropped))
-        } else {
-            Some((
-                self.committed.lock().unwrap().tables.get(name)?.clone(),
-                None,
-            ))
-        }
-    }
-
     /// Open an independent connection to the same in-memory database.
     pub fn connect(&self) -> Self {
         Self {

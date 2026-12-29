@@ -182,6 +182,9 @@ SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:
 `?` in occurrence order, one-based `$1` or `?1`, or named `$x` with
 `EXECUTE p(x := 42)`. Do not mix named and positional parameters.
 PREPARE validates syntax and stores tokens, not a cached query plan.
+For INSERT it also binds RETURNING against the current target schema;
+parameters are not allowed in that projection. Qualify columns with the
+table name, or with the target alias when using ON CONFLICT with an alias.
 EXECUTE binds scalar arguments as typed values and resolves tables and
 columns against the current transaction. Preparing the same name replaces it.
 
@@ -191,9 +194,10 @@ Both read a statement-local snapshot, never execute a template or expose
 EXECUTE arguments. Each distinct parameter contributes one UNKNOWN entry;
 no parameters gives NULL. Result types use the pilot's schema for independent
 queries and bind INSERT RETURNING against the target schema visible at PREPARE
-without inserting rows or evaluating expressions. Parameterized reads, mutable
-scans, unresolved projections and UPDATE/DELETE RETURNING report NULL; changed-row
-counts report BIGINT. SQL formatting uses sqlparser with a
+without inserting rows or evaluating the projection. Parameterized reads, mutable
+scans, unresolved projections, UPDATE/DELETE RETURNING and INSERT RETURNING
+with ON CONFLICT or an unbound SELECT source report NULL. A known SQL NULL type
+appears as '"NULL"' inside the list. Known changed-row counts report BIGINT. SQL formatting uses sqlparser with a
 token fallback, not a byte-for-byte DuckDB pretty printer.
 
 Commits merge concurrent appends and changes to disjoint rows. Conflicting
