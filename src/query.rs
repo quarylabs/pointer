@@ -1566,7 +1566,7 @@ impl Catalog {
                     **slot = Some(batch);
                     return Ok(output);
                 }
-                _ => batch.flush(self),
+                _ => batch.flush(self)?,
             }
         }
         match stmt {

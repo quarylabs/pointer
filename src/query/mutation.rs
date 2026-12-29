@@ -262,6 +262,7 @@ impl StoredTable {
         std::ptr::eq(self, base)
             || (Arc::ptr_eq(&self.schema, &base.schema)
                 && self.next_id == base.next_id
+                && self.table.data.rows.len() == base.table.data.rows.len()
                 && (self.versions.get().is_none() && base.versions.get().is_none()
                     || self.versions() == base.versions()))
     }
@@ -290,7 +291,7 @@ impl StoredTable {
                 deleted.push(index);
             }
         }
-        self.delete(deleted);
+        self.delete(deleted)?;
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
         self.append(local.table.data.rows[first..].to_vec());
@@ -301,11 +302,10 @@ impl StoredTable {
         Ok(())
     }
 
-    fn delete(&mut self, indices: Vec<usize>) {
+    fn delete(&mut self, indices: Vec<usize>) -> Result<()> {
         if indices.is_empty() {
-            return;
+            return Ok(());
         }
-        self.versions();
         let retain = || {
             let mut deleted = indices.iter().copied().peekable();
             let mut index = 0;
@@ -316,9 +316,21 @@ impl StoredTable {
             }
         };
         let mut keep = retain();
-        self.table.data.rows.retain(|_| keep());
+        if let Some(versions) = self.versions.get_mut() {
+            versions.retain(|_| keep());
+        } else {
+            // Until the first edit, original positions are IDs. Only allocate
+            // versions for survivors, before removing any rows.
+            let mut versions = Vec::new();
+            versions
+                .try_reserve_exact(self.table.data.rows.len() - indices.len())
+                .map_err(|_| "not enough memory for row versions")?;
+            versions.extend((0..self.next_id).filter(|_| keep()).map(|id| (id, 0)));
+            self.versions = OnceLock::from(versions);
+        }
         let mut keep = retain();
-        self.versions.get_mut().unwrap().retain(|_| keep());
+        self.table.data.rows.retain(|_| keep());
+        Ok(())
     }
 
     pub(super) fn add_constraint(&mut self, def: Definition) -> Result<()> {
@@ -526,9 +538,9 @@ impl StoredTable {
         })
     }
 
-    fn apply_edit(&mut self, edit: Edit) {
+    fn apply_edit(&mut self, edit: Edit) -> Result<()> {
         match edit {
-            Edit::Delete(indices) => self.delete(indices),
+            Edit::Delete(indices) => self.delete(indices)?,
             Edit::Update {
                 indices,
                 slots,
@@ -557,6 +569,7 @@ impl StoredTable {
                 self.schema = Arc::new(());
             }
         }
+        Ok(())
     }
 }
 
@@ -572,7 +585,7 @@ enum Edit {
 
 // One edit can use the two slices directly. A second requires the edited rows,
 // so materialize before it, before other statements, or at commit.
-// All fallible work is done immediately; neither predicates nor casts are replayed.
+// Predicates and casts are evaluated immediately, never replayed on flush.
 pub(crate) struct PendingAppend {
     name: String,
     rows: Vec<crate::Row>,
@@ -615,12 +628,13 @@ impl PendingAppend {
         Ok(projection.result)
     }
 
-    pub(crate) fn flush(self, catalog: &mut Catalog) {
+    pub(crate) fn flush(self, catalog: &mut Catalog) -> Result<()> {
         let stored = Arc::make_mut(catalog.tables.get_mut(&self.name).unwrap());
         stored.append(self.rows);
         if let Some(edit) = self.edit {
-            stored.apply_edit(edit);
+            stored.apply_edit(edit)?;
         }
+        Ok(())
     }
 }
 
@@ -664,7 +678,7 @@ impl Catalog {
                         projection.push(&stored.table.data.rows[i])?;
                     }
                 }
-                stored.delete(indices);
+                stored.delete(indices)?;
                 return Ok(projection.result);
             }
             Mutation::Update {
@@ -834,5 +848,85 @@ impl Catalog {
         }
         stored.schema = Arc::new(());
         Ok(Output::default())
+    }
+}
+
+#[cfg(test)]
+mod delete_version_tests {
+    use crate::Session;
+
+    #[test]
+    fn first_delete_allocates_only_survivors_and_keeps_id_gaps() {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(i int); insert into t values (0),(1),(2);
+             begin; insert into t values (3),(4),(5);
+             delete from t where i % 2 = 0; commit",
+        )
+        .unwrap();
+        {
+            let catalog = db.committed.lock().unwrap();
+            let table = &catalog.tables["t"];
+            let versions = table.versions.get().unwrap();
+            assert_eq!(versions.capacity(), 3);
+            assert_eq!(versions, &[(1, 0), (3, 0), (5, 0)]);
+            assert_eq!(table.next_id, 6);
+        }
+        db.execute(
+            "update t set i=i where i=3; begin;
+             insert into t values (6),(7); delete from t where i=1 or i=7;
+             commit; insert into t values (8)",
+        )
+        .unwrap();
+        let catalog = db.committed.lock().unwrap();
+        assert_eq!(
+            catalog.tables["t"].versions(),
+            &[(3, 1), (5, 0), (6, 0), (8, 0)]
+        );
+    }
+
+    #[test]
+    fn deleting_every_row_does_not_reuse_ids() {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(i int); insert into t values (0);
+             begin; insert into t values (1); delete from t; commit",
+        )
+        .unwrap();
+        assert_eq!(
+            db.committed.lock().unwrap().tables["t"]
+                .versions
+                .get()
+                .unwrap()
+                .capacity(),
+            0
+        );
+        db.execute_one("insert into t values (2)").unwrap();
+        assert_eq!(
+            db.committed.lock().unwrap().tables["t"].versions(),
+            &[(2, 0)]
+        );
+    }
+
+    #[test]
+    fn staged_delete_conflicts_with_same_value_write_without_partial_publication() {
+        let mut db = Session::default();
+        db.execute("create table t(i int); insert into t values (0),(1)")
+            .unwrap();
+        let mut other = db.connect();
+        db.execute(
+            "begin; create table private_table(i int); insert into t values (2),(3);
+             delete from t where i % 2 = 0",
+        )
+        .unwrap();
+        other.execute_one("update t set i=i where i=0").unwrap();
+        assert!(
+            db.execute_one("commit")
+                .unwrap_err()
+                .contains("row changed")
+        );
+        let catalog = other.committed.lock().unwrap();
+        assert!(!catalog.tables.contains_key("private_table"));
+        assert_eq!(catalog.tables["t"].versions(), &[(0, 1), (1, 0)]);
     }
 }
