@@ -166,3 +166,15 @@ fn empty_scans_keep_column_statistics_fields() {
     db.execute_one(&create).unwrap();
     assert_eq!(row(&mut db, "select * from summaries"), ["1", "1"]);
 }
+
+#[test]
+fn null_text_has_no_minimum_length() {
+    let mut db = Session::default();
+    db.execute("create table t(v varchar); insert into t values (null)")
+        .unwrap();
+    let query =
+        "select stats(v).min_string_length, typeof(stats(v).min_string_length) from t limit 1";
+    assert_eq!(row(&mut db, query), ["NULL", "UBIGINT"]);
+    db.execute_one("insert into t values ('')").unwrap();
+    assert_eq!(row(&mut db, query), ["0", "UBIGINT"]);
+}

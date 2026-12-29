@@ -131,8 +131,12 @@ impl Stats {
         }
         if *ty == Type::Text {
             fields.push((Some("has_unicode".into()), Value::Bool(self.unicode)));
+            fields.push((
+                Some("min_string_length".into()),
+                self.shortest
+                    .map_or(Value::Null, |n| Value::UBigInt(n as u64)),
+            ));
             for (key, n) in [
-                ("min_string_length", self.shortest.unwrap_or_default()),
                 ("max_string_length", self.longest),
                 ("total_string_length", self.total),
             ] {
@@ -155,11 +159,10 @@ fn pack(named: bool, fields: Vec<(Option<String>, Value)>, null_type: &Type) -> 
     let (types, values) = fields
         .into_iter()
         .map(|(name, v)| {
-            // Only bounds can be NULL. Preserve the input type even without valid rows.
-            let ty = if matches!(v, Value::Null) {
-                null_type.clone()
-            } else {
-                v.ty()
+            let ty = match (&v, name.as_deref()) {
+                (Value::Null, Some("min_string_length")) => Type::UBigInt,
+                (Value::Null, _) => null_type.clone(),
+                _ => v.ty(),
             };
             ((name, ty), v)
         })
