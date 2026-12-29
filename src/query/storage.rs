@@ -19,6 +19,7 @@ struct Schema {
     types: Vec<Type>,
     defaults: Vec<(Value, Option<String>)>,
     constraints: Vec<super::constraint::Definition>,
+    checks: Option<super::constraint::CheckSource>,
     count: usize,
 }
 
@@ -203,6 +204,7 @@ impl Catalog {
             let schema = Schema {
                 name: name.clone(),
                 display_name: stored.display_name.clone(),
+                checks: stored.checks.as_ref().map(|checks| checks.source.clone()),
                 constraints: stored
                     .constraints
                     .iter()
@@ -314,6 +316,7 @@ impl Snapshot {
                 types,
                 defaults,
                 constraints,
+                checks,
                 count,
             }: Schema = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
             let rows = read_rows(&mut reader, count, types.len())?;
@@ -324,6 +327,13 @@ impl Snapshot {
             let mut stored = StoredTable::new(display_name, table, defaults);
             for constraint in constraints {
                 stored.add_constraint(constraint).map_err(storage_error)?;
+            }
+            if let Some(source) = checks {
+                let checks = source.bind(&stored.table.types).map_err(storage_error)?;
+                for row in &stored.table.data.rows {
+                    checks.validate(row).map_err(storage_error)?;
+                }
+                stored.checks = Some(Arc::new(checks));
             }
             catalog.tables.insert(name, Arc::new(stored));
         }

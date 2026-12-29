@@ -220,7 +220,13 @@ UPDATE counts matches even when values do not change. UPDATE FROM counts
 every matching pair, including repeated matches for one target.
 
 CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
-and column NOT NULL. Any NULL component is invalid for primary keys and
+and column NOT NULL and CHECK constraints. A column CHECK binds against the
+whole row and runs on cast values, including defaults and conflict updates.
+FALSE or zero rejects the statement; NULL passes. Checks are row-local:
+session variables and settings, table-level CHECK, and dropping or retyping
+columns on checked tables are not supported.
+
+Any NULL component is invalid for primary keys and
 exempts a row from a UNIQUE check. ALTER TABLE ADD PRIMARY KEY checks existing
 data. Key columns can be renamed but not dropped or retyped. Constraint names
 are accepted but not stored. Writes check the final rows using temporary hash

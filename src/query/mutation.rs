@@ -14,6 +14,7 @@ pub(crate) struct StoredTable {
     pub(super) table: Table,
     pub(super) defaults: Vec<Value>,
     pub(super) constraints: Vec<Constraint>,
+    pub(super) checks: Option<Arc<super::constraint::Checks>>,
     pub(super) display_name: String,
     pub(super) column_names: Vec<String>,
     pub(super) default_sql: Vec<Option<String>>,
@@ -234,6 +235,7 @@ impl StoredTable {
             table,
             defaults,
             constraints: vec![],
+            checks: None,
             schema: Arc::new(()),
             versions: OnceLock::new(),
             next_id,
@@ -343,8 +345,8 @@ impl StoredTable {
     }
 
     pub(super) fn can_buffer_append(&self) -> bool {
-        // Key checks need the full post-edit row set before the statement returns.
-        !self.table.data.rows.is_empty() && self.constraints.is_empty()
+        // Buffered edits bypass constraint validation.
+        !self.table.data.rows.is_empty() && self.constraints.is_empty() && self.checks.is_none()
     }
 
     pub(super) fn insert_slots(&self, columns: Option<Vec<String>>) -> Result<Option<Vec<usize>>> {
@@ -397,6 +399,11 @@ impl StoredTable {
         } else {
             for key in &self.constraints {
                 key.check_insert(&self.table.data.rows, &data.rows)?;
+            }
+        }
+        if let Some(checks) = &self.checks {
+            for row in &data.rows {
+                checks.validate(row)?;
             }
         }
         let mut projection = Projection::bind(self, name, returning)?;
@@ -459,6 +466,14 @@ impl StoredTable {
                         return Err("Constraint Error: NOT NULL constraint failed".into());
                     }
                     values.push(value);
+                }
+                // Check even matches superseded by a later source row.
+                if let Some(checks) = &self.checks {
+                    let mut candidate = original.clone();
+                    for ((slot, _), value) in updates.iter().zip(&values[start..]) {
+                        candidate[*slot] = value.clone();
+                    }
+                    checks.validate(&candidate)?;
                 }
             }
             if values.len() != start {
@@ -701,6 +716,7 @@ impl Catalog {
                     expr.bind(&bindings, &columns)?;
                     updates.push((slot, expr));
                 }
+                let check_after_swap = stored.checks.as_ref().filter(|_| source.is_none());
                 let (indices, mut values, matched) = if let Some(input) = source {
                     if let Some(expr) = &mut filter {
                         expr.bind(&bindings, &columns)?;
@@ -734,6 +750,14 @@ impl Catalog {
                     }
                 };
                 swap(rows, &mut values);
+                if let Some(checks) = check_after_swap {
+                    for &index in &indices {
+                        if let Err(err) = checks.validate(&rows[index]) {
+                            swap(rows, &mut values);
+                            return Err(err);
+                        }
+                    }
+                }
                 for key in &stored.constraints {
                     if !updates.iter().any(|(slot, _)| key.includes(*slot)) {
                         continue;
@@ -790,6 +814,11 @@ impl Catalog {
                 stored.defaults.push(default);
                 stored.column_names.push(display_name);
                 stored.default_sql.push(sql);
+            }
+            Mutation::DropColumn(_) | Mutation::ChangeType(..) if stored.checks.is_some() => {
+                return Err(
+                    "cannot drop or retype columns on a table with CHECK constraints".into(),
+                );
             }
             Mutation::DropColumn(column) => {
                 let i = stored.slot(&column)?;
