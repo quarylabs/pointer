@@ -1,0 +1,111 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn division_is_bound_per_statement_not_per_batch() {
+    let mut db = Session::default();
+    let result = db
+        .execute(
+            "select 3/2, 3//2;
+         set integer_division = true;
+         select 3/2, -3/2, 3/-2, -3/-2, 3.0/2, 3/2.0, 3//2, null/2;
+         select i/2 from range(7/2) t(i) where i/2 = 0 order by 1;
+         reset integer_division;
+         select 3/2, 3//2",
+        )
+        .unwrap();
+    assert_eq!(result[0].rows, [vec![Real(1.5), Int(1)]]);
+    assert_eq!(
+        result[2].rows,
+        [vec![
+            Int(1),
+            Int(-1),
+            Int(-1),
+            Int(1),
+            Real(1.5),
+            Real(1.5),
+            Int(1),
+            Null
+        ]]
+    );
+    assert_eq!(result[3].rows, [vec![BigInt(0)], vec![BigInt(0)]]);
+    assert_eq!(result[5].rows, result[0].rows);
+}
+
+#[test]
+fn prepared_operators_keep_their_mode_but_arguments_use_the_callers() {
+    let mut db = Session::default();
+    let result = db
+        .execute(
+            "prepare fractional as select 3/2, $1/2, $2;
+         set integer_division = true;
+         prepare integral as select -3/2, $1/2, $2;
+         execute fractional(3, 3/2);
+         reset integer_division;
+         execute integral(3, 3/2)",
+        )
+        .unwrap();
+    assert_eq!(result[3].rows, [vec![Real(1.5), Real(1.5), Int(1)]]);
+    assert_eq!(result[5].rows, [vec![Int(-1), Int(1), Real(1.5)]]);
+}
+
+#[test]
+fn builtins_use_floating_division_but_their_arguments_use_session_division() {
+    let mut db = Session::default();
+    db.execute_one("set integer_division = true").unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select 3/2, weighted_avg(x, w), wavg(x/2,w), fdiv(-3,2)
+         from (values (1,1), (2,1), (null, 9), (9, null)) t(x,w)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(1), Real(1.5), Real(0.5), Real(-2.0)]]
+    );
+    assert_eq!(db.execute_one(
+        "select k, weighted_avg(x,w) from (values (1,null,1),(2,1,1),(2,2,2)) t(k,x,w) group by k order by k"
+    ).unwrap().rows, [vec![Int(1), Null], vec![Int(2), Real(5.0/3.0)]]);
+    assert!(
+        db.execute_one("select x, weighted_avg(x,w) from (values (1,1)) t(x,w)")
+            .is_err()
+    );
+}
+
+#[test]
+fn local_overrides_shadow_the_shared_default_until_reset() {
+    let mut db = Session::default();
+    let mut other = db.connect();
+    let query = "select current_setting('integer_division'), 3/2";
+    db.execute_one("pragma integer_division=on").unwrap();
+    assert_eq!(
+        other.execute_one(query).unwrap().rows,
+        [vec![Bool(false), Real(1.5)]]
+    );
+    db.execute_one("set global integer_division=true").unwrap();
+    assert_eq!(
+        other.execute_one(query).unwrap().rows,
+        [vec![Bool(true), Int(1)]]
+    );
+    other
+        .execute_one("set session integer_division to 'false'")
+        .unwrap();
+    assert!(other.execute_one("set integer_division='invalid'").is_err());
+    assert_eq!(
+        other.execute_one(query).unwrap().rows,
+        [vec![Bool(false), Real(1.5)]]
+    );
+    other.execute_one("reset integer_division").unwrap();
+    assert_eq!(
+        other.execute_one(query).unwrap().rows,
+        [vec![Bool(true), Int(1)]]
+    );
+    other.execute_one("reset global integer_division").unwrap();
+    assert_eq!(
+        db.execute_one(query).unwrap().rows,
+        [vec![Bool(true), Int(1)]]
+    );
+    db.execute_one("set integer_division=default").unwrap();
+    assert_eq!(
+        db.execute_one(query).unwrap().rows,
+        [vec![Bool(false), Real(1.5)]]
+    );
+}

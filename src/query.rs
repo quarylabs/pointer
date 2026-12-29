@@ -2089,6 +2089,12 @@ impl Catalog {
                     {
                         key.bind(&names, &columns)?;
                     }
+                    if let AggregateKind::Reduce(Reduction::WeightedAvg { weight, .. }) =
+                        &mut agg.kind
+                    {
+                        weight.bind(&names, &columns)?;
+                        reduction::check_numeric(weight.ty(&columns))?;
+                    }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
                         Value::BigInt(0)
@@ -2162,12 +2168,12 @@ impl Catalog {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.depends_only_on(slot)) {
+            if !exprs.iter().all(|x| x.depends_only_on(Some(slot))) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {
-            if aggregates.len() != exprs.len() {
-                return Err("mixed aggregate and scalar projections not supported".into());
+            if !exprs.iter().all(|x| x.depends_only_on(None)) {
+                return Err("ungrouped column in projection".into());
             }
             if !self.schema_only {
                 out.rows.push(project(&[])?);
@@ -2248,6 +2254,7 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
+            && aggregates.len() == exprs.len()
             && let Some(values) = aggregates
                 .iter()
                 .map(|(_, agg, _)| agg.reduce(&rows, &columns))
@@ -2305,6 +2312,13 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::WeightedAvg { totals, .. }) = &agg.kind {
+                // Built-in macros always use floating division, even under integer_division.
+                for (row, total) in out.rows.iter_mut().zip(totals) {
+                    row[i] = row[i].clone().binary(&Token::Div, total.clone())?;
+                }
+                continue;
+            }
             if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
                 for (group, row) in out.rows.iter_mut().enumerate() {
                     row[i] = match row[i] {

@@ -1,4 +1,4 @@
-use super::variables::Lookup;
+use super::variables::Lookups;
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
@@ -19,12 +19,15 @@ pub(super) enum Action {
         String,
         Vec<(Option<String>, Expr)>,
         Option<Arc<OnceLock<i32>>>,
-        Vec<Lookup>,
+        Lookups,
     ),
     Deallocate(String),
 }
 
-pub(super) struct Template(Vec<Token>);
+pub(super) struct Template {
+    tokens: Vec<Token>,
+    integer_division: bool,
+}
 
 impl Parameters {
     fn named(&self) -> bool {
@@ -37,7 +40,8 @@ impl Template {
     // parameter slots and statement-local settings, never from argument text.
     fn instantiate(&self) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
-            tokens: self.0.clone().into_iter(),
+            tokens: self.tokens.clone().into_iter(),
+            prepared_division: Some(self.integer_division),
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -98,7 +102,10 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
-            let template = Template(self.tokens.by_ref().take(len).collect());
+            let template = Template {
+                tokens: self.tokens.by_ref().take(len).collect(),
+                integer_division: false,
+            };
             template.instantiate()?;
             return Ok(Some(Action::Prepare(name, template)));
         }
@@ -139,7 +146,12 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template) => {
+            Action::Prepare(name, mut template) => {
+                // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
+                template.integer_division = matches!(
+                    self.division_mode(),
+                    super::variables::DivisionMode::Integer
+                );
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {

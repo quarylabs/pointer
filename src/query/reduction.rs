@@ -19,6 +19,10 @@ pub(crate) enum Reduction {
         counts: Vec<usize>,
         integer: bool,
     },
+    WeightedAvg {
+        weight: Box<Expr>,
+        totals: Vec<Value>,
+    },
     Positional(Box<Position>),
     BoolAnd,
     BoolOr,
@@ -138,6 +142,19 @@ impl Parser {
         )))
     }
     pub(super) fn reduction(&mut self) -> Result<Option<Aggregate>> {
+        if self.function("weighted_avg") || self.function("wavg") {
+            let arg = self.expr(0, 0)?;
+            self.expect(Token::Comma)?;
+            let weight = Box::new(self.expr(0, 0)?);
+            self.expect(Token::RParen)?;
+            return Ok(Some(Aggregate::reduction(
+                arg,
+                Reduction::WeightedAvg {
+                    weight,
+                    totals: vec![],
+                },
+            )));
+        }
         let kind = if self.function("avg") || self.function("mean") {
             Reduction::Avg {
                 counts: vec![],
@@ -204,13 +221,14 @@ impl Parser {
 impl Reduction {
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
+            Self::WeightedAvg { .. } => {
+                check_numeric(input)?;
+                Ok(Type::Double)
+            }
             Self::Avg { integer, .. } => {
                 *integer = input.integer();
-                if *integer || matches!(input, Type::Float | Type::Double | Type::Null) {
-                    Ok(Type::Double)
-                } else {
-                    Err("expected numeric argument".into())
-                }
+                check_numeric(input)?;
+                Ok(Type::Double)
             }
             Self::BoolAnd | Self::BoolOr => match input {
                 Type::Bool | Type::Null => Ok(Type::Bool),
@@ -250,21 +268,23 @@ impl Reduction {
                 }
             }
             _ if value == Value::Null => (),
+            Self::WeightedAvg { weight, totals } => {
+                let w = weight.eval(row)?;
+                if w != Value::Null {
+                    if group >= totals.len() {
+                        totals.resize(group + 1, Value::Null);
+                    }
+                    let product = value.binary(&Token::Mul, w.clone())?;
+                    accumulate(state, product.ty().integer(), product)?;
+                    accumulate(&mut totals[group], w.ty().integer(), w)?;
+                }
+            }
             Self::Avg { counts, integer } => {
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);
                 }
                 counts[group] += 1;
-                let n = value.cast(if *integer {
-                    Type::HugeInt
-                } else {
-                    Type::Double
-                })?;
-                *state = if *state == Value::Null {
-                    n
-                } else {
-                    state.clone().binary(&Token::Plus, n)?
-                };
+                accumulate(state, *integer, value)?;
             }
             Self::BoolAnd | Self::BoolOr => {
                 let Value::Bool(b) = value else {
@@ -298,4 +318,22 @@ impl Reduction {
         }
         Ok(())
     }
+}
+
+pub(super) fn check_numeric(ty: Type) -> Result<()> {
+    if ty.integer() || matches!(ty, Type::Float | Type::Double | Type::Null) {
+        Ok(())
+    } else {
+        Err("expected numeric argument".into())
+    }
+}
+
+fn accumulate(sum: &mut Value, integer: bool, value: Value) -> Result<()> {
+    let n = value.cast(if integer { Type::HugeInt } else { Type::Double })?;
+    *sum = if *sum == Value::Null {
+        n
+    } else {
+        sum.clone().binary(&Token::Plus, n)?
+    };
+    Ok(())
 }

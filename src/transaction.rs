@@ -1,4 +1,4 @@
-use super::variables::{Action, Lookup};
+use super::variables::{Action, Lookups};
 use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ pub(super) enum Command {
         Action,
         Option<Arc<std::sync::OnceLock<i32>>>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
-        Vec<Lookup>,
+        Lookups,
     ),
 }
 
@@ -94,6 +94,8 @@ impl Session {
     pub fn connect(&self) -> Self {
         Self {
             committed: self.committed.clone(),
+            global_integer_division: self.global_integer_division.clone(),
+            integer_division: None,
             temporary_owner: false,
             transaction: None,
             variables: Default::default(),
