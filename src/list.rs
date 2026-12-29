@@ -71,6 +71,8 @@ impl fmt::Display for List {
 #[derive(Clone, Copy)]
 pub(super) enum ListFn {
     Pack,
+    Range,
+    GenerateSeries,
     Extract,
     Slice { open_start: bool, open_end: bool },
     Length,
@@ -108,6 +110,8 @@ impl Parser {
                             open_start: false,
                             open_end: false,
                         },
+                        "range" => ListFn::Range,
+                        "generate_series" => ListFn::GenerateSeries,
                         "array_length" => ListFn::Length,
                         "list_contains" | "list_has" | "array_contains" | "array_has" => {
                             ListFn::Contains
@@ -201,6 +205,7 @@ impl ListFn {
         let n = args.len();
         let valid = match self {
             Pack => true,
+            Range | GenerateSeries => (1..=3).contains(&n),
             Concat => n >= 1,
             Length => matches!(n, 1 | 2),
             Slice { .. } => matches!(n, 3 | 4),
@@ -211,6 +216,29 @@ impl ListFn {
             return Err("wrong number of arguments to list function".into());
         }
         let types: Vec<_> = args.iter().map(|a| a.ty(columns)).collect();
+        if matches!(self, Range | GenerateSeries) {
+            if matches!(types.as_slice(), [Type::Text, Type::Text, Type::Text]) {
+                return Err("ambiguous range arguments".into());
+            }
+            for (arg, ty) in args.iter_mut().zip(types) {
+                if !matches!(
+                    ty,
+                    Type::Null
+                        | Type::TinyInt
+                        | Type::SmallInt
+                        | Type::Int
+                        | Type::BigInt
+                        | Type::UTinyInt
+                        | Type::USmallInt
+                        | Type::UInt
+                ) && !matches!(arg, Expr::Literal(Value::Text(_)))
+                {
+                    return Err("expected BIGINT range argument".into());
+                }
+                arg.coerce(Type::BigInt);
+            }
+            return Ok(Type::BigInt.list());
+        }
         if matches!(self, Pack) {
             // Bare string literals can be converted to the other elements' type.
             let inferred = args
@@ -296,6 +324,7 @@ impl ListFn {
             .map(|a| a.eval(row))
             .collect::<Result<Vec<_>>>()?;
         match self {
+            Range | GenerateSeries => return range(&values, matches!(self, GenerateSeries), ty),
             Pack => return List::build(ty, values),
             Concat | Pipe => {
                 if ty == Type::Null || (matches!(self, Pipe) && values.contains(&Null)) {
@@ -412,6 +441,39 @@ impl ListFn {
     }
 }
 
+const MAX_LIST_LENGTH: usize = 1_000_000;
+
+fn range(args: &[Value], inclusive: bool, ty: Type) -> Result<Value> {
+    use Value::BigInt;
+    if args.contains(&Value::Null) {
+        return Ok(Value::Null);
+    }
+    let (start, stop, step) = match args {
+        [BigInt(stop)] => (0, *stop, 1),
+        [BigInt(start), BigInt(stop)] => (*start, *stop, 1),
+        [BigInt(start), BigInt(stop), BigInt(step)] => (*start, *stop, *step),
+        _ => return Err("invalid range arguments".into()),
+    };
+    // The full inclusive BIGINT span can contain 2^64 values.
+    let distance = start.abs_diff(stop) as u128;
+    let count = if step == 0 || (step > 0 && start > stop) || (step < 0 && start < stop) {
+        0
+    } else {
+        (distance + u128::from(inclusive)).div_ceil(step.unsigned_abs() as u128)
+    };
+    if count > MAX_LIST_LENGTH as u128 {
+        return Err("list length limit".into());
+    }
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count as usize)
+        .map_err(|_| "list allocation failed")?;
+    for i in 0..count as i128 {
+        values.push(BigInt((start as i128 + i * step as i128) as i64));
+    }
+    Ok(Value::List(Arc::new(List { ty, values })))
+}
+
 fn index(value: &Value, len: i64) -> Result<i64> {
     let Value::BigInt(i) = value else {
         return Err("invalid list index".into());
@@ -431,7 +493,7 @@ fn concat(ty: Type, values: Vec<Value>) -> Result<Value> {
     let mut items = vec![];
     for value in values {
         let more = elements(value)?;
-        if items.len() + more.len() > 1_000_000 {
+        if items.len() + more.len() > MAX_LIST_LENGTH {
             return Err("list length limit".into());
         }
         items.extend(more);

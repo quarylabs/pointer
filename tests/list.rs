@@ -251,3 +251,77 @@ fn nonfinite_variable_defaults_round_trip_as_sql() {
         assert_eq!(result, ["[NaN, inf, -inf]", "NaN", &ty.to_uppercase()]);
     }
 }
+
+#[test]
+fn scalar_ranges_are_typed_lists_not_table_sources() {
+    assert_eq!(
+        row(
+            "select range(3), generate_series(3), range('1', 4::uinteger),
+             generate_series(4, 1, -2), range(5, 1, -2), generate_series(5, 1, -2),
+             range(2, 2), generate_series(2, 2), range(2, 5, -1),
+             range(1, 5, 0), generate_series(1, 1, 0), typeof(range(0)),
+             typeof(generate_series(NULL)), range(NULL, 5), range(2, NULL),
+             generate_series(1, 4, NULL), range(999, 10000, 1000)[-1]"
+        ),
+        [
+            "[0, 1, 2]",
+            "[0, 1, 2, 3]",
+            "[1, 2, 3]",
+            "[4, 2]",
+            "[5, 3]",
+            "[5, 3, 1]",
+            "[]",
+            "[2]",
+            "[]",
+            "[]",
+            "[]",
+            "BIGINT[]",
+            "BIGINT[]",
+            "NULL",
+            "NULL",
+            "NULL",
+            "9999"
+        ]
+    );
+    let out = Session::default()
+        .execute_one("select range(i) from range(3) t(i) order by i")
+        .unwrap();
+    let Value::List(list) = &out.rows[2][0] else {
+        panic!()
+    };
+    assert_eq!(list.as_slice(), &[Value::BigInt(0), Value::BigInt(1)]);
+}
+
+#[test]
+fn scalar_ranges_handle_full_width_steps_and_enforce_limits() {
+    assert_eq!(
+        row(
+            "select range(-9223372036854775808, 9223372036854775807, 9223372036854775807),
+             generate_series(9223372036854775807, -9223372036854775808, -9223372036854775808),
+             generate_series(9223372036854775807, 9223372036854775807),
+             length(range(1000000))"
+        ),
+        [
+            "[-9223372036854775808, -1, 9223372036854775806]",
+            "[9223372036854775807, -1]",
+            "[9223372036854775807]",
+            "1000000"
+        ]
+    );
+    let mut s = Session::default();
+    for sql in [
+        "select range()",
+        "select generate_series(0,1,2,3)",
+        "select range(true)",
+        "select range(3.0)",
+        "select range(3::hugeint)",
+        "select range(3::ubigint)",
+        "select range('3'::varchar)",
+        "select range(1000001)",
+        "select generate_series(1000000)",
+        "select generate_series(-9223372036854775808, 9223372036854775807)",
+        "select range(200000) from range(20)",
+    ] {
+        assert!(s.execute_one(sql).is_err(), "{sql}");
+    }
+}
