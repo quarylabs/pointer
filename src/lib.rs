@@ -638,16 +638,6 @@ impl Expr {
                 let right_literal = matches!(**r, Self::Literal(_));
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
-                if matches!(
-                    op,
-                    Token::Eq | Token::Neq | Token::Gt | Token::Lt | Token::GtEq | Token::LtEq
-                ) {
-                    match (l.ty(columns), r.ty(columns)) {
-                        (Type::Blob, Type::Text) => r.wrap_cast(Type::Blob),
-                        (Type::Text, Type::Blob) => l.wrap_cast(Type::Blob),
-                        _ => {}
-                    }
-                }
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
@@ -871,7 +861,7 @@ impl Expr {
             Self::NullIf(x, y) => {
                 let value = x.eval(row)?;
                 let other = y.eval(row)?;
-                if value != Value::Null && other != Value::Null && value.compare(&other)?.is_eq() {
+                if value.binary(&Token::Eq, &other)? == Value::Bool(true) {
                     Ok(Value::Null)
                 } else {
                     Ok(value)

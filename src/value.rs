@@ -462,7 +462,11 @@ impl Value {
             return Ok(Self::Null);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = self.compare(r)?;
+            let ord = match (self, r) {
+                (Self::Blob(a), Self::Text(b)) => a.cmp(&super::blob::parse(b)?),
+                (Self::Text(a), Self::Blob(b)) => super::blob::parse(a)?.cmp(b),
+                _ => self.compare(r)?,
+            };
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),

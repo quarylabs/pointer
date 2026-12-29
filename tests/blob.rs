@@ -332,3 +332,9 @@ fn ordered_insert_respects_reordered_text_destinations() {
         [vec![Text(r"\x61".into())]]
     );
 }
+
+#[test]
+fn binary_predicates_decode_only_non_null_pairs() {
+    let rows = Session::default().execute_one(r"select nullif(blob 'a','\x61'), case blob 'a' when 'a' then 1 end, null::blob='\xGG', '\xGG'=null::blob").unwrap().rows;
+    assert_eq!(rows, [vec![Null, Int(1), Null, Null]]);
+}
