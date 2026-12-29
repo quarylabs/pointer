@@ -1837,7 +1837,7 @@ impl Catalog {
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(mut rows) => {
-                    let bind_values = !inserting && !q.membership;
+                    let bind_values = (!inserting || !q.order.is_empty()) && !q.membership;
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
                     let mut types = vec![Type::Null; width];

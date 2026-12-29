@@ -298,3 +298,13 @@ fn blob_comparisons_decode_text_on_either_side() {
     assert_eq!(rows, [vec![Value::Bool(true), Value::Bool(true)]]);
     assert!(db.execute_one(r"select blob 'a'='\xGG'").is_err());
 }
+
+#[test]
+fn ordered_insert_decodes_values_before_limiting_rows() {
+    let mut db = Session::default();
+    db.execute(r"create table t(b blob); insert into t values (blob 'z'), ('b'), ('\x7a') order by 1 limit 1").unwrap();
+    assert_eq!(
+        db.execute_one("from t").unwrap().rows,
+        [vec![Blob(Box::new([98]))]]
+    );
+}
