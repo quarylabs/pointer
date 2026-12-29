@@ -203,6 +203,34 @@ pub(super) struct Query {
 }
 
 impl Query {
+    pub(super) fn bind_metadata_parameters(
+        &self,
+        slots: &HashMap<String, crate::prepared::Slot>,
+        tokens: &[Token],
+    ) -> Option<()> {
+        let [Term::Select { items, .. }] = self.terms.as_slice() else {
+            return None;
+        };
+        for item in items {
+            let Item::Expression(expr, _) = item else {
+                return None;
+            };
+            // Runtime DOUBLE would lose the declared precision of a DECIMAL result.
+            if matches!(InputType::of(expr, Type::Double), InputType::Decimal(..)) {
+                return None;
+            }
+        }
+        // Only seed the disposable PREPARE AST. EXECUTE instantiates fresh slots.
+        let signature = self.insert_parameter_types(slots)?;
+        for (name, _, input) in signature.reusable(tokens)? {
+            let InputType::Native(ty) = input? else {
+                return None;
+            };
+            slots.get(&name)?.set((ty, Value::Null)).ok()?;
+        }
+        Some(())
+    }
+
     pub(super) fn scalar_input(&self) -> Option<InputType> {
         let expr = match self.terms.as_slice() {
             [Term::Grouped(query)] => return query.scalar_input(),

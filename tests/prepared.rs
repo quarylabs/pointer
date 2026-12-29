@@ -252,6 +252,47 @@ fn metadata_is_live_session_local_and_not_argument_text() {
 }
 
 #[test]
+fn prepared_case_types_require_a_reusable_signature() {
+    let mut db = Session::default();
+    db.execute(
+        "prepare a as select case when true then case when $1 then 2 else 3 end end::bigint;
+         prepare b as select case when ? then 'yes' else 'no' end;
+         prepare c as select case when true then $2::int else $1::int end;
+         prepare d as select case when false then $1::int end;
+         prepare e as select case when true then $1::int else 0 end;
+         prepare f as select case when $flag then $v::int else $v::int end;
+         prepare g as select case when $1 then 2 end where $1;
+         prepare h as select case when true then ? end;
+         prepare i as select case when true then ? else 1 end",
+    )
+    .unwrap();
+    for source in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!(
+                "select name, result_types from {source} order by name"
+            ))
+            .unwrap()
+            .rows,
+            [
+                vec![Text("a".into()), types(&["BIGINT"])],
+                vec![Text("b".into()), types(&["VARCHAR"])],
+                vec![Text("c".into()), types(&["INTEGER"])],
+                vec![Text("d".into()), types(&["INTEGER"])],
+                vec![Text("e".into()), types(&["INTEGER"])],
+                vec![Text("f".into()), Null],
+                vec![Text("g".into()), Null],
+                vec![Text("h".into()), Null],
+                vec![Text("i".into()), types(&["INTEGER"])],
+            ]
+        );
+    }
+    assert_eq!(db.execute_one("execute e(7)").unwrap().rows, [vec![Int(7)]]);
+}
+
+#[test]
 fn metadata_binds_without_running_queries_or_mutations() {
     let mut db = Session::default();
     db.execute(

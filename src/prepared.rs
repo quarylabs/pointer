@@ -268,7 +268,8 @@ impl Parser {
                     }))
                 }
                 Command::Sql(SqlAction::Statement(stmt), threads, _, _, _) => {
-                    result_types = Entry::result_types(stmt, &params, threads.is_some());
+                    result_types =
+                        Entry::result_types(stmt, &params, &template.tokens, threads.is_some());
                     None
                 }
                 _ => unreachable!("templates only contain SQL statements"),
@@ -505,6 +506,7 @@ impl Entry {
     fn result_types(
         stmt: super::query::Statement,
         params: &Parameters,
+        tokens: &[Token],
         depends_on_threads: bool,
     ) -> Option<Vec<String>> {
         use super::query::{Mutation, Statement};
@@ -520,7 +522,10 @@ impl Entry {
                 Mutation::Update { returning, .. } | Mutation::Delete(_, returning),
                 ..,
             ) if returning.is_empty() => Some(vec!["BIGINT".into()]),
-            Statement::Read(query) if params.slots.is_empty() && !depends_on_threads => {
+            Statement::Read(query) if !depends_on_threads => {
+                if !params.slots.is_empty() {
+                    query.bind_metadata_parameters(&params.slots, tokens)?;
+                }
                 // A scan of mutable database state must rebind on EXECUTE.
                 // Bind against an empty catalog: no stored rows or external readers.
                 let schema = super::Catalog {
