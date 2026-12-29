@@ -4,6 +4,7 @@ mod mutation;
 mod reduction;
 mod storage;
 mod window;
+use super::conditional::BranchRole;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, Returning, StoredTable};
@@ -208,8 +209,6 @@ impl Query {
         })
     }
 
-    // VALUES gets target types from INSERT. A bare SELECT parameter has no
-    // type until EXECUTE; an explicit cast supplies one in either form.
     pub(super) fn insert_parameter_types(
         &self,
         slots: &HashMap<String, crate::prepared::Slot>,
@@ -217,44 +216,165 @@ impl Query {
         if slots.is_empty() {
             return Some(vec![]);
         }
-        let names: HashMap<_, _> = slots
-            .iter()
-            .map(|(name, slot)| (Arc::as_ptr(slot), name))
-            .collect();
-        let mut types = vec![];
-        let mut unresolved = false;
-        let mut record = |index, expr: &Expr, values| {
-            if values && let Expr::Parameter(slot) = expr {
-                types.push((names[&Arc::as_ptr(slot)].clone(), index, None));
-            } else {
-                expr.visit_parameters(&mut |slot, ty| {
-                    unresolved |= ty.is_none();
-                    types.push((names[&Arc::as_ptr(slot)].clone(), index, ty));
-                });
-            }
-        };
+        let mut binder = SourceParameters::default();
         match self.terms.as_slice() {
             [Term::Values(rows)] => {
                 for row in rows {
                     for (i, expr) in row.iter().enumerate() {
-                        record(i, expr, true);
+                        binder.index = i;
+                        if let Expr::Parameter(slot) = expr {
+                            // A direct VALUES parameter takes its type from the target.
+                            binder.bind(slot, None)?;
+                        } else {
+                            binder.infer(expr)?;
+                        }
                     }
                 }
             }
             [Term::Select { items, .. }] => {
                 for (i, item) in items.iter().enumerate() {
                     if let Item::Expression(expr, _) = item {
-                        record(i, expr, false);
+                        binder.index = i;
+                        binder.infer(expr)?;
                     }
                 }
             }
             _ => return None,
         }
-        if unresolved || types.len() != slots.len() {
-            return None;
+        slots
+            .iter()
+            .map(|(name, slot)| {
+                let &(index, ty) = binder.types.get(&Arc::as_ptr(slot))?;
+                Some((name.clone(), index, ty))
+            })
+            .collect()
+    }
+}
+
+// A slot is shared by all occurrences in a template. Seeing another occurrence
+// after its input type was pinned forces DuckDB to rebind at EXECUTE.
+type SlotId = *const std::sync::OnceLock<(Type, Value)>;
+
+#[derive(Default)]
+struct SourceParameters {
+    index: usize,
+    types: HashMap<SlotId, (usize, Option<Type>)>,
+}
+
+impl SourceParameters {
+    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<Type>) -> Option<()> {
+        self.types
+            .insert(Arc::as_ptr(slot), (self.index, ty))
+            .is_none()
+            .then_some(())
+    }
+
+    fn conditional<'a>(
+        &mut self,
+        children: impl Iterator<Item = (&'a Expr, BranchRole)>,
+    ) -> Option<Type> {
+        // CASE and COALESCE bind children in order, then coerce bare result
+        // parameters to the common type. Explicit casts bind immediately.
+        let mut pending = Vec::new();
+        let mut common = Type::Null;
+        for (expr, role) in children {
+            if role != BranchRole::Comparison
+                && let Expr::Parameter(slot) = expr
+            {
+                if self.types.contains_key(&Arc::as_ptr(slot)) {
+                    return None;
+                }
+                pending.push((slot, role));
+            } else {
+                let ty = self.infer(expr)?;
+                if role == BranchRole::Result {
+                    common = common.common(ty);
+                }
+            }
         }
-        let seen: HashSet<_> = types.iter().map(|(name, _, _)| name).collect();
-        (seen.len() == slots.len()).then_some(types)
+        for (slot, role) in pending {
+            let common = if role == BranchRole::Predicate {
+                Type::Bool
+            } else {
+                common
+            };
+            if matches!(common, Type::Mixed | Type::Null) {
+                return None;
+            }
+            let (_, ty) = self
+                .types
+                .entry(Arc::as_ptr(slot))
+                .or_insert((self.index, Some(common)));
+            if *ty != Some(common) {
+                return None;
+            }
+        }
+        Some(common)
+    }
+
+    fn infer(&mut self, expr: &Expr) -> Option<Type> {
+        Some(match expr {
+            Expr::Parameter(_) => return None,
+            Expr::Cast(inner, ty) => {
+                if let Expr::Parameter(slot) = inner.as_ref() {
+                    self.bind(slot, Some(*ty))?;
+                } else {
+                    self.infer(inner)?;
+                }
+                *ty
+            }
+            Expr::Case(case) => self.conditional(case.source_expressions())?,
+            Expr::Coalesce(args, _) => {
+                self.conditional(args.iter().map(|expr| (expr, BranchRole::Result)))?
+            }
+            Expr::Literal(value) => value.ty(),
+            Expr::Neg(x) | Expr::Abs(x) => self.infer(x)?,
+            Expr::NullIf(left, right) => {
+                // DuckDB expands the left argument twice.
+                let count = self.types.len();
+                let ty = self.infer(left)?;
+                if self.types.len() != count {
+                    return None;
+                }
+                self.infer(right)?;
+                ty
+            }
+            Expr::Binary(left, op, right) => {
+                Expr::binary_type(self.infer(left)?, op, self.infer(right)?)
+            }
+            Expr::And(l, r) | Expr::Or(l, r) => {
+                self.infer(l)?;
+                self.infer(r)?;
+                Type::Bool
+            }
+            Expr::Not(x) | Expr::IsNull(x, _) => {
+                self.infer(x)?;
+                Type::Bool
+            }
+            Expr::Concat(args) | Expr::Like(_, args) => {
+                for arg in args {
+                    self.infer(arg)?;
+                }
+                if matches!(expr, Expr::Concat(_)) {
+                    Type::Text
+                } else {
+                    Type::Bool
+                }
+            }
+            Expr::Between(args) => {
+                for arg in args.iter() {
+                    self.infer(arg)?;
+                }
+                Type::Bool
+            }
+            Expr::Regex(call) => {
+                for arg in &call.args {
+                    self.infer(arg)?;
+                }
+                call.ty()
+            }
+            Expr::Slot(_) | Expr::Variable(_) | Expr::Threads(_) | Expr::Column(..) => Type::Mixed,
+        })
     }
 }
 

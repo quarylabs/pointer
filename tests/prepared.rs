@@ -346,3 +346,51 @@ fn repeated_source_parameters_force_returning_to_rebind() {
     }
     assert_eq!(db.execute_one("execute d(3)").unwrap().rows, [[Null]]);
 }
+
+#[test]
+fn conditional_source_parameters_bind_in_expression_order() {
+    for (source, integer, bigint) in [
+        ("case when true then $1 else $1::int end", Null, Int(7)),
+        ("case when true then $1::int else $1 end", Int(7), Int(7)),
+        (
+            "case when true then $1::int else $1::int end",
+            Int(7),
+            Int(7),
+        ),
+        ("case when true then $1 else 3 end", Null, Int(7)),
+        ("case when false then $1 else $1::bigint end", Int(7), Null),
+        ("coalesce($1,$1::int)", Null, Int(7)),
+        ("coalesce($1::int,$1)", Int(7), Int(7)),
+        ("case when true then $1 else null end", Int(7), Int(7)),
+        ("case when true then $1 else $1::int+1 end", Null, Int(7)),
+        (
+            "case when true then $1 when false then $1 else 3 end",
+            Null,
+            Int(7),
+        ),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i int);
+            prepare p as insert into t values ({source}) returning getvariable('x');
+            set variable x=7"
+        ))
+        .unwrap();
+        assert_eq!(
+            db.execute_one("execute p(3)").unwrap().rows,
+            [[integer]],
+            "{source}"
+        );
+        assert_eq!(
+            db.execute_one("execute p(3::bigint)").unwrap().rows,
+            [[bigint]],
+            "{source}"
+        );
+    }
+
+    let mut db = Session::default();
+    db.execute("create table t(i int);
+        prepare p as insert into t values (case when $1 then 1 else 2 end) returning getvariable('x');
+        set variable x=7").unwrap();
+    assert_eq!(db.execute_one("execute p(true)").unwrap().rows, [[Null]]);
+}

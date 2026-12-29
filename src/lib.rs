@@ -325,40 +325,6 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    // Only a cast directly on the parameter determines its input type.
-    fn visit_parameters(&self, visit: &mut dyn FnMut(&prepared::Slot, Option<Type>)) {
-        let mut descend = |expr: &Expr| expr.visit_parameters(visit);
-        match self {
-            Self::Cast(inner, ty) => match inner.as_ref() {
-                Self::Parameter(slot) => visit(slot, Some(*ty)),
-                arg => descend(arg),
-            },
-            Self::Case(case) => case.for_each_expr(descend),
-            Self::Coalesce(args, _) | Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().for_each(descend)
-            }
-            Self::Regex(call) => call.args.iter().for_each(descend),
-            Self::Between(args) => args.iter().for_each(descend),
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) => descend(x),
-            // DuckDB expands NULLIF's first argument into two occurrences,
-            // so its parameters cannot have a single bound input type.
-            Self::NullIf(left, right) => {
-                descend(right);
-                left.visit_parameters(&mut |slot, _| visit(slot, None));
-            }
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
-                descend(l);
-                descend(r);
-            }
-            Self::Parameter(slot) => visit(slot, None),
-            Self::Slot(_)
-            | Self::Variable(_)
-            | Self::Literal(_)
-            | Self::Threads(_)
-            | Self::Column(..) => {}
-        }
-    }
-
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
@@ -464,18 +430,21 @@ impl Expr {
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
-            Self::Binary(l, op, r) => match op {
-                Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
-                    Type::Bool
-                }
-                _ => match (l.ty(columns), r.ty(columns)) {
-                    (Type::Float, Type::Float) => Type::Float,
-                    _ if *op == Token::Div => Type::Double,
-                    (a, b) if a.integer() && b.integer() => a.common(b),
-                    (Type::Null, t) | (t, Type::Null) => t,
-                    (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
-                    _ => Type::Double,
-                },
+            Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
+        }
+    }
+    fn binary_type(left: Type, op: &Token, right: Type) -> Type {
+        match op {
+            Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                Type::Bool
+            }
+            _ => match (left, right) {
+                (Type::Float, Type::Float) => Type::Float,
+                _ if *op == Token::Div => Type::Double,
+                (a, b) if a.integer() && b.integer() => a.common(b),
+                (Type::Null, t) | (t, Type::Null) => t,
+                (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
+                _ => Type::Double,
             },
         }
     }
