@@ -1,6 +1,43 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn only_in_can_continue_an_ungrouped_predicate_chain() {
+    let mut db = Session::default();
+    for expr in [
+        "1 BETWEEN 0 AND 2 IN (TRUE)",
+        "1 NOT BETWEEN 0 AND 2 NOT IN [TRUE]",
+        "'1' LIKE '1' IN (TRUE)",
+        "'a' NOT ILIKE 'A' IN (SELECT TRUE)",
+        "1 IN (1) LIKE 'true' ESCAPE '' IN (TRUE)",
+        "'a' ~~ 'a' NOT IN (FALSE)",
+        "1 BETWEEN 0 AND 2 LIKE 'true'",
+        "'a' LIKE 'a' BETWEEN FALSE AND TRUE",
+    ] {
+        let err = db.execute_one(&format!("SELECT {expr}")).unwrap_err();
+        assert!(err.starts_with("Parser Error:"), "{expr}: {err}");
+    }
+    for sql in [
+        "SELECT 1 IN (1) LIKE 'true'",
+        "SELECT (1 IN (1) LIKE 'true' ESCAPE '') IN (TRUE)",
+        "SELECT i IN (1) LIKE 'true' FROM (VALUES (1)) t(i) WHERE FALSE",
+    ] {
+        let err = db.execute_one(sql).unwrap_err();
+        assert!(err.starts_with("Binder Error:"), "{sql}: {err}");
+    }
+    let result = db
+        .execute_one(
+            "SELECT (1 BETWEEN 0 AND 2) IN (TRUE),
+                    ('1' LIKE '1') NOT IN (FALSE),
+                    like_escape('a', 'a', '') IN (TRUE),
+                    1 IN (1) IN (TRUE) BETWEEN FALSE AND TRUE,
+                    'a' LIKE 'a' ESCAPE '' = TRUE,
+                    1 BETWEEN 0 AND 2 AND 1 IN (1)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true); 6]]);
+}
+
+#[test]
 fn tuple_membership_uses_three_valued_logic() {
     let result = Session::default()
         .execute_one(
