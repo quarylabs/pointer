@@ -151,3 +151,15 @@ fn weighted_reservoir_switch_and_skips() {
         [vec![BigInt(122880)]]
     );
 }
+
+#[test]
+fn sample_seed_precedes_projection_streams() {
+    let result = rows(
+        "set threads=1; select setseed(0.42); select range, random() from range(10) using sample 5",
+    );
+    assert_eq!(result[0], [BigInt(2), Real(0.2752233459161992)]);
+    assert_eq!(
+        result.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+        [2, 8, 3, 6, 4].map(BigInt)
+    );
+}

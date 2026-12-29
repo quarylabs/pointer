@@ -2245,10 +2245,6 @@ impl Catalog {
         if self.schema_only {
             return Ok(Table { types, data: out });
         }
-        // Reserve projection streams only after the SELECT and QUALIFY have bound.
-        for expr in &exprs {
-            expr.initialize_random();
-        }
         let rows = if let Some(sample) = sample {
             let rng = sample.engine();
             if filter.is_none()
@@ -2270,6 +2266,10 @@ impl Catalog {
         } else {
             rows
         };
+        // Allocate the sample seed before projection streams.
+        for expr in &exprs {
+            expr.initialize_random();
+        }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
