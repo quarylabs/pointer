@@ -2206,8 +2206,9 @@ impl Catalog {
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
             return Err("ranking over grouped results requires a derived table".into());
         }
-        if let Some(key) = &group {
-            if key.ty(&columns) == Type::Mixed {
+        let group_type = group.as_ref().map(|key| key.ty(&columns));
+        if let Some(ty) = group_type {
+            if ty == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
             // No input slot is grouped for a computed key.
@@ -2316,6 +2317,8 @@ impl Catalog {
             let index = if let Some(key) = &group {
                 let value = if let Some(slot) = group_slot {
                     &row[slot]
+                } else if group_type == Some(Type::Double) {
+                    &key.eval(row)?.cast(Type::Double)?
                 } else {
                     &key.eval(row)?
                 };

@@ -395,6 +395,13 @@ fn group_names_prefer_inputs_then_the_last_alias() {
 #[test]
 fn grouping_normalizes_numeric_width_before_projection() {
     for rows in ["(3),(3e0)", "(3e0),(3)"] {
+        let computed = format!(
+            "select k//2,n from (select abs(x) k,count(*) n from (values {rows}) r(x) group by k) q"
+        );
+        assert_eq!(
+            Session::default().execute_one(&computed).unwrap().rows,
+            [vec![Real(1.5), BigInt(2)]]
+        );
         let sql = format!("select x//2,count(*) from (values {rows}) r(x) group by x");
         assert_eq!(
             Session::default().execute_one(&sql).unwrap().rows,
