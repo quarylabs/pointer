@@ -206,3 +206,14 @@ fn unicode_markers_match_exactly_only_at_token_boundaries() {
         ],
     );
 }
+
+#[test]
+fn carriage_return_ends_line_comment_before_nested_comment() {
+    for comment in ["", "/* outer /* inner */ end */"] {
+        let sql = format!("select 1 -- text\r + 4 {comment} + 2\n");
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap().rows,
+            [vec![Int(7)]]
+        );
+    }
+}

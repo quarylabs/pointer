@@ -181,7 +181,8 @@ fn scan<'a>(
 }
 
 // sqlparser restricts tags to alphanumerics and underscores and stops at
-// the first */ even in a nested comment. Keep those spans opaque to it.
+// the first */ even in a nested comment. It also consumes past a bare CR
+// in line comments. Keep those spans opaque to it.
 pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
     use sqlparser::{ast::DollarQuotedString, dialect::DuckDbDialect, tokenizer::Tokenizer};
 
@@ -192,7 +193,10 @@ pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
     };
     let mut tokens = Vec::new();
     let mut start = 0;
-    if (sql.contains('$') && !sql.is_ascii()) || sql.matches("/*").nth(1).is_some() {
+    if (sql.contains('\r') && sql.contains("--"))
+        || (sql.contains('$') && !sql.is_ascii())
+        || sql.matches("/*").nth(1).is_some()
+    {
         scan(sql, |pos, label, word, unfinished| {
             if label == "STRING_LITERAL" && word.starts_with('$') {
                 let n = dollar_marker(word.as_bytes()).unwrap();
@@ -208,7 +212,10 @@ pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
                     tag: Some(tag.into()),
                     value: word[n..word.len() - n].into(),
                 }));
-            } else if label == "COMMENT" && word.starts_with("/*") && word[2..].contains("/*") {
+            } else if label == "COMMENT"
+                && ((word.starts_with("/*") && word[2..].contains("/*"))
+                    || (word.starts_with("--") && word.ends_with('\r')))
+            {
                 if unfinished {
                     return Err("unterminated block comment".into());
                 }
