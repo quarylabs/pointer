@@ -1380,6 +1380,9 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
+        if matches!(relation, Relation::Range(..)) {
+            columns.truncate(1);
+        }
         Ok(Source {
             relation,
             alias,
@@ -2039,9 +2042,6 @@ impl Catalog {
         let Relation::Range(kind, mut args) = source.relation else {
             unreachable!()
         };
-        if source.columns.len() > 1 {
-            return Err("too many column aliases".into());
-        }
         for arg in &mut args {
             arg.bind(&left.names, &left.columns)?;
             if !matches!(arg.ty(&left.columns), Type::Int | Type::BigInt | Type::Null) {

@@ -73,6 +73,30 @@ fn inner_join_filters_generated_rows() {
 }
 
 #[test]
+fn only_the_first_series_alias_binds_even_on_empty_inputs() {
+    let mut db = Session::default();
+    for n in [0, 2] {
+        for call in ["range", "generate_series"] {
+            for source in [
+                format!("{call}(1, {n}) s"),
+                format!("range({n}) t(i), {call}(i) s"),
+            ] {
+                let out = db
+                    .execute_one(&format!("select s.* from {source}(x,X,y)"))
+                    .unwrap();
+                assert_eq!(out.names, ["x"]);
+                assert_eq!(out.rows.is_empty(), n == 0);
+                assert!(
+                    db.execute_one(&format!("select s.y from {source}(x,y)"))
+                        .is_err()
+                );
+            }
+        }
+    }
+    assert!(db.execute_one("from (values (1)) t(x,y)").is_err());
+}
+
+#[test]
 fn lateral_binding_and_limits_apply_before_filtering() {
     for sql in [
         "from range(0) r(i), range(missing)",
@@ -86,10 +110,6 @@ fn lateral_binding_and_limits_apply_before_filtering() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
     for (sql, reason) in [
-        (
-            "from range(2) a(i), range(i) r(x,y)",
-            "too many column aliases",
-        ),
         (
             "from range(1) a(i), generate_series(i,1000000) limit 1",
             "range limit",
