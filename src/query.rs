@@ -3,12 +3,14 @@ mod inspect;
 pub(super) mod membership;
 mod mutation;
 mod reduction;
+mod sample;
 mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
 use reduction::Reduction;
+use sample::Sample;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
@@ -328,8 +330,9 @@ pub(super) enum Term {
         distinct: bool,
         items: Vec<Item>,
         sources: Vec<FromItem>,
+        sample: Option<Sample>,
         filter: Option<Expr>,
-        group: Option<Expr>,
+        group: Option<Box<Expr>>,
         qualify: Option<Box<Qualify>>,
     },
 }
@@ -391,6 +394,13 @@ impl Distinct {
 }
 
 impl Aggregate {
+    fn counts_rows(&self) -> bool {
+        matches!(
+            (&self.kind, &self.arg, self.distinct),
+            (AggregateKind::Count, Expr::Literal(Value::Int(1)), false)
+        )
+    }
+
     // Direct column reductions can borrow values instead of evaluating and
     // cloning a scalar for each input row.
     fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
@@ -734,7 +744,13 @@ impl RangeKind {
     }
 }
 
-fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+struct RangeBounds {
+    start: i128,
+    step: i128,
+    len: usize,
+}
+
+fn range_bounds(kind: RangeKind, args: Vec<Expr>) -> Result<RangeBounds> {
     let mut bounds = vec![];
     let mut empty = false;
     for mut arg in args {
@@ -747,7 +763,11 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
         }
     }
     if empty {
-        return Ok(Table::range(kind, vec![]));
+        return Ok(RangeBounds {
+            start: 0,
+            step: 1,
+            len: 0,
+        });
     }
     let (start, end, step) = match *bounds.as_slice() {
         [end] => (0, end, 1),
@@ -765,17 +785,31 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
         RangeKind::GenerateSeries if distance < 0 => 0,
         RangeKind::GenerateSeries => distance / step.abs() + 1,
     };
-    if len > MAX_PRODUCT_ROWS as i128 {
+    Ok(RangeBounds {
+        start,
+        step,
+        len: usize::try_from(len).map_err(|_| "range limit")?,
+    })
+}
+
+fn range_rows(
+    RangeBounds { start, step, len }: RangeBounds,
+    threads: &super::threads::Threads,
+    sample: Option<(&Sample, super::random::Pcg)>,
+) -> Result<Vec<super::Row>> {
+    if len > MAX_PRODUCT_ROWS {
         return Err("range limit".into());
     }
-    let mut rows = vec![vec![]; len as usize];
+    let indices = sample.map(|(s, rng)| s.indices(len, rng));
+    let mut rows = vec![vec![]; indices.as_ref().map_or(len, Vec::len)];
     threads.for_rows(&mut rows, |offset, chunk| {
         for (i, row) in chunk.iter_mut().enumerate() {
-            *row = vec![Value::BigInt((start + (offset + i) as i128 * step) as i64)];
+            let index = indices.as_ref().map_or(offset + i, |v| v[offset + i]);
+            *row = vec![Value::BigInt((start + index as i128 * step) as i64)];
         }
         Ok(())
     })?;
-    Ok(Table::range(kind, rows))
+    Ok(rows)
 }
 
 impl Table {
@@ -1122,8 +1156,9 @@ impl Parser {
                     items,
                     sources,
                     filter,
-                    group,
+                    group: group.map(Box::new),
                     qualify: self.qualify()?,
+                    sample: self.sample()?,
                 });
             }
             if !self.keyword("union") {
@@ -1438,6 +1473,7 @@ impl Query {
                 items,
                 sources,
                 filter: None,
+                sample: None,
                 group: None,
                 qualify: None,
             },
@@ -1482,6 +1518,7 @@ impl Catalog {
                 items,
                 sources,
                 filter: None,
+                sample: None,
                 group: None,
                 qualify: None,
             },
@@ -1803,10 +1840,18 @@ impl Catalog {
                     filter,
                     group,
                     qualify,
+                    sample,
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
-                    let mut table = self.select(items, sources, filter, group, qualify, prior)?;
+                    let mut table = self.select(
+                        items,
+                        (sources, sample),
+                        filter,
+                        group.map(|g| *g),
+                        qualify,
+                        prior,
+                    )?;
                     if distinct {
                         has_distinct = true;
                         let mut seen = HashSet::new();
@@ -1887,7 +1932,13 @@ impl Catalog {
         }
         Ok(table)
     }
-    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
+    fn scan(
+        &self,
+        source: Source,
+        filter: &mut Option<Expr>,
+        deferred_range: Option<&mut Option<RangeBounds>>,
+    ) -> Result<Input<'_>> {
+        let sampled = deferred_range.is_some();
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
@@ -1909,7 +1960,16 @@ impl Catalog {
                 }
                 Cow::Owned(Table::range(kind, vec![]))
             }
-            Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
+            Relation::Range(kind, args) => {
+                let bounds = range_bounds(kind, args)?;
+                let rows = if let Some(deferred) = deferred_range {
+                    *deferred = Some(bounds);
+                    vec![]
+                } else {
+                    range_rows(bounds, &self.threads, None)?
+                };
+                Cow::Owned(Table::range(kind, rows))
+            }
         };
         if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
@@ -1945,8 +2005,8 @@ impl Catalog {
         let (columns, rows) = match table {
             Cow::Owned(table) => (table.types, Cow::Owned(table.data.rows)),
             Cow::Borrowed(table) => {
-                let rows = if let Some((slot, key)) =
-                    filter.as_ref().and_then(Expr::integer_equality)
+                let rows = if !sampled
+                    && let Some((slot, key)) = filter.as_ref().and_then(Expr::integer_equality)
                     && table.types[slot] == Type::Int
                 {
                     *filter = None;
@@ -1973,9 +2033,9 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None)?;
+            let mut chain = self.scan(source.first, &mut None, None)?;
             for (kind, right, condition) in source.joins {
-                chain.join(kind, self.scan(right, &mut None)?, condition)?;
+                chain.join(kind, self.scan(right, &mut None, None)?, condition)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, Condition::Cross)?;
@@ -1992,7 +2052,7 @@ impl Catalog {
     fn select(
         &self,
         items: Vec<Item>,
-        mut sources: Vec<FromItem>,
+        (mut sources, sample): (Vec<FromItem>, Option<Sample>),
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
@@ -2018,12 +2078,19 @@ impl Catalog {
                 }
             }
         }
+        // A single range can materialize only selected positions. Joins must
+        // produce the complete input before sampling.
+        let mut deferred_range = None;
         let Input {
             names,
             columns,
             rows,
         } = if sources.len() == 1 && sources[0].joins.is_empty() {
-            self.scan(sources.pop().unwrap().first, &mut filter)?
+            self.scan(
+                sources.pop().unwrap().first,
+                &mut filter,
+                sample.as_ref().map(|_| &mut deferred_range),
+            )?
         } else {
             let input = self.scan_sources(sources)?;
             if let Some(x) = &mut filter {
@@ -2182,6 +2249,27 @@ impl Catalog {
         for expr in &exprs {
             expr.initialize_random();
         }
+        let rows = if let Some(sample) = sample {
+            let rng = sample.engine();
+            if filter.is_none()
+                && group.is_none()
+                && !aggregates.is_empty()
+                && aggregates.iter().all(|(_, a, _)| a.counts_rows())
+            {
+                let count = sample.count(deferred_range.as_ref().map_or(rows.len(), |r| r.len));
+                out.rows[0].fill(Value::BigInt(
+                    i64::try_from(count).map_err(|_| "count overflow")?,
+                ));
+                return Ok(Table { types, data: out });
+            }
+            if let Some(bounds) = deferred_range {
+                Cow::Owned(range_rows(bounds, &self.threads, Some((&sample, rng)))?)
+            } else {
+                sample.apply(rows, rng)
+            }
+        } else {
+            rows
+        };
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;

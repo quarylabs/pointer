@@ -53,6 +53,18 @@ Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.
+
+`USING SAMPLE 5` selects input rows without replacement after joins and before
+WHERE, grouping, sorting and LIMIT. Write WHERE and GROUP BY before USING SAMPLE.
+Fixed sizes accept optional ROWS; percentages require explicit reservoir sampling,
+e.g. `USING SAMPLE 10% (reservoir, 42)` or `USING SAMPLE reservoir(10 percent) REPEATABLE (42)`.
+Without an explicit seed the sample uses the connection's random stream.
+Pure sampled counts can use range cardinality without materializing the range.
+Percentage sampling uses 100,000-row blocks. Seeded row identity depends on
+input order and chunk boundaries; fixed samples keep using vector replacement
+where DuckDB can switch to a weighted reservoir on large inputs.
+TABLESAMPLE, SYSTEM and BERNOULLI are unsupported.
+
 IN and NOT IN accept parenthesized scalar expressions, bracketed list literals
 and uncorrelated single-column SELECT or VALUES queries. A match wins over a NULL
 in the candidates. Otherwise a NULL makes the result unknown, except that
