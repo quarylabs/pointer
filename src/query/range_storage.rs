@@ -3,7 +3,7 @@ use super::{
     Aggregate, AggregateKind, Catalog, Expr, Item, MAX_PRODUCT_ROWS, Query, Relation, Result,
     StoredTable, Table, Term, Type, Value, range_bounds,
 };
-use crate::{Binding, Output};
+use crate::{Binding, Output, Token};
 use std::sync::Arc;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -179,5 +179,122 @@ impl Catalog {
         let mut stored = StoredTable::new(display.into(), table, vec![(Value::Null, None)]);
         stored.install_batch(batch);
         Ok(Some(stored))
+    }
+
+    pub(super) fn filtered_range(
+        &self,
+        q: &mut Query,
+        mut offset: usize,
+        limit: Option<usize>,
+    ) -> Result<Option<Table>> {
+        let [
+            Term::Select {
+                distinct: false,
+                items,
+                sources,
+                filter: Some(predicate),
+                group: None,
+                qualify: None,
+            },
+        ] = q.terms.as_mut_slice()
+        else {
+            return Ok(None);
+        };
+        let [from] = sources.as_slice() else {
+            return Ok(None);
+        };
+        let source = &from.first;
+        let Relation::Table(name) = &source.relation else {
+            return Ok(None);
+        };
+        let Some(table) = self.tables.get(name) else {
+            return Ok(None);
+        };
+        let Some(range) = table.range_batch() else {
+            return Ok(None);
+        };
+        if !from.joins.is_empty()
+            || !matches!(items.as_slice(), [Item::Star])
+            || source.columns.len() > 1
+        {
+            return Ok(None);
+        }
+        let column = source
+            .columns
+            .first()
+            .unwrap_or(&table.table.data.names[0])
+            .clone();
+        let bindings = [Binding::new(
+            source.qualifier().map(str::to_owned),
+            column.clone(),
+            0,
+        )];
+        predicate.bind(&bindings, &[Type::BigInt])?;
+        let mut rows = Vec::new();
+        for index in range.candidates(predicate) {
+            if Some(rows.len()) == limit {
+                break;
+            }
+            let row = [range.value(index)];
+            if !predicate.matches_filter(&row, true)? {
+                continue;
+            }
+            if offset > 0 {
+                offset -= 1;
+                continue;
+            }
+            if rows.len() == MAX_PRODUCT_ROWS {
+                return Err("cross product limit".into());
+            }
+            let mut output = Vec::new();
+            output
+                .try_reserve_exact(1)
+                .map_err(|_| "not enough memory for filtered range")?;
+            output.extend(row);
+            rows.try_reserve(1)
+                .map_err(|_| "not enough memory for filtered range")?;
+            rows.push(output);
+        }
+        Ok(Some(Table {
+            types: vec![Type::BigInt],
+            data: Output {
+                names: vec![column],
+                rows,
+            },
+        }))
+    }
+}
+
+impl RangeColumn {
+    // Skip only provable misses. Recheck candidates against the actual row,
+    // including any NULLs from a later update.
+    fn candidates(&self, predicate: &Expr) -> impl Iterator<Item = usize> {
+        let mut first = 0;
+        let mut stride = 1;
+        if let Expr::Binary(left, op, right) = predicate {
+            match (&**left, op, &**right) {
+                (Expr::Slot(0), Token::Gt, Expr::Literal(Value::Int(bound))) if self.step > 0 => {
+                    let skipped = (i128::from(*bound) - i128::from(self.start))
+                        .div_euclid(i128::from(self.step))
+                        + 1;
+                    first = skipped.clamp(0, self.len as i128) as usize;
+                }
+                (
+                    Expr::Binary(column, Token::Mod, divisor),
+                    Token::Eq,
+                    Expr::Literal(Value::Int(0)),
+                ) if self.step.unsigned_abs() == 1
+                    && matches!(**column, Expr::Slot(0))
+                    && let Expr::Literal(Value::Int(n)) = **divisor
+                    && n != 0 =>
+                {
+                    stride = n.unsigned_abs() as usize;
+                    first = (-i128::from(self.start) * i128::from(self.step))
+                        .rem_euclid(stride as i128) as usize;
+                }
+                _ => {}
+            }
+        }
+        (first..self.len).step_by(stride)
     }
 }

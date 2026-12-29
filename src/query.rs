@@ -1739,6 +1739,12 @@ impl Catalog {
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
         if !self.schema_only
             && q.order.is_empty()
+            && let Some(page) = self.filtered_range(&mut q, offset, limit)?
+        {
+            return Ok(page);
+        }
+        if !self.schema_only
+            && q.order.is_empty()
             && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
             && let Some(name) = q.direct_scan()
             && let Some(stored) = self.tables.get(name)

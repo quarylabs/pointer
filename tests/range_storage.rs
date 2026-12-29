@@ -160,3 +160,62 @@ fn range_aggregates_bind_the_visible_column_name() {
     assert!(db.execute_one("select sum(i) from t a(x)").is_err());
     assert!(db.execute_one("select count(*) from t a(x,y)").is_err());
 }
+
+#[test]
+fn filtered_pages_count_matches_not_source_rows() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select * from range(1,4000002,2) r(i)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t a(x) where a.x=3 or x>1999999 limit 3")
+            .unwrap()
+            .rows,
+        [
+            vec![BigInt(3)],
+            vec![BigInt(2000001)],
+            vec![BigInt(2000003)]
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select * from t where i>1999999 limit 3 offset 1000000")
+            .unwrap()
+            .rows,
+        [vec![BigInt(4000001)]]
+    );
+    assert!(
+        db.execute_one("select * from t where missing=0 limit 0")
+            .is_err()
+    );
+    assert!(
+        db.execute_one("select * from t where i>4000001")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert!(
+        db.execute_one("create table bad as select * from t where i>1999999")
+            .is_err()
+    );
+    assert!(db.execute_one("select * from bad limit 1").is_err());
+}
+
+#[test]
+fn selective_ctas_respects_stride_nulls_and_snapshot_isolation() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select * from range(17,-1000000,-1) r(i);
+                update t set i=null where i=0",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("create table u as select * from t where i%10=0")
+            .unwrap()
+            .rows,
+        [vec![BigInt(100000)]]
+    );
+    db.execute_one("drop table t").unwrap();
+    assert_eq!(
+        db.execute_one("select * from u limit 3").unwrap().rows,
+        [vec![BigInt(10)], vec![BigInt(-10)], vec![BigInt(-20)]]
+    );
+}
