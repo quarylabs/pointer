@@ -120,6 +120,20 @@ fn wide_inputs_and_casts_work_alongside_ordinary_reductions() {
 }
 
 #[test]
+fn projection_tails_bind_after_variables_and_parameters() {
+    let batch = Session::default()
+        .execute(
+            "SET VARIABLE n=2;
+             SELECT fsum(1) + coalesce(getvariable('n'), 0);
+             PREPARE p AS SELECT favg(1) + coalesce(?, 0);
+             EXECUTE p(3)",
+        )
+        .unwrap();
+    assert_eq!(batch[1].rows, [vec![Real(3.0)]]);
+    assert_eq!(batch[3].rows, [vec![Real(4.0)]]);
+}
+
+#[test]
 fn rejects_invalid_arguments_even_without_rows() {
     for expr in [
         "fsum()",

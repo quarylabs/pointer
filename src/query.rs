@@ -478,7 +478,7 @@ impl Aggregate {
             return Err("unsupported mixed DISTINCT types".into());
         }
         match &mut self.kind {
-            Compensated(agg) => agg.result_type(input),
+            Compensated(agg) => agg.bind_type(input),
             Reduce(kind) => kind.bind_type(input),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),

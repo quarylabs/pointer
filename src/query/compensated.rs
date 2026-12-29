@@ -58,8 +58,7 @@ impl Parser {
         let arg = self.expr(0, 0)?;
         self.expect(Token::RParen)?;
         // A trailing cast or arithmetic expression sees only the finalized DOUBLE.
-        let mut output = self.expr_tail(Expr::Slot(0), 0, 0)?;
-        output.bind(&[], &[Type::Double])?;
+        let output = self.expr_tail(Expr::Slot(0), 0, 0)?;
         Ok(Some(Aggregate {
             arg,
             distinct: false,
@@ -73,9 +72,10 @@ impl Parser {
 }
 
 impl Compensated {
-    pub(super) fn result_type(&self, input: Type) -> Result<Type> {
+    pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match input {
             Type::Int | Type::BigInt | Type::HugeInt | Type::Float | Type::Double | Type::Null => {
+                self.output.bind(&[], &[Type::Double])?;
                 Ok(self.output.ty(&[Type::Double]))
             }
             _ => Err("expected numeric argument to FSUM or FAVG".into()),
