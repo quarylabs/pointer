@@ -90,3 +90,16 @@ fn exclude_members_before_deduplicating_using_groups() {
     assert_eq!(out.names, ["a", "b", "i", "c"]);
     assert_eq!(out.rows, [vec![Null, Null, Int(4), Int(5)]]);
 }
+
+#[test]
+fn excluded_spelling_does_not_leak_into_ctas() {
+    let mut db = Session::default();
+    db.execute(
+        r#"create table t("Rank" int, "Keep" int);
+        create table u as select t.* exclude t.rank, row_number() over () as rank from t"#,
+    )
+    .unwrap();
+    let rows = db.execute_one("describe u").unwrap().rows;
+    assert_eq!(rows[0][0], Text("Keep".into()));
+    assert_eq!(rows[1][0], Text("rank".into()));
+}
