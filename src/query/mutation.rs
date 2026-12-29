@@ -258,15 +258,13 @@ pub(super) fn default_value(default: Option<DefaultExpr>, ty: Type) -> Result<Co
     let Some(DefaultExpr { mut expr, dynamic }) = default else {
         return Ok(ColumnDefault::Absent);
     };
-    // Binding can fold away casts needed to replay the default.
-    let sql = expr.default_sql();
-    expr.bind(&[], &[])?;
     if dynamic {
-        return Ok(ColumnDefault::Variable(sql?));
+        // The writer's variables determine conditional result types.
+        return Ok(ColumnDefault::Variable(expr.default_sql()?));
     }
-    let value = expr.eval(&[])?;
+    let value = expr.eval_constant()?;
     value.clone().cast(ty)?;
-    Ok(ColumnDefault::Constant(value, sql?))
+    Ok(ColumnDefault::Constant(value, expr.default_sql()?))
 }
 
 impl StoredTable {

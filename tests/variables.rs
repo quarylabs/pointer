@@ -418,3 +418,21 @@ fn variable_default_casts_are_checked_on_use_without_partial_writes() {
         [[Int(1)], [Int(42)]]
     );
 }
+
+#[test]
+fn default_conditional_binds_with_the_writer_type() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable n='abc';
+        create table t(i int default coalesce(getvariable('n'), 0));
+        set variable n=4;
+        insert into t values(default);
+        reset variable n;
+        insert into t values(default)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from t order by i").unwrap().rows,
+        [[Int(0)], [Int(4)]]
+    );
+}
