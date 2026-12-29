@@ -7,6 +7,26 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn reduce_grouping_checks_captures_but_not_parameters() {
+    assert_eq!(
+        row("select k,reduce([1,2],lambda a,x:a+x+k,0)
+                    from (values (1),(1)) t(k) group by k"),
+        ["1", "5"]
+    );
+    assert!(
+        Session::default()
+            .execute_one(
+                "select reduce([1],lambda a,x:a+x+v,0) from (values(1,2)) t(k,v) group by k"
+            )
+            .is_err()
+    );
+    assert_eq!(
+        row("select -reduce([1,2],lambda a,x:a+x) from (values(1)) t(k)"),
+        ["-3"]
+    );
+}
+
+#[test]
 fn reduce_widens_and_rebinds_the_accumulator() {
     assert_eq!(
         row("select typeof(reduce([1.5,2.5],lambda a,x:a+x,100)),

@@ -54,6 +54,17 @@ impl Parser {
 }
 
 impl Reduce {
+    pub(super) fn depends_only_on(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
+        self.list.depends_only_on(allowed)
+            && self
+                .seed
+                .as_ref()
+                .is_none_or(|seed| seed.depends_only_on(allowed))
+            && self
+                .body
+                .depends_only_on(&|i| i >= self.width || allowed(i))
+    }
+
     pub(super) fn bind(
         &mut self,
         names: &[Binding],
@@ -130,7 +141,9 @@ impl Reduce {
         if items.len() == 0 {
             return Ok(acc);
         }
-        let mut frame = row[..self.width].to_vec();
+        // Constant folding can evaluate without an input row.
+        let mut frame = row.to_vec();
+        frame.resize(self.width, Value::Null);
         for (i, item) in items {
             frame.truncate(self.width);
             frame.push(acc);

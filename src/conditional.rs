@@ -188,7 +188,7 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: Option<usize>) -> bool {
+    pub(super) fn depends_only_on(&self, slot: &dyn Fn(usize) -> bool) -> bool {
         self.operand
             .as_ref()
             .is_none_or(|x| x.depends_only_on(slot))
