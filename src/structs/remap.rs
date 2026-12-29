@@ -1,5 +1,6 @@
 use super::{Arc, Result, Schema, Struct, Type, Value};
 use crate::List;
+use crate::list::Budget;
 
 pub(crate) enum Remap {
     Cast(Type),
@@ -129,20 +130,38 @@ impl Remap {
     }
 
     pub(super) fn apply(&self, input: Value) -> Result<Value> {
+        self.apply_with_budget(input, &mut Budget::default())
+    }
+
+    fn apply_with_budget(&self, input: Value, budget: &mut Budget) -> Result<Value> {
+        // Charge leaves before copying repeated defaults, and containers once per node.
+        match (self, &input) {
+            (Self::Default(value), _) => {
+                budget.charge(value)?;
+                return Ok(value.clone());
+            }
+            (Self::Cast(ty), _) => {
+                let value = input.cast_to(ty)?;
+                budget.charge(&value)?;
+                return Ok(value);
+            }
+            _ => budget.charge(&Value::Null)?,
+        }
         match (self, input) {
-            (Self::Default(value), _) => Ok(value.clone()),
             (_, Value::Null) => Ok(Value::Null),
-            (Self::Cast(ty), value) => value.cast_to(ty),
             (Self::List(ty, child), Value::List(list)) => {
                 List::convert(ty.clone(), Arc::unwrap_or_clone(list).values, |v| {
-                    child.apply(v)
+                    child.apply_with_budget(v, budget)
                 })
             }
             (Self::Struct(schema, children), Value::Struct(s)) => {
                 let values = children
                     .iter()
                     .map(|(index, plan)| {
-                        plan.apply(index.map_or(Value::Null, |i| s.values[i].clone()))
+                        plan.apply_with_budget(
+                            index.map_or(Value::Null, |i| s.values[i].clone()),
+                            budget,
+                        )
                     })
                     .collect::<Result<_>>()?;
                 Ok(Value::Struct(Arc::new(Struct {

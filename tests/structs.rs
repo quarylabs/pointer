@@ -34,6 +34,21 @@ fn remap_preserves_list_lengths_and_default_types() {
 }
 
 #[test]
+fn remap_limits_repeated_defaults_even_inside_length() {
+    let sql = format!(
+        "select length(remap_struct(xs, NULL::varchar[], NULL,
+        {{list:'{}'}})) from (select list(i) xs from range(4096) t(i)) a",
+        "x".repeat(8192)
+    );
+    assert!(
+        Session::default()
+            .execute_one(&sql)
+            .unwrap_err()
+            .contains("list materialization limit")
+    );
+}
+
+#[test]
 fn remap_nested_sources_and_defaults() {
     assert_eq!(
         row("select
