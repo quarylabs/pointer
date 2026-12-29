@@ -263,12 +263,14 @@ enum SortColumn {
     All,
     Name(String),
     Position(usize),
+    HiddenGroup,
 }
 
 impl SortKey {
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
+            SortColumn::HiddenGroup => branches[0].len(),
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
             SortColumn::Name(name) => {
@@ -1805,13 +1807,22 @@ impl Catalog {
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
-                    let mut table = self.select(items, sources, filter, group, qualify, prior)?;
+                    let order = if union { &mut [][..] } else { &mut q.order[..] };
+                    let mut table = self.select(
+                        items,
+                        sources,
+                        filter,
+                        group.map(|key| (key, order)),
+                        qualify,
+                        prior,
+                    )?;
                     if distinct {
                         has_distinct = true;
                         let mut seen = HashSet::new();
                         table.data.rows.retain(|row| {
                             seen.insert(
                                 row.iter()
+                                    .take(table.data.names.len())
                                     .zip(&table.types)
                                     .map(|(value, &ty)| GroupKey::typed(value, ty))
                                     .collect::<Vec<_>>(),
@@ -1873,6 +1884,12 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        if types.len() > result.names.len() {
+            types.truncate(result.names.len());
+            for row in &mut result.rows {
+                row.truncate(result.names.len());
+            }
+        }
         if let Some(aliases) = outer_aliases {
             aliases.extend(branches);
         }
@@ -1993,7 +2010,7 @@ impl Catalog {
         items: Vec<Item>,
         mut sources: Vec<FromItem>,
         mut filter: Option<Expr>,
-        group: Option<Expr>,
+        group: Option<(Expr, &mut [SortKey])>,
         mut qualify: Option<Box<Qualify>>,
         prior_rows: usize,
     ) -> Result<Table> {
@@ -2030,14 +2047,14 @@ impl Catalog {
             }
             input
         };
-        let group = if let Some(mut key) = group {
+        let (group, order) = if let Some((mut key, order)) = group {
             key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
                 return Err("expected GROUP BY column".into());
             };
-            Some(slot)
+            (Some(slot), order)
         } else {
-            None
+            (None, &mut [][..])
         };
         let mut out = Output::default();
         let mut exprs = vec![];
@@ -2132,6 +2149,25 @@ impl Catalog {
                     x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
+                }
+            }
+        }
+        // Output names take precedence. Keep a single extra slot outside the visible schema.
+        if let Some(slot) = group {
+            for key in order {
+                if let SortColumn::Name(name) = &key.column
+                    && !out.names.contains(name)
+                {
+                    let mut input = Expr::Column(None, name.clone());
+                    input.bind(&names, &columns)?;
+                    if !matches!(input, Expr::Slot(i) if i == slot) {
+                        return Err("ungrouped column in ORDER BY".into());
+                    }
+                    if exprs.len() == out.names.len() {
+                        exprs.push(Expr::Slot(slot));
+                        types.push(columns[slot]);
+                    }
+                    key.column = SortColumn::HiddenGroup;
                 }
             }
         }
