@@ -52,14 +52,28 @@ impl Parser {
 }
 
 pub(super) struct Transaction {
+    snapshot: Option<Snapshot>,
+    aborted: bool,
+}
+
+struct Snapshot {
     target: super::attachment::SharedCatalog,
     base: Catalog,
     working: Catalog,
     pending: Option<super::query::PendingAppend>,
-    aborted: bool,
 }
 
-impl Transaction {
+impl Snapshot {
+    fn new(target: super::attachment::SharedCatalog) -> Self {
+        let base = target.lock().unwrap().clone();
+        Self {
+            target,
+            working: base.clone(),
+            base,
+            pending: None,
+        }
+    }
+
     fn publish(self, committed: &mut Catalog) -> Result<()> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
@@ -148,19 +162,18 @@ impl Session {
                     self.abort();
                     return Err("transaction already active".into());
                 }
-                let target = self.active_catalog()?;
-                let base = target.lock().unwrap().clone();
+                // A peer may have removed the selection. BEGIN itself needs no catalog.
                 self.transaction = Some(Transaction {
-                    target,
-                    working: base.clone(),
-                    base,
-                    pending: None,
+                    snapshot: self.active_catalog().ok().map(Snapshot::new),
                     aborted: false,
                 });
             }
             Command::Commit | Command::Rollback => {
-                let mut tx = self.transaction.take().ok_or("no active transaction")?;
-                if matches!(command, Command::Commit) && !tx.aborted {
+                let tx = self.transaction.take().ok_or("no active transaction")?;
+                if matches!(command, Command::Commit)
+                    && !tx.aborted
+                    && let Some(mut tx) = tx.snapshot
+                {
                     if let Some(batch) = tx.pending.take() {
                         batch.flush(&mut tx.working);
                     }
@@ -188,24 +201,42 @@ impl Session {
         Ok(Output::default())
     }
 
+    pub(super) fn has_snapshot(&self) -> bool {
+        self.transaction
+            .as_ref()
+            .is_some_and(|tx| tx.snapshot.is_some())
+    }
+
     pub(super) fn with_catalog<T>(
         &mut self,
         read_only: bool,
         catalog_optional: bool,
         run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
     ) -> Result<T> {
-        let Some(tx) = &mut self.transaction else {
+        let tx = if let Some(snapshot) = self
+            .transaction
+            .as_mut()
+            .and_then(|tx| tx.snapshot.as_mut())
+        {
+            snapshot
+        } else {
+            if catalog_optional && self.transaction.is_some() {
+                return run(&mut Catalog::default(), None);
+            }
             let active = match self.active_catalog() {
                 Ok(active) => active,
                 Err(_) if catalog_optional => return run(&mut Catalog::default(), None),
                 Err(err) => return Err(err),
             };
-            if read_only && Arc::strong_count(&active) > 2 {
+            if let Some(tx) = &mut self.transaction {
+                tx.snapshot.insert(Snapshot::new(active))
+            } else if read_only && Arc::strong_count(&active) > 2 {
                 // Keep a consistent view without locking out other connections during evaluation.
                 let mut snapshot = active.lock().unwrap().clone();
                 return run(&mut snapshot, None);
+            } else {
+                return run(&mut active.lock().unwrap(), None);
             }
-            return run(&mut active.lock().unwrap(), None);
         };
         if read_only && let Some(batch) = tx.pending.take() {
             batch.flush(&mut tx.working);
@@ -234,7 +265,7 @@ mod append_tests {
         ] {
             let mut db = start();
             db.execute_one(sql).unwrap();
-            let tx = db.transaction.as_ref().unwrap();
+            let tx = db.transaction.as_ref().unwrap().snapshot.as_ref().unwrap();
             assert!(Arc::ptr_eq(&tx.base.tables["t"], &tx.working.tables["t"]));
             db.execute_one("rollback").unwrap();
             assert_eq!(

@@ -167,7 +167,7 @@ impl Session {
         for lookup in lookups {
             let (mut name, required, slot) = match lookup {
                 Lookup::CurrentDatabase(slot) => {
-                    if self.transaction.is_none() {
+                    if !self.has_snapshot() {
                         self.active_catalog()?;
                     }
                     slot.get_or_init(|| (Type::Text, Value::Text(self.current_database())));

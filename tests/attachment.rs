@@ -197,6 +197,29 @@ fn detached_peer_can_still_change_global_settings() {
 }
 
 #[test]
+fn begin_after_peer_detach_needs_no_catalog_until_access() {
+    let mut db = Session::default();
+    let mut peer = db.connect();
+    peer.execute("ATTACH ':memory:' AS x; USE x").unwrap();
+    db.execute_one("DETACH x").unwrap();
+    peer.execute("BEGIN; COMMIT; BEGIN").unwrap();
+    assert_eq!(peer.execute_one("SELECT 42").unwrap().rows, [[Int(42)]]);
+    assert!(peer.execute_one("SELECT current_database()").is_err());
+    assert!(peer.execute_one("SELECT 42").is_err());
+    peer.execute("ROLLBACK; BEGIN").unwrap();
+    assert!(peer.execute_one("CREATE TABLE t(i INT)").is_err());
+    peer.execute("ROLLBACK; BEGIN; SELECT 42").unwrap();
+    db.execute("ATTACH ':memory:' AS x; USE x; CREATE TABLE t(i INT); INSERT INTO t VALUES (7)")
+        .unwrap();
+    assert_eq!(peer.execute_one("FROM t").unwrap().rows, [[Int(7)]]);
+    peer.execute("INSERT INTO t VALUES (8); COMMIT").unwrap();
+    assert_eq!(
+        db.execute_one("FROM t ORDER BY i").unwrap().rows,
+        [[Int(7)], [Int(8)]]
+    );
+}
+
+#[test]
 fn pending_writes_never_publish_into_a_replacement_attachment() {
     let mut db = Session::default();
     let mut peer = db.connect();
