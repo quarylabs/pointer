@@ -193,6 +193,7 @@ fn invalid_insert_targets_preserve_the_original_returning_binding() {
         "t(i) select 1, ?::int",
         "t(i,j) select $1::int + $1::int",
         "t(i,j) select nullif(2,?)",
+        "t(i,j) select ? in (select 1)",
         "t(i,j) select ?=1",
         "t(i) values (?) on conflict do nothing",
         "t(i) values (?) on conflict (i) do nothing",

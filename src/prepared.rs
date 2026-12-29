@@ -24,7 +24,6 @@ pub(super) struct InsertBinding {
     items: Vec<Returning>,
     has_parameter: bool,
     columns: Option<Vec<String>>,
-    width: Result<Option<usize>>,
     constants: Option<Vec<Vec<Expr>>>,
     conflict: Option<Box<ConflictClause>>,
     source: InsertSource,
@@ -33,7 +32,10 @@ pub(super) struct InsertBinding {
 }
 
 enum InsertSource {
-    Inferred(Option<super::query::SourceSignature>),
+    Inferred {
+        signature: Option<super::query::SourceSignature>,
+        width: Result<Option<usize>>,
+    },
     Membership {
         query: super::query::Query,
         slots: HashMap<String, Slot>,
@@ -189,11 +191,13 @@ impl Parser {
                             can_reuse,
                         }
                     } else {
-                        InsertSource::Inferred(if can_reuse { signature } else { None })
+                        InsertSource::Inferred {
+                            signature: if can_reuse { signature } else { None },
+                            width,
+                        }
                     };
                     Some(Box::new(InsertBinding {
                         columns,
-                        width,
                         constants,
                         conflict,
                         source,
@@ -269,7 +273,18 @@ impl Session {
                 .tables
                 .get(&insert.table)
                 .ok_or_else(|| format!("unknown table {}", insert.table))?;
-            let slots = table.insert_slots(insert.columns.as_deref(), insert.width?)?;
+            let (signature, width) = match insert.source {
+                InsertSource::Membership {
+                    query,
+                    slots,
+                    can_reuse,
+                } => {
+                    let (signature, width) = query.bind_membership_source(catalog, &slots)?;
+                    (signature.filter(|_| can_reuse), width)
+                }
+                InsertSource::Inferred { signature, width } => (signature, width?),
+            };
+            let slots = table.insert_slots(insert.columns.as_deref(), width)?;
             if let Some(clause) = insert.conflict {
                 table.conflict_target(&clause)?;
             }
@@ -282,16 +297,6 @@ impl Session {
                     }
                 }
             }
-            let signature = match insert.source {
-                InsertSource::Membership {
-                    query,
-                    slots,
-                    can_reuse,
-                } => query
-                    .bind_membership_source(catalog, &slots)?
-                    .filter(|_| can_reuse),
-                InsertSource::Inferred(signature) => signature,
-            };
             if insert.items.is_empty() {
                 return Ok(None);
             }

@@ -298,15 +298,16 @@ impl Query {
         mut self,
         catalog: &Catalog,
         slots: &HashMap<String, crate::prepared::Slot>,
-    ) -> Result<Option<SourceSignature>> {
+    ) -> Result<(Option<SourceSignature>, Option<usize>)> {
         let mut scope = catalog.clone();
         scope.schema_only = true;
         for input in std::mem::take(&mut self.inputs) {
             input.materialize(&scope)?;
         }
         let signature = self.insert_parameter_types(slots);
+        let width = self.insert_width(signature.is_some())?;
         scope.query(self)?;
-        Ok(signature)
+        Ok((signature, width))
     }
 
     pub(super) fn insert_parameter_types(
