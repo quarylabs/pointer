@@ -5,6 +5,7 @@ use std::collections::{HashMap, hash_map::Entry};
 const MAX_SETS: usize = 65_535;
 
 pub(crate) enum GroupBy {
+    List(Vec<Expr>),
     Sets(Vec<Vec<Expr>>),
     Cube(Vec<Expr>),
 }
@@ -28,7 +29,7 @@ impl Parser {
             return Ok(GroupBy::Cube(keys));
         }
         if !self.at_keyword(1, "sets") || !self.keyword("grouping") {
-            return Ok(GroupBy::Sets(vec![self.group_columns()?]));
+            return Ok(GroupBy::List(self.group_columns()?));
         }
         self.require("sets")?;
         self.expect(Token::LParen)?;
@@ -55,8 +56,20 @@ impl Parser {
     }
 }
 
+pub(super) struct BoundGrouping {
+    pub sets: Vec<Vec<usize>>,
+    // Extra slots exist only in the projection scratch row, never in aggregate inputs.
+    computed: Vec<(Expr, Type)>,
+}
+
 impl GroupBy {
-    pub(super) fn bind(self, names: &[Binding], columns: &[Type]) -> Result<Vec<Vec<usize>>> {
+    pub(super) fn bind(
+        self,
+        names: &[Binding],
+        columns: &[Type],
+        projections: &mut [Expr],
+        projection_type: impl Fn(usize) -> Result<Type>,
+    ) -> Result<BoundGrouping> {
         let bind = |mut key: Expr| {
             key.bind(names, columns)?;
             let Expr::Slot(slot) = key else {
@@ -67,11 +80,40 @@ impl GroupBy {
             }
             Ok(slot)
         };
-        match self {
+        let mut computed = Vec::new();
+        let sets = match self {
+            Self::List(keys) => {
+                let bind_key = |key: Expr| {
+                    let Expr::Literal(value) = &key else {
+                        return bind(key);
+                    };
+                    let index = value
+                        .integer()
+                        .ok_or("expected integer GROUP BY position")?
+                        .try_into()
+                        .ok()
+                        .and_then(|n: usize| n.checked_sub(1))
+                        .filter(|&i| i < projections.len())
+                        .ok_or("GROUP BY position out of range")?;
+                    let ty = projection_type(index)?;
+                    if ty == Type::Mixed {
+                        return Err("unsupported mixed GROUP BY types".into());
+                    }
+                    let expr = &mut projections[index];
+                    if let Expr::Slot(slot) = expr {
+                        return Ok(*slot);
+                    }
+                    // Repeated ordinals now resolve to the same slot.
+                    let slot = columns.len() + computed.len();
+                    computed.push((std::mem::replace(expr, Expr::Slot(slot)), ty));
+                    Ok(slot)
+                };
+                vec![keys.into_iter().map(bind_key).collect::<Result<_>>()?]
+            }
             Self::Sets(sets) => sets
                 .into_iter()
                 .map(|set| set.into_iter().map(bind).collect())
-                .collect(),
+                .collect::<Result<_>>()?,
             Self::Cube(keys) => {
                 let slots = keys.into_iter().map(bind).collect::<Result<Vec<_>>>()?;
                 let mut sets = vec![vec![]];
@@ -82,14 +124,15 @@ impl GroupBy {
                         sets.push(next);
                     }
                 }
-                Ok(sets)
+                sets
             }
-        }
+        };
+        Ok(BoundGrouping { sets, computed })
     }
 }
 
 pub(super) fn aggregate_sets(
-    sets: &[Vec<usize>],
+    grouping: &BoundGrouping,
     rows: &[Row],
     columns: &[Type],
     filter: Option<&Expr>,
@@ -111,10 +154,10 @@ pub(super) fn aggregate_sets(
         selected.push(row);
     }
     let mut out = vec![];
-    let mut projected = vec![Value::Null; columns.len()];
+    let mut projected = vec![Value::Null; columns.len() + grouping.computed.len()];
     // Each occurrence gets its own groups, even for identical sets. Global
     // output indices keep DISTINCT and reduction state separate across sets.
-    for set in sets {
+    for set in &grouping.sets {
         if set.is_empty() {
             let index = out.len();
             check_union_size(prior, index + 1)?;
@@ -130,13 +173,27 @@ pub(super) fn aggregate_sets(
         for (i, &row) in selected.iter().enumerate() {
             let mut key = Vec::new();
             key.try_reserve_exact(set.len()).map_err(memory_error)?;
-            key.extend(set.iter().map(|&i| GroupKey::typed(&row[i], columns[i])));
+            for (slot, (expr, ty)) in grouping.computed.iter().enumerate() {
+                let value = expr.eval(row)?;
+                projected[columns.len() + slot] = if *ty == Type::Double {
+                    value.cast(*ty)?
+                } else {
+                    value
+                };
+            }
+            key.extend(set.iter().map(|&i| {
+                if i < columns.len() {
+                    GroupKey::typed(&row[i], columns[i])
+                } else {
+                    GroupKey::new(&projected[i])
+                }
+            }));
             groups.try_reserve(1).map_err(memory_error)?;
             let index = match groups.entry(key) {
                 Entry::Occupied(e) => *e.get(),
                 Entry::Vacant(e) => {
                     check_union_size(prior, out.len() + 1)?;
-                    for &i in set {
+                    for &i in set.iter().filter(|&&i| i < columns.len()) {
                         projected[i] = if columns[i] == Type::Double {
                             row[i].clone().cast(Type::Double)?
                         } else {

@@ -92,3 +92,65 @@ fn hashed_distinct_inputs_are_counted_again_in_each_set() {
         .unwrap();
     assert_eq!(out.rows, vec![vec![BigInt(2)]; 8]);
 }
+
+#[test]
+fn ordinal_tuple_uses_filtered_keys_and_original_aggregate_inputs() {
+    let out = Session::default()
+        .execute_one(
+            "select a%2 as parity, sum(a), b+1, count(distinct a)
+         from (values(1,2),(3,2),(1,3),(2,2),(null,2),(null,2),(7,0)) t(a,b)
+         where b>0 group by 3,1,3 order by 1,3",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(0), HugeInt(2), Int(3), BigInt(1)],
+            vec![Int(1), HugeInt(4), Int(3), BigInt(2)],
+            vec![Int(1), HugeInt(1), Int(4), BigInt(1)],
+            vec![Null, Null, Int(3), BigInt(0)],
+        ]
+    );
+}
+
+#[test]
+fn ordinals_count_expanded_stars_and_mix_with_columns() {
+    let out = Session::default()
+        .execute_one(
+            "select t.*, count(*), a+b from (values(1,2),(1,2),(1,3)) t(a,b)
+         group by a,2,4 order by 2",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), Int(2), BigInt(2), Int(3)],
+            vec![Int(1), Int(3), BigInt(1), Int(4)],
+        ]
+    );
+}
+
+#[test]
+fn computed_ordinal_runs_only_on_selected_rows() {
+    let out = Session::default()
+        .execute_one(
+            "select abs(i),sum(i) from (values(-2147483648),(-2),(2)) t(i)
+         where i > -3 group by 1",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(2), HugeInt(0)]]);
+}
+
+#[test]
+fn invalid_positions_and_ungrouped_operands_fail_on_empty_input() {
+    for sql in [
+        "select i from range(0) t(i) group by 0",
+        "select i from range(0) t(i) group by 2",
+        "select i from range(0) t(i) group by 18446744073709551617",
+        "select i,count(*) from range(0) t(i) group by 1,2",
+        "select row_number() over () from range(0) t(i) group by 1",
+        "select i+1,i from range(0) t(i) group by 1",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}

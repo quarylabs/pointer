@@ -2032,11 +2032,6 @@ impl Catalog {
             }
             input
         };
-        let group = group.map(|g| g.bind(&names, &columns)).transpose()?;
-        let single = match group.as_deref() {
-            Some([set]) if set.len() == 1 => Some(set[0]),
-            _ => None,
-        };
         let mut out = Output::default();
         let mut exprs = vec![];
         let mut aggregates = vec![];
@@ -2133,6 +2128,20 @@ impl Catalog {
                 }
             }
         }
+        let group = group
+            .map(|g| {
+                g.bind(&names, &columns, &mut exprs, |index| {
+                    if aggregates.binary_search_by_key(&index, |a| a.0).is_ok() {
+                        return Err("GROUP BY cannot contain aggregates".into());
+                    }
+                    Ok(types[index])
+                })
+            })
+            .transpose()?;
+        let single = match group.as_ref().map(|g| g.sets.as_slice()) {
+            Some([set]) if set.len() == 1 && set[0] < columns.len() => Some(set[0]),
+            _ => None,
+        };
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
@@ -2156,8 +2165,8 @@ impl Catalog {
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
             return Err("ranking over grouped results requires a derived table".into());
         }
-        if let Some(sets) = &group {
-            let mut slots: Vec<_> = sets.iter().flatten().copied().collect();
+        if let Some(grouping) = &group {
+            let mut slots: Vec<_> = grouping.sets.iter().flatten().copied().collect();
             slots.sort_unstable();
             slots.dedup();
             if !exprs.iter().all(|x| x.depends_only_on(&slots)) {
@@ -2281,11 +2290,11 @@ impl Catalog {
             }
             Ok(())
         };
-        if let Some(sets) = &group
+        if let Some(grouping) = &group
             && single.is_none()
         {
             out.rows = grouping::aggregate_sets(
-                sets,
+                grouping,
                 &rows,
                 &columns,
                 filter.as_ref(),
