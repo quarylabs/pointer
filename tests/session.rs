@@ -1188,3 +1188,24 @@ fn prepared_tables_and_variable_lookups_rebind_order() {
     assert_eq!(batch[6].rows, [[Int(2)]]);
     assert_eq!(batch[7].rows, [[Int(7), Int(2)]]);
 }
+
+#[test]
+fn computed_order_settings_capture_the_previous_value() {
+    let mut db = Session::default();
+    db.execute(
+        "set default_order='desc'; set default_null_order=first;
+        set session default_order=current_setting('default_order');
+        set session null_order=current_setting('default_null_order');
+        reset global default_order; reset global null_order",
+    )
+    .unwrap();
+    let query = "values (1),(null),(2) order by 1";
+    assert_eq!(
+        db.execute_one(query).unwrap().rows,
+        [[Null], [Int(2)], [Int(1)]]
+    );
+    assert_eq!(
+        db.connect().execute_one(query).unwrap().rows,
+        [[Int(1)], [Int(2)], [Null]]
+    );
+}

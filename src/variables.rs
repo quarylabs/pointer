@@ -8,14 +8,15 @@ pub(super) enum Action {
     Statement(Statement),
     Order {
         session: bool,
-        setting: OrderSetting,
+        direction: bool,
+        value: Option<Expr>,
     },
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
 }
 
-pub(super) enum OrderSetting {
+enum OrderSetting {
     Direction(Option<bool>),
     Nulls(Option<NullOrder>),
 }
@@ -129,18 +130,17 @@ impl Parser {
                 if direction && (self.keyword_at(0, "asc") || self.keyword_at(0, "desc")) {
                     return Err("expected quoted ASC or DESC".into());
                 }
-                Some(match self.tokens.next() {
-                    Some(Token::SingleQuotedString(s)) => s,
-                    Some(Token::Word(w)) => w.value,
-                    _ => return Err("expected order setting".into()),
+                Some(if let Some(text) = self.setting_text() {
+                    Expr::Literal(Value::Text(text))
+                } else {
+                    self.expr(0, 0)?
                 })
             };
-            let setting = if direction {
-                OrderSetting::Direction(value.as_deref().map(parse_direction).transpose()?)
-            } else {
-                OrderSetting::Nulls(value.as_deref().map(NullOrder::parse).transpose()?)
-            };
-            return Ok(Action::Order { session, setting });
+            return Ok(Action::Order {
+                session,
+                direction,
+                value,
+            });
         }
         let value = if default {
             None
@@ -220,7 +220,22 @@ impl Session {
     ) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
-            Action::Order { session, setting } => {
+            Action::Order {
+                session,
+                direction,
+                value,
+            } => {
+                let value = value.map(|mut expr| expr.eval_constant()).transpose()?;
+                let text = match &value {
+                    None => None,
+                    Some(Value::Text(s)) => Some(s.as_str()),
+                    _ => return Err("expected VARCHAR order setting".into()),
+                };
+                let setting = if direction {
+                    OrderSetting::Direction(text.map(parse_direction).transpose()?)
+                } else {
+                    OrderSetting::Nulls(text.map(NullOrder::parse).transpose()?)
+                };
                 if session {
                     setting.apply(&mut self.order_defaults);
                 } else {
