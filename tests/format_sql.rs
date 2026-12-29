@@ -119,3 +119,15 @@ fn adjacent_backticks_start_a_quoted_token() {
     check("select 1 as`a    b`", "", "SELECT 1 AS `a    b`");
     check("select a`z     x` from t", "", "SELECT a `z     x`\nFROM t");
 }
+
+#[test]
+fn query_source_normalizes_positional_slots() {
+    let mut session = Session::default();
+    session
+        .execute_one("prepare p as select $1, * from query('select $01')")
+        .unwrap();
+    assert_eq!(
+        session.execute_one("execute p(42)").unwrap().rows,
+        [vec![Value::Int(42), Value::Int(42)]]
+    );
+}

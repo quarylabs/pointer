@@ -67,9 +67,17 @@ impl Parser {
             .as_mut()
             .ok_or("parameter outside PREPARE")?;
         if params.inside_query {
+            let name = if named {
+                suffix.to_ascii_lowercase()
+            } else {
+                suffix
+                    .parse::<std::num::NonZeroUsize>()
+                    .map_err(|_| "invalid parameter index")?
+                    .to_string()
+            };
             let slot = params
                 .slots
-                .get(&suffix.to_ascii_lowercase())
+                .get(&name)
                 .ok_or("declare query() parameter in outer statement")?;
             return Ok(Expr::Parameter(slot.clone()));
         }
