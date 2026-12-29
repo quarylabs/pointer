@@ -8,6 +8,7 @@ mod like;
 mod prepared;
 mod query;
 mod regexp;
+mod rounding;
 mod text;
 mod threads;
 mod transaction;
@@ -178,7 +179,12 @@ impl Parser {
                 self.expect(Token::Comma)?;
                 args.push(self.expr(0, depth + 1)?);
             }
-            if matches!(function, NumericFn::DecimalDivision) && self.eat(Token::Comma) {
+            if matches!(
+                function,
+                NumericFn::DecimalDivision
+                    | NumericFn::Round(rounding::Mode::Away | rounding::Mode::Trunc)
+            ) && self.eat(Token::Comma)
+            {
                 args.push(self.expr(0, depth + 1)?);
             }
             self.expect(Token::RParen)?;

@@ -112,7 +112,7 @@ DuckDB for special cases. REPEAT, growing REPLACE and `||` limit results to
 16 MiB. Only text overloads are supported.
 
 Numeric calls include BIT_COUNT (signed storage width), GCD, LCM,
-FACTORIAL (also postfix !), BINOM, SIGN, SIGNBIT, FLOOR, CEIL/CEILING, unary TRUNC,
+FACTORIAL (also postfix !), BINOM, SIGN, SIGNBIT, FLOOR, CEIL/CEILING,
 EVEN, POW/POWER (also ^), SQRT, CBRT, EXP, SIN, COS, TAN, ATAN and ATAN2.
 FACTORIAL and BINOM accept up to INTEGER and check HUGEINT overflow.
 ADD, SUBTRACT, MULTIPLY, DIVIDE and MOD use the existing operators
@@ -127,6 +127,12 @@ Addition, subtraction, multiplication, remainder, comparisons and grouping
 stay exact for decimals and integers. Small products can overflow DuckDB's
 checked 18-digit tier. SUM keeps the scale and checks the final result at
 width 38 (input width plus 20 for wide decimals).
+
+ROUND(x[, precision]) breaks ties away from zero, ROUND_EVEN(x, precision)
+(also ROUNDBANKERS) breaks ties toward even, and TRUNC(x[, precision])
+drops digits toward zero. Precision defaults to zero; negative values select
+places left of the decimal point. DECIMAL requires constant precision to
+bind the output scale. Integer and floating inputs allow row-dependent precision.
 
 Casts round halves away from zero before checking the destination range.
 DECIMAL_DIVISION(a, b[, scale]) rounds ties to even and accepts an optional

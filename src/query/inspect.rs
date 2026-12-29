@@ -181,7 +181,7 @@ impl Expr {
                     NumericFn::DecimalDivision => "decimal_division",
                     NumericFn::Floor => "floor",
                     NumericFn::Ceil => "ceil",
-                    NumericFn::Trunc => "trunc",
+                    NumericFn::Round(mode) => mode.name(),
                     NumericFn::Even => "even",
                     NumericFn::Pow => "pow",
                     NumericFn::Sqrt => "sqrt",
