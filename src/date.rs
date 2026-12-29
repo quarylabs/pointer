@@ -164,9 +164,6 @@ const TS_RANGE: Error = Error::Conversion("timestamp field value out of range");
 
 // TIMESTAMP validates numeric offsets but keeps the local wall clock.
 fn valid_offset(zone: &str) -> bool {
-    if zone == "Z" {
-        return true;
-    }
     let Some(body) = zone.strip_prefix(['+', '-']) else {
         return false;
     };
@@ -189,19 +186,27 @@ fn valid_offset(zone: &str) -> bool {
 fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseError> {
     let (time, zone) = time.split_at(time.find(['+', '-', 'Z', ' ']).unwrap_or(time.len()));
     let field = |s: &str, width: usize| {
-        if s.is_empty()
-            || s.len() > width
-            || (!timestamp && s.len() != 2)
-            || !s.bytes().all(|b| b.is_ascii_digit())
-        {
+        if s.is_empty() || s.len() > width || !s.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Format);
         }
         s.parse::<i64>().map_err(|_| Format)
     };
     let (hour, rest) = time.split_once(':').ok_or(Format)?;
     let (minute, second) = rest.split_once(':').unwrap_or((rest, "00"));
+    let minute = if !timestamp && rest.is_empty() {
+        "0"
+    } else {
+        minute
+    };
+    let second = if !timestamp && second.is_empty() {
+        "0"
+    } else {
+        second
+    };
     let (second, fraction) = match second.split_once('.') {
-        Some((s, f)) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => (s, f),
+        Some((s, f)) if (!timestamp || !f.is_empty()) && f.bytes().all(|b| b.is_ascii_digit()) => {
+            (s, f)
+        }
         Some(_) => return Err(Format),
         None => (second, ""),
     };
@@ -212,7 +217,7 @@ fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseErro
     if h > 24 || (!timestamp && h == 24 && fraction.contains(|c| c != '0')) {
         return Err(if timestamp { Range } else { Format });
     }
-    if !zone.is_empty() {
+    if !zone.is_empty() && !matches!(zone, "Z" | " Z") {
         let named = timestamp
             && zone.strip_prefix(' ').is_some_and(|s| {
                 !s.is_empty()

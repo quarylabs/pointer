@@ -205,6 +205,17 @@ fn zone_names_preserve_local_time_and_offsets_require_two_digits() {
 }
 
 #[test]
+fn union_validates_date_clocks_before_widening_to_midnight() {
+    for clock in ["1:00:00", "12:00:00Z", "1:2 Z", "24:00:00Z"] {
+        let sql = format!(
+            "select max(d) from (values (date 'epoch'), ('2000-01-01 {clock}')
+             union all select timestamp 'epoch') t(d)"
+        );
+        assert_eq!(row(&sql), ["2000-01-01 00:00:00"], "{clock}");
+    }
+}
+
+#[test]
 fn union_resolves_strings_at_the_final_values_precision() {
     let values = "values (date 'epoch'), ('1970-01-02 12:34:56')";
     let mut db = Session::default();
