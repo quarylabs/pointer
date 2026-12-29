@@ -356,6 +356,9 @@ fn nullif_reuses_returning_only_for_matching_literal_types() {
         ("1.0::double", "3::double", "3.0"),
         ("1.0::double", "3e0", "3.0 + 2"),
         ("1.0", "3.0", "3.0 + NULL"),
+        ("1::double", "3::double + NULL", "3.0 + NULL"),
+        ("1::double", "NULL + 3::double", "NULL + 3.0"),
+        ("1::double", "3e0 * NULL", "3.0 * NULL"),
         ("1e0", "3::double", "3.0"),
     ] {
         let mut db = Session::default();

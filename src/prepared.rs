@@ -97,7 +97,11 @@ impl InputType {
     pub(super) fn combine(self, other: Self, op: Option<&Token>) -> Self {
         use InputType::*;
         match (self, other) {
-            (Native(Type::Null), _) | (_, Native(Type::Null)) if op.is_some() => Native(Type::Null),
+            (Native(Type::Null), Decimal(..)) | (Decimal(..), Native(Type::Null))
+                if op.is_some() =>
+            {
+                Native(Type::Null)
+            }
             (Native(Type::Null), t) | (t, Native(Type::Null)) => t,
             (Native(a), Native(b)) => Native(a.common(b)),
             (Native(t), _) | (_, Native(t)) if !t.integer() => Native(t),
