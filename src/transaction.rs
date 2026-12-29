@@ -134,8 +134,14 @@ impl Session {
                     return Err("transaction already active".into());
                 }
                 let base = self.committed.lock().unwrap().clone();
+                let mut working = base.clone();
+                working.pending_updates = base
+                    .tables
+                    .iter()
+                    .map(|(name, table)| (name.clone(), table.pending_updates()))
+                    .collect();
                 self.transaction = Some(Transaction {
-                    working: base.clone(),
+                    working,
                     base,
                     pending: None,
                     aborted: false,
