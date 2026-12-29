@@ -162,10 +162,10 @@ pub(super) struct Table {
     pub(super) data: Output,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum IndexMethod {
     Default,
-    Art,
+    Art(String),
 }
 
 pub(super) enum Statement {

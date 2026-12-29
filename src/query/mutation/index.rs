@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(super) struct Index {
     pub(super) slot: usize,
-    names: HashSet<String>,
+    names: HashMap<String, IndexMethod>,
     // Stable IDs in scan order, not offsets into the compacted row buffer.
     postings: Arc<Postings>,
 }
@@ -91,18 +91,18 @@ impl std::ops::Index<&GroupKey> for Postings {
 }
 
 impl Postings {
-    fn empty(method: IndexMethod) -> Self {
+    fn empty(method: &IndexMethod) -> Self {
         match method {
             IndexMethod::Default => Self::Hash(HashMap::new()),
-            IndexMethod::Art => Self::Art(art::Art::default()),
+            IndexMethod::Art(_) => Self::Art(art::Art::default()),
         }
     }
 
-    fn method(&self) -> IndexMethod {
-        match self {
-            Self::Hash(_) => IndexMethod::Default,
-            Self::Art(_) => IndexMethod::Art,
-        }
+    fn supports(&self, method: &IndexMethod) -> bool {
+        matches!(
+            (self, method),
+            (Self::Hash(_), IndexMethod::Default) | (Self::Art(_), IndexMethod::Art(_))
+        )
     }
 }
 
@@ -146,11 +146,11 @@ impl Parser {
         self.require("on")?;
         let table = self.ident()?;
         let method = if self.keyword("using") {
-            let method = self.ident()?;
-            if method != "art" {
+            let method = self.declared_name()?;
+            if !method.eq_ignore_ascii_case("art") {
                 return Err(format!("unsupported index method {method}"));
             }
-            IndexMethod::Art
+            IndexMethod::Art(method)
         } else {
             IndexMethod::Default
         };
@@ -181,7 +181,7 @@ impl Catalog {
         if self
             .tables
             .values()
-            .any(|t| t.indexes.iter().any(|i| i.names.contains(&name)))
+            .any(|t| t.indexes.iter().any(|i| i.names.contains_key(&name)))
         {
             return if optional {
                 Ok(())
@@ -193,11 +193,11 @@ impl Catalog {
         if let Some(index) = stored
             .indexes
             .iter_mut()
-            .find(|i| i.slot == slot && i.postings.method() == method)
+            .find(|i| i.slot == slot && i.postings.supports(&method))
         {
-            index.names.insert(name);
+            index.names.insert(name, method);
         } else {
-            let mut postings = Postings::empty(method);
+            let mut postings = Postings::empty(&method);
             let ids = stored.versions().iter().map(|v| v.0);
             for (key, id) in Index::entries(slot, &stored.table.data.rows, ids) {
                 postings
@@ -206,7 +206,7 @@ impl Catalog {
             }
             stored.indexes.push(Index {
                 slot,
-                names: HashSet::from([name]),
+                names: HashMap::from([(name, method)]),
                 postings: Arc::new(postings),
             });
         }
@@ -218,7 +218,7 @@ impl Catalog {
         if let Some(table) = self
             .tables
             .values_mut()
-            .find(|t| t.indexes.iter().any(|i| i.names.contains(&name)))
+            .find(|t| t.indexes.iter().any(|i| i.names.contains_key(&name)))
         {
             let stored = Arc::make_mut(table);
             stored.indexes.retain_mut(|i| {
@@ -239,7 +239,7 @@ impl Catalog {
             .tables
             .values()
             .flat_map(|t| &t.indexes)
-            .flat_map(|i| &i.names)
+            .flat_map(|i| i.names.keys())
         {
             if !seen.insert(name) {
                 return Err("transaction conflict: duplicate index name".into());
@@ -267,14 +267,16 @@ impl StoredTable {
                 index
                     .names
                     .iter()
-                    .map(move |name| (name.clone(), column.clone(), index.postings.method()))
+                    .map(move |(name, method)| (name.clone(), column.clone(), method.clone()))
             })
             .collect()
     }
 
     pub(super) fn rebuild_indexes(&mut self) {
         for index in &mut self.indexes {
-            index.postings = Arc::new(Postings::empty(index.postings.method()));
+            index.postings = Arc::new(Postings::empty(
+                index.names.values().next().expect("named index"),
+            ));
             index.extend(
                 &self.table.data.rows,
                 self.versions.get().unwrap().iter().map(|v| v.0),
@@ -716,6 +718,38 @@ mod art_tests {
         probe(&mut db, "s='ab'", 1);
         probe(&mut db, "s='abc'", 2);
         probe(&mut db, "n=cast(0 as double)", 2);
+    }
+
+    #[test]
+    fn shared_art_names_keep_their_own_spelling_across_restart() {
+        let mut db = Session::default().load_temporary().unwrap();
+        db.execute(
+            "create table t(k int); create index x on t using ART(k);
+            create index y on t using art(k); create index z on t using ArT(k);
+            create index h on t(k); insert into t values (1); update t set k=2",
+        )
+        .unwrap();
+        let check = |db: &Session| {
+            let catalog = db.committed.lock().unwrap();
+            let table = &catalog.tables["t"];
+            assert_eq!(table.indexes.len(), 2);
+            let mut definitions = table.index_definitions();
+            definitions.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                definitions
+                    .into_iter()
+                    .map(|(name, _, method)| (name, method))
+                    .collect::<Vec<_>>(),
+                [
+                    ("h".into(), IndexMethod::Default),
+                    ("x".into(), IndexMethod::Art("ART".into())),
+                    ("y".into(), IndexMethod::Art("art".into())),
+                    ("z".into(), IndexMethod::Art("ArT".into())),
+                ]
+            );
+        };
+        check(&db);
+        check(&db.restart().unwrap());
     }
 
     #[test]
