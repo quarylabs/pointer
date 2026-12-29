@@ -1252,6 +1252,14 @@ impl Parser {
                 break;
             }
         }
+        if terms.len() > 1
+            && limit
+                .iter()
+                .chain(&offset)
+                .any(|count| matches!(count, RowCount::Expression(expr) if !expr.1.is_empty()))
+        {
+            return Err("Subquery in LIMIT/OFFSET not supported in set operation".into());
+        }
         self.query_depth = previous_depth;
         Ok(Query {
             inputs: self.inputs.split_off(start),
@@ -1807,14 +1815,6 @@ impl Catalog {
         defaults: Option<&[&Expr]>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
-        if q.terms.len() > 1
-            && q.limit
-                .iter()
-                .chain(&q.offset)
-                .any(|count| matches!(count, RowCount::Expression(expr) if !expr.1.is_empty()))
-        {
-            return Err("Subquery in LIMIT/OFFSET not supported in set operation".into());
-        }
         // Bind before a row count (including its subqueries) can change
         // sequence state, or a derived source can run before QUALIFY fails.
         if !self.schema_only

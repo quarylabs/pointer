@@ -495,5 +495,12 @@ fn set_operation_rejects_row_count_subqueries_before_execution() {
                 .contains("Subquery in LIMIT/OFFSET")
         );
     }
+    let nested = "select setval('s', 10) union all
+        select * from (select 1 union all select 2 limit if(1 in (select 1), 1, 0)) t";
+    assert!(
+        s.execute_one(nested)
+            .unwrap_err()
+            .contains("Subquery in LIMIT/OFFSET")
+    );
     scalar(&mut s, "select nextval('s')", 1);
 }
