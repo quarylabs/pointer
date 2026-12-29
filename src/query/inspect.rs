@@ -10,25 +10,28 @@ impl Query {
         if let Some(Term::Select { items, sources, .. }) = self.terms.first() {
             if let [source] = sources.as_slice()
                 && source.joins.is_empty()
+                && let super::Relation::Table(name, ..) = &source.first.relation
+                && let Some(table) = catalog.tables.get(name)
             {
-                let renamed = &source.first.columns;
-                let original = match &source.first.relation {
-                    super::Relation::Table(name) => catalog
-                        .tables
-                        .get(name)
-                        .map(|table| table.column_names.as_slice())
-                        .unwrap_or_default(),
-                    _ => &[],
-                };
-                for column in renamed.iter().chain(original.iter().skip(renamed.len())) {
-                    if items.iter().any(|item| match item {
-                        Item::Star | Item::QualifiedStar(_) => true,
-                        Item::Expression(Expr::Column(_, name), None) => {
-                            column.eq_ignore_ascii_case(name)
+                for item in items {
+                    match item {
+                        Item::Star | Item::QualifiedStar(_) => {
+                            for column in table.column_names.iter().skip(source.first.columns.len())
+                            {
+                                aliases.insert(column.to_ascii_lowercase(), column.clone());
+                            }
                         }
-                        _ => false,
-                    }) {
-                        aliases.insert(column.to_ascii_lowercase(), column.clone());
+                        Item::Expression(Expr::Column(_, name), None) => {
+                            if let Some(column) = table
+                                .column_names
+                                .iter()
+                                .skip(source.first.columns.len())
+                                .find(|n| n.eq_ignore_ascii_case(name))
+                            {
+                                aliases.insert(name.clone(), column.clone());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }

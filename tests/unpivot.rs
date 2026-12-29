@@ -1,6 +1,33 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn spelling_follows_projection_slots_not_folded_aliases() {
+    let mut s = Session::default();
+    for sql in [
+        "UNPIVOT (SELECT 1 a,2 A) ON COLUMNS(*)",
+        "UNPIVOT (SELECT *,2 A FROM (SELECT 1 a)) ON COLUMNS(*)",
+    ] {
+        assert_eq!(
+            s.execute_one(sql).unwrap().rows,
+            [
+                vec![Text("a".into()), Int(1)],
+                vec![Text("A_1".into()), Int(2)]
+            ]
+        );
+    }
+    let sql = "UNPIVOT (SELECT 1 AS id,3 AS Ab) lhs CROSS JOIN (SELECT 2 AS id) rhs ON rhs.id";
+    assert_eq!(
+        s.execute_one(sql).unwrap().names,
+        ["Ab", "id", "name", "value"]
+    );
+    let out = s
+        .execute_one(&format!("SELECT * FROM ({sql}) WHERE ab = 3 ORDER BY AB"))
+        .unwrap();
+    assert_eq!(out.names, ["Ab", "id", "name", "value"]);
+    assert_eq!(out.rows, [vec![Int(3), Int(2), Text("id".into()), Int(2)]]);
+}
+
+#[test]
 fn duplicate_join_labels_depend_on_selector_form_not_value_slot() {
     let out = Session::default()
         .execute_one(

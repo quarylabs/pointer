@@ -45,11 +45,11 @@ impl Parser {
         let selectors = self.unpivot_selectors()?;
         let (name, value) = if self.keyword("into") {
             self.require("name")?;
-            let name = self.ident()?;
+            let name = self.declared_name()?;
             if !self.keyword("values") {
                 self.require("value")?;
             }
-            (name, self.ident()?)
+            (name, self.declared_name()?)
         } else {
             ("name".into(), "value".into())
         };
@@ -80,9 +80,9 @@ impl Parser {
             self.require("nulls")?;
         }
         self.expect(Token::LParen)?;
-        let value = self.ident()?;
+        let value = self.declared_name()?;
         self.require("for")?;
-        let name = self.ident()?;
+        let name = self.declared_name()?;
         self.require("in")?;
         self.expect(Token::LParen)?;
         let selectors = self.unpivot_selectors()?;
@@ -269,37 +269,12 @@ fn common(a: Type, b: Type) -> Result<Type> {
 impl Catalog {
     fn unpivot_input(&self, source: Source) -> Result<(super::Input<'_>, Vec<String>)> {
         // Bind folded names, but use declared spelling for regexes and labels.
-        let declared = match &source.relation {
-            Relation::Table(key) => self
-                .tables
-                .get(key)
-                .map(|t| {
-                    t.column_names
-                        .iter()
-                        .map(|s| (s.to_ascii_lowercase(), s.clone()))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            Relation::Derived(query) => query.declared_aliases(self),
-            _ => HashMap::new(),
-        };
-        let aliases = source.columns.clone();
-        let mut input = self.scan(source, &mut None)?;
+        let mut input = self.scan(source, &mut None, true)?;
         let mut used = HashSet::new();
         let names: Vec<_> = input
             .names
             .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                unique(
-                    aliases
-                        .get(i)
-                        .or_else(|| declared.get(&b.name))
-                        .unwrap_or(&b.name)
-                        .clone(),
-                    &mut used,
-                )
-            })
+            .map(|b| unique(b.name.clone(), &mut used))
             .collect();
         for (binding, name) in input.names.iter_mut().zip(&names) {
             binding.name = name.to_ascii_lowercase();
@@ -349,12 +324,12 @@ impl Catalog {
         let mut keep = vec![];
         let mut used = HashSet::new();
         // DuckDB removes the first visible occurrence of each selected name.
-        for binding in &input.names {
+        for (binding, name) in input.names.iter().zip(&names) {
             if let Some(slot) = binding.visible
                 && !selected.remove(&binding.name)
             {
                 keep.push(slot);
-                output.names.push(unique(binding.name.clone(), &mut used));
+                output.names.push(unique(name.clone(), &mut used));
                 types.push(input.columns[slot]);
             }
         }
