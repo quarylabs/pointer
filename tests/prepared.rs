@@ -618,3 +618,14 @@ fn conditional_returning_keeps_unbound_float_width_unknown() {
         );
     }
 }
+
+#[test]
+fn skipped_ctas_binds_nested_conditionals_like_execution() {
+    let mut db = Session::default();
+    let sql = "create table if not exists t as select coalesce(q,0) as a from
+        (select case when true then v / 2::float end as q
+         from (values (1,4::float),(2,'bad')) t(k,v) where k=1) d";
+    db.execute_one(sql).unwrap();
+    db.execute_one(sql).unwrap();
+    assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 1);
+}

@@ -62,7 +62,7 @@ impl Parser {
 
 impl Catalog {
     pub(super) fn show_tables(&self) -> Table {
-        let mut names: Vec<_> = if self.schema_only {
+        let mut names: Vec<_> = if self.mode != crate::QueryMode::Execute {
             vec![]
         } else {
             self.tables
@@ -99,7 +99,7 @@ impl Catalog {
             .get(name)
             .ok_or_else(|| format!("Catalog Error: Table with name {name} does not exist!"))?;
         let types = vec![Type::Text; data.names.len()];
-        if self.schema_only {
+        if self.mode != crate::QueryMode::Execute {
             return Ok(Table { types, data });
         }
         for (i, ty) in stored.table.types.iter().enumerate() {

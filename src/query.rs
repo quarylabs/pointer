@@ -4,7 +4,7 @@ mod mutation;
 mod reduction;
 mod storage;
 mod window;
-use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
+use super::{Catalog, Expr, Output, Parser, QueryMode, Result, Token, Type, Value};
 pub(super) use mutation::{Mutation, PendingAppend, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
@@ -1574,7 +1574,7 @@ impl Catalog {
                     if if_missing {
                         // DuckDB binds a skipped CTAS but does not execute its source.
                         let mut scope = self.clone();
-                        scope.schema_only = true;
+                        scope.mode = QueryMode::BindOnly;
                         scope.query(q)?;
                         return Ok(result);
                     }
@@ -1679,13 +1679,13 @@ impl Catalog {
         let limit = q
             .limit
             .take()
-            .map(|n| n.count(usize::MAX, self.schema_only))
+            .map(|n| n.count(usize::MAX, self.mode != QueryMode::Execute))
             .transpose()?;
         let offset = q
             .offset
             .take()
-            .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
-        if !self.schema_only
+            .map_or(Ok(0), |n| n.count(0, self.mode != QueryMode::Execute))?;
+        if self.mode == QueryMode::Execute
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
             && let Some(page) = self.projected_page(&q, offset, n)
@@ -1696,7 +1696,7 @@ impl Catalog {
         let prefix = limit.map(|n| if n == 0 { 0 } else { n.saturating_add(offset) });
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
-        if !self.schema_only
+        if self.mode == QueryMode::Execute
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
             && let Some(name) = q.direct_scan()
@@ -1752,12 +1752,14 @@ impl Catalog {
                         for expr in &mut row {
                             expr.bind(&[], &[])?;
                         }
-                        if !self.schema_only {
+                        if self.mode == QueryMode::Execute {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.infer_type(&[], self.schema_only));
+                            *ty = ty.common(
+                                expr.infer_type(&[], self.mode == QueryMode::PreparedMetadata),
+                            );
                         }
                     }
                     Table { types, data }
@@ -1859,8 +1861,7 @@ impl Catalog {
         let table = match source.relation {
             Relation::Prepared(snapshot, kind) => match kind {
                 MetadataSource::Function => Cow::Owned(prepared_table(snapshot, false)),
-                // PREPARE has no execution snapshot; a skipped CTAS still binds the live catalog.
-                MetadataSource::PgView if snapshot.get().is_none() => {
+                MetadataSource::PgView if self.mode == QueryMode::PreparedMetadata => {
                     return Err("unqualified view requires catalog binding".into());
                 }
                 MetadataSource::PgView if self.tables.contains_key("pg_prepared_statements") => {
@@ -1881,7 +1882,7 @@ impl Catalog {
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
-            Relation::Range(kind, args) if self.schema_only => {
+            Relation::Range(kind, args) if self.mode != QueryMode::Execute => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
                 }
@@ -1892,7 +1893,7 @@ impl Catalog {
         if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
         }
-        if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
+        if self.mode == QueryMode::Execute && table.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
         let names: Vec<_> = table
@@ -1911,7 +1912,7 @@ impl Catalog {
         if let Some(predicate) = filter {
             predicate.bind(&names, &table.types)?;
         }
-        if self.schema_only {
+        if self.mode != QueryMode::Execute {
             return Ok(Input {
                 names,
                 columns: table.types.clone(),
@@ -2066,12 +2067,10 @@ impl Catalog {
                                     | Reduction::ArgExtreme { .. }
                             )
                     );
-                    types.push(
-                        agg.bind_type(
-                            agg.arg
-                                .infer_type(&columns, self.schema_only && preserves_width),
-                        )?,
-                    );
+                    types.push(agg.bind_type(agg.arg.infer_type(
+                        &columns,
+                        self.mode == QueryMode::PreparedMetadata && preserves_width,
+                    ))?);
                     exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
                         Value::BigInt(0)
                     } else {
@@ -2112,7 +2111,7 @@ impl Catalog {
                                 }),
                         );
                     x.bind(&names, &columns)?;
-                    types.push(x.infer_type(&columns, self.schema_only));
+                    types.push(x.infer_type(&columns, self.mode == QueryMode::PreparedMetadata));
                     exprs.push(x);
                 }
             }
@@ -2151,11 +2150,11 @@ impl Catalog {
             if aggregates.len() != exprs.len() {
                 return Err("mixed aggregate and scalar projections not supported".into());
             }
-            if !self.schema_only {
+            if self.mode == QueryMode::Execute {
                 out.rows.push(project(&[])?);
             }
         }
-        if self.schema_only {
+        if self.mode != QueryMode::Execute {
             return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.

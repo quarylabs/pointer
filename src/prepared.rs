@@ -258,7 +258,7 @@ impl Entry {
                 // A scan of mutable database state must rebind on EXECUTE.
                 // Bind against an empty catalog: no stored rows or external readers.
                 let schema = super::Catalog {
-                    schema_only: true,
+                    mode: super::QueryMode::PreparedMetadata,
                     ..Default::default()
                 };
                 schema.prepared_types(query)

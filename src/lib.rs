@@ -40,10 +40,18 @@ pub struct Session {
     transaction: Option<Transaction>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum QueryMode {
+    #[default]
+    Execute,
+    BindOnly,
+    PreparedMetadata,
+}
+
 #[derive(Clone, Default)]
 struct Catalog {
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
-    schema_only: bool,
+    mode: QueryMode,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }
@@ -417,18 +425,16 @@ impl Expr {
         self.infer_type(columns, false)
     }
 
-    fn infer_type(&self, columns: &[Type], schema_only: bool) -> Type {
+    fn infer_type(&self, columns: &[Type], metadata: bool) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
-            Self::Case(case) if schema_only => {
-                case.result_type(columns, true).unwrap_or(Type::Mixed)
-            }
-            Self::Coalesce(args, _) if schema_only => {
+            Self::Case(case) if metadata => case.result_type(columns, true).unwrap_or(Type::Mixed),
+            Self::Coalesce(args, _) if metadata => {
                 conditional::result_type(args.iter(), columns, true).unwrap_or(Type::Mixed)
             }
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
-            Self::NullIf(x, _) => x.infer_type(columns, schema_only),
+            Self::NullIf(x, _) => x.infer_type(columns, metadata),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => {
                 slot.get().map_or(Type::Mixed, |bound| bound.0)
@@ -442,20 +448,20 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
-            Self::Neg(x) | Self::Abs(x) => x.infer_type(columns, schema_only),
+            Self::Neg(x) | Self::Abs(x) => x.infer_type(columns, metadata),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
                     Type::Bool
                 }
                 _ => match (
-                    l.infer_type(columns, schema_only),
-                    r.infer_type(columns, schema_only),
+                    l.infer_type(columns, metadata),
+                    r.infer_type(columns, metadata),
                 ) {
                     (Type::Float, Type::Float) => Type::Float,
                     // Only two FLOAT operands preserve FLOAT. Metadata cannot
                     // assume a mixed input or unbound argument excludes FLOAT.
                     (Type::Mixed, Type::Mixed | Type::Float) | (Type::Float, Type::Mixed)
-                        if schema_only && *op == Token::Div =>
+                        if metadata && *op == Token::Div =>
                     {
                         Type::Mixed
                     }
