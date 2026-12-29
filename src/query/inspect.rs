@@ -165,6 +165,7 @@ impl Expr {
         Ok(match self {
             Self::Case(case) => case.default_sql()?,
             Self::TypeOf(x, _) => format!("typeof({})", x.default_sql()?),
+            Self::Strptime(input, formats) => formats.default_sql(input)?,
             Self::ListCall(function, args, _) => {
                 use crate::list::ListFn::*;
                 let args = args
