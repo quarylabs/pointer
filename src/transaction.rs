@@ -55,7 +55,10 @@ pub(super) struct Transaction {
 }
 
 impl Transaction {
-    fn publish(self, committed: &mut Catalog) -> Result<()> {
+    fn publish(mut self, committed: &mut Catalog) -> Result<()> {
+        for table in self.working.tables.values_mut() {
+            super::query::StoredTable::publish_ids(table);
+        }
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
         for (name, base) in &self.base.tables {

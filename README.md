@@ -183,9 +183,11 @@ Explicit targets also work with DO NOTHING; partial indexes are unsupported.
 
 Base tables expose a read-only `rowid` (signed 64-bit, starting at zero).
 It is excluded from `*` and insert widths. A declared `rowid` shadows it.
-Filtering, sorting, ordinary updates and deletes never renumber surviving rows.
+Non-key updates retain IDs. Assigning a primary or unique key replaces the
+matched row with a new ID, even if the key value stays the same.
 IDs are table-local and snapshot-relative: concurrent transactions may see
-the same provisional ID for their own appends; commit resolves collisions.
+the same provisional IDs starting at 36028797018960000 for their own appends;
+commit allocates table IDs for the surviving rows.
 Derived queries only expose IDs they explicitly project.
 
 Each `Session::default()` creates an isolated database. `session.connect()`

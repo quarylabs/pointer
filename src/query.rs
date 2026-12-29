@@ -1670,10 +1670,11 @@ impl Catalog {
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
                 let defaults = vec![(Value::Null, None); table.types.len()];
-                self.tables.insert(
-                    name,
-                    Arc::new(StoredTable::new(display_name, table, defaults)),
-                );
+                let mut stored = StoredTable::new(display_name, table, defaults);
+                if pending.is_some() {
+                    stored.private_start = Some(0);
+                }
+                self.tables.insert(name, Arc::new(stored));
                 return Ok(result);
             }
             Statement::Create(display_name, names, types, defaults, constraints) => {
@@ -1703,7 +1704,7 @@ impl Catalog {
                 for input in inputs {
                     input.materialize(self)?;
                 }
-                return self.mutate(name, change);
+                return self.mutate(name, change, pending.is_some());
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
                 let data = self.query_for_destination(q, true, None)?.data;
@@ -1728,13 +1729,14 @@ impl Catalog {
                 if rows.is_empty() {
                     return Ok(output);
                 }
+                let private = pending.is_some();
                 if let Some(slot) = pending
                     && table.can_buffer_append()
                     && Arc::strong_count(table) > 1
                 {
                     *slot = Some(PendingAppend::new(name, rows));
                 } else {
-                    Arc::make_mut(table).append(rows);
+                    Arc::make_mut(table).append(rows, private);
                 }
                 return Ok(output);
             }

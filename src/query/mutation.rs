@@ -5,12 +5,16 @@ pub(crate) use conflict::ConflictClause;
 
 use std::sync::{Arc, OnceLock};
 
+// DuckDB MAX_ROW_ID starts the transaction-local range.
+const LOCAL_ROW_BASE: u64 = 36_028_797_018_960_000;
+
 #[derive(Clone)]
 pub(crate) struct StoredTable {
     schema: Arc<()>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
+    pub(super) private_start: Option<u64>,
     pub(super) table: Table,
     pub(super) defaults: Vec<Value>,
     pub(super) constraints: Vec<Constraint>,
@@ -243,6 +247,7 @@ impl StoredTable {
             schema: Arc::new(()),
             versions: OnceLock::new(),
             next_id,
+            private_start: None,
         }
     }
 
@@ -252,7 +257,27 @@ impl StoredTable {
             .get_or_init(|| (0..self.next_id).map(|id| (id, 0)).collect())
     }
 
-    pub(super) fn append(&mut self, rows: Vec<crate::Row>) {
+    pub(crate) fn publish_ids(table: &mut Arc<Self>) {
+        let Some(start) = table.private_start else {
+            return;
+        };
+        let table = Arc::make_mut(table);
+        table.private_start = None;
+        // Deleted private rows never consume committed IDs.
+        if let Some(versions) = table.versions.get_mut() {
+            let first = versions.partition_point(|v| v.0 < start);
+            table.next_id = start;
+            for (id, _) in &mut versions[first..] {
+                *id = table.next_id;
+                table.next_id += 1;
+            }
+        }
+    }
+
+    pub(super) fn append(&mut self, rows: Vec<crate::Row>, private: bool) {
+        if private {
+            self.private_start.get_or_insert(self.next_id);
+        }
         let end = self.next_id + rows.len() as u64;
         if let Some(versions) = self.versions.get_mut() {
             versions.extend((self.next_id..end).map(|id| (id, 0)));
@@ -301,19 +326,7 @@ impl StoredTable {
         self.delete(deleted);
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
-        // Keep private gaps unless a newer allocation forces IDs forward.
-        self.versions();
-        for &(id, revision) in &local.versions()[first..] {
-            let id = id.max(self.next_id);
-            self.versions.get_mut().unwrap().push((id, revision));
-            self.next_id = id + 1;
-        }
-        self.next_id = self.next_id.max(local.next_id);
-        self.table
-            .data
-            .rows
-            .extend_from_slice(&local.table.data.rows[first..]);
-
+        self.append(local.table.data.rows[first..].to_vec(), false);
         // This is still the staged catalog: disjoint edits can collide on a key.
         for key in &self.constraints {
             key.check(self.table.data.rows.iter())?;
@@ -448,12 +461,17 @@ impl StoredTable {
     pub(super) fn rowid(&self, index: usize) -> Result<Value> {
         let len = self.table.data.rows.len();
         let id = if index >= len {
-            // An unpublished append follows the allocation watermark, not the row count.
-            self.next_id + (index - len) as u64
+            // A staged append has not been materialized yet.
+            LOCAL_ROW_BASE + (index - len) as u64
         } else {
-            self.versions
+            let id = self
+                .versions
                 .get()
-                .map_or(index as u64, |rows| rows[index].0)
+                .map_or(index as u64, |rows| rows[index].0);
+            match self.private_start {
+                Some(start) if id >= start => LOCAL_ROW_BASE + (id - start),
+                _ => id,
+            }
         };
         Ok(Value::BigInt(id.try_into().map_err(|_| "rowid overflow")?))
     }
@@ -689,7 +707,7 @@ impl PendingAppend {
 
     pub(crate) fn flush(self, catalog: &mut Catalog) {
         let stored = Arc::make_mut(catalog.tables.get_mut(&self.name).unwrap());
-        stored.append(self.rows);
+        stored.append(self.rows, true);
         if let Some(edit) = self.edit {
             stored.apply_edit(edit);
         }
@@ -697,7 +715,12 @@ impl PendingAppend {
 }
 
 impl Catalog {
-    pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
+    pub(super) fn mutate(
+        &mut self,
+        name: String,
+        mut change: Mutation,
+        private: bool,
+    ) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
@@ -826,8 +849,23 @@ impl Catalog {
                         }
                     }
                 }
-                for index in indices {
-                    stored.versions.get_mut().unwrap()[index].1 += 1;
+                // DuckDB rewrites every matched row for an indexed assignment,
+                // even SET key = key. Publish only after all fallible checks.
+                if stored
+                    .constraints
+                    .iter()
+                    .any(|key| updates.iter().any(|(slot, _)| key.indexes(*slot)))
+                {
+                    let replacements = indices
+                        .iter()
+                        .map(|&i| std::mem::take(&mut rows[i]))
+                        .collect();
+                    stored.delete(indices);
+                    stored.append(replacements, private);
+                } else {
+                    for index in indices {
+                        stored.versions.get_mut().unwrap()[index].1 += 1;
+                    }
                 }
                 return Ok(projection.result);
             }

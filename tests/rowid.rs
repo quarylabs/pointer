@@ -155,7 +155,7 @@ fn snapshots_keep_old_ids_and_merge_disjoint_appends() {
         [
             vec![BigInt(0), Int(10)],
             vec![BigInt(1), Int(21)],
-            vec![BigInt(2), Int(40)]
+            vec![BigInt(36_028_797_018_960_000), Int(40)]
         ]
     );
     assert_eq!(
@@ -174,12 +174,12 @@ fn snapshots_keep_old_ids_and_merge_disjoint_appends() {
 }
 
 #[test]
-fn concurrent_update_does_not_close_private_rowid_gaps() {
+fn concurrent_update_publishes_only_surviving_private_rows() {
     let mut db = Session::default();
     db.execute("create table t(i int); insert into t values (0)")
         .unwrap();
     let mut other = db.connect();
-    db.execute("begin; insert into t values (1),(2); delete from t where rowid=1")
+    db.execute("begin; insert into t values (1),(2); delete from t where rowid=36028797018960000")
         .unwrap();
     other.execute_one("update t set i=10 where i=0").unwrap();
     db.execute("commit; insert into t values (3)").unwrap();
@@ -187,7 +187,7 @@ fn concurrent_update_does_not_close_private_rowid_gaps() {
         db.execute_one("select rowid from t order by rowid")
             .unwrap()
             .rows,
-        [vec![BigInt(0)], vec![BigInt(2)], vec![BigInt(3)]]
+        [vec![BigInt(0)], vec![BigInt(1)], vec![BigInt(2)]]
     );
 }
 
@@ -234,7 +234,7 @@ fn pending_append_uses_next_id_after_deletion() {
         "create table t(i int); insert into t values (1),(2);
         delete from t where rowid=0;
         begin; insert into t values (3);
-        update t set i=case when rowid=2 then 42 else i end where rowid=2;
+        update t set i=case when rowid=36028797018960000 then 42 else i end where rowid=36028797018960000;
         commit",
     )
     .unwrap();
@@ -331,5 +331,59 @@ fn membership_and_ordered_aggregate_bind_hidden_inputs() {
             .unwrap()
             .rows,
         [vec![Int(9)]]
+    );
+}
+
+#[test]
+fn only_successful_indexed_assignments_replace_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(k int primary key, u int unique, v int not null);
+                insert into t values (1,10,100),(2,20,200);
+                update t set v=101 where k=1",
+    )
+    .unwrap();
+    let sql = "select rowid,k from t order by k";
+    let before = db.execute_one(sql).unwrap().rows;
+    assert_eq!(before, [vec![BigInt(0), Int(1)], vec![BigInt(1), Int(2)]]);
+    for failed in [
+        "update t set k=2 where k=1",
+        "update t set u=20 where k=1",
+        "update t set k=3 where k=1 returning cast('oops' as int)",
+    ] {
+        assert!(db.execute_one(failed).is_err());
+        assert_eq!(db.execute_one(sql).unwrap().rows, before);
+    }
+    db.execute_one("update t set k=k where k=1").unwrap();
+    assert_eq!(db.execute_one(sql).unwrap().rows[0][0], BigInt(2));
+    db.execute_one("update t set u=21 where k=2").unwrap();
+    assert_eq!(db.execute_one(sql).unwrap().rows[1][0], BigInt(3));
+    db.execute_one("update t set k=3 where k=1").unwrap();
+    assert_eq!(db.execute_one(sql).unwrap().rows[1][0], BigInt(4));
+}
+
+#[test]
+fn key_rewrites_are_private_until_commit_and_rollback_consumes_no_ids() {
+    let mut db = Session::default();
+    db.execute("create table t(k int primary key); insert into t values (1),(2)")
+        .unwrap();
+    let mut other = db.connect();
+    let sql = "select rowid,k from t order by k";
+    db.execute("begin; update t set k=3 where k=1").unwrap();
+    assert_eq!(
+        db.execute_one(sql).unwrap().rows[1],
+        [BigInt(36_028_797_018_960_000), Int(3)]
+    );
+    assert_eq!(other.execute_one(sql).unwrap().rows[0], [BigInt(0), Int(1)]);
+    db.execute("rollback; begin; update t set k=3 where k=1; update t set k=4 where k=3")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(sql).unwrap().rows[1],
+        [BigInt(36_028_797_018_960_001), Int(4)]
+    );
+    db.execute_one("commit").unwrap();
+    assert_eq!(
+        other.execute_one(sql).unwrap().rows,
+        [vec![BigInt(1), Int(2)], vec![BigInt(2), Int(4)]]
     );
 }
