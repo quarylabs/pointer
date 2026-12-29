@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 // A same-process snapshot, never a DuckDB file. Only decode bytes written
 // through our own anonymous descriptor, never input supplied by a test.
 struct Snapshot {
+    macros: crate::macros::Definitions,
     file: File,
     threads: i32,
 }
@@ -292,7 +293,11 @@ impl Session {
         file.rewind().map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
         catalog.write_snapshot(&mut file)?;
-        Ok(Snapshot { file, threads })
+        Ok(Snapshot {
+            file,
+            threads,
+            macros: catalog.macros,
+        })
     }
 }
 
@@ -301,7 +306,10 @@ impl Snapshot {
         self.file.rewind().map_err(storage_error)?;
         let mut reader = BufReader::new(&self.file);
         let tables: usize = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
-        let mut catalog = Catalog::default();
+        let mut catalog = Catalog {
+            macros: self.macros,
+            ..Catalog::default()
+        };
         catalog
             .threads
             .set(Some(Expr::Literal(Value::Int(self.threads))))?;

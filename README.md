@@ -188,6 +188,12 @@ or ROLLBACK (each optionally followed by TRANSACTION). BEGIN snapshots the
 catalog and rows. Writes copy affected tables on demand. Parse and execution
 errors abort the transaction; COMMIT then rolls back, as does disconnecting.
 
+Scalar SQL macros take positional arguments, for example
+`CREATE MACRO twice(x) AS x+x; SELECT twice(1+2);`. Each call expands
+argument expressions before column and type binding. Definitions are shared
+through the transactional catalog. Expansion is bounded (16 nested calls and
+a size budget). No table macros, defaults, overloads, DROP or replacement.
+
 Prepared statements are private to each connection. For example:
 `PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.
 SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:
@@ -273,7 +279,8 @@ are accepted. Storage is a private anonymous temporary file.
 `restart` requires such a load. It disconnects named sessions, clears variables
 and prepared statements, discards open transactions and writes committed tables (including
 declared names, types, default values and expressions, constraints and rows).
-It rebuilds a new catalog from the file and restores the thread limit. Clean
+It rebuilds a new catalog from the file and restores the thread limit and committed
+macro definitions from memory. Clean
 completion also flushes before disposal. This is a private paged snapshot
 (MessagePack metadata and typed values, packed INT, non-null BIGINT and all-NULL pages),
 not a DuckDB file, WAL or crash recovery. No existing files, modes, storage

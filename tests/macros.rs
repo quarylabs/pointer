@@ -1,0 +1,129 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn bind_in_caller_scope_without_capturing_names() {
+    let mut db = Session::default();
+    let results = db
+        .execute(
+            "
+        CREATE MACRO scale(X, factor) AS (x * factor);
+        CREATE MACRO twice(n) AS scale(n, 2);
+        CREATE MACRO project(x) AS (regexp_extract_all(x, '[a-z]'));
+        SELECT twice(x+1), scale(2,x), project(s) FROM
+            (VALUES (2,'a5c'),(NULL,NULL)) t(x,s) ORDER BY 1;
+    ",
+        )
+        .unwrap();
+    assert_eq!(
+        results[3].rows,
+        [
+            vec![
+                Int(6),
+                Int(4),
+                TextList(vec![Some("a".into()), Some("c".into())])
+            ],
+            vec![Null, Null, Null],
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select TWICE(5::bigint)").unwrap().rows,
+        [vec![BigInt(10)]]
+    );
+}
+
+#[test]
+fn repeated_parameters_and_prepared_calls() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "
+        CREATE MACRO pair(x) AS concat(x, 'x', x);
+        CREATE MACRO answer() AS 42;
+        PREPARE p AS SELECT pair(?), answer();
+        EXECUTE p('a');
+        EXECUTE p('b');
+    ",
+        )
+        .unwrap();
+    assert_eq!(out[3].rows, [vec![Text("axa".into()), Int(42)]]);
+    assert_eq!(out[4].rows, [vec![Text("bxb".into()), Int(42)]]);
+}
+
+#[test]
+fn reject_invalid_definitions_and_calls_without_replacing_the_original() {
+    let mut db = Session::default();
+    db.execute_one("create macro twice(x) as x+x").unwrap();
+    for sql in [
+        "create macro TWICE(y) as y",
+        "create macro bad(x,X) as x",
+        "create macro bad(x) as x + y",
+        "create macro bad(x) as x +",
+        "create macro bad(x) as x; select 1",
+        "select bad(2)",
+        "select twice()",
+        "select twice(1,2)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("select twice(1+2)").unwrap().rows,
+        [vec![Int(6)]]
+    );
+    let nested = format!("select {}1{}", "twice(".repeat(15), ")".repeat(15));
+    assert!(
+        db.execute_one(&nested)
+            .unwrap_err()
+            .contains("expansion limit")
+    );
+}
+
+#[test]
+fn catalog_visibility_and_rollback() {
+    let mut db = Session::default();
+    let mut other = db.connect();
+    db.execute("begin; create macro foo(x) as x; select foo(1)")
+        .unwrap();
+    assert!(other.execute_one("select foo(1)").is_err());
+    db.execute_one("rollback").unwrap();
+    assert!(db.execute_one("select foo(1)").is_err());
+    db.execute("begin; create macro foo(x) as x+1; commit")
+        .unwrap();
+    assert_eq!(
+        other.execute_one("select foo(1)").unwrap().rows,
+        [vec![Int(2)]]
+    );
+}
+
+#[test]
+fn restart_keeps_only_committed_macros() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute("create macro f(x) as x+1; begin; create macro g(x) as x-1")
+        .unwrap();
+    let mut reopened = db.restart().unwrap();
+    assert_eq!(
+        reopened.execute_one("select f(4)").unwrap().rows,
+        [vec![Int(5)]]
+    );
+    assert!(reopened.execute_one("select g(4)").is_err());
+}
+
+#[test]
+fn aborted_commit_and_conflicting_definitions_do_not_publish() {
+    let mut db = Session::default();
+    let mut other = db.connect();
+    db.execute("begin; create macro abs(x) as x").unwrap();
+    assert!(db.execute_one("select missing").is_err());
+    assert_eq!(
+        db.execute("commit; select abs(-3)").unwrap()[1].rows,
+        [vec![Int(3)]]
+    );
+    db.execute("begin; create macro foo(x) as x; create macro bar(x) as x")
+        .unwrap();
+    other.execute_one("create macro foo(x) as x+1").unwrap();
+    assert!(db.execute_one("commit").is_err());
+    assert!(other.execute_one("select bar(1)").is_err());
+    assert_eq!(
+        other.execute_one("select foo(1)").unwrap().rows,
+        [vec![Int(2)]]
+    );
+}

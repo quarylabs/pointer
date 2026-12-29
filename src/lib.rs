@@ -1,6 +1,7 @@
 mod conditional;
 use conditional::Case;
 mod like;
+mod macros;
 mod prepared;
 mod query;
 mod regexp;
@@ -42,6 +43,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    macros: macros::Definitions,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -50,6 +52,8 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    macros: macros::Definitions,
+    expansion: macros::Expansion,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -100,7 +104,9 @@ impl Parser {
         if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if let Some(slot) = self.qualify_window()? {
+        let mut left = if let Some(call) = self.macro_call(depth)? {
+            call
+        } else if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
@@ -181,7 +187,9 @@ impl Parser {
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
-                    if self.eat(Token::Period) {
+                    if let Some(argument) = self.expansion.argument(&name, depth)? {
+                        argument
+                    } else if self.eat(Token::Period) {
                         Expr::Column(Some(name), self.ident()?)
                     } else {
                         Expr::Column(None, name)
@@ -308,6 +316,7 @@ impl Binding {
     }
 }
 
+#[derive(Clone)]
 enum Expr {
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
@@ -665,21 +674,36 @@ impl Session {
         }
         self.run(statements.remove(0))
     }
-    fn parse(sql: &str) -> Result<Vec<Command>> {
+    fn parse(&self, sql: &str) -> Result<Vec<Command>> {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
             .tokenize()
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
+            macros: self.macro_snapshot(),
             tokens: tokens.into_iter(),
             ..Default::default()
         };
         let mut results = vec![];
+        let mut before_transaction = self
+            .transaction
+            .as_ref()
+            .map(|_| self.committed.lock().unwrap().macros.clone());
         while parser.peek() != &Token::EOF {
             if parser.eat(Token::SemiColon) {
                 continue;
             }
             let stmt = parser.command()?;
+            match &stmt {
+                Command::Begin => before_transaction = Some(parser.macros.clone()),
+                Command::Rollback => {
+                    if let Some(definitions) = before_transaction.take() {
+                        parser.macros = definitions;
+                    }
+                }
+                Command::Commit => before_transaction = None,
+                _ => {}
+            }
             if !parser.inputs.is_empty() {
                 return Err("IN subqueries require a query or mutation".into());
             }

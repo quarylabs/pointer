@@ -35,8 +35,9 @@ impl Parameters {
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self) -> Result<(Command, Parameters)> {
+    fn instantiate(&self, macros: super::macros::Definitions) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
+            macros,
             tokens: self.0.clone().into_iter(),
             parameters: Some(Parameters::default()),
             ..Default::default()
@@ -99,7 +100,7 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
+            template.instantiate(self.macros.clone())?;
             return Ok(Some(Action::Prepare(name, template)));
         }
         if self.keyword("deallocate") {
@@ -150,7 +151,7 @@ impl Session {
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate()?;
+                let (command, mut params) = template.instantiate(self.macro_snapshot())?;
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
