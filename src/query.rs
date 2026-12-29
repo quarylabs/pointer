@@ -1114,7 +1114,7 @@ impl Parser {
                         items.push(Item::QualifiedStar(table))
                     } else if let Some(agg) = self.aggregate()? {
                         items.push(Item::Aggregate(agg, self.alias()?))
-                    } else if let Some(window) = self.ranking_window()? {
+                    } else if let Some(window) = self.window_function()? {
                         items.push(Item::Window(window, self.alias()?))
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
@@ -2105,14 +2105,11 @@ impl Catalog {
             }
             match item {
                 Item::Window(mut window, alias) => {
-                    for key in &mut window.keys {
-                        key.column.bind(&names, &columns)?;
-                    }
+                    types.push(window.bind(&names, &columns)?);
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
-                    types.push(Type::Int);
                 }
                 Item::Aggregate(mut agg, alias) => {
                     out.names.push(
