@@ -244,3 +244,157 @@ fn describes_range_defaults_without_folding_them() {
     assert_eq!(rows[0][4], text("(2 BETWEEN 1 AND 3)"));
     assert_eq!(rows[1][4], text("(NOT (4 BETWEEN 1 AND (2 + 1)))"));
 }
+
+#[test]
+fn table_info_exposes_typed_constraints_defaults_and_current_names() {
+    use Value::{Bool, Int};
+    let mut db = Session::default();
+    db.execute(
+        "create table T(Id integer, Code bigint, Label varchar unique default 'tea',
+                Flag boolean not null default true, primary key(Id, Code))",
+    )
+    .unwrap();
+    let info = db
+        .execute_one("from pragma_table_info('memory.main.T')")
+        .unwrap();
+    assert_eq!(
+        info.names,
+        ["cid", "name", "type", "notnull", "dflt_value", "pk"]
+    );
+    assert_eq!(
+        info.rows,
+        [
+            vec![
+                Int(0),
+                text("Id"),
+                text("INTEGER"),
+                Bool(true),
+                Null,
+                Bool(true)
+            ],
+            vec![
+                Int(1),
+                text("Code"),
+                text("BIGINT"),
+                Bool(true),
+                Null,
+                Bool(true)
+            ],
+            vec![
+                Int(2),
+                text("Label"),
+                text("VARCHAR"),
+                Bool(false),
+                text("'tea'"),
+                Bool(false)
+            ],
+            vec![
+                Int(3),
+                text("Flag"),
+                text("BOOLEAN"),
+                Bool(true),
+                text("true"),
+                Bool(false)
+            ],
+        ]
+    );
+    for sql in [
+        "pragma table_info(t)",
+        "pragma table_info='main.T'",
+        "from pragma_table_info(main.t)",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, info.rows);
+    }
+    db.execute(
+        "prepare p as select name from pragma_table_info('T') where pk order by name;
+                begin; alter table T rename column Id to NewId",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![text("Code")], vec![text("NewId")]]
+    );
+    db.execute("rollback; drop table t").unwrap();
+    assert!(db.execute_one("execute p").is_err());
+    db.execute("create table t(Other integer primary key)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![text("Other")]]
+    );
+}
+
+#[test]
+fn table_info_binds_view_schema_not_rows_or_ctes() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(Id int primary key default 1);
+                create view v(Alias) as select Id from t, range(10000001);
+                create view meta as select * from pragma_table_info('v')",
+    )
+    .unwrap();
+    let result = db
+        .execute_one(
+            "with v as (select 1 as shadow)
+        select p.* from pragma_table_info('v') p",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Value::Int(0),
+            text("Alias"),
+            text("INTEGER"),
+            Value::Bool(false),
+            Null,
+            Value::Bool(false)
+        ]]
+    );
+    assert_eq!(
+        db.execute_one("select type from pragma_table_info('meta')")
+            .unwrap()
+            .rows,
+        [
+            "INTEGER", "VARCHAR", "VARCHAR", "BOOLEAN", "VARCHAR", "BOOLEAN"
+        ]
+        .map(|ty| vec![text(ty)])
+    );
+    assert!(
+        db.execute_one("create or replace view v as from pragma_table_info('meta')")
+            .is_err()
+    );
+}
+
+#[test]
+fn table_info_respects_qualified_names_and_rejects_invalid_arguments() {
+    let mut db = Session::default();
+    db.execute(r#"create table "quo""ted.name"(x int default 1+3)"#)
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            r#"select pragma_table_info.dflt_value from pragma_table_info('main."quo""ted.name"')"#
+        )
+        .unwrap()
+        .rows,
+        [vec![text("(1 + 3)")]]
+    );
+    for arg in [
+        "",
+        "1",
+        "NULL",
+        "'a', 'b'",
+        "'missing'",
+        "'unknown.t'",
+        "'main..t'",
+        "'\"abc'",
+        "'a\"b\"'",
+        "'\"abc\"x'",
+        "'\"\"'",
+    ] {
+        assert!(
+            db.execute_one(&format!("from pragma_table_info({arg})"))
+                .is_err(),
+            "{arg}"
+        );
+    }
+}

@@ -69,6 +69,13 @@ impl Query {
                             Relation::Derived(q) => {
                                 names.extend(q.scoped_dependencies(inspected).0)
                             }
+                            Relation::TableInfo(arg, _) => {
+                                if matches!(arg, super::Expr::Literal(_) | super::Expr::Column(..))
+                                    && let Ok(name) = super::inspect::table_info_name(arg.clone())
+                                {
+                                    inspected.insert(name);
+                                }
+                            }
                             Relation::Range(..) | Relation::DatabaseSize => {}
                         }
                     }

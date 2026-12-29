@@ -47,7 +47,80 @@ impl Query {
         aliases
     }
 }
+pub(super) enum Format {
+    Describe,
+    TableInfo,
+}
+
+pub(super) fn table_info_name(mut arg: Expr) -> Result<String> {
+    let name = match arg {
+        Expr::Column(Some(schema), name) => format!("{schema}.{name}"),
+        Expr::Column(None, name) => name,
+        _ => match arg.eval_constant()? {
+            Value::Text(name) => name,
+            _ => return Err("pragma_table_info requires a VARCHAR table name".into()),
+        },
+    };
+    // This is a qualified name inside a string, not SQL: spaces belong to the name.
+    let mut chars = name.chars().peekable();
+    let mut parts = vec![];
+    loop {
+        let mut part = String::new();
+        if chars.next_if_eq(&'"').is_some() {
+            loop {
+                match chars.next() {
+                    Some('"') if chars.next_if_eq(&'"').is_none() => break,
+                    Some(c) => part.push(c),
+                    None => return Err("Unterminated quote".into()),
+                }
+            }
+            if part.is_empty() {
+                return Err("Zero-length delimited identifier".into());
+            }
+        } else {
+            while let Some(c) = chars.next_if(|c| *c != '.') {
+                if c == '"' {
+                    return Err("Unexpected quote in the middle of an identifier".into());
+                }
+                part.push(c);
+            }
+            if part.is_empty() {
+                return Err("Zero-length identifier in qualified name".into());
+            }
+        }
+        parts.push(part.to_ascii_lowercase());
+        match chars.next() {
+            None => break,
+            Some('.') if parts.len() < 3 => (),
+            Some('.') => return Err("too many qualified name components".into()),
+            _ => return Err("Unexpected character after a quoted identifier".into()),
+        }
+    }
+    let table = parts.pop().unwrap();
+    match parts.as_slice() {
+        [] => Ok(table),
+        [s] if s == "main" || s == "memory" => Ok(table),
+        [db, s] if db == "memory" && s == "main" => Ok(table),
+        _ => Err(format!("Catalog Error: unknown schema for {name}")),
+    }
+}
+
 impl Parser {
+    pub(crate) fn table_info_pragma(&mut self) -> Result<super::Statement> {
+        let assignment = self.eat(Token::Eq);
+        if !assignment {
+            self.expect(Token::LParen)?;
+        }
+        let arg = self.expr(0, 0)?;
+        if !assignment {
+            self.expect(Token::RParen)?;
+        }
+        Ok(super::Statement::Read(Query {
+            terms: vec![Term::TableInfo(arg)],
+            ..Query::default()
+        }))
+    }
+
     pub(super) fn inspection(&mut self, depth: u8) -> Result<Term> {
         if self.keyword("tables") {
             return Ok(Term::ShowTables);
@@ -84,78 +157,97 @@ impl Catalog {
         }
     }
 
-    pub(super) fn describe(&self, name: &str, depth: u8) -> Result<Table> {
+    pub(super) fn table_info(&self, arg: Expr, depth: u8) -> Result<Table> {
+        self.describe(&table_info_name(arg)?, depth, Format::TableInfo)
+    }
+
+    pub(super) fn describe(&self, name: &str, depth: u8, format: Format) -> Result<Table> {
+        let (names, types) = match format {
+            Format::Describe => (
+                [
+                    "column_name",
+                    "column_type",
+                    "null",
+                    "key",
+                    "default",
+                    "extra",
+                ],
+                vec![Type::Text; 6],
+            ),
+            Format::TableInfo => (
+                ["cid", "name", "type", "notnull", "dflt_value", "pk"],
+                vec![
+                    Type::Int,
+                    Type::Text,
+                    Type::Text,
+                    Type::Bool,
+                    Type::Text,
+                    Type::Bool,
+                ],
+            ),
+        };
         let mut data = Output {
-            names: [
-                "column_name",
-                "column_type",
-                "null",
-                "key",
-                "default",
-                "extra",
-            ]
-            .map(String::from)
-            .into(),
+            names: names.map(String::from).into(),
             rows: vec![],
         };
+        let stored = self.tables.get(name);
+        let schema;
+        let (columns, column_types) = if let Some(view) = self.views.get(name) {
+            schema = self.view_schema(name, view, depth + 1)?;
+            (&schema.data.names, &schema.types)
+        } else if let Some(table) = stored {
+            (&table.column_names, &table.table.types)
+        } else {
+            return Err(format!(
+                "Catalog Error: Table with name {name} does not exist!"
+            ));
+        };
         if self.schema_only {
-            if let Some(view) = self.views.get(name) {
-                self.expand_view(name, view, depth + 1)?;
-            } else if !self.tables.contains_key(name) {
-                return Err(format!(
-                    "Catalog Error: Table with name {name} does not exist!"
-                ));
-            }
-            return Ok(Table {
-                types: vec![Type::Text; data.names.len()],
-                data,
-            });
+            return Ok(Table { types, data });
         }
-        if let Some(view) = self.views.get(name) {
-            let schema = self.view_schema(name, view, depth + 1)?;
-            for (column, ty) in schema.data.names.into_iter().zip(schema.types) {
-                data.rows.push(vec![
-                    Value::Text(column),
-                    Value::Text(ty.sql_name()?),
-                    Value::Text("YES".into()),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                ]);
-            }
-            return Ok(Table {
-                types: vec![Type::Text; data.names.len()],
-                data,
-            });
-        }
-        let stored = self
-            .tables
-            .get(name)
-            .ok_or_else(|| format!("Catalog Error: Table with name {name} does not exist!"))?;
-        let types = vec![Type::Text; data.names.len()];
-        for (i, ty) in stored.table.types.iter().enumerate() {
-            let mut nullable = true;
-            let mut key = None;
-            for constraint in &stored.constraints {
-                nullable &= !constraint.requires_value(i);
-                if constraint.indexes(i) {
-                    if constraint.primary() {
-                        key = Some("PRI");
-                        break;
+        for (i, (column, ty)) in columns.iter().zip(column_types).enumerate() {
+            let mut not_null = false;
+            let mut primary = false;
+            let mut unique = false;
+            let mut default = Value::Null;
+            if let Some(table) = stored {
+                default = table.default_sql[i]
+                    .clone()
+                    .map_or(Value::Null, Value::Text);
+                for constraint in &table.constraints {
+                    not_null |= constraint.requires_value(i);
+                    if constraint.indexes(i) {
+                        primary |= constraint.primary();
+                        unique = true;
                     }
-                    key = Some("UNI");
                 }
             }
-            data.rows.push(vec![
-                Value::Text(stored.column_names[i].clone()),
-                Value::Text(ty.sql_name()?),
-                Value::Text(if nullable { "YES" } else { "NO" }.into()),
-                key.map_or(Value::Null, |k| Value::Text(k.into())),
-                stored.default_sql[i]
-                    .clone()
-                    .map_or(Value::Null, Value::Text),
-                Value::Null,
-            ]);
+            let name = Value::Text(column.clone());
+            let ty = Value::Text(ty.sql_name()?);
+            data.rows.push(match format {
+                Format::TableInfo => vec![
+                    Value::Int(i as i32),
+                    name,
+                    ty,
+                    Value::Bool(not_null),
+                    default,
+                    Value::Bool(primary),
+                ],
+                Format::Describe => vec![
+                    name,
+                    ty,
+                    Value::Text(if not_null { "NO" } else { "YES" }.into()),
+                    if primary {
+                        Value::Text("PRI".into())
+                    } else if unique {
+                        Value::Text("UNI".into())
+                    } else {
+                        Value::Null
+                    },
+                    default,
+                    Value::Null,
+                ],
+            });
         }
         Ok(Table { types, data })
     }
@@ -199,7 +291,7 @@ impl Expr {
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
-            Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            Self::Literal(Value::Bool(b)) => b.to_string(),
             Self::Literal(v) => v.to_string(),
             Self::Like(op, args) => {
                 let input = args[0].default_sql()?;

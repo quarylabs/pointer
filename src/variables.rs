@@ -140,6 +140,9 @@ impl Parser {
         } else if self.keyword("reset") {
             return self.setting(true, false);
         } else if self.keyword("pragma") {
+            if self.keyword("table_info") {
+                return self.table_info_pragma().map(Action::Statement);
+            }
             return self.setting(false, true);
         } else {
             return self.statement().map(Action::Statement);
