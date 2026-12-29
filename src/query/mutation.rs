@@ -251,7 +251,7 @@ impl StoredTable {
 
     fn update_range(&mut self, name: &str, change: Mutation) -> Result<Output> {
         let Mutation::Update {
-            assignments,
+            mut assignments,
             alias,
             mut filter,
             returning,
@@ -260,7 +260,7 @@ impl StoredTable {
         else {
             return Err("cross product limit".into());
         };
-        let [(column, Expr::Literal(Value::Null))] = assignments.as_slice() else {
+        let [(column, value)] = assignments.as_mut_slice() else {
             return Err("cross product limit".into());
         };
         self.slot(column)?;
@@ -271,7 +271,25 @@ impl StoredTable {
         if let Some(expr) = &mut filter {
             expr.bind(&self.bindings(target), &self.table.types)?;
         }
-        let (batch, count) = self.range_batch().unwrap().with_nulls(filter.as_ref())?;
+        let range = self.range_batch().unwrap();
+        let (batch, count) = match value {
+            Expr::Literal(Value::Null) => range.with_nulls(filter.as_ref())?,
+            Expr::Binary(left, Token::Plus, right) if filter.is_none() => {
+                let bindings = self.bindings(target);
+                left.bind(&bindings, &self.table.types)?;
+                right.bind(&bindings, &self.table.types)?;
+                let delta = match (&**left, &**right) {
+                    (Expr::Slot(0), Expr::Literal(n)) | (Expr::Literal(n), Expr::Slot(0)) => n,
+                    _ => return Err("cross product limit".into()),
+                };
+                match delta {
+                    Value::Int(n) => range.shifted(i64::from(*n))?,
+                    Value::BigInt(n) => range.shifted(*n)?,
+                    _ => return Err("cross product limit".into()),
+                }
+            }
+            _ => return Err("cross product limit".into()),
+        };
         if count != 0 {
             // Range edits replace an immutable snapshot; never merge them as row edits.
             self.schema = Arc::new(());

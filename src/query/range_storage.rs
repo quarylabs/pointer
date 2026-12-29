@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct RangeColumn {
-    start: i64,
+    // A masked first row can shift outside BIGINT while all visible values still fit.
+    start: i128,
     step: i64,
     pub(super) len: usize,
-    nulls: Vec<u64>,
+    nulls: Arc<Vec<u64>>,
     count: usize,
     sum: i128,
 }
@@ -25,8 +26,33 @@ impl RangeColumn {
         if !self.nulls.is_empty() && self.nulls[i / 64] & (1 << (i % 64)) != 0 {
             Value::Null
         } else {
-            Value::BigInt((self.start as i128 + i as i128 * self.step as i128) as i64)
+            Value::BigInt((self.start + i as i128 * self.step as i128) as i64)
         }
+    }
+
+    pub(super) fn shifted(&self, delta: i64) -> Result<(Arc<Batch>, usize)> {
+        // A monotone progression only needs overflow checks at its non-NULL extrema.
+        let mut values = (0..self.len).filter_map(|i| match self.value(i) {
+            Value::BigInt(n) => Some(n),
+            _ => None,
+        });
+        if self.count != 0 {
+            for n in [values.next(), values.next_back()].into_iter().flatten() {
+                n.checked_add(delta).ok_or("integer overflow")?;
+            }
+        }
+        let shift = if self.count == 0 {
+            0
+        } else {
+            i128::from(delta)
+        };
+        let next = Self {
+            start: self.start + shift,
+            sum: self.sum + shift * self.count as i128,
+            nulls: self.nulls.clone(),
+            ..*self
+        };
+        Ok((next.batch(), self.len))
     }
 
     pub(super) fn with_nulls(&self, predicate: Option<&Expr>) -> Result<(Arc<Batch>, usize)> {
@@ -37,7 +63,8 @@ impl RangeColumn {
             .map_err(|_| "not enough memory for range mask")?;
         nulls.extend_from_slice(&self.nulls);
         nulls.resize(words, 0);
-        let mut next = Self { nulls, ..*self };
+        let mut sum = self.sum;
+        let mut count = self.count;
         let mut affected = 0;
         for i in 0..self.len {
             let row = [self.value(i)];
@@ -48,11 +75,17 @@ impl RangeColumn {
             }
             affected += 1;
             if let Value::BigInt(n) = row[0] {
-                next.sum -= i128::from(n);
-                next.count -= 1;
-                next.nulls[i / 64] |= 1 << (i % 64);
+                sum -= i128::from(n);
+                count -= 1;
+                nulls[i / 64] |= 1 << (i % 64);
             }
         }
+        let next = Self {
+            sum,
+            count,
+            nulls: Arc::new(nulls),
+            ..*self
+        };
         Ok((next.batch(), affected))
     }
 
@@ -124,10 +157,10 @@ impl Catalog {
                 (
                     kind.name().to_owned(),
                     RangeColumn {
-                        start: start as i64,
+                        start,
                         step: step as i64,
                         len: len as usize,
-                        nulls: vec![],
+                        nulls: Arc::default(),
                         count: len as usize,
                         sum: (start + last) * len / 2,
                     }
