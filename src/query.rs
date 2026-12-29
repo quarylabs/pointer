@@ -274,6 +274,40 @@ enum SortColumn {
 }
 
 impl SortKey {
+    // In one SELECT the last explicit alias wins. UNION still resolves
+    // names across branches, and unaliased columns can be ambiguous.
+    fn bind_alias(&mut self, items: &[Item], input: &Input<'_>) {
+        let SortColumn::Name(name) = &self.column else {
+            return;
+        };
+        let mut slot = 0;
+        let mut matched = None;
+        for item in items {
+            match item {
+                Item::Star | Item::QualifiedStar(_) => {
+                    let qualifier = match item {
+                        Item::QualifiedStar(table) => Some(table.clone()),
+                        _ => None,
+                    };
+                    slot += input
+                        .names
+                        .iter()
+                        .filter(|b| b.resolve(&qualifier).is_some())
+                        .count();
+                }
+                Item::Window(_, alias) | Item::Expression(_, alias) | Item::Aggregate(_, alias) => {
+                    slot += 1;
+                    if alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(name)) {
+                        matched = Some(slot);
+                    }
+                }
+            }
+        }
+        if let Some(index) = matched {
+            self.column = SortColumn::Position(index);
+        }
+    }
+
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
@@ -1818,6 +1852,11 @@ impl Catalog {
                     qualify,
                 } => {
                     let input = self.select_input(&items, sources, catalog, &mut filter)?;
+                    if !union {
+                        for key in &mut q.order {
+                            key.bind_alias(&items, &input);
+                        }
+                    }
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
                     let mut table = self.select(items, input, filter, group, qualify, prior)?;

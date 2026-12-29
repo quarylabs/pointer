@@ -495,3 +495,17 @@ fn view_order_by_matches_declared_window_alias_case_insensitively() {
         [vec![Int(1)]]
     );
 }
+
+#[test]
+fn view_sort_prefers_last_explicit_alias_without_hiding_ambiguous_sources() {
+    let mut db = Session::default();
+    db.execute_one("create view v as select row_number() over () as Pos, 3-i as pos from range(3) t(i) order by pos").unwrap();
+    assert_eq!(
+        db.execute_one("select pos from v limit 1").unwrap().rows,
+        [vec![Int(3)]]
+    );
+    assert!(
+        db.execute_one("select * from (values(1)) a(x), (values(2)) b(x) order by x")
+            .is_err()
+    );
+}
