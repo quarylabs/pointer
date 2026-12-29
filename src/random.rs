@@ -1,6 +1,6 @@
 use super::{Result, Type, Value};
 use std::hash::{BuildHasher, RandomState};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // DuckDB RandomEngine uses PCG-XSH-RR with the default pcg32 stream.
 struct Pcg(u64);
@@ -47,19 +47,19 @@ impl Connection {
 // expression in the same projection calls setseed().
 pub(super) struct Stream {
     connection: Connection,
-    engine: Option<Mutex<Pcg>>,
+    engine: OnceLock<Mutex<Pcg>>,
 }
 
 impl Stream {
     pub(super) fn new(connection: Connection) -> Self {
         Self {
             connection,
-            engine: None,
+            engine: OnceLock::new(),
         }
     }
 
-    pub(super) fn bind(&mut self) {
-        self.engine.get_or_insert_with(|| {
+    pub(super) fn initialize(&self) {
+        self.engine.get_or_init(|| {
             let seed = self
                 .connection
                 .0
@@ -74,8 +74,8 @@ impl Stream {
     pub(super) fn draw(&self) -> Value {
         let word = self
             .engine
-            .as_ref()
-            .expect("bound random")
+            .get()
+            .expect("initialized random")
             .lock()
             .unwrap()
             .word();

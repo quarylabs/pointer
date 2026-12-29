@@ -2131,7 +2131,7 @@ impl Catalog {
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
-                    x.bind(&names, &columns)?;
+                    x.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -2177,6 +2177,10 @@ impl Catalog {
         }
         if self.schema_only {
             return Ok(Table { types, data: out });
+        }
+        // Reserve projection streams only after the SELECT and QUALIFY have bound.
+        for expr in &exprs {
+            expr.initialize_random();
         }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
