@@ -343,6 +343,26 @@ fn zoned_offsets_are_strict_and_cannot_overflow_or_create_infinity() {
 }
 
 #[test]
+fn between_uses_one_instant_for_mixed_timestamp_bounds() {
+    assert_eq!(
+        row(
+            "select '2025-01-01 08:00+08' between timestamp '2025-01-01 07:00'
+            and timestamptz '2025-01-01 01:00',
+            '2025-01-01 08:00+08' between timestamptz '2025-01-01 00:00'
+            and timestamp '2025-01-01 01:00'"
+        ),
+        ["false", "true"]
+    );
+    assert!(
+        Session::default()
+            .execute_one(
+                "select 'epoch'::varchar between timestamp 'epoch' and timestamptz 'epoch'"
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn zoned_storage_groups_and_orders_by_instant() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(

@@ -689,6 +689,19 @@ impl Expr {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 let types = args.each_ref().map(|arg| arg.ty(columns));
+                if types.contains(&Type::TimestampTz) {
+                    // Bind one instant for both comparisons, even with mixed bounds.
+                    for (arg, ty) in args.iter_mut().zip(types) {
+                        if ty == Type::TimestampTz || ty == Type::Null {
+                            continue;
+                        }
+                        if !ty.temporal() && !matches!(arg, Self::Literal(Value::Text(_))) {
+                            return Err("incompatible TIMESTAMPTZ BETWEEN operands".into());
+                        }
+                        arg.coerce(Type::TimestampTz);
+                    }
+                    return Ok(());
+                }
                 if types
                     .iter()
                     .any(|ty| matches!(ty, Type::BigNum | Type::Decimal(..)))
