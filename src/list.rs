@@ -3,7 +3,7 @@ use super::{Expr, Parser, Result, Token, Type, Value};
 use reduction::Reduction;
 use std::{cmp::Ordering, fmt, sync::Arc};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct List {
     pub(crate) ty: Type,
     pub(crate) values: Vec<Value>,
@@ -55,9 +55,13 @@ impl fmt::Display for List {
                 && (s.is_empty()
                     || s.eq_ignore_ascii_case("NULL")
                     || s.trim() != s
-                    || s.contains([',', '[', ']', '\'', '"', '\\']))
+                    || s.contains([',', ':', '=', '{', '}', '[', ']', '\'', '"', '\\']))
             {
                 write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?;
+            } else if let Value::Timestamp(t) = v
+                && t.date().finite()
+            {
+                write!(f, "'{t}'")?;
             } else {
                 write!(f, "{v}")?;
             }
@@ -66,9 +70,9 @@ impl fmt::Display for List {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum ListFn {
-    Reduce(Reduction),
+    Reduce(Reduction, Box<str>),
     Pack,
     Extract,
     Slice { open_start: bool, open_end: bool },
@@ -127,15 +131,15 @@ impl Parser {
                         "list_aggr" | "list_aggregate" | "array_aggr" | "array_aggregate" => {
                             self.tokens.next();
                             self.tokens.next();
-                            let mut args = self.list_arguments(depth, Token::RParen)?;
-                            let op = ListFn::Reduce(Reduction::named(&mut args)?);
+                            let args = self.list_arguments(depth, Token::RParen)?;
+                            let op = ListFn::Reduce(Reduction::named(&args)?, name.into());
                             return Ok(Some(Expr::ListCall(op, args, Type::Null)));
                         }
                         _ => {
                             let Some(op) = Reduction::wrapper(&name) else {
                                 return Ok(None);
                             };
-                            ListFn::Reduce(op)
+                            ListFn::Reduce(op, name.into())
                         }
                     };
                     (op, Token::RParen)
@@ -149,7 +153,7 @@ impl Parser {
             return Ok(None);
         };
         let mut args = self.list_arguments(depth, end)?;
-        if matches!(op, ListFn::Reduce(_)) && args.len() != 1 {
+        if matches!(op, ListFn::Reduce(..)) && args.len() != 1 {
             return Err("list reduction requires one argument".into());
         }
         if push_front {
@@ -216,9 +220,9 @@ impl Expr {
 }
 
 impl ListFn {
-    pub(super) fn bind(self, args: &mut [Expr], columns: &[Type]) -> Result<Type> {
+    pub(super) fn bind(&self, args: &mut [Expr], columns: &[Type]) -> Result<Type> {
         use ListFn::*;
-        if let Reduce(op) = self {
+        if let Reduce(op, _) = self {
             return op.bind(args, columns);
         }
         let n = args.len();
@@ -311,7 +315,7 @@ impl ListFn {
         }
     }
 
-    pub(super) fn eval(self, args: &[Expr], ty: Type, row: &[Value]) -> Result<Value> {
+    pub(super) fn eval(&self, args: &[Expr], ty: Type, row: &[Value]) -> Result<Value> {
         use ListFn::*;
         use Value::{BigInt, Bool, Null};
         let mut values = args
@@ -319,7 +323,7 @@ impl ListFn {
             .map(|a| a.eval(row))
             .collect::<Result<Vec<_>>>()?;
         match self {
-            Reduce(op) => return op.eval(&values, ty),
+            Reduce(op, _) => return op.eval(&values, ty),
             Pack => return List::build(ty, values),
             Concat | Pipe => {
                 if ty == Type::Null || (matches!(self, Pipe) && values.contains(&Null)) {
@@ -407,12 +411,12 @@ impl ListFn {
                 if step == 0 {
                     return Err("slice step cannot be zero".into());
                 }
-                let start = if open_start && step < 0 {
+                let start = if *open_start && step < 0 {
                     len
                 } else {
                     index(&values[1], len)?
                 };
-                let end = if open_end && step < 0 {
+                let end = if *open_end && step < 0 {
                     1
                 } else {
                     index(&values[2], len)?

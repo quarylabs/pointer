@@ -63,7 +63,7 @@ impl Reduction {
         })
     }
 
-    pub(super) fn named(args: &mut Vec<Expr>) -> Result<Self> {
+    pub(super) fn named(args: &[Expr]) -> Result<Self> {
         let Some(Expr::Literal(Value::Text(name))) = args.get(1) else {
             return Err("list_aggregate requires a literal aggregate name".into());
         };
@@ -78,14 +78,13 @@ impl Reduction {
             "favg" => Self::FAvg,
             _ => Self::common(&name).ok_or("unsupported list aggregate")?,
         };
-        args.remove(1);
         Ok(op)
     }
 
     pub(super) fn bind(self, args: &[Expr], columns: &[Type]) -> Result<Type> {
         use Reduction::*;
-        if args.len() != 1
-            && !(self == StringAgg && matches!(args, [_, Expr::Literal(Value::Text(_) | Null)]))
+        if args.len() > 2
+            && !(self == StringAgg && matches!(args, [_, _, Expr::Literal(Value::Text(_) | Null)]))
         {
             return Err("invalid list aggregate arguments".into());
         }
@@ -162,7 +161,7 @@ impl Reduction {
                 let mut sum = Null;
                 let mut n = 0;
                 for v in all {
-                    query::add_sum(&mut sum, v.clone(), sum_ty)?;
+                    query::add_sum(&mut sum, v.clone(), sum_ty, true)?;
                     n += 1;
                 }
                 query::check_sum(&sum)?;
@@ -212,7 +211,7 @@ impl Reduction {
                 }
             }
             StringAgg => {
-                let sep = match args.get(1) {
+                let sep = match args.get(2) {
                     Some(Value::Text(s)) => s.as_str(),
                     None => ",",
                     _ => return Ok(Null),
