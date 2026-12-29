@@ -412,3 +412,26 @@ fn table_info_rejects_subqueries_in_both_forms() {
         );
     }
 }
+
+#[test]
+fn inspection_dependencies_include_computed_names_on_view_rename() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int);
+        create view v as from pragma_table_info(cast('main.t' as varchar));
+        drop table t",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("alter view v rename to t")
+            .unwrap_err()
+            .contains("recursive view")
+    );
+    db.execute(
+        "create table t(y int);
+        set variable target = 't';
+        create view dynamic_view as from pragma_table_info(getvariable('target'));
+        alter view dynamic_view rename to other_view",
+    )
+    .unwrap();
+}
