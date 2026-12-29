@@ -153,14 +153,14 @@ impl Catalog {
             } else {
                 let mut numbers = Vec::new();
                 numbers.try_reserve_exact(len).map_err(|_| MEMORY)?;
-                for i in 0..len {
-                    let value = match sealed {
-                        Some(s) => s.value(i, slot)?,
-                        None => source.table.data.rows[i][slot].clone(),
-                    };
+                let values = (0..len).map(|i| match sealed {
+                    Some(s) => s.value(i, slot),
+                    None => Ok(source.table.data.rows[i][slot].clone()),
+                });
+                for value in values {
                     // Discard the whole batch on NULL or overflow. The normal path
                     // preserves CONCAT's NULL handling and the first SQL error.
-                    let Value::BigInt(n) = value else {
+                    let Value::BigInt(n) = value? else {
                         return Ok(None);
                     };
                     let Some(n) = n.checked_add(delta) else {
