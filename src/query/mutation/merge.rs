@@ -33,6 +33,7 @@ enum Action<W> {
     Error,
 }
 
+#[derive(Default)]
 struct Write {
     columns: Option<Vec<String>>,
     values: Option<Vec<Option<Expr>>>,
@@ -47,6 +48,41 @@ impl Parser {
         } else {
             self.expr(0, 0).map(Some)
         }
+    }
+
+    fn merge_position(&mut self) -> Result<Write> {
+        if self.keyword("by") {
+            self.require("position")?;
+        }
+        Ok(Write::default())
+    }
+
+    fn merge_insert(&mut self) -> Result<Write> {
+        if self.keyword("default") {
+            self.require("values")?;
+            return Ok(Write {
+                columns: Some(vec![]),
+                values: Some(vec![]),
+            });
+        }
+        if self.eat(Token::Mul) {
+            return Ok(Write::default());
+        }
+        let columns = self.insert_columns()?;
+        if columns.is_none() && !self.at_keyword(0, "values") {
+            return self.merge_position();
+        }
+        self.require("values")?;
+        self.expect(Token::LParen)?;
+        let mut values = vec![self.merge_value()?];
+        while self.eat(Token::Comma) {
+            values.push(self.merge_value()?);
+        }
+        self.expect(Token::RParen)?;
+        Ok(Write {
+            columns,
+            values: Some(values),
+        })
     }
 
     pub(in crate::query) fn merge_into(&mut self) -> Result<Merge> {
@@ -85,45 +121,26 @@ impl Parser {
                 self.require("nothing")?;
                 Action::Nothing
             } else if self.keyword("insert") {
-                let columns = if self.keyword("default") {
-                    self.require("values")?;
-                    Some(vec![])
-                } else {
-                    self.insert_columns()?
-                };
-                let values = if columns.as_ref().is_some_and(Vec::is_empty) {
-                    Some(vec![])
-                } else if columns.is_some() || self.at_keyword(0, "values") {
-                    self.require("values")?;
-                    self.expect(Token::LParen)?;
-                    let mut values = vec![self.merge_value()?];
-                    while self.eat(Token::Comma) {
-                        values.push(self.merge_value()?);
-                    }
-                    self.expect(Token::RParen)?;
-                    Some(values)
-                } else {
-                    None
-                };
-                Action::Insert(Write { columns, values })
+                Action::Insert(self.merge_insert()?)
             } else if side == Side::SourceOnly {
                 return Err("no target row for MERGE action".into());
             } else if self.keyword("delete") {
                 Action::Delete
             } else {
                 self.require("update")?;
-                let write = if self.keyword("set") && !self.eat(Token::Mul) {
-                    let (columns, values) =
-                        self.assignments(Self::merge_value)?.into_iter().unzip();
-                    Write {
-                        columns: Some(columns),
-                        values: Some(values),
+                let write = if self.keyword("set") {
+                    if self.eat(Token::Mul) {
+                        Write::default()
+                    } else {
+                        let (columns, values) =
+                            self.assignments(Self::merge_value)?.into_iter().unzip();
+                        Write {
+                            columns: Some(columns),
+                            values: Some(values),
+                        }
                     }
                 } else {
-                    Write {
-                        columns: None,
-                        values: None,
-                    }
+                    self.merge_position()?
                 };
                 Action::Update(write)
             };

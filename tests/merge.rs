@@ -221,3 +221,25 @@ fn target_preserving_using_binds_the_target_key() {
         [vec![Text("BIGINT".into())]]
     );
 }
+
+#[test]
+fn explicit_positional_actions_use_source_order() {
+    for (update, insert) in [("set *", "*"), ("by position", "by position")] {
+        let mut db = Session::default();
+        db.execute("create table d(i int,v int); insert into d values (1,0)")
+            .unwrap();
+        count(
+            &mut db,
+            &format!(
+                "merge into d using (values (1,10),(2,20)) s(v,i) on d.i=s.v
+            when matched then update {update}
+            when not matched then insert {insert}"
+            ),
+            2,
+        );
+        assert_eq!(
+            db.execute_one("from d order by i").unwrap().rows,
+            [vec![Int(1), Int(10)], vec![Int(2), Int(20)]]
+        );
+    }
+}
