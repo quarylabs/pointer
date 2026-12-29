@@ -19,9 +19,8 @@ fn aliases_bind_per_statement_and_keep_the_underlying_type() {
                 create type if not exists qty as boolean;
                 create table items (n qty default 2);
                 insert into items values ('3');
-                drop type amount;
-                create type amount as varchar;
-                alter table items add column s amount default '42'",
+                create type label as varchar;
+                alter table items add column s label default '42'",
     )
     .unwrap();
     assert_eq!(
@@ -31,7 +30,7 @@ fn aliases_bind_per_statement_and_keep_the_underlying_type() {
         ),
         ["7", "43"]
     );
-    db.execute("alter table items alter s type qty; drop type qty")
+    db.execute("alter table items alter s type qty; drop type qty; drop type amount; create type amount as varchar")
         .unwrap();
     assert_eq!(cells(&mut db, "select n + s from items"), ["45"]);
     assert!(db.execute_one("select 1::qty").is_err());
@@ -42,19 +41,58 @@ fn enum_aliases_preserve_label_validation_and_order() {
     let mut db = Session::default();
     db.execute(
         "create type priority as enum('z','a');
-                create type level_name as priority;
-                drop type priority;
-                create type priority as int",
+                create type level_name as priority",
     )
     .unwrap();
     assert_eq!(
         cells(
             &mut db,
-            "select 'z'::level_name < 'a'::level_name, try_cast('bad' as level_name), '5'::priority + 1"
+            "select 'z'::level_name < 'a'::level_name, try_cast('bad' as level_name)"
         ),
-        ["true", "NULL", "6"]
+        ["true", "NULL"]
     );
     assert!(db.execute_one("select 'bad'::level_name").is_err());
+    assert!(
+        db.execute_one("drop type priority")
+            .unwrap_err()
+            .contains("depends on type")
+    );
+}
+
+#[test]
+fn alias_dependencies_survive_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create type amount as int; create type qty as amount;
+                create table t(v qty); insert into t values (3)",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    for name in ["amount", "qty"] {
+        assert!(
+            db.execute_one(&format!("drop type if exists {name}"))
+                .unwrap_err()
+                .contains("depends on type")
+        );
+    }
+    assert_eq!(cells(&mut db, "select v + '4'::qty from t"), ["7"]);
+    db.execute("drop table t; drop type qty; drop type amount")
+        .unwrap();
+}
+
+#[test]
+fn concurrent_alias_creation_cannot_reference_a_replaced_type() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("create type amount as int; begin; create type qty as amount")
+        .unwrap();
+    b.execute("drop type amount; create type amount as int")
+        .unwrap();
+    assert!(a.execute_one("commit").is_err());
+    a.execute("begin; drop type amount").unwrap();
+    b.execute_one("create type qty as amount").unwrap();
+    assert!(a.execute_one("commit").is_err());
+    assert_eq!(cells(&mut b, "select '2'::qty + 1"), ["3"]);
 }
 
 #[test]
