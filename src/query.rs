@@ -571,7 +571,7 @@ impl Source {
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
-            Relation::Range(kind, _) => Some(kind.name()),
+            Relation::Range(kind, ..) => Some(kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
         })
@@ -581,7 +581,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
-    Range(RangeKind, Vec<Expr>),
+    Range(RangeKind, Vec<Expr>, Option<usize>),
 }
 
 #[derive(Clone, Copy)]
@@ -599,7 +599,12 @@ impl RangeKind {
     }
 }
 
-fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+fn range(
+    kind: RangeKind,
+    args: Vec<Expr>,
+    threads: &super::threads::Threads,
+    append_spare: Option<usize>,
+) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
     for mut arg in args {
@@ -636,13 +641,15 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
     let mut rows = Vec::new();
     rows.try_reserve_exact(len as usize)
         .map_err(|_| "not enough memory for range")?;
-    // A large range needs a separate allocation per value. Probe for the
-    // payload and a destination row buffer before filling millions of cells:
-    // exhausting the heap mid-loop can leave no space to report the error.
-    if len as usize * size_of::<crate::Row>() > crate::threads::PARALLEL_ROW_BYTES {
-        let per_row = size_of::<Value>() + align_of::<Value>() + size_of::<crate::Row>();
+    // Only a direct append must fit both the value allocations and the
+    // destination growth. Reads and empty tables reuse the range buffer.
+    if let Some(spare) = append_spare
+        && len as usize * size_of::<crate::Row>() > crate::threads::PARALLEL_ROW_BYTES
+    {
+        let payload = len as usize * (size_of::<Value>() + align_of::<Value>());
+        let growth = (len as usize).saturating_sub(spare) * size_of::<crate::Row>();
         Vec::<u8>::new()
-            .try_reserve_exact(len as usize * per_row)
+            .try_reserve_exact(payload + growth)
             .map_err(|_| "not enough memory for range")?;
     }
     rows.resize_with(len as usize, Vec::new);
@@ -1171,7 +1178,7 @@ impl Parser {
                 args.push(self.expr(0, 0)?);
             }
             self.expect(Token::RParen)?;
-            Relation::Range(kind, args)
+            Relation::Range(kind, args, None)
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -1294,7 +1301,7 @@ fn top_n<T>(
 }
 
 impl Query {
-    fn direct_scan(&self) -> Option<&str> {
+    fn direct_scan(&mut self) -> Option<&mut Relation> {
         if let [
             Term::Select {
                 distinct: false,
@@ -1304,14 +1311,13 @@ impl Query {
                 group: None,
                 qualify: None,
             },
-        ] = self.terms.as_slice()
+        ] = self.terms.as_mut_slice()
             && matches!(items.as_slice(), [Item::Star])
-            && let [from] = sources.as_slice()
+            && let [from] = sources.as_mut_slice()
             && from.joins.is_empty()
             && from.first.columns.is_empty()
-            && let Relation::Table(name) = &from.first.relation
         {
-            Some(name)
+            Some(&mut from.first.relation)
         } else {
             None
         }
@@ -1398,7 +1404,7 @@ impl Catalog {
     }
     pub(super) fn run(
         &mut self,
-        stmt: Statement,
+        mut stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
         if let Some(slot) = &mut pending
@@ -1412,6 +1418,16 @@ impl Catalog {
                 }
                 _ => batch.flush(self)?,
             }
+        }
+        if let Statement::Insert(name, _, q, _, None, _) = &mut stmt
+            && q.limit.is_none()
+            && q.offset.is_none()
+            && let Some(Relation::Range(_, _, spare)) = q.direct_scan()
+            && let Some(table) = self.tables.get(name)
+            && !table.table.data.rows.is_empty()
+        {
+            let rows = &table.table.data.rows;
+            *spare = Some(rows.capacity() - rows.len());
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
@@ -1553,7 +1569,7 @@ impl Catalog {
         if !self.schema_only
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
-            && let Some(name) = q.direct_scan()
+            && let Some(Relation::Table(name)) = q.direct_scan()
             && let Some(stored) = self.tables.get(name)
         {
             let table = &stored.table;
@@ -1724,13 +1740,15 @@ impl Catalog {
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
-            Relation::Range(kind, args) if self.schema_only => {
+            Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
                 }
                 Cow::Owned(Table::range(kind, vec![]))
             }
-            Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
+            Relation::Range(kind, args, spare) => {
+                Cow::Owned(range(kind, args, &self.threads, spare)?)
+            }
         };
         if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
