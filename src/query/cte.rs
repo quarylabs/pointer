@@ -1,6 +1,6 @@
 use super::{
-    Catalog, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, StoredTable, Table, Term, Token,
-    Type, Value,
+    Catalog, MAX_PRODUCT_ROWS, Output, Parser, PendingAppend, Query, Relation, Result, StoredTable,
+    Table, Term, Token, Type, Value, membership::Input, mutation::Delete,
 };
 use std::{collections::HashSet, sync::Arc};
 
@@ -8,8 +8,14 @@ use std::{collections::HashSet, sync::Arc};
 pub(super) struct Cte {
     name: String,
     columns: Vec<String>,
-    query: Query,
+    body: Body,
     recursive: bool,
+}
+
+#[derive(Clone)]
+enum Body {
+    Query(Query),
+    Delete(Delete, Vec<Input>),
 }
 
 impl Parser {
@@ -34,12 +40,27 @@ impl Parser {
                 self.keyword("materialized");
             }
             self.expect(Token::LParen)?;
-            let query = self.query(depth + 1)?;
+            let body = if self.keyword("delete") {
+                if recursive {
+                    return Err("Recursive CTEs with DML statements are not supported".into());
+                }
+                if depth != 0 {
+                    return Err("data-modifying statement must be at the top level".into());
+                }
+                let start = self.inputs.len();
+                let delete = self.delete_clause(true)?;
+                if delete.target != name && names.contains(&delete.target) {
+                    return Err("Can only delete from base table".into());
+                }
+                Body::Delete(delete, self.inputs.split_off(start))
+            } else {
+                Body::Query(self.query(depth + 1)?)
+            };
             self.expect(Token::RParen)?;
             definitions.push(Cte {
                 name,
                 columns,
-                query,
+                body,
                 recursive,
             });
             if !self.eat(Token::Comma) {
@@ -50,6 +71,20 @@ impl Parser {
 }
 
 impl Query {
+    pub(super) fn has_delete(&self) -> bool {
+        self.ctes
+            .iter()
+            .any(|cte| matches!(cte.body, Body::Delete(..)))
+    }
+
+    // A reader of the target needs the post-delete table. Otherwise we can
+    // project both slices and defer the edit until the normal transaction flush.
+    pub(super) fn can_stage_delete(&self, batch: &PendingAppend) -> bool {
+        matches!(&*self.ctes, [Cte { body: Body::Delete(delete, inputs), .. }]
+            if inputs.is_empty() && batch.can_delete(&delete.target)
+                && !self.dependencies().0.contains(&delete.target))
+    }
+
     // Walk backwards so a definition can only use earlier bindings. Nested
     // queries contribute just their free names, not names they shadow.
     fn source_names(terms: &[Term]) -> HashSet<String> {
@@ -91,14 +126,20 @@ impl Query {
         }
         let mut used = vec![];
         for (index, cte) in self.ctes.iter().enumerate().rev() {
-            if names.remove(&cte.name) {
+            let referenced = names.remove(&cte.name);
+            if let Body::Delete(_, inputs) = &cte.body {
                 used.push(index);
-                let (mut inputs, _) = cte.query.dependencies();
-                if cte.recursive && cte.query.terms.len() > 1 && cte.query.ctes.is_empty() {
+                for input in inputs {
+                    names.extend(input.query.dependencies().0);
+                }
+            } else if referenced && let Body::Query(query) = &cte.body {
+                used.push(index);
+                let (mut inputs, _) = query.dependencies();
+                if cte.recursive && query.terms.len() > 1 && query.ctes.is_empty() {
                     inputs.remove(&cte.name);
                     // Only the recursive member shadows an outer seed with the same name.
-                    inputs.extend(Self::source_names(&cte.query.terms[..1]));
-                    for input in &cte.query.inputs[..cte.query.anchor_inputs] {
+                    inputs.extend(Self::source_names(&query.terms[..1]));
+                    for input in &query.inputs[..query.anchor_inputs] {
                         inputs.extend(input.query.dependencies().0);
                     }
                 }
@@ -110,18 +151,71 @@ impl Query {
 }
 
 impl Catalog {
-    pub(super) fn with_scope(&self, q: &mut Query, catalog: &Catalog) -> Result<Self> {
-        // Catalog clones share the original tables. Bindings never enter the
-        // transaction or replace the target of an INSERT.
+    pub(super) fn pending_delete_query(
+        &self,
+        mut q: Query,
+        batch: &mut PendingAppend,
+    ) -> Result<Output> {
+        let cte = std::mem::take(&mut q.ctes).into_vec().pop().unwrap();
+        let Body::Delete(delete, _) = cte.body else {
+            unreachable!()
+        };
+        let mut table = batch.stage_delete(self, delete)?;
+        rename_columns(&mut table, &cte.columns)?;
+        let mut scope = self.clone();
+        scope.bind_cte(cte.name, table);
+        Ok(scope.scoped_query(q, self, false, None)?.data)
+    }
+
+    pub(super) fn delete_query(&mut self, mut q: Query) -> Result<Output> {
+        // Publish only after every CTE and the outer query have succeeded.
+        let mut staged = self.clone();
+        let scope = self.with_scope(&mut q, self, Some(&mut staged))?;
+        let result = scope.scoped_query(q, &staged, false, None)?;
+        *self = staged;
+        Ok(result.data)
+    }
+
+    pub(super) fn with_scope(
+        &self,
+        q: &mut Query,
+        catalog: &Catalog,
+        mut writes: Option<&mut Catalog>,
+    ) -> Result<Self> {
         let mut scope = self.clone();
         let (_, mut used) = q.dependencies();
         for (index, cte) in std::mem::take(&mut q.ctes).into_iter().enumerate() {
-            if used.last() == Some(&index) {
-                used.pop();
-                let name = cte.name.clone();
-                let table = cte.evaluate(&scope, catalog)?;
-                scope.bind_cte(name, table);
+            if used.last() != Some(&index) {
+                continue;
             }
+            used.pop();
+            let catalog = writes.as_deref().unwrap_or(catalog);
+            let table = match cte.body {
+                Body::Query(query) => {
+                    query.evaluate_cte(&cte.name, cte.columns, cte.recursive, &scope, catalog)?
+                }
+                Body::Delete(delete, inputs) => {
+                    for input in inputs {
+                        input.materialize(&scope, catalog)?;
+                    }
+                    let staged = writes
+                        .as_deref_mut()
+                        .ok_or("data-modifying statement must be at the top level")?;
+                    let target = delete.target.clone();
+                    let stored = staged
+                        .tables
+                        .get_mut(&target)
+                        .ok_or_else(|| format!("unknown table {target}"))?;
+                    let (indices, mut table) = stored.delete_returning(delete, &[])?;
+                    rename_columns(&mut table, &cte.columns)?;
+                    if !indices.is_empty() {
+                        Arc::make_mut(stored).delete(indices);
+                        scope.tables.insert(target, stored.clone());
+                    }
+                    table
+                }
+            };
+            scope.bind_cte(cte.name, table);
         }
         Ok(scope)
     }
@@ -135,46 +229,54 @@ impl Catalog {
     }
 }
 
-impl Cte {
-    fn evaluate(mut self, scope: &Catalog, catalog: &Catalog) -> Result<Table> {
-        let recursive = self.recursive
-            && self.query.terms.len() > 1
+fn rename_columns(table: &mut Table, columns: &[String]) -> Result<()> {
+    let names = &mut table.data.names;
+    if columns.len() > names.len() {
+        return Err("too many column aliases".into());
+    }
+    names[..columns.len()].clone_from_slice(columns);
+    Ok(())
+}
+
+impl Query {
+    fn evaluate_cte(
+        mut self,
+        name: &str,
+        columns: Vec<String>,
+        recursive: bool,
+        scope: &Catalog,
+        catalog: &Catalog,
+    ) -> Result<Table> {
+        let recursive = recursive
+            && self.terms.len() > 1
             && self
-                .query
-                .dependencies_for(
-                    &self.query.terms[1..],
-                    &self.query.inputs[self.query.anchor_inputs..],
-                )
+                .dependencies_for(&self.terms[1..], &self.inputs[self.anchor_inputs..])
                 .0
-                .contains(&self.name);
+                .contains(name);
         let step = if recursive {
-            if self.query.terms.len() != 2
-                || !self.query.ctes.is_empty()
-                || !self.query.order.is_empty()
-                || self.query.limit.is_some()
-                || self.query.offset.is_some()
+            if self.terms.len() != 2
+                || !self.ctes.is_empty()
+                || !self.order.is_empty()
+                || self.limit.is_some()
+                || self.offset.is_some()
             {
                 return Err("expected anchor UNION ALL recursive member".into());
             }
-            let member = self.query.terms.pop().unwrap();
-            let mut inputs = std::mem::take(&mut self.query.inputs).into_vec();
-            let step_inputs = inputs.split_off(self.query.anchor_inputs);
-            self.query.inputs = inputs.into();
+            let member = self.terms.pop().unwrap();
+            let mut inputs = std::mem::take(&mut self.inputs).into_vec();
+            let step_inputs = inputs.split_off(self.anchor_inputs);
+            self.inputs = inputs.into();
             Some(Query {
                 terms: vec![member],
                 inputs: step_inputs.into(),
-                membership: self.query.membership,
+                membership: self.membership,
                 ..Query::default()
             })
         } else {
             None
         };
-        let mut result = scope.scoped_query(self.query, catalog, false, None)?;
-        let names = &mut result.data.names;
-        if self.columns.len() > names.len() {
-            return Err("too many column aliases".into());
-        }
-        names[..self.columns.len()].clone_from_slice(&self.columns);
+        let mut result = scope.scoped_query(self, catalog, false, None)?;
+        rename_columns(&mut result, &columns)?;
         let Some(step) = step else {
             result.promote_wide_doubles()?;
             return Ok(result);
@@ -191,7 +293,7 @@ impl Cte {
         for _ in 0..10_000 {
             // Each reference reads only the preceding iteration, never the
             // accumulated output. An anti join can emit rows even on an empty anchor.
-            local.bind_cte(self.name.clone(), frontier);
+            local.bind_cte(name.to_owned(), frontier);
             let mut next = local.scoped_query(step.clone(), catalog, true, None)?;
             if next.types.len() != result.types.len() {
                 return Err("UNION width mismatch".into());

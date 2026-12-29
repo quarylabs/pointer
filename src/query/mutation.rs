@@ -19,12 +19,36 @@ pub(crate) struct StoredTable {
     pub(super) default_sql: Vec<Option<String>>,
 }
 
+#[derive(Clone)]
 pub(crate) enum Returning {
     Star(Option<String>),
     Expression(Expr, Option<String>),
 }
 
+#[derive(Clone)]
+pub(super) struct Delete {
+    pub target: String,
+    pub filter: Option<Expr>,
+    pub returning: Vec<Returning>,
+}
+
 impl Parser {
+    pub(super) fn delete_clause(&mut self, in_cte: bool) -> Result<Delete> {
+        self.require("from")?;
+        let target = self.ident()?;
+        let filter = self.filter()?;
+        let start = self.inputs.len();
+        let returning = self.returning()?;
+        if in_cte && self.inputs.len() != start {
+            return Err("SUBQUERY is not supported in returning statements".into());
+        }
+        Ok(Delete {
+            target,
+            filter,
+            returning,
+        })
+    }
+
     pub(super) fn returning(&mut self) -> Result<Vec<Returning>> {
         let mut items = vec![];
         if self.keyword("returning") {
@@ -104,12 +128,14 @@ impl Projection {
     }
 
     fn push(&mut self, row: &[Value]) -> Result<()> {
-        self.result.rows.push(
-            self.exprs
-                .iter()
-                .map(|expr| expr.eval(row))
-                .collect::<Result<_>>()?,
-        );
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.exprs.len())
+            .map_err(|_| "not enough memory for RETURNING")?;
+        for expr in &self.exprs {
+            values.push(expr.eval(row)?);
+        }
+        self.result.rows.push(values);
         Ok(())
     }
 }
@@ -301,7 +327,7 @@ impl StoredTable {
         Ok(())
     }
 
-    fn delete(&mut self, indices: Vec<usize>) {
+    pub(super) fn delete(&mut self, indices: Vec<usize>) {
         if indices.is_empty() {
             return;
         }
@@ -458,6 +484,59 @@ impl StoredTable {
         }
         Ok((indices, values, matched))
     }
+    fn project_delete(
+        &self,
+        name: &str,
+        filter: Option<Expr>,
+        returning: Vec<Returning>,
+        tail: &[crate::Row],
+    ) -> Result<(Vec<usize>, Projection)> {
+        let mut projection = Projection::bind(self, name, returning)?;
+        let indices = self.matching_rows(name, filter, tail)?;
+        if !projection.exprs.is_empty() {
+            let rows = &self.table.data.rows;
+            projection
+                .result
+                .rows
+                .try_reserve_exact(indices.len())
+                .map_err(|_| "not enough memory for RETURNING")?;
+            for &i in &indices {
+                projection.push(if i < rows.len() {
+                    &rows[i]
+                } else {
+                    &tail[i - rows.len()]
+                })?;
+            }
+        }
+        Ok((indices, projection))
+    }
+
+    pub(super) fn delete_returning(
+        &self,
+        delete: Delete,
+        tail: &[crate::Row],
+    ) -> Result<(Vec<usize>, Table)> {
+        let (indices, mut projection) =
+            self.project_delete(&delete.target, delete.filter, delete.returning, tail)?;
+        let types = if projection.exprs.is_empty() {
+            projection.set_count(indices.len())?;
+            vec![Type::BigInt]
+        } else {
+            projection
+                .exprs
+                .iter()
+                .map(|e| e.ty(&self.table.types))
+                .collect()
+        };
+        Ok((
+            indices,
+            Table {
+                types,
+                data: projection.result,
+            },
+        ))
+    }
+
     fn matching_rows(
         &self,
         name: &str,
@@ -588,6 +667,16 @@ impl PendingAppend {
         }
     }
 
+    pub(super) fn can_delete(&self, name: &str) -> bool {
+        self.name == name && self.edit.is_none()
+    }
+
+    pub(super) fn stage_delete(&mut self, catalog: &Catalog, delete: Delete) -> Result<Table> {
+        let (indices, result) = catalog.tables[&self.name].delete_returning(delete, &self.rows)?;
+        self.edit = Some(Edit::Delete(indices));
+        Ok(result)
+    }
+
     pub(super) fn accepts(&self, name: &str, change: &Mutation) -> bool {
         self.name == name
             && self.edit.is_none()
@@ -657,14 +746,9 @@ impl Catalog {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
-                let mut projection = Projection::bind(stored, &name, returning)?;
-                let indices = stored.matching_rows(&name, filter, &[])?;
+                let (indices, mut projection) =
+                    stored.project_delete(&name, filter, returning, &[])?;
                 projection.set_count(indices.len())?;
-                if !projection.exprs.is_empty() {
-                    for &i in &indices {
-                        projection.push(&stored.table.data.rows[i])?;
-                    }
-                }
                 stored.delete(indices);
                 return Ok(projection.result);
             }
