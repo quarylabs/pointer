@@ -84,6 +84,11 @@ impl Parser {
         } else if let [Token::Word(w), token, ..] = self.tokens.as_slice()
             && w.quote_style.is_none()
         {
+            if token == &Token::LBrace && w.value.eq_ignore_ascii_case("map") {
+                self.tokens.next();
+                self.tokens.next();
+                return self.map_literal(depth).map(Some);
+            }
             if !matches!(token, Token::LParen | Token::LBracket) {
                 return Ok(None);
             }
@@ -144,6 +149,27 @@ impl Parser {
             args.reverse();
         }
         Ok(Some(Expr::ListCall(op, args, Type::Null)))
+    }
+
+    fn map_literal(&mut self, depth: u8) -> Result<Expr> {
+        let mut keys = vec![];
+        let mut values = vec![];
+        // Lower MAP {k: v, ...} to MAP([k, ...], [v, ...]).
+        while self.peek() != &Token::RBrace {
+            keys.push(self.expr(0, depth + 2)?);
+            self.expect(Token::Colon)?;
+            values.push(self.expr(0, depth + 2)?);
+            if !self.eat(Token::Comma) {
+                break;
+            }
+        }
+        self.expect(Token::RBrace)?;
+        let pack = |items| Expr::ListCall(ListFn::Pack, items, Type::Null);
+        Ok(Expr::ListCall(
+            ListFn::Map,
+            vec![pack(keys), pack(values)],
+            Type::Null,
+        ))
     }
 
     pub(super) fn subscript(&mut self, left: Expr, depth: u8) -> Result<Expr> {
