@@ -523,3 +523,88 @@ fn view_membership_subqueries_use_their_own_with_scope() {
         .unwrap();
     assert_eq!(out.rows, [vec![Int(2)]]);
 }
+
+#[test]
+fn range_view_pages_follow_snapshot_aliases_and_reader_bindings() {
+    use pointer::Value::BigInt;
+    let mut db = Session::default();
+    db.execute(
+        "set variable n=10000000;
+        create view integers(Item) as select * from range(getvariable('n')) tbl(i)",
+    )
+    .unwrap();
+    let mut other = db.connect();
+    other.execute_one("set variable n=3").unwrap();
+    let sql = "select * from integers limit 2 offset 2";
+    db.execute_one("begin").unwrap();
+    let page = db.execute_one(sql).unwrap();
+    assert_eq!(page.names, ["item"]);
+    assert_eq!(page.rows, [vec![BigInt(2)], vec![BigInt(3)]]);
+    assert_eq!(other.execute_one(sql).unwrap().rows, [vec![BigInt(2)]]);
+    other.execute_one("create or replace view integers as select * from generate_series(9,-10000000,-2) tbl(i)").unwrap();
+    assert_eq!(db.execute_one(sql).unwrap().rows, page.rows);
+    db.execute_one("commit").unwrap();
+    let page = db
+        .execute_one("select * from integers t(x) limit 2 offset 2")
+        .unwrap();
+    assert_eq!(page.names, ["x"]);
+    assert_eq!(page.rows, [vec![BigInt(5)], vec![BigInt(3)]]);
+    assert_eq!(
+        db.execute_one("with integers(i) as (values (42)) select * from integers limit 1")
+            .unwrap()
+            .rows,
+        [vec![Int(42)]]
+    );
+}
+
+#[test]
+fn only_plain_bounded_reads_skip_range_materialization() {
+    use pointer::Value::BigInt;
+    let mut db = Session::default();
+    db.execute(
+        "create view integers as select * from range(10000000) tbl(i);
+        create view ordered as select * from range(5) tbl(i) order by i desc;
+        create view shifted as select * from range(5) tbl(i) limit 2 offset 1;
+        create view bad as select * from range(0, 4, 0)",
+    )
+    .unwrap();
+    let page = db.execute_one("select * from integers limit 5").unwrap();
+    assert_eq!(page.names, ["i"]);
+    assert_eq!(
+        page.rows,
+        (0..5).map(|i| vec![BigInt(i)]).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        db.execute_one("select * from integers limit 5 offset 9999999")
+            .unwrap()
+            .rows,
+        [vec![BigInt(9999999)]]
+    );
+    assert!(
+        db.execute_one("select * from integers limit 5 offset 10000000")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert_eq!(
+        db.execute_one("select * from ordered limit 1")
+            .unwrap()
+            .rows,
+        [vec![BigInt(4)]]
+    );
+    assert_eq!(
+        db.execute_one("select * from shifted limit 2 offset 1")
+            .unwrap()
+            .rows,
+        [vec![BigInt(2)]]
+    );
+    for sql in [
+        "select * from integers",
+        "select * from integers limit 1000001",
+        "select * from integers a(i,j) limit 1",
+        "select * from integers where missing limit 1",
+        "select * from bad limit 0",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}

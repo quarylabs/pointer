@@ -789,10 +789,10 @@ impl RangeKind {
     }
 }
 
-fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+fn range_bounds(kind: RangeKind, args: &mut [Expr]) -> Result<(i128, i128, i128)> {
     let mut bounds = vec![];
     let mut empty = false;
-    for mut arg in args {
+    for arg in args {
         arg.bind(&[], &[])?;
         match arg.eval(&[])? {
             Value::Int(n) => bounds.push(i128::from(n)),
@@ -802,7 +802,7 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
         }
     }
     if empty {
-        return Ok(Table::range(kind, vec![]));
+        return Ok((0, 1, 0));
     }
     let (start, end, step) = match *bounds.as_slice() {
         [end] => (0, end, 1),
@@ -820,6 +820,11 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
         RangeKind::GenerateSeries if distance < 0 => 0,
         RangeKind::GenerateSeries => distance / step.abs() + 1,
     };
+    Ok((start, step, len))
+}
+
+fn range(kind: RangeKind, mut args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+    let (start, step, len) = range_bounds(kind, &mut args)?;
     if len > MAX_PRODUCT_ROWS as i128 {
         return Err("range limit".into());
     }
@@ -1528,7 +1533,7 @@ fn top_n<T>(
 }
 
 impl Query {
-    fn direct_scan(&self) -> Option<&str> {
+    fn direct_source(&self) -> Option<&Source> {
         if let [
             Term::Select {
                 distinct: false,
@@ -1542,8 +1547,17 @@ impl Query {
             && matches!(items.as_slice(), [Item::Star])
             && let [from] = sources.as_slice()
             && from.joins.is_empty()
-            && from.first.columns.is_empty()
-            && let Relation::Table(name, _) = &from.first.relation
+        {
+            Some(&from.first)
+        } else {
+            None
+        }
+    }
+
+    fn direct_scan(&self) -> Option<&str> {
+        let source = self.direct_source()?;
+        if source.columns.is_empty()
+            && let Relation::Table(name, _) = &source.relation
         {
             Some(name)
         } else {
@@ -1822,6 +1836,14 @@ impl Catalog {
             .offset
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
+        if !self.schema_only
+            && q.order.is_empty()
+            && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
+            && let Some(source) = q.direct_source()
+            && let Some(page) = self.range_view_page(source, offset, n)?
+        {
+            return Ok(page);
+        }
         if !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()

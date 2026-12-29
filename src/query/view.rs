@@ -166,13 +166,73 @@ impl Catalog {
         Ok(table)
     }
 
-    pub(super) fn expand_view(&self, name: &str, view: &View, depth: u8) -> Result<Table> {
+    fn check_expansion(&self, name: &str) -> Result<()> {
         if self.view_expansions.fetch_add(1, Ordering::Relaxed) >= MAX_VIEW_EXPANSIONS {
             return Err("view expansion limit exceeded".into());
         }
         if self.active_views.iter().any(|v| v == name) {
             return Err("recursive view reference".into());
         }
+        Ok(())
+    }
+
+    // Only a bare range is safe to page before evaluation. In particular,
+    // predicates, windows and even an inner OFFSET change which rows win.
+    pub(super) fn range_view_page(
+        &self,
+        source: &super::Source,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<Table>> {
+        let super::Relation::Table(name, depth) = &source.relation else {
+            return Ok(None);
+        };
+        let Some(view) = self
+            .views
+            .get(name)
+            .filter(|_| !self.ctes.contains_key(name))
+        else {
+            return Ok(None);
+        };
+        let query = self.view_query(view, depth + 1)?;
+        if !query.ctes.is_empty()
+            || !query.inputs.is_empty()
+            || !query.order.is_empty()
+            || query.limit.is_some()
+            || query.offset.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(inner) = query.direct_source() else {
+            return Ok(None);
+        };
+        let super::Relation::Range(kind, args) = &inner.relation else {
+            return Ok(None);
+        };
+        self.check_expansion(name)?;
+        if source.columns.len() > 1 || view.aliases.len() > 1 || inner.columns.len() > 1 {
+            return Err("too many column aliases".into());
+        }
+        let (start, step, len) = super::range_bounds(*kind, &mut args.clone())?;
+        let offset = (offset as i128).min(len);
+        let count = (len - offset).min(limit as i128);
+        let rows = (offset..offset + count)
+            .map(|i| vec![crate::Value::BigInt((start + i * step) as i64)])
+            .collect();
+        let mut table = Table::range(*kind, rows);
+        if let Some(alias) = source
+            .columns
+            .first()
+            .or_else(|| view.aliases.first())
+            .or_else(|| inner.columns.first())
+        {
+            table.data.names[0] = alias.to_ascii_lowercase();
+        }
+        Ok(Some(table))
+    }
+
+    pub(super) fn expand_view(&self, name: &str, view: &View, depth: u8) -> Result<Table> {
+        self.check_expansion(name)?;
         let mut scope = self.clone();
         scope.active_views.push(name.to_owned());
         scope.ctes.clear();
