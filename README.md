@@ -39,6 +39,15 @@ remaining rows. Both accept nonnegative integers, alone or in either order.
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
 
+SELECT expressions and aggregate arguments can expand COLUMNS using `*`,
+`table.*`, `EXCLUDE`, a literal regex (search) or a literal list of names.
+Expansion follows visible input order, using Pointer's ASCII-folded names.
+For example, `SELECT CAST(COLUMNS(*) AS VARCHAR) FROM (SELECT 42 AS a, 'x' AS b)`
+returns two text columns named a and b. Identical selectors in one expression
+pair by slot. Quoted aliases can use `\0` for the name and `\1`–`\9` for
+regex captures. Expansion is limited to 16,384 outputs and a 16 MiB
+expression budget per SELECT. No REPLACE, lambdas or unpacking.
+
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
 `CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are

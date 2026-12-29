@@ -223,7 +223,7 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
+            Self::Columns(_) | Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
                 return Err("invalid column default".into());
             }
         })

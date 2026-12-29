@@ -22,6 +22,7 @@ impl Input {
     }
 }
 
+#[derive(Clone)]
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
@@ -29,6 +30,7 @@ enum Candidates {
     Bound(HashSet<GroupKey>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Predicate {
     probe: Expr,
     candidates: Candidates,
@@ -220,6 +222,16 @@ impl Predicate {
                     xs.iter().all(|x| x.depends_only_on(slot))
                 }
             }
+    }
+
+    pub(crate) fn visit(&mut self, mut f: impl FnMut(&mut Expr) -> Result<()>) -> Result<()> {
+        f(&mut self.probe)?;
+        if let Candidates::Expressions(xs) | Candidates::List(xs, _) = &mut self.candidates {
+            for x in xs {
+                f(x)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn bind(

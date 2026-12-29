@@ -56,6 +56,8 @@ struct Parser {
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
+    // None outside a projection; otherwise tracks whether the projection expands.
+    projection_columns: Option<bool>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
@@ -130,6 +132,9 @@ impl Parser {
             )
         {
             self.conditional_call(depth + 1)?
+        } else if self.projection_columns.is_some() && self.function("columns") {
+            self.projection_columns = Some(true);
+            Expr::Columns(Arc::new(self.columns_selector()?))
         } else if self.function("concat") {
             let mut args = vec![self.expr(0, depth + 1)?];
             while self.eat(Token::Comma) {
@@ -308,7 +313,9 @@ impl Binding {
     }
 }
 
+#[derive(Clone)]
 enum Expr {
+    Columns(Arc<query::Selector>),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
@@ -344,7 +351,7 @@ impl Expr {
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::Column(..) => false,
+            Self::Columns(_) | Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
@@ -367,6 +374,7 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::Columns(_) => return Err("COLUMNS requires a SELECT projection".into()),
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -428,7 +436,7 @@ impl Expr {
     }
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
-            Self::Column(..) => unreachable!("unbound expression"),
+            Self::Columns(_) | Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
@@ -597,6 +605,7 @@ impl Expr {
                 }
             }
             Self::Slot(i) => Ok(row[*i].clone()),
+            Self::Columns(_) => Err("unbound COLUMNS".into()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
             Self::Like(op, args) => op.eval(args, row),

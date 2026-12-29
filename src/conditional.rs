@@ -1,5 +1,6 @@
 use super::{Expr, Parser, Result, Token, Type, Value};
 
+#[derive(Clone)]
 pub(super) struct Case {
     operand: Option<Expr>,
     arms: Vec<Arm>,
@@ -7,6 +8,7 @@ pub(super) struct Case {
     pub ty: Type,
 }
 
+#[derive(Clone)]
 struct Arm {
     tests: Vec<(Token, Expr)>,
     result: Expr,
@@ -149,11 +151,7 @@ impl Case {
         Ok(format!("{sql} ELSE {} END", self.fallback.default_sql()?))
     }
 
-    pub(super) fn bind(
-        &mut self,
-        mut bind: impl FnMut(&mut Expr) -> Result<()>,
-        columns: &[Type],
-    ) -> Result<()> {
+    pub(super) fn visit(&mut self, mut bind: impl FnMut(&mut Expr) -> Result<()>) -> Result<()> {
         if let Some(x) = &mut self.operand {
             bind(x)?;
         }
@@ -163,7 +161,15 @@ impl Case {
             }
             bind(&mut arm.result)?;
         }
-        bind(&mut self.fallback)?;
+        bind(&mut self.fallback)
+    }
+
+    pub(super) fn bind(
+        &mut self,
+        bind: impl FnMut(&mut Expr) -> Result<()>,
+        columns: &[Type],
+    ) -> Result<()> {
+        self.visit(bind)?;
         self.ty = result_type(
             self.arms.iter().map(|a| &a.result).chain([&self.fallback]),
             columns,

@@ -1,3 +1,4 @@
+mod columns;
 mod constraint;
 mod inspect;
 pub(super) mod membership;
@@ -6,6 +7,7 @@ mod reduction;
 mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
+pub(super) use columns::Selector;
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
 use reduction::Reduction;
@@ -21,7 +23,7 @@ pub(super) struct SelectAlias {
     pub(super) used: bool,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 enum GroupKey {
     Null,
     Bool(bool),
@@ -188,6 +190,7 @@ pub(super) enum Statement {
 pub(super) struct Query {
     inputs: Vec<membership::Input>,
     membership: bool,
+    expands_columns: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
     limit: Option<RowCount>,
@@ -216,12 +219,14 @@ impl RowCount {
     }
 }
 
+#[derive(Clone)]
 struct SortKey<C = SortColumn> {
     column: C,
     descending: bool,
     null_order: NullPlacement,
 }
 
+#[derive(Clone)]
 enum NullPlacement {
     Explicit(bool),
     Session(Arc<std::sync::OnceLock<NullOrder>>),
@@ -339,6 +344,7 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
+#[derive(Clone)]
 enum AggregateKind {
     Reduce(Reduction),
     Count,
@@ -348,6 +354,7 @@ enum AggregateKind {
     Product,
 }
 
+#[derive(Clone)]
 pub(super) struct Aggregate {
     kind: AggregateKind,
     arg: Expr,
@@ -902,6 +909,7 @@ impl Parser {
 
     fn alias(&mut self) -> Result<Option<String>> {
         if self.keyword("as")
+            || self.at_keyword(0, "columns")
             || matches!(self.peek(),Token::Word(w) if w.quote_style.is_some() || w.keyword==sqlparser::keywords::Keyword::NoKeyword)
         {
             Ok(Some(self.declared_name()?))
@@ -1056,6 +1064,8 @@ impl Parser {
             });
         }
         let previous_depth = std::mem::replace(&mut self.query_depth, depth);
+        let outer_projection = self.projection_columns.take();
+        let mut expands_columns = false;
         let start = self.inputs.len();
         let mut terms = vec![];
         loop {
@@ -1077,6 +1087,7 @@ impl Parser {
                     return Err("DISTINCT ON is not supported".into());
                 }
                 let mut items = vec![];
+                self.projection_columns = Some(false);
                 loop {
                     if implicit_star {
                         items.push(Item::Star);
@@ -1103,6 +1114,7 @@ impl Parser {
                         break;
                     }
                 }
+                expands_columns |= self.projection_columns.take() == Some(true);
                 let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
                 let sources = match (leading.is_empty(), sources.is_empty()) {
@@ -1160,7 +1172,9 @@ impl Parser {
             }
         }
         self.query_depth = previous_depth;
+        self.projection_columns = outer_projection;
         Ok(Query {
+            expands_columns,
             inputs: self.inputs.split_off(start),
             membership: self.outer_depth > 0,
             terms,
@@ -1897,7 +1911,11 @@ impl Catalog {
                     .table,
             ),
             Relation::Derived(q) => {
+                let expanded = q.expands_columns;
                 let mut table = self.query(q)?;
+                if expanded {
+                    columns::unique_names(&mut table.data.names);
+                }
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
@@ -2030,6 +2048,7 @@ impl Catalog {
             }
             input
         };
+        let items = columns::expand(items, &names)?;
         let group = if let Some(mut key) = group {
             key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
