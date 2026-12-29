@@ -53,8 +53,13 @@ lists while `||` propagates them. LIST and ARRAY_AGG collect rows in input
 order, including NULLs, and return NULL on empty input. Lists compare
 lexicographically with NULL children last. Nesting is limited to 64 levels;
 computed projections and individual LIST aggregates have a 32 MiB list
-payload budget. No fixed-size arrays, string-to-list parsing, UNNEST,
-lambda expressions or aggregate-local ordering.
+payload budget. LIST_REDUCE (aliases REDUCE and ARRAY_REDUCE) folds a list
+left to right: `list_reduce(xs, lambda acc, x, i: acc + x * i, 0)`.
+The one-based index parameter and initial value are optional. Without an
+initial value the first element starts the fold and empty lists error.
+Lambda bodies can capture columns and nest up to eight levels. No fixed-size
+arrays, string-to-list parsing, UNNEST, other lambda functions or
+aggregate-local ordering.
 
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as

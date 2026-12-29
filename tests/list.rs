@@ -7,6 +7,79 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn reduce_widens_and_rebinds_the_accumulator() {
+    assert_eq!(
+        row("select typeof(reduce([1.5,2.5],lambda a,x:a+x,100)),
+             array_reduce([1.5,2.5],lambda a,x:a+x,100),
+             typeof(list_reduce([1,1000,3],lambda a,x:a+x,100)),
+             typeof(reduce([1,1e308,3],lambda a,x:a+x,100)),
+             typeof(reduce([1.5,2.5],lambda a,x:a+x)),
+             reduce([2,2],lambda a,x:a/x,1),
+             reduce([1,2],lambda a,x:case when typeof(a)='BIGINT'
+                                         then a+x else 0::bigint end,0)"),
+        [
+            "DECIMAL(12,1)",
+            "104.0",
+            "INTEGER",
+            "DOUBLE",
+            "DECIMAL(3,1)",
+            "0.25",
+            "3"
+        ]
+    );
+}
+
+#[test]
+fn reduce_keeps_captures_and_indices_local_to_each_row() {
+    let out = Session::default()
+        .execute_one(
+            "select list_reduce(l,lambda a,x,i:a+x+t.x+i,seed)
+         from (values ([9],0,1), ([1],10,100), ([],20,200), (null,25,250),
+                      ([1,2],30,300), ([1,null],40,400)) t(l,x,seed)
+         where x>0 order by seed",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Value::BigInt(112)],
+            vec![Value::BigInt(200)],
+            vec![Value::Null],
+            vec![Value::BigInt(366)],
+            vec![Value::Null],
+        ]
+    );
+    assert_eq!(
+        row("select reduce([1,2],lambda a,x,i:a+x+i),
+             reduce(['x','y'],lambda a,x:a||label||x,''),
+             reduce([1,2],lambda a,x:reduce([3,4],lambda b,y:b+y+x,a),0)
+             from (values ('B')) t(label)"),
+        ["5", "BxBy", "20"]
+    );
+}
+
+#[test]
+fn reduce_distinguishes_missing_and_null_seeds_and_checks_unused_bodies() {
+    assert_eq!(
+        row("select reduce([null,2],lambda a,x:coalesce(a,10)+x),
+                    reduce([],lambda a,x:a+x,42),
+                    reduce(null,lambda a,x:a+x,5),
+                    reduce([1,2],lambda a,x:a+x,null)"),
+        ["12", "42", "NULL", "NULL"]
+    );
+    for sql in [
+        "select reduce([],lambda a,x:a+x)",
+        "select reduce(1,lambda a,x:a+x)",
+        "select reduce([1],lambda a,x:missing)",
+        "select reduce([1],lambda a,A:a)",
+        "select reduce([1],lambda a:a)",
+        "select reduce([1],lambda a,x:a||x)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn constructors_have_a_shared_child_type_even_without_data() {
     assert_eq!(
         row("select typeof([]::bigint[][]), typeof([[],[1],null]),
