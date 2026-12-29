@@ -67,7 +67,8 @@ to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON or USING (key, ...). Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
-columns. USING matches all listed keys by equality and emits each key once
+columns. NATURAL joins use all shared visible column names as USING keys
+and require at least one shared name. USING matches all listed keys by equality and emits each key once
 in its left position for * and bare references (right value for RIGHT,
 coalesced for FULL). Qualified columns and table.* retain both inputs.
 No lateral references, hash joins or filter pushdown.
