@@ -5,7 +5,13 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
+pub(super) type Slot = Arc<OnceLock<Argument>>;
+
+pub(super) struct Argument {
+    pub ty: Type,
+    pub value: Value,
+    pub string_literal: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Parameters {
@@ -168,14 +174,22 @@ impl Session {
                         .remove(&key)
                         .ok_or("unknown or duplicate parameter")?;
                     let value = expr.eval_constant()?;
-                    slot.get_or_init(|| (expr.ty(&[]), value));
+                    slot.get_or_init(|| Argument {
+                        ty: expr.ty(&[]),
+                        value,
+                        string_literal: matches!(expr, Expr::Literal(Value::Text(_))),
+                    });
                 }
                 for (name, slot) in params.slots {
                     let value = self
                         .variables
                         .get(&name)
                         .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
-                    slot.get_or_init(|| value.clone());
+                    slot.get_or_init(|| Argument {
+                        ty: value.0,
+                        value: value.1.clone(),
+                        string_literal: false,
+                    });
                 }
                 return self.run(command);
             }

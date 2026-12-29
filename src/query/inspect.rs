@@ -233,8 +233,17 @@ impl Expr {
 #[test]
 fn only_variable_slots_render_as_defaults() {
     let slot = std::sync::Arc::new(std::sync::OnceLock::from((Type::Int, Value::Int(7))));
-    assert_eq!(Expr::Variable(slot.clone()).default_sql().unwrap(), "7");
-    assert!(Expr::Parameter(slot).default_sql().is_err());
+    assert_eq!(Expr::Variable(slot).default_sql().unwrap(), "7");
+    let arg = crate::prepared::Argument {
+        ty: Type::Int,
+        value: Value::Int(7),
+        string_literal: false,
+    };
+    assert!(
+        Expr::Parameter(std::sync::Arc::new(std::sync::OnceLock::from(arg)))
+            .default_sql()
+            .is_err()
+    );
 }
 
 #[test]

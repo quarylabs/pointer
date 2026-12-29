@@ -314,7 +314,7 @@ enum Expr {
     NullIf(Box<Expr>, Box<Expr>),
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
-    Variable(prepared::Slot),
+    Variable(Arc<OnceLock<(Type, Value)>>),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -445,11 +445,19 @@ impl Expr {
             (Type::Text, t) if t.integer() => (left, t, None),
             _ => return Ok(()),
         };
-        if !matches!(text, Self::Literal(Value::Text(_))) && !matches!(op, Token::Eq | Token::Neq) {
+        let literal = match text {
+            Self::Literal(value) => Some(&*value),
+            Self::Parameter(slot) => {
+                let arg = slot.get().expect("parameter bound");
+                arg.string_literal.then_some(&arg.value)
+            }
+            _ => None,
+        };
+        if literal.is_none() && !matches!(op, Token::Eq | Token::Neq) {
             return Err("ordering VARCHAR and integer requires an explicit cast".into());
         }
         // Keep failed conversions lazy for unevaluated CASE arms and empty inputs.
-        if let Self::Literal(v) = text
+        if let Some(v) = literal
             && let Ok(value) = v.clone().cast(ty)
         {
             *text = Self::Literal(value);
@@ -473,7 +481,8 @@ impl Expr {
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
-            Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Variable(slot) => slot.get().expect("variable bound").0,
+            Self::Parameter(slot) => slot.get().expect("parameter bound").ty,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::In(_) | Self::Like(..) => Type::Bool,
@@ -641,9 +650,8 @@ impl Expr {
             Self::In(p) => p.eval(row, false),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
-            Self::Variable(slot) | Self::Parameter(slot) => {
-                Ok(slot.get().expect("parameter bound").1.clone())
-            }
+            Self::Variable(slot) => Ok(slot.get().expect("variable bound").1.clone()),
+            Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").value.clone()),
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
