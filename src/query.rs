@@ -815,11 +815,19 @@ impl Table {
 
 impl Parser {
     fn aggregate(&mut self) -> Result<Option<Aggregate>> {
-        if self.macro_definition().is_some() {
-            return Ok(None);
-        }
         use AggregateKind::*;
-        let kind = if self.function("count") {
+        let kind = if self.macro_definition().is_some() {
+            // DuckDB resolves COUNT(*) and COUNT() as row counts even
+            // when a scalar macro shadows COUNT(expr).
+            if !matches!(self.tokens.as_slice(),
+                [Token::Word(w), Token::LParen, Token::Mul | Token::RParen, ..]
+                    if w.value.eq_ignore_ascii_case("count"))
+            {
+                return Ok(None);
+            }
+            self.tokens.nth(1);
+            Count
+        } else if self.function("count") {
             Count
         } else if self.function("min") {
             Min

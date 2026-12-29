@@ -160,3 +160,19 @@ fn commit_in_batch_sees_local_and_concurrently_published_macros() {
     let out = db.execute("commit; select remote_fn(local_fn(2))").unwrap();
     assert_eq!(out[1].rows, [vec![Int(6)]]);
 }
+
+#[test]
+fn row_counts_are_not_calls_to_a_count_macro() {
+    let mut db = Session::default();
+    db.execute_one("create macro count(x) as x+1").unwrap();
+    assert_eq!(
+        db.execute_one("select count(*), count() from range(3)")
+            .unwrap()
+            .rows,
+        [vec![BigInt(3), BigInt(3)]]
+    );
+    assert_eq!(
+        db.execute_one("select count(4)").unwrap().rows,
+        [vec![Int(5)]]
+    );
+}
