@@ -26,6 +26,12 @@ fn scalar_preserves_type_and_nulls() {
 #[test]
 fn check_width_even_when_empty_and_cardinality_after_limit() {
     let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select ((select cast('bad' as integer) order by 1) limit 0)")
+            .unwrap()
+            .rows,
+        [vec![Null]]
+    );
     for sql in ["select (select 1, 2 where false)", "select (values (1, 2))"] {
         assert!(
             db.execute_one(sql)

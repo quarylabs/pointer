@@ -742,6 +742,11 @@ impl Prepared {
             },
             _ => false,
         };
+        if !catalog.schema_only && (outer_limit == 0 || query.guaranteed_empty()) {
+            let mut scope = catalog.clone();
+            scope.schema_only = true;
+            return Self::new(&scope, query, kind, allow_scalar, unused);
+        }
         let skip_projection = unused || kind == Kind::Exists;
         if !plain_select || !query.order.is_empty() || query.offset.is_some() {
             let mut table = if skip_projection {
@@ -769,11 +774,6 @@ impl Prepared {
                 .next()
                 .unwrap_or(Value::Null);
             return Self::scalar(*ty, value);
-        }
-        if !catalog.schema_only && (outer_limit == 0 || query.guaranteed_empty()) {
-            let mut scope = catalog.clone();
-            scope.schema_only = true;
-            return Self::new(&scope, query, kind, allow_scalar, unused);
         }
         let mut deferred = vec![];
         for mut input in query.inputs {
