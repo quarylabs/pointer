@@ -73,6 +73,16 @@ map; values may be NULL. `MAP_ENTRIES(m)` returns an ordered list of named
 `key` and `value` structs, an empty list for an empty map, or NULL for a
 NULL map. No brace literals or key lookups yet.
 
+VARIANT retains scalar types, including integer widths and decimal scales.
+`variant_typeof(NULL::VARIANT)` returns `VARIANT_NULL`; the value is SQL NULL.
+Lists and tuples become one-based arrays, named STRUCTs become objects with
+sorted case-sensitive keys, and MAPs become arrays of key/value objects.
+Use `variant_extract(v, 'key')`, `v.key` or `v[1]` for a single step.
+Text stays VARCHAR until cast: `'[1,2]'::VARIANT::INT[]` parses a list and
+`'0xff'::VARIANT::INT` returns 255. A failed element conversion makes
+`TRY_CAST` of the entire VARIANT NULL. No JSON parsing, full path grammar,
+string-to-STRUCT parsing or physical shredding.
+
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
 `CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are

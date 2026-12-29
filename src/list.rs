@@ -278,7 +278,7 @@ impl ListFn {
             }
             Extract | Slice { .. } | Length => {
                 for (arg, ty) in args[1..].iter_mut().zip(&types[1..]) {
-                    if !ty.integer() && *ty != Type::Null {
+                    if !ty.integer() && !matches!(ty, Type::Null | Type::Variant) {
                         return Err("expected integer list index".into());
                     }
                     arg.coerce(Type::BigInt);
@@ -456,6 +456,7 @@ impl Budget {
     pub(super) fn charge(&mut self, value: &Value) -> Result<()> {
         self.0 += size_of::<Value>();
         match value {
+            Value::Variant(inner) => self.charge(inner)?,
             Value::Map(m) => {
                 for (key, value) in &m.entries {
                     self.charge(key)?;
@@ -487,6 +488,9 @@ impl Budget {
 }
 
 pub(super) fn display_child(f: &mut fmt::Formatter, v: &Value) -> fmt::Result {
+    if let Value::Variant(inner) = v {
+        return display_child(f, inner);
+    }
     if let Value::Text(s) = v
         && (s.is_empty()
             || s.eq_ignore_ascii_case("NULL")

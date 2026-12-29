@@ -151,6 +151,7 @@ impl Type {
             Self::Decimal(w, s) => return Ok(format!("DECIMAL({w},{s})")),
             Self::Text => "VARCHAR",
             Self::Timestamp => "TIMESTAMP",
+            Self::Variant => "VARIANT",
             Self::Map(t) => return Ok(format!("MAP({}, {})", t.0.sql_name()?, t.1.sql_name()?)),
             Self::Struct(schema) => return schema.sql_name(),
             Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
@@ -166,6 +167,7 @@ impl Expr {
     pub(crate) fn default_sql(&self) -> Result<String> {
         Ok(match self {
             Self::Case(case) => case.default_sql()?,
+            Self::VariantTypeOf(x) => format!("variant_typeof({})", x.default_sql()?),
             Self::TypeOf(x, _) => format!("typeof({})", x.default_sql()?),
             Self::StructCall(function, args, _) => function.default_sql(args)?,
             Self::ListCall(function, args, _) => {
@@ -290,6 +292,10 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::Literal(Value::Variant(v)) => format!(
+                "CAST({} AS VARIANT)",
+                Self::Literal((**v).clone()).default_sql()?
+            ),
             Self::Literal(Value::Map(map)) => {
                 let mut keys = Vec::new();
                 let mut values = Vec::new();
@@ -402,7 +408,10 @@ impl Expr {
             Self::Variable(slot) => {
                 let (ty, value) = slot.get().ok_or("invalid column default")?;
                 if matches!(value, Value::Null)
-                    && matches!(ty, Type::Struct(_) | Type::List(_) | Type::Map(_))
+                    && matches!(
+                        ty,
+                        Type::Struct(_) | Type::List(_) | Type::Map(_) | Type::Variant
+                    )
                 {
                     return Ok(format!("CAST(NULL AS {})", ty.sql_name()?));
                 }

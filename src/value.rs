@@ -1,3 +1,4 @@
+mod variant;
 use super::decimal::Decimal;
 use super::structs::Schema;
 use super::{Error, Result, Token};
@@ -33,6 +34,7 @@ pub(crate) enum Type {
     List(Arc<Type>),
     Struct(Arc<Schema>),
     Map(Arc<(Type, Type)>),
+    Variant,
 }
 impl Type {
     pub fn list(self) -> Self {
@@ -103,6 +105,7 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
+            (Self::Variant, _) | (_, Self::Variant) => Self::Variant,
             (Self::Map(a), Self::Map(b)) => Self::map(
                 a.0.clone().common(b.0.clone()),
                 a.1.clone().common(b.1.clone()),
@@ -159,6 +162,7 @@ impl Type {
             "timestamp" | "datetime" => Ok(Self::Timestamp),
             "real" | "float" => Ok(Self::Float),
             "double" | "float8" => Ok(Self::Double),
+            "variant" => Ok(Self::Variant),
             "varchar" | "text" | "string" => Ok(Self::Text),
             _ => Err(format!("unsupported type {s}").into()),
         }
@@ -188,6 +192,7 @@ pub enum Value {
     List(Arc<super::List>),
     Struct(Arc<super::Struct>),
     Map(Arc<super::Map>),
+    Variant(Arc<Value>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -212,6 +217,7 @@ impl fmt::Display for Value {
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
             Self::Struct(v) => v.fmt(f),
+            Self::Variant(v) => v.fmt(f),
             Self::Map(v) => v.fmt(f),
             Self::List(l) => l.fmt(f),
         }
@@ -240,6 +246,7 @@ impl Value {
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
             Self::Struct(v) => Type::Struct(v.schema.clone()),
+            Self::Variant(_) => Type::Variant,
             Self::Map(v) => Type::Map(v.types.clone()),
             Self::List(l) => l.ty.clone(),
         }
@@ -425,6 +432,13 @@ impl Value {
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
+        }
+        if t == Type::Variant {
+            self.check_variant(0)?;
+            return Ok(Self::Variant(Arc::new(self.variant_payload()?)));
+        }
+        if let Self::Variant(v) = self {
+            return Arc::unwrap_or_clone(v).cast_payload(t);
         }
         if let Type::Map(types) = t {
             let Self::Map(map) = self else {
@@ -653,6 +667,9 @@ impl Value {
         }
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        if matches!(self, Self::Variant(_)) || matches!(other, Self::Variant(_)) {
+            return self.variant_compare(other);
+        }
         if let (Some(a), Some(b)) = (self.integer(), other.integer()) {
             return Ok(a.cmp(&b));
         }
