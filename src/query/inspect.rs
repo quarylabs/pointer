@@ -251,7 +251,7 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::TextCall(function, args) => {
-                use crate::text::TextFn;
+                use crate::text::{TextFn, Unit};
                 let args = args
                     .iter()
                     .map(Self::default_sql)
@@ -264,6 +264,19 @@ impl Expr {
                     TextFn::Contains => "contains",
                     TextFn::Instr => "instr",
                     TextFn::Length => "length",
+                    TextFn::GraphemeLength => "length_grapheme",
+                    TextFn::ByteLength => "strlen",
+                    TextFn::Left(Unit::Character) => "left",
+                    TextFn::Left(Unit::Grapheme) => "left_grapheme",
+                    TextFn::Right(Unit::Character) => "right",
+                    TextFn::Right(Unit::Grapheme) => "right_grapheme",
+                    TextFn::Substring(Unit::Character) => "substring",
+                    TextFn::Substring(Unit::Grapheme) => "substring_grapheme",
+                    TextFn::LPad => "lpad",
+                    TextFn::RPad => "rpad",
+                    TextFn::Reverse => "reverse",
+                    TextFn::Chr => "chr",
+                    TextFn::Ascii => "ascii",
                     TextFn::Upper => "upper",
                     TextFn::Lower => "lower",
                     TextFn::Repeat => "repeat",

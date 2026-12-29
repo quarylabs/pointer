@@ -109,6 +109,18 @@ UPPER/UCASE and LOWER/LCASE use Rust Unicode mappings, which can differ from
 DuckDB for special cases. REPEAT, growing REPLACE and `||` limit results to
 16 MiB. Only text overloads are supported.
 
+LEFT, RIGHT and SUBSTRING (SUBSTR) count Unicode scalar values; their
+`_grapheme` variants and LENGTH_GRAPHEME count extended grapheme clusters.
+Negative LEFT/RIGHT counts drop characters from the opposite end. SUBSTRING
+accepts comma arguments or FROM/FOR: negative offsets count from the end,
+zero starts before the first character and negative lengths select backwards
+without reversing the result. String subscripts and LIST/ARRAY_EXTRACT return
+empty text outside the string. LIST/ARRAY_SLICE and `s[start:end]` include
+both bounds; omitted endpoints differ from explicit NULL. String steps are
+unsupported. LPAD and RPAD repeat or truncate by scalar value with a 16 MiB
+growth limit. REVERSE reverses ASCII bytes or Unicode grapheme clusters.
+STRLEN counts bytes; ASCII and CHR convert between code points and text.
+
 Numeric calls include BIT_COUNT (signed storage width), GCD, LCM,
 FACTORIAL (also postfix !), BINOM, SIGN, SIGNBIT, FLOOR, CEIL/CEILING, unary TRUNC,
 EVEN, POW/POWER (also ^), SQRT, CBRT, EXP, SIN, COS, TAN, ATAN and ATAN2.
