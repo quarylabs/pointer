@@ -114,6 +114,11 @@ impl Parser {
         }
         let mut ty = match self.tokens.next() {
             Some(Token::Word(w))
+                if w.quote_style.is_some() && w.value.eq_ignore_ascii_case("null") =>
+            {
+                Ok(Type::Null)
+            }
+            Some(Token::Word(w))
                 if w.value.eq_ignore_ascii_case("struct")
                     || w.value.eq_ignore_ascii_case("row") =>
             {

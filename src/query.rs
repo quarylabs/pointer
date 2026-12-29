@@ -1846,11 +1846,7 @@ impl Catalog {
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
-                    let order = if union || distinct {
-                        &mut [][..]
-                    } else {
-                        &mut q.order[..]
-                    };
+                    let order = if union { &mut [][..] } else { &mut q.order[..] };
                     let mut table = self.select(
                         items,
                         sources,
@@ -1864,10 +1860,13 @@ impl Catalog {
                     )?;
                     if distinct {
                         has_distinct = true;
+                        // Hidden sort keys are not part of the DISTINCT projection.
+                        let visible = table.data.names.len();
                         let mut seen = HashSet::new();
                         table.data.rows.retain(|row| {
                             seen.insert(
-                                row.iter()
+                                row[..visible]
+                                    .iter()
                                     .zip(&table.types)
                                     .map(|(value, ty)| GroupKey::typed(value, ty.clone()))
                                     .collect::<Vec<_>>(),
@@ -2235,6 +2234,12 @@ impl Catalog {
                 exprs.push(*expr);
             }
         }
+        // Alias sort keys must see computed ranks, not the projection placeholders.
+        let after_ranking = if windows.is_empty() {
+            Vec::new()
+        } else {
+            exprs.split_off(input_end)
+        };
         let budget = std::sync::Mutex::new(super::list::Budget::default());
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
@@ -2314,6 +2319,15 @@ impl Catalog {
             if let Some(q) = qualify {
                 q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
                 check_union_size(prior_rows, out.rows.len())?;
+            }
+            for expr in after_ranking {
+                for row in &mut out.rows {
+                    let value = expr.eval(row)?;
+                    if matches!(value, Value::List(_) | Value::Struct(_)) {
+                        budget.lock().unwrap().charge(&value)?;
+                    }
+                    row.push(value);
+                }
             }
             return Ok(Table { types, data: out });
         }
