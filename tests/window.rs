@@ -276,3 +276,80 @@ fn qualify_disjunction_skips_alias_behind_false_guard() {
         &["1", "3"],
     );
 }
+
+#[test]
+fn lead_uses_filtered_partition_order_before_outer_sort() {
+    check(
+        "select i, lead(i+1) over (partition by i%2 order by i desc) as n
+         from range(8) t(i) where i<>4 order by i",
+        &["0,NULL", "1,NULL", "2,1", "3,2", "5,4", "6,3", "7,6"],
+    );
+    check(
+        "select i, lead(v) over (order by k nulls first, i)
+         from (values (1,2,'a'),(2,null,'b'),(3,2,'c')) t(i,k,v) order by i",
+        &["1,c", "2,a", "3,NULL"],
+    );
+    check("select lead(i) over () from range(0) t(i)", &[]);
+}
+
+#[test]
+fn lead_offsets_and_defaults_use_current_row() {
+    check(
+        "select i, lead(v,d,i+10) over (order by i) as n
+         from (values (1,3,1),(2,null,-1),(3,4,0),(4,5,null),(5,6,2)) t(i,v,d) order by i",
+        &["1,NULL", "2,3", "3,4", "4,NULL", "5,15"],
+    );
+    check(
+        "select i, lead(i,9223372036854775807,7) over (), lead(i,-9223372036854775808,8) over ()
+         from range(3) t(i) order by i",
+        &["0,7,8", "1,7,8", "2,7,8"],
+    );
+}
+
+#[test]
+fn qualify_can_use_visible_and_hidden_text_lead() {
+    check(
+        "select i, lead(v,1,'end') over (order by i) as n
+         from (values (1,'a'),(2,'b'),(3,'c')) t(i,v) qualify n <> 'c' order by i",
+        &["1,b", "3,end"],
+    );
+    check(
+        "select i from (values (1,'a'),(2,'b'),(3,'c')) t(i,v)
+         qualify lead(v) over (order by i) = 'b'",
+        &["1"],
+    );
+}
+
+#[test]
+fn lead_reads_beyond_the_requested_page() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select * from range(8) r(i)")
+        .unwrap();
+    let result = db
+        .execute_one("select i, lead(i) over (), lead(i,3) over () as n from t limit 2 offset 4")
+        .unwrap();
+    assert_eq!(result.names, ["i", "expr1", "n"]);
+    use pointer::Value::{BigInt, Null};
+    assert_eq!(
+        result.rows,
+        [
+            vec![BigInt(4), BigInt(5), BigInt(7)],
+            vec![BigInt(5), BigInt(6), Null]
+        ]
+    );
+}
+
+#[test]
+fn lead_validates_arguments_even_without_rows() {
+    for args in [
+        "",
+        "i,1,2,3",
+        "missing",
+        "i,missing",
+        "i,1,missing",
+        "rank() over ()",
+    ] {
+        let sql = format!("select lead({args}) over () from range(0) t(i)");
+        assert!(Session::default().execute_one(&sql).is_err(), "{sql}");
+    }
+}

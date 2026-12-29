@@ -1094,7 +1094,7 @@ impl Parser {
                         items.push(Item::QualifiedStar(table))
                     } else if let Some(agg) = self.aggregate()? {
                         items.push(Item::Aggregate(agg, self.alias()?))
-                    } else if let Some(window) = self.ranking_window()? {
+                    } else if let Some(window) = self.window_function()? {
                         items.push(Item::Window(window, self.alias()?))
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
@@ -1504,10 +1504,28 @@ impl Catalog {
         }
         let mut names = vec![];
         let mut slots = vec![];
+        if q.order.is_empty() && !items.iter().any(|item| matches!(item, Item::Window(..))) {
+            return None;
+        }
+        let mut shifts = vec![];
         for item in items {
-            let Item::Expression(Expr::Column(None, column), None) = item else {
-                return None;
+            let (column, shift, name) = match item {
+                Item::Expression(Expr::Column(None, column), None) => {
+                    (column.as_str(), 0, column.clone())
+                }
+                Item::Window(window, alias) if q.order.is_empty() => {
+                    let (column, shift) = window.simple_lead()?;
+                    (
+                        column,
+                        shift,
+                        alias
+                            .clone()
+                            .unwrap_or_else(|| format!("expr{}", slots.len())),
+                    )
+                }
+                _ => return None,
             };
+            shifts.push(shift);
             let mut matches = table
                 .data
                 .names
@@ -1518,8 +1536,29 @@ impl Catalog {
             if matches.next().is_some() || table.types[slot] == Type::Mixed {
                 return None;
             }
-            names.push(column.clone());
+            names.push(name);
             slots.push(slot);
+        }
+        // An unordered LEAD reads relative to the full input, not the LIMIT slice.
+        if q.order.is_empty() {
+            let end = offset.saturating_add(limit).min(rows.len());
+            let rows = (offset..end)
+                .map(|index| {
+                    slots
+                        .iter()
+                        .zip(&shifts)
+                        .map(|(&slot, &shift)| {
+                            window::shifted(index, shift)
+                                .and_then(|i| rows.get(i))
+                                .map_or(Value::Null, |row| row[slot].clone())
+                        })
+                        .collect()
+                })
+                .collect();
+            return Some(Table {
+                types: slots.iter().map(|&i| table.types[i]).collect(),
+                data: Output { names, rows },
+            });
         }
         let mut keys = vec![];
         for key in &q.order {
@@ -1708,7 +1747,6 @@ impl Catalog {
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
         if !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit
-            && !q.order.is_empty()
             && let Some(page) = self.projected_page(&q, offset, n)
         {
             return Ok(page);
@@ -2056,14 +2094,11 @@ impl Catalog {
             }
             match item {
                 Item::Window(mut window, alias) => {
-                    for key in &mut window.keys {
-                        key.column.bind(&names, &columns)?;
-                    }
+                    types.push(window.bind(&names, &columns)?);
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
-                    types.push(Type::Int);
                 }
                 Item::Aggregate(mut agg, alias) => {
                     out.names.push(
@@ -2190,9 +2225,9 @@ impl Catalog {
                 }
                 selected.push(row);
             }
-            let mut ranks = vec![];
+            let mut window_slots = vec![];
             if qualify.is_some() {
-                ranks.extend(windows.iter().map(|(i, _)| *i).filter(|i| *i < exprs.len()));
+                window_slots.extend(windows.iter().map(|(i, _)| *i).filter(|i| *i < exprs.len()));
                 out.rows
                     .resize_with(selected.len(), || vec![Value::Null; exprs.len() + hidden]);
             } else {
@@ -2205,7 +2240,7 @@ impl Catalog {
                 window.apply(&selected, &mut out.rows, slot, &columns)?;
             }
             if let Some(q) = qualify {
-                q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
+                q.filter(&selected, &mut out.rows, &exprs, &window_slots, project)?;
                 check_union_size(prior_rows, out.rows.len())?;
             }
             return Ok(Table { types, data: out });

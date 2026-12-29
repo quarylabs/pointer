@@ -1,5 +1,5 @@
 use super::{Expr, Parser, Result, SortKey, Token, Value};
-use crate::Row;
+use crate::{Binding, Row, Type};
 use std::cmp::Ordering;
 
 pub(crate) struct Qualify {
@@ -72,11 +72,11 @@ impl Parser {
     }
 
     pub(crate) fn qualify_window(&mut self) -> Result<Option<usize>> {
-        // Disable capture inside OVER: ranking functions cannot be nested.
+        // Disable capture inside OVER: window functions cannot be nested.
         let Some(mut windows) = self.qualify_windows.take() else {
             return Ok(None);
         };
-        let slot = self.ranking_window()?.map(|window| {
+        let slot = self.window_function()?.map(|window| {
             windows.push(window);
             windows.len() - 1
         });
@@ -93,12 +93,10 @@ impl Qualify {
         columns: &[crate::Type],
         types: &[crate::Type],
     ) -> Result<()> {
+        let mut scope = Vec::new();
         for window in &mut self.windows {
-            for key in &mut window.keys {
-                key.column.bind(names, columns)?;
-            }
+            scope.push(window.bind(names, columns)?);
         }
-        let mut scope = vec![crate::Type::Int; self.windows.len()];
         scope.extend_from_slice(columns);
         scope.extend_from_slice(types);
         self.predicate
@@ -110,10 +108,10 @@ impl Qualify {
         input: &[&Row],
         output: &mut Vec<Row>,
         exprs: &[Expr],
-        ranks: &[usize],
+        window_slots: &[usize],
         project: impl Fn(&[Value]) -> Result<Row>,
     ) -> Result<()> {
-        // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
+        // Predicate slots: unprojected windows, source columns, then SELECT aliases.
         let mut scope = Vec::new();
         let mut kept = 0;
         for (i, row) in input.iter().enumerate() {
@@ -124,7 +122,7 @@ impl Qualify {
             scope.extend_from_slice(&output[i]);
             if !self.predicate.matches(&mut |predicate, slots| {
                 for &slot in slots {
-                    if !ranks.contains(&slot) {
+                    if !window_slots.contains(&slot) {
                         scope[offset + slot] = exprs[slot].eval(row)?;
                     }
                 }
@@ -133,7 +131,7 @@ impl Qualify {
                 continue;
             }
             let mut values = project(row)?;
-            for &slot in ranks {
+            for &slot in window_slots {
                 values[slot] = output[i][slot].clone();
             }
             output[kept] = values;
@@ -148,22 +146,46 @@ enum Function {
     RowNumber,
     Rank,
     DenseRank,
+    Lead(Box<Lead>),
+}
+
+struct Lead {
+    value: Expr,
+    offset: Expr,
+    default: Expr,
 }
 
 pub(crate) struct Window {
     function: Function,
-    pub(super) keys: Vec<SortKey<Expr>>,
+    keys: Vec<SortKey<Expr>>,
     partition_len: usize,
 }
 
 impl Parser {
-    pub(super) fn ranking_window(&mut self) -> Result<Option<Window>> {
+    pub(super) fn window_function(&mut self) -> Result<Option<Window>> {
         let function = if self.function("row_number") {
             Function::RowNumber
         } else if self.function("rank") {
             Function::Rank
         } else if self.function("dense_rank") {
             Function::DenseRank
+        } else if self.function("lead") {
+            let value = self.expr(0, 0)?;
+            let offset = if self.eat(Token::Comma) {
+                self.expr(0, 0)?
+            } else {
+                Expr::Literal(Value::Int(1))
+            };
+            let default = if self.eat(Token::Comma) {
+                self.expr(0, 0)?
+            } else {
+                Expr::Literal(Value::Null)
+            };
+            Function::Lead(Box::new(Lead {
+                value,
+                offset,
+                default,
+            }))
         } else {
             return Ok(None);
         };
@@ -205,6 +227,31 @@ impl Parser {
 }
 
 impl Window {
+    pub(super) fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<Type> {
+        for key in &mut self.keys {
+            key.column.bind(names, columns)?;
+        }
+        if let Function::Lead(lead) = &mut self.function {
+            lead.value.bind(names, columns)?;
+            lead.offset.bind(names, columns)?;
+            lead.default.bind(names, columns)?;
+            return Ok(lead.value.ty(columns));
+        }
+        Ok(Type::Int)
+    }
+
+    pub(super) fn simple_lead(&self) -> Option<(&str, i64)> {
+        if self.keys.is_empty()
+            && let Function::Lead(lead) = &self.function
+            && let Expr::Column(None, column) = &lead.value
+            && let Expr::Literal(offset) = &lead.offset
+            && matches!(lead.default, Expr::Literal(Value::Null))
+        {
+            return Some((column, offset.integer()?.try_into().ok()?));
+        }
+        None
+    }
+
     pub(super) fn apply(
         self,
         rows: &[&Row],
@@ -234,9 +281,38 @@ impl Window {
                 .find(|ord| !ord.is_eq())
                 .unwrap_or(Ordering::Equal)
         };
-        // Stable ties use input order for ROW_NUMBER, never for peer equality.
+        // Stable ties use input order for ROW_NUMBER and LEAD, never for peer equality.
         let mut indices: Vec<_> = (0..rows.len()).collect();
         indices.sort_by(|&a, &b| compare(a, b, keys.len()));
+        if let Function::Lead(lead) = self.function {
+            let ty = lead.value.ty(columns);
+            let values = rows
+                .iter()
+                .map(|row| lead.value.eval(row))
+                .collect::<Result<Vec<_>>>()?;
+            let mut start = 0;
+            while start < indices.len() {
+                let mut end = start + 1;
+                while end < indices.len()
+                    && compare(indices[start], indices[end], self.partition_len).is_eq()
+                {
+                    end += 1;
+                }
+                let partition = &indices[start..end];
+                for (pos, &index) in partition.iter().enumerate() {
+                    let offset = lead.offset.eval(rows[index])?.cast(Type::BigInt)?;
+                    let default = lead.default.eval(rows[index])?.cast(ty)?;
+                    output[index][slot] = match offset {
+                        Value::BigInt(n) => shifted(pos, n)
+                            .and_then(|target| partition.get(target))
+                            .map_or(default, |&target| values[target].clone()),
+                        _ => Value::Null,
+                    };
+                }
+                start = end;
+            }
+            return Ok(());
+        }
         let mut start = 0;
         let mut rank = 1;
         let mut dense = 1;
@@ -256,10 +332,15 @@ impl Window {
                 Function::RowNumber => pos - start + 1,
                 Function::Rank => rank,
                 Function::DenseRank => dense,
+                Function::Lead(_) => unreachable!(),
             };
             output[index][slot] =
                 Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
         }
         Ok(())
     }
+}
+
+pub(super) fn shifted(position: usize, offset: i64) -> Option<usize> {
+    usize::try_from(position as i128 + i128::from(offset)).ok()
 }
