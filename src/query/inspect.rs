@@ -144,6 +144,7 @@ impl Type {
             Self::UInt => "UINTEGER",
             Self::UBigInt => "UBIGINT",
             Self::UHugeInt => "UHUGEINT",
+            Self::BigNum => "BIGNUM",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
@@ -256,7 +257,12 @@ impl Expr {
                 }
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
-            Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
+            Self::Cast(x, ty, fallible) => format!(
+                "{}CAST({} AS {})",
+                if *fallible { "TRY_" } else { "" },
+                x.default_sql()?,
+                ty.sql_name()?
+            ),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
             Self::Or(l, r) => format!("({} OR {})", l.default_sql()?, r.default_sql()?),

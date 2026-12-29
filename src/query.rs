@@ -29,6 +29,7 @@ enum GroupKey {
     TextList(Box<[Option<String>]>),
     Number(u64),
     Integer([u8; 16]),
+    BigNum(Box<num_bigint::BigInt>),
 }
 
 impl GroupKey {
@@ -42,6 +43,7 @@ impl GroupKey {
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
+            Value::BigNum(n) => return Self::BigNum(n.clone()),
             Value::TinyInt(_)
             | Value::SmallInt(_)
             | Value::Int(_)
@@ -322,7 +324,8 @@ impl<C> SortKey<C> {
             };
         }
         // Compare mixed numeric keys at a single width without rounding stored values.
-        let order = if ty == Type::Double && a.ty().integer() && b.ty().integer() {
+        let integral = |v: &Value| v.ty().integer() || matches!(v, Value::BigNum(_));
+        let order = if ty == Type::Double && integral(a) && integral(b) {
             a.real().unwrap().partial_cmp(&b.real().unwrap()).unwrap()
         } else {
             a.compare(b).expect("validated sort column")
@@ -507,10 +510,15 @@ impl Aggregate {
             Reduce(kind) => kind.bind_type(input),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
+            Sum if input == Type::BigNum => Ok(Type::BigNum),
             Sum if input == Type::UHugeInt => Ok(Type::UHugeInt),
             Sum if input.integer() || matches!(input, Type::Bool | Type::Null) => Ok(Type::HugeInt),
             Sum | Product
-                if input.integer() || matches!(input, Type::Null | Type::Float | Type::Double) =>
+                if input.integer()
+                    || matches!(
+                        input,
+                        Type::BigNum | Type::Null | Type::Float | Type::Double
+                    ) =>
             {
                 Ok(Type::Double)
             }
@@ -534,6 +542,16 @@ impl Aggregate {
                     unreachable!()
                 };
                 *n = n.checked_add(1).ok_or("integer overflow")?;
+            }
+            Sum if result_type == Type::BigNum => {
+                let Value::BigNum(n) = value else {
+                    return Err("expected BIGNUM in SUM".into());
+                };
+                match state {
+                    Value::Null => *state = Value::BigNum(n),
+                    Value::BigNum(total) => **total += *n,
+                    _ => unreachable!(),
+                }
             }
             Sum if result_type == Type::UHugeInt => {
                 let n = value.unsigned().ok_or("expected unsigned integer in SUM")?;
@@ -1446,6 +1464,15 @@ fn order_by<'a>(
                 .map(|row| &row[slot])
                 .filter(|v| **v != Value::Null)
             {
+                if matches!(value, Value::BigNum(_)) {
+                    match types[slot] {
+                        Type::Mixed => return Err("incompatible BIGNUM sort types".into()),
+                        Type::Double => {
+                            value.real()?;
+                        }
+                        _ => {}
+                    }
+                }
                 value.compare(sample.get_or_insert(value))?;
             }
             keys.push((slot, key, types[slot]));
@@ -1508,13 +1535,27 @@ impl Query {
     }
 }
 
+#[derive(Default)]
+struct Inputs {
+    unsigned: bool,
+    bignum: bool,
+    floating: bool,
+}
+impl Inputs {
+    fn include(&mut self, ty: Type) {
+        self.unsigned |= ty.unsigned();
+        self.bignum |= ty == Type::BigNum;
+        self.floating |= matches!(ty, Type::Float | Type::Double);
+    }
+}
+
 // Ordinary queries defer floating casts to their destination. Subqueries
 // used by predicates need a common type before sorting or projecting.
 fn coerce_input_rows(
     types: &[Type],
     rows: &mut [super::Row],
     membership: bool,
-    unsigned_columns: Option<&HashSet<usize>>,
+    inputs: Option<&[Inputs]>,
 ) -> Result<()> {
     for (i, &ty) in types.iter().enumerate() {
         if membership && ty == Type::Mixed {
@@ -1522,7 +1563,10 @@ fn coerce_input_rows(
         }
         if membership
             || ty.integer()
-            || (ty == Type::Double && unsigned_columns.is_some_and(|columns| columns.contains(&i)))
+            || inputs.is_some_and(|columns| {
+                ty == Type::BigNum
+                    || (ty == Type::Double && (columns[i].unsigned || columns[i].bignum))
+            })
         {
             for row in rows.iter_mut() {
                 if row[i].ty() != ty {
@@ -1815,7 +1859,8 @@ impl Catalog {
         }
         let mut result = Output::default();
         // Use declared types, not the rows surviving LIMIT or a filter.
-        let mut unsigned_columns = HashSet::new();
+        let mut inputs = Vec::<Inputs>::new();
+
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let mut grouped_aliases = vec![];
@@ -1823,6 +1868,7 @@ impl Catalog {
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         for term in q.terms {
+            let values = matches!(term, Term::Values(_));
             let Table {
                 types: branch_types,
                 data,
@@ -1834,6 +1880,7 @@ impl Catalog {
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
+                    inputs.resize_with(width, Inputs::default);
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
                     let mut types = vec![Type::Null; width];
                     let mut data = Output {
@@ -1852,9 +1899,7 @@ impl Catalog {
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                         for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
-                            if expr.ty(&[]).unsigned() {
-                                unsigned_columns.insert(i);
-                            }
+                            inputs[i].include(expr.ty(&[]));
                             *ty = if q.membership {
                                 membership::values_type(*ty, &expr)
                             } else {
@@ -1920,9 +1965,10 @@ impl Catalog {
             {
                 return Err("UNION width mismatch".into());
             }
-            for (i, ty) in branch_types.iter().enumerate() {
-                if ty.unsigned() {
-                    unsigned_columns.insert(i);
+            if !values {
+                inputs.resize_with(branch_types.len(), Inputs::default);
+                for (input, &ty) in inputs.iter_mut().zip(&branch_types) {
+                    input.include(ty);
                 }
             }
             if branches.is_empty() {
@@ -1946,12 +1992,22 @@ impl Catalog {
         // Parentheses preserve branch aliases for an enclosing ORDER BY.
         branches.extend(grouped_aliases);
         if union || (has_values && !q.membership) {
-            // Direct inserts cast to their destination without a DOUBLE round trip.
+            for (ty, input) in types.iter_mut().zip(&inputs) {
+                if !inserting && input.bignum && *ty == Type::Mixed {
+                    return Err("incompatible BIGNUM column types".into());
+                }
+                // Direct inserts sort the original values before the destination cast.
+                // A signed/UHUGEINT pair alone can infer DOUBLE without any floats.
+                if inserting && *ty == Type::Double && input.bignum && !input.floating {
+                    *ty = Type::BigNum;
+                }
+            }
+            // Direct inserts avoid intermediate DOUBLE and BIGNUM casts.
             coerce_input_rows(
                 &types,
                 &mut result.rows,
                 q.membership,
-                (!inserting).then_some(&unsigned_columns),
+                (!inserting).then_some(&inputs),
             )?;
         }
         if !q.order.is_empty() {

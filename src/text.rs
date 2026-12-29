@@ -6,7 +6,7 @@ impl Expr {
     pub(super) fn can_fold_text_null(&self) -> bool {
         matches!(self, Self::TextCall(function, args) if function.ty() != Type::BigInt && args.iter().any(|arg| match arg {
             Self::Literal(Value::Null) => true,
-            Self::Cast(inner, _) => matches!(**inner, Self::Literal(Value::Null)),
+            Self::Cast(inner, ..) => matches!(**inner, Self::Literal(Value::Null)),
             _ => false,
         }))
     }

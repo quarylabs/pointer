@@ -194,7 +194,7 @@ impl Parser {
                 let arg = self.expr(0, depth + 1)?;
                 args.push(match (function, arg) {
                     (TextFn::Repeat, literal @ Expr::Literal(Value::Text(_))) => {
-                        Expr::Cast(Box::new(literal), Type::BigInt)
+                        Expr::Cast(Box::new(literal), Type::BigInt, false)
                     }
                     (_, arg) => arg,
                 });
@@ -230,15 +230,20 @@ impl Parser {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))
-        } else if self.keyword("cast") {
-            self.expect(Token::LParen)?;
+        } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
+            && w.quote_style.is_none()
+            && (w.value.eq_ignore_ascii_case("cast") || w.value.eq_ignore_ascii_case("try_cast"))
+        {
+            let fallible = w.value.eq_ignore_ascii_case("try_cast");
+            self.tokens.next();
+            self.tokens.next();
             let x = self.expr(0, depth + 1)?;
             if !self.keyword("as") {
                 return Err("expected AS".into());
             }
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+            Expr::Cast(Box::new(x), ty, fallible)
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -264,7 +269,7 @@ impl Parser {
         let mut chain = 0;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                left = Expr::Cast(Box::new(left), self.ty()?, false);
             } else if self.eat(Token::ExclamationMark) {
                 left = Expr::Numeric(NumericFn::Factorial, vec![left], Type::Null);
             } else if min <= 1 && self.keyword("or") {
@@ -410,7 +415,7 @@ enum Expr {
     TypeOf(Box<Expr>, Type),
     Numeric(NumericFn, Vec<Expr>, Type),
     TextCall(TextFn, Vec<Expr>),
-    Cast(Box<Expr>, Type),
+    Cast(Box<Expr>, Type, bool),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
     Between(Box<[Expr; 3]>),
@@ -469,7 +474,7 @@ impl Expr {
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::TypeOf(x, _) => x.depends_only_on(slot),
             Self::Column(..) => false,
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
                 x.depends_only_on(slot)
             }
             Self::In(p) => p.depends_only_on(slot),
@@ -577,7 +582,7 @@ impl Expr {
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }
-            Self::Cast(x, ty) => {
+            Self::Cast(x, ty, _) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Keep explicit INT casts distinct from untyped integer literals.
                 if ty.integer()
@@ -596,6 +601,18 @@ impl Expr {
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
+                let types = args.each_ref().map(|arg| arg.ty(columns));
+                if types.contains(&Type::BigNum)
+                    && types
+                        .iter()
+                        .any(|ty| matches!(ty, Type::Float | Type::Double))
+                {
+                    for (arg, ty) in args.iter_mut().zip(types) {
+                        if ty.integer() || matches!(ty, Type::BigNum | Type::Float | Type::Double) {
+                            arg.bind_as_double();
+                        }
+                    }
+                }
             }
             Self::Binary(l, op, r) => {
                 // Binding can fold an explicit cast into a typed literal.
@@ -603,6 +620,17 @@ impl Expr {
                 let right_literal = matches!(**r, Self::Literal(_));
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
+                // A DOUBLE derived column can still contain integer rows.
+                // Resolve BIGNUM operations by the bound type, not each row.
+                let floating = match (l.ty(columns), r.ty(columns)) {
+                    (Type::BigNum, Type::Float | Type::Double) => Some(r.as_mut()),
+                    (Type::Float | Type::Double, Type::BigNum) => Some(l.as_mut()),
+                    _ => None,
+                };
+                if let Some(expr) = floating {
+                    expr.bind_as_double();
+                    return Ok(());
+                }
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
@@ -623,6 +651,10 @@ impl Expr {
             _ => {}
         }
         Ok(())
+    }
+    fn bind_as_double(&mut self) {
+        let input = std::mem::replace(self, Self::Literal(Value::Null));
+        *self = Self::Cast(Box::new(input), Type::Double, false);
     }
     fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
         let ty = other.ty(columns);
@@ -657,7 +689,7 @@ impl Expr {
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
-            Self::Cast(_, t) => *t,
+            Self::Cast(_, t, _) => *t,
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
@@ -667,6 +699,7 @@ impl Expr {
                 _ => match (l.ty(columns), r.ty(columns)) {
                     (Type::Float, Type::Float) => Type::Float,
                     _ if *op == Token::Div => Type::Double,
+                    (Type::BigNum, t) | (t, Type::BigNum) => Type::BigNum.common(t),
                     (a, b) if a.integer() && b.integer() => a.common(b),
                     (Type::Null, t) | (t, Type::Null) => t,
                     (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
@@ -828,7 +861,15 @@ impl Expr {
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
-            Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Cast(x, t, try_cast) => match x.eval(row)?.cast(*t) {
+                Err(
+                    Error::Conversion(_)
+                    | Error::IntegerConversion(_)
+                    | Error::BigNumConversion(_)
+                    | Error::InvalidNumericText,
+                ) if *try_cast => Ok(Value::Null),
+                result => result,
+            },
             Self::Binary(l, op, r) => {
                 let left = match l.as_ref() {
                     Self::Literal(v) => v,
