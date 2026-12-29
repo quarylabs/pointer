@@ -1,6 +1,8 @@
 use super::{Error, Result, Token};
 use std::fmt;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) enum Type {
     Null,
     Mixed,
@@ -19,6 +21,7 @@ pub(crate) enum Type {
     Float,
     Double,
     Text,
+    TextList,
 }
 impl Type {
     pub fn storage_name(self) -> &'static str {
@@ -37,26 +40,6 @@ impl Type {
             Self::Double => "DOUBLE",
             _ => unreachable!(),
         }
-    }
-    pub fn sql_name(self) -> Result<&'static str> {
-        Ok(match self {
-            Self::Null => r#""NULL""#,
-            Self::Mixed => return Err("no common type".into()),
-            Self::Bool => "BOOLEAN",
-            Self::TinyInt => "TINYINT",
-            Self::SmallInt => "SMALLINT",
-            Self::Int => "INTEGER",
-            Self::BigInt => "BIGINT",
-            Self::HugeInt => "HUGEINT",
-            Self::UTinyInt => "UTINYINT",
-            Self::USmallInt => "USMALLINT",
-            Self::UInt => "UINTEGER",
-            Self::UBigInt => "UBIGINT",
-            Self::UHugeInt => "UHUGEINT",
-            Self::Float => "FLOAT",
-            Self::Double => "DOUBLE",
-            Self::Text => "VARCHAR",
-        })
     }
     pub fn unsigned(self) -> bool {
         matches!(
@@ -118,7 +101,7 @@ impl Type {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
     Bool(bool),
     Null,
@@ -135,6 +118,7 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
+    TextList(Vec<Option<String>>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -154,6 +138,27 @@ impl fmt::Display for Value {
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
+            Self::TextList(items) => {
+                write!(f, "[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    match item {
+                        None => write!(f, "NULL")?,
+                        Some(s)
+                            if s.is_empty()
+                                || s.eq_ignore_ascii_case("NULL")
+                                || s.trim() != s
+                                || s.contains([',', '[', ']', '\'', '"', '\\']) =>
+                        {
+                            write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?
+                        }
+                        Some(s) => write!(f, "{s}")?,
+                    }
+                }
+                write!(f, "]")
+            }
         }
     }
 }
@@ -175,6 +180,7 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
+            Self::TextList(_) => Type::TextList,
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {
@@ -187,6 +193,14 @@ impl Value {
                 .or_else(|_| n.parse().map(Self::HugeInt))
                 .or_else(|_| n.parse().map(Self::UHugeInt))
                 .map_err(|_| "invalid or out of range integer".into())
+        }
+    }
+    pub(crate) fn implicit_int(&self) -> Option<i32> {
+        match self {
+            Self::TinyInt(n) => Some((*n).into()),
+            Self::SmallInt(n) => Some((*n).into()),
+            Self::Int(n) => Some(*n),
+            _ => None,
         }
     }
     pub(crate) fn integer(&self) -> Option<i128> {

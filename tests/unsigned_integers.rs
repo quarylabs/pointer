@@ -162,6 +162,36 @@ fn mixed_unsigned_derived_columns_use_double_before_arithmetic() {
 }
 
 #[test]
+fn unsigned_literals_and_distinct_sums_keep_their_bound_types() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select typeof(x), typeof(case when true then x else 0 end),
+             coalesce(null::utinyint, 3) from (values (1::utinyint),(2)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        vec![
+            vec![
+                Text("UTINYINT".into()),
+                Text("UTINYINT".into()),
+                UTinyInt(3)
+            ];
+            2
+        ]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select sum(distinct x), count(distinct x) from
+             (values (340282366920938463463374607431768211455::uhugeint),(0),(0)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![UHugeInt(u128::MAX), BigInt(2)]]
+    );
+}
+
+#[test]
 fn full_width_keys_survive_grouping_sorting_and_atomic_writes() {
     let mut db = Session::default();
     db.execute(
