@@ -1,6 +1,45 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn global_aggregates_stream_lateral_products() {
+    let mut db = Session::default();
+    let count = db
+        .execute_one("SELECT count(*) FROM range(2) t(i), LATERAL range(500000+i) r(x)")
+        .unwrap();
+    assert_eq!(count.rows, [vec![BigInt(1_000_001)]]);
+
+    let filtered = db
+        .execute_one(
+            "SELECT count(*), sum(x), max(i) FROM range(2) t(i)
+         CROSS JOIN generate_series(500000+i, 1, -1) r(x) WHERE x > 499999+i",
+        )
+        .unwrap();
+    assert_eq!(
+        filtered.rows,
+        [vec![BigInt(2), HugeInt(1_000_001), BigInt(1)]]
+    );
+
+    let empty = db
+        .execute_one("SELECT count(*), sum(x) FROM (VALUES (0), (NULL)) t(i), range(i) r(x)")
+        .unwrap();
+    assert_eq!(empty.rows, [vec![BigInt(0), Null]]);
+}
+
+#[test]
+fn streaming_preserves_range_and_materialization_limits() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("SELECT count(*) FROM range(1) t(i), range(1000001+i) r(x) WHERE false",)
+            .unwrap_err(),
+        "range limit"
+    );
+    for projection in ["x", "count(distinct x)"] {
+        let sql = format!("SELECT {projection} FROM range(2) t(i), range(500000+i) r(x) LIMIT 1");
+        assert_eq!(db.execute_one(&sql).unwrap_err(), "cross product limit");
+    }
+}
+
+#[test]
 fn comma_series_binds_previous_columns() {
     let out = Session::default()
         .execute_one("SELECT * FROM (SELECT 1 UNION ALL SELECT 0 UNION ALL SELECT 2) AS _(x), generate_series(1, x) AS __(y) ORDER BY x, y")
