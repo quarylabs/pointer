@@ -266,8 +266,8 @@ fails on regressions and uploads TSVs.
 
 Only nonempty, fully checked files pass. Supported records: statement ok, single
 queries with I/R/T width markers and tab-separated rows (nosort/none or rowsort/sort),
-and statement error with an exact supported runtime message (integer overflow,
-invalid numeric cast or enum-to-enum conversion). Parse errors never satisfy expected errors.
+and statement error with an exact supported runtime message (integer overflow
+or invalid numeric cast). Parse errors never satisfy expected errors.
 A third statement token selects a named connection. A third query token
 selects a named connection unless it is a sort style (valuesort remains
 unsupported). Named and default connections share the current database.
