@@ -252,7 +252,9 @@ impl StoredTable {
             if additional.saturating_mul(size_of::<crate::Row>()) >= 1024 * 1024 {
                 stored.try_reserve_exact(additional)
             } else {
-                stored.try_reserve(additional)
+                stored
+                    .try_reserve(additional)
+                    .or_else(|_| stored.try_reserve_exact(additional))
             }
             .map_err(|_| "not enough memory for appended rows")?;
         }
