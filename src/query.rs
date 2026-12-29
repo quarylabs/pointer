@@ -1211,16 +1211,15 @@ impl Parser {
             let mut row = vec![];
             loop {
                 row.push(self.expr(0, 0)?);
-                if !self.eat(Token::Comma) {
+                if !self.eat(Token::Comma) || self.peek() == &Token::RParen {
                     break;
                 }
             }
             self.expect(Token::RParen)?;
             rows.push(row);
-            if !matches!(self.tokens.as_slice(), [Token::Comma, Token::LParen, ..]) {
+            if !self.eat(Token::Comma) || self.peek() != &Token::LParen {
                 break;
             }
-            self.tokens.next();
         }
         Ok(Term::Values(rows))
     }
