@@ -41,6 +41,7 @@ sql_types!(
     TimestampS,
     TimestampMs,
     Timestamp,
+    TimestampNs,
     TinyInt,
     SmallInt,
     Int,
@@ -61,7 +62,10 @@ impl Type {
         self == Self::Date || self.timestamp()
     }
     pub fn timestamp(self) -> bool {
-        matches!(self, Self::Timestamp | Self::TimestampS | Self::TimestampMs)
+        matches!(
+            self,
+            Self::Timestamp | Self::TimestampS | Self::TimestampMs | Self::TimestampNs
+        )
     }
     pub fn storage_name(self) -> &'static str {
         match self {
@@ -147,6 +151,7 @@ impl Type {
             "date" => Ok(Self::Date),
             "timestamp_s" => Ok(Self::TimestampS),
             "timestamp_ms" => Ok(Self::TimestampMs),
+            "timestamp_ns" => Ok(Self::TimestampNs),
             "timestamp" | "datetime" => Ok(Self::Timestamp),
             "real" | "float" => Ok(Self::Float),
             "double" | "float8" => Ok(Self::Double),
@@ -162,6 +167,7 @@ pub enum Value {
     Timestamp(super::Timestamp),
     TimestampS(super::TimestampS),
     TimestampMs(super::TimestampMs),
+    TimestampNs(super::TimestampNs),
     Null,
     TinyInt(i8),
     SmallInt(i16),
@@ -188,6 +194,7 @@ impl fmt::Display for Value {
             Self::Timestamp(t) => t.fmt(f),
             Self::TimestampS(t) => t.fmt(f),
             Self::TimestampMs(t) => t.fmt(f),
+            Self::TimestampNs(t) => t.fmt(f),
             Self::Null => write!(f, "NULL"),
             Self::TinyInt(n) => write!(f, "{n}"),
             Self::SmallInt(n) => write!(f, "{n}"),
@@ -217,6 +224,7 @@ impl Value {
             Self::Timestamp(_) => Type::Timestamp,
             Self::TimestampS(_) => Type::TimestampS,
             Self::TimestampMs(_) => Type::TimestampMs,
+            Self::TimestampNs(_) => Type::TimestampNs,
             Self::TinyInt(_) => Type::TinyInt,
             Self::SmallInt(_) => Type::SmallInt,
             Self::Int(_) => Type::Int,
@@ -360,9 +368,17 @@ impl Value {
             Self::Timestamp(t) => Ok(*t),
             Self::TimestampS(t) => Ok(t.timestamp()),
             Self::TimestampMs(t) => Ok(t.timestamp()),
+            Self::TimestampNs(t) => Ok(t.round_micros()),
             Self::Text(s) => super::Timestamp::parse(s),
             Self::Date(d) => super::Timestamp::new(*d, 0),
             _ => Err("unsupported TIMESTAMP cast".into()),
+        }
+    }
+    fn as_timestamp_ns(&self) -> Result<super::TimestampNs> {
+        match self {
+            Self::TimestampNs(t) => Ok(*t),
+            Self::Text(s) => super::TimestampNs::parse(s),
+            _ => super::TimestampNs::from_timestamp(self.as_timestamp()?),
         }
     }
     pub(crate) fn try_cast(self, t: Type) -> Result<Self> {
@@ -390,19 +406,27 @@ impl Value {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
         }
-        let reduced = |ty| matches!(ty, Type::TimestampS | Type::TimestampMs);
-        if (reduced(t) && !(self.ty().temporal() || self.ty() == Type::Text))
-            || (reduced(self.ty()) && !(t.temporal() || t == Type::Text))
+        let alternate = |ty| matches!(ty, Type::TimestampS | Type::TimestampMs | Type::TimestampNs);
+        if (alternate(t) && !(self.ty().temporal() || self.ty() == Type::Text))
+            || (alternate(self.ty()) && !(t.temporal() || t == Type::Text))
         {
-            return Err(Error::Conversion(
-                "unsupported reduced precision timestamp cast",
-            ));
+            return Err(Error::Conversion("unsupported timestamp precision cast"));
         }
         if matches!(t, Type::List(..)) {
             let Self::List(l) = self else {
                 return Err("expected list".into());
             };
             return super::List::build(t, Arc::unwrap_or_clone(l).values);
+        }
+        if t == Type::TimestampNs {
+            return self.as_timestamp_ns().map(Self::TimestampNs);
+        }
+        if let Self::TimestampNs(ns) = self {
+            match t {
+                Type::TimestampS => return Ok(Self::TimestampS(ns.round_reduced())),
+                Type::TimestampMs => return Ok(Self::TimestampMs(ns.round_reduced())),
+                _ => {}
+            }
         }
         if t == Type::TimestampS {
             return super::TimestampS::round(self.as_timestamp()?).map(Self::TimestampS);
@@ -653,6 +677,7 @@ impl Value {
             (Self::Timestamp(a), Self::Timestamp(b)) => Ok(a.cmp(b)),
             (Self::TimestampS(a), Self::TimestampS(b)) => Ok(a.cmp(b)),
             (Self::TimestampMs(a), Self::TimestampMs(b)) => Ok(a.cmp(b)),
+            (Self::TimestampNs(a), Self::TimestampNs(b)) => Ok(a.cmp(b)),
             _ => {
                 let (a, b) = (self.real()?, other.real()?);
                 // DuckDB treats all NaNs as equal and greater than +infinity.
@@ -664,6 +689,9 @@ impl Value {
     pub(crate) fn compare_promoted(&self, other: &Self) -> Result<std::cmp::Ordering> {
         match (self, other) {
             (a, b) if a.ty() != b.ty() && a.ty().temporal() && b.ty().temporal() => {
+                if a.ty() == Type::TimestampNs || b.ty() == Type::TimestampNs {
+                    return Ok(a.as_timestamp_ns()?.cmp(&b.as_timestamp_ns()?));
+                }
                 Ok(a.as_timestamp()?.cmp(&b.as_timestamp()?))
             }
             _ => self.compare(other),

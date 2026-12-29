@@ -59,6 +59,7 @@ impl fmt::Display for List {
             } else if matches!(v, Value::Timestamp(t) if t.date().finite())
                 || matches!(v, Value::TimestampS(t) if t.timestamp().date().finite())
                 || matches!(v, Value::TimestampMs(t) if t.timestamp().date().finite())
+                || matches!(v, Value::TimestampNs(t) if t.floor_micros().date().finite())
             {
                 write!(f, "'{v}'")?;
             } else {

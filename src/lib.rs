@@ -2,7 +2,7 @@ mod list;
 pub use list::List;
 use list::ListFn;
 mod date;
-pub use date::{Date, Timestamp, TimestampMs, TimestampS};
+pub use date::{Date, Timestamp, TimestampMs, TimestampNs, TimestampS};
 mod decimal;
 pub use decimal::Decimal;
 mod conditional;
@@ -111,6 +111,7 @@ impl Parser {
                     | "timestamp"
                     | "timestamp_s"
                     | "timestamp_ms"
+                    | "timestamp_ns"
                     | "datetime"
             ),
             [
@@ -143,6 +144,14 @@ impl Parser {
                     Some(Token::Number(n, false)) if n == "0" => Ok(Type::TimestampS),
                     Some(Token::Number(n, false)) if matches!(n.as_str(), "1" | "2" | "3") => {
                         Ok(Type::TimestampMs)
+                    }
+                    Some(Token::Number(n, false)) if matches!(n.as_str(), "4" | "5" | "6") => {
+                        Ok(Type::Timestamp)
+                    }
+                    Some(Token::Number(n, false))
+                        if matches!(n.as_str(), "7" | "8" | "9" | "10") =>
+                    {
+                        Ok(Type::TimestampNs)
                     }
                     _ => return Err("unsupported timestamp precision".into()),
                 }

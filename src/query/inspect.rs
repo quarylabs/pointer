@@ -153,6 +153,7 @@ impl Type {
             Self::Timestamp => "TIMESTAMP",
             Self::TimestampS => "TIMESTAMP_S",
             Self::TimestampMs => "TIMESTAMP_MS",
+            Self::TimestampNs => "TIMESTAMP_NS",
             Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("invalid stored type".into()),
@@ -213,6 +214,8 @@ impl Expr {
                     .join(", ");
                 match function {
                     Calendar::Make => format!("make_date({args})"),
+                    Calendar::MakeTimestampNs => format!("make_timestamp_ns({args})"),
+                    Calendar::EpochNs => format!("epoch_ns({args})"),
                     Calendar::Finite => format!("isfinite({args})"),
                     Calendar::Infinite => format!("isinf({args})"),
                     Calendar::LastDay => format!("last_day({args})"),
@@ -306,6 +309,7 @@ impl Expr {
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(Value::TimestampS(t)) => format!("TIMESTAMP_S '{t}'"),
             Self::Literal(Value::TimestampMs(t)) => format!("TIMESTAMP_MS '{t}'"),
+            Self::Literal(Value::TimestampNs(t)) => format!("TIMESTAMP_NS '{t}'"),
             Self::Literal(Value::Timestamp(t)) => format!("TIMESTAMP '{t}'"),
             Self::Literal(Value::Date(d)) => format!("DATE '{d}'"),
             Self::Literal(Value::Decimal(d)) => {
@@ -373,6 +377,9 @@ impl Expr {
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
                 let (ty, value) = slot.get().ok_or("invalid column default")?;
+                if *ty == Type::TimestampNs && *value == Value::Null {
+                    return Ok(format!("CAST(NULL AS {})", ty.sql_name()?));
+                }
                 match ty {
                     Type::TinyInt | Type::SmallInt | Type::BigInt | Type::HugeInt => {
                         format!("CAST({value} AS {})", ty.sql_name()?)

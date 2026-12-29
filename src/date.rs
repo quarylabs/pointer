@@ -50,7 +50,7 @@ impl Date {
     }
 
     pub(crate) fn parse(s: &str) -> Result<Self> {
-        Self::parse_datetime(s, false)
+        Self::parse_datetime::<6>(s, false)
             .map(|(date, _)| date)
             .map_err(|e| match e {
                 Format => Error::Conversion("invalid date field format"),
@@ -59,7 +59,10 @@ impl Date {
             })
     }
 
-    fn parse_datetime(s: &str, timestamp: bool) -> std::result::Result<(Self, i64), ParseError> {
+    fn parse_datetime<const DIGITS: usize>(
+        s: &str,
+        timestamp: bool,
+    ) -> std::result::Result<(Self, i64), ParseError> {
         let s = s.trim_ascii();
         let (neg, s) = s.strip_prefix('-').map_or((false, s), |s| (true, s));
         if s.eq_ignore_ascii_case("epoch") {
@@ -81,7 +84,7 @@ impl Date {
                 .strip_prefix([' ', 'T'])
                 .ok_or(Format)?
                 .trim_ascii_start();
-            parse_time(time, timestamp)?
+            parse_time::<DIGITS>(time, timestamp)?
         } else {
             0
         };
@@ -186,7 +189,10 @@ fn valid_offset(zone: &str) -> bool {
     valid(first, 24) && fields.clone().count() <= 2 && fields.all(|s| valid(s, 60))
 }
 
-fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseError> {
+fn parse_time<const DIGITS: usize>(
+    time: &str,
+    timestamp: bool,
+) -> std::result::Result<i64, ParseError> {
     let (time, zone) = time.split_at(time.find(['+', '-', 'Z', ' ']).unwrap_or(time.len()));
     let field = |s: &str, width: usize| {
         if s.is_empty()
@@ -228,18 +234,19 @@ fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseErro
         }
     }
     // Round decimal digits directly, including ties with arbitrarily long tails.
-    let mut micros = 0;
-    for digit in fraction.bytes().chain(std::iter::repeat(b'0')).take(6) {
-        micros = 10 * micros + i64::from(digit - b'0');
+    let mut ticks = 0;
+    for digit in fraction.bytes().chain(std::iter::repeat(b'0')).take(DIGITS) {
+        ticks = 10 * ticks + i64::from(digit - b'0');
     }
-    if let Some(&next) = fraction.as_bytes().get(6)
+    if let Some(&next) = fraction.as_bytes().get(DIGITS)
         && (next > b'5'
-            || (next == b'5' && (micros % 2 != 0 || fraction[7..].contains(|c| c != '0'))))
+            || (next == b'5' && (ticks % 2 != 0 || fraction[DIGITS + 1..].contains(|c| c != '0'))))
     {
-        micros += 1;
+        ticks += 1;
     }
-    let clock = ((h * 60 + m) * 60 + s) * SECOND + micros;
-    if clock > DAY {
+    let scale = 10_i64.pow(DIGITS as u32 - 6);
+    let clock = ((h * 60 + m) * 60 + s) * SECOND * scale + ticks;
+    if clock / scale > DAY {
         return Err(if timestamp { Range } else { Format });
     }
     Ok(clock)
@@ -265,7 +272,7 @@ impl Timestamp {
             .ok_or(TS_RANGE)
     }
     pub(crate) fn parse(s: &str) -> Result<Self> {
-        let (date, clock) = Date::parse_datetime(s, true).map_err(|e| match e {
+        let (date, clock) = Date::parse_datetime::<6>(s, true).map_err(|e| match e {
             Range => TS_RANGE,
             ParseError::Zone => "unsupported TIMESTAMP zone".into(),
             _ => Error::Conversion("invalid timestamp field format"),
@@ -298,11 +305,7 @@ impl<const UNIT: i64> ReducedTimestamp<UNIT> {
         if us.unsigned_abs() == i64::MAX as u64 {
             return Ok(Self(us));
         }
-        // Round the signed remainder, without adding a bias to a near-limit timestamp.
-        let mut ticks = us / UNIT;
-        if (us % UNIT).abs() >= UNIT / 2 {
-            ticks += us.signum();
-        }
+        let ticks = round_ticks(us, UNIT);
         ticks.checked_mul(UNIT).ok_or(Error::Conversion(
             "timestamp can't be cast to lower precision: out of range",
         ))?;
@@ -324,10 +327,92 @@ impl<const UNIT: i64> fmt::Display for ReducedTimestamp<UNIT> {
     }
 }
 
+// Round half away from the epoch without biasing a near-limit tick count.
+fn round_ticks(value: i64, unit: i64) -> i64 {
+    let ticks = value / unit;
+    if (value % unit).abs() >= unit / 2 {
+        ticks + value.signum()
+    } else {
+        ticks
+    }
+}
+
+/// Signed nanoseconds since the Unix epoch, reserving ±i64::MAX for infinity.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct TimestampNs(i64);
+
+impl TimestampNs {
+    fn finite_ticks(n: i128) -> Option<Self> {
+        i64::try_from(n)
+            .ok()
+            .filter(|n| n.unsigned_abs() != i64::MAX as u64)
+            .map(Self)
+    }
+
+    pub(crate) fn parse(s: &str) -> Result<Self> {
+        let invalid =
+            || Error::IntegerConversion(format!("Could not convert string '{s}' to INT64"));
+        let (date, clock) = Date::parse_datetime::<9>(s, true).map_err(|_| invalid())?;
+        if !date.finite() {
+            return Ok(Self(i64::from(date.0.signum()) * i64::MAX));
+        }
+        // The first representable midnight is later than the first finite instant.
+        Self::finite_ticks(i128::from(date.0) * i128::from(DAY * 1000) + i128::from(clock))
+            .ok_or_else(invalid)
+    }
+
+    pub(crate) fn from_timestamp(Timestamp(us): Timestamp) -> Result<Self> {
+        if us.unsigned_abs() == i64::MAX as u64 {
+            return Ok(Self(us));
+        }
+        Self::finite_ticks(i128::from(us) * 1000).ok_or(Error::Conversion(
+            "Could not convert Timestamp to higher precision.",
+        ))
+    }
+
+    fn rounded(self, unit: i64) -> i64 {
+        if self.0.unsigned_abs() == i64::MAX as u64 {
+            self.0
+        } else {
+            round_ticks(self.0, unit)
+        }
+    }
+
+    pub(crate) fn round_reduced<const UNIT: i64>(self) -> ReducedTimestamp<UNIT> {
+        ReducedTimestamp(self.rounded(UNIT * 1000))
+    }
+
+    pub(crate) fn round_micros(self) -> Timestamp {
+        Timestamp(self.rounded(1000))
+    }
+
+    pub(crate) fn floor_micros(self) -> Timestamp {
+        if self.0.unsigned_abs() == i64::MAX as u64 {
+            Timestamp(self.0)
+        } else {
+            Timestamp(self.0.div_euclid(1000))
+        }
+    }
+}
+
+impl fmt::Display for TimestampNs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.floor_micros().format_clock(f, self.0.rem_euclid(1000))
+    }
+}
+
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.format_clock(f, 0)
+    }
+}
+
+impl Timestamp {
+    fn format_clock(self, f: &mut fmt::Formatter<'_>, nanos: i64) -> fmt::Result {
         let date = self.date();
-        date.fmt(f)?;
+        write!(f, "{date}")?;
         if !date.finite() {
             return Ok(());
         }
@@ -339,9 +424,9 @@ impl fmt::Display for Timestamp {
             secs / 60 % 60,
             secs % 60
         )?;
-        let fraction = self.clock() % SECOND;
+        let fraction = (self.clock() % SECOND) * 1000 + nanos;
         if fraction != 0 {
-            write!(f, ".{}", format!("{fraction:06}").trim_end_matches('0'))?;
+            write!(f, ".{}", format!("{fraction:09}").trim_end_matches('0'))?;
         }
         Ok(())
     }
@@ -364,6 +449,8 @@ impl fmt::Display for Date {
 #[derive(Clone, Copy)]
 pub(super) enum Calendar {
     Make,
+    MakeTimestampNs,
+    EpochNs,
     Finite,
     Infinite,
     LastDay,
@@ -547,6 +634,8 @@ impl Parser {
         let name = w.value.to_ascii_lowercase();
         let function = match name.as_str() {
             "make_date" => Make,
+            "make_timestamp_ns" => MakeTimestampNs,
+            "epoch_ns" => EpochNs,
             "isfinite" => Finite,
             "isinf" => Infinite,
             "last_day" => LastDay,
@@ -596,7 +685,14 @@ impl Parser {
             self.tokens.next();
             self.expect(Token::Comma)?;
         }
-        let mut args = vec![self.expr(0, depth + 1)?];
+        let first = self.expr(0, depth + 1)?;
+        let first = match (function, first) {
+            (MakeTimestampNs, literal @ Expr::Literal(Value::Text(_))) => {
+                Expr::Cast(Box::new(literal), Type::BigInt, false)
+            }
+            (_, arg) => arg,
+        };
+        let mut args = vec![first];
         if matches!(function, Diff(_)) {
             self.expect(Token::Comma)?;
             args.push(self.expr(0, depth + 1)?);
@@ -615,6 +711,7 @@ impl Calendar {
         match self {
             Self::Finite | Self::Infinite => Type::Bool,
             Self::Make | Self::LastDay => Type::Date,
+            Self::MakeTimestampNs => Type::TimestampNs,
             Self::Part(Part::Epoch | Part::Julian) => Type::Double,
             _ => Type::BigInt,
         }
@@ -623,9 +720,20 @@ impl Calendar {
     pub(super) fn check(self, t: Type) -> Result<()> {
         let valid = match self {
             Self::Make => t.integer(),
+            Self::MakeTimestampNs => matches!(
+                t,
+                Type::TinyInt
+                    | Type::SmallInt
+                    | Type::Int
+                    | Type::BigInt
+                    | Type::UTinyInt
+                    | Type::USmallInt
+                    | Type::UInt
+            ),
+            Self::EpochNs => t == Type::TimestampNs,
             _ => t.temporal(),
         };
-        if t == Type::Null || valid {
+        if valid || (t == Type::Null && !matches!(self, Self::EpochNs)) {
             Ok(())
         } else {
             Err("invalid calendar argument".into())
@@ -636,6 +744,26 @@ impl Calendar {
         let first = args[0].eval(row)?;
         if first == Value::Null {
             return Ok(Value::Null);
+        }
+        if matches!(self, Self::MakeTimestampNs) {
+            let ticks = first.integer().ok_or("expected BIGINT")?;
+            return TimestampNs::finite_ticks(ticks)
+                .map(Value::TimestampNs)
+                .ok_or_else(|| {
+                    Error::IntegerConversion(format!(
+                        "Timestamp microseconds out of range: {ticks}"
+                    ))
+                });
+        }
+        if matches!(self, Self::EpochNs) {
+            let Value::TimestampNs(TimestampNs(ticks)) = first else {
+                return Err("expected TIMESTAMP_NS".into());
+            };
+            return Ok(if ticks.unsigned_abs() == i64::MAX as u64 {
+                Value::Null
+            } else {
+                Value::BigInt(ticks)
+            });
         }
         if matches!(self, Self::Make) {
             let integer = |v: Value| {
@@ -660,6 +788,10 @@ impl Calendar {
         let parts = |value| -> Result<(Date, i64)> {
             match value {
                 Value::Date(d) => Ok((d, 0)),
+                Value::TimestampNs(ns) => {
+                    let t = ns.floor_micros();
+                    Ok((t.date(), t.clock()))
+                }
                 Value::Timestamp(_) | Value::TimestampS(_) | Value::TimestampMs(_) => {
                     let t = value.as_timestamp()?;
                     Ok((t.date(), t.clock()))
@@ -690,7 +822,7 @@ impl Calendar {
                 let (y, m, d) = civil(end);
                 Value::Date(Date::new(y, m, d).ok_or(Error::Range("Date out of range"))?)
             }
-            Self::Make => unreachable!(),
+            Self::Make | Self::MakeTimestampNs | Self::EpochNs => unreachable!(),
         })
     }
 }
