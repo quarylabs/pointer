@@ -173,6 +173,10 @@ fn get_bit_reads_from_the_left_and_propagates_nulls() {
         )
         .unwrap();
     assert_eq!(out.rows, [vec![Int(1), Int(0), Int(1), Int(0), Null]]);
+    let out = db
+        .execute_one("select get_bit('bad', null::int), get_bit(null::bit, 'bad')")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Null, Null]]);
 }
 
 #[test]

@@ -612,11 +612,12 @@ impl Expr {
                 Ok(Value::Null)
             }
             Self::GetBit(bits, index) => {
-                match (
-                    bits.eval(row)?.cast(Type::Bit)?,
-                    index.eval(row)?.cast(Type::Int)?,
-                ) {
-                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                let bits = bits.eval(row)?;
+                let index = index.eval(row)?;
+                if matches!(bits, Value::Null) || matches!(index, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                match (bits.cast(Type::Bit)?, index.cast(Type::Int)?) {
                     (Value::Bit(bits), Value::Int(index)) => bits.get_bit(index).map(Value::Int),
                     _ => Err("get_bit expects BIT and INTEGER".into()),
                 }
