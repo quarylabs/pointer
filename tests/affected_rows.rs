@@ -200,3 +200,15 @@ fn ctas_respects_star_scan_modifiers() {
         );
     }
 }
+
+#[test]
+fn direct_ctas_rejects_duplicate_folded_names() {
+    let mut db = Session::default();
+    db.execute_one("create table src as select row_number() over () as A, 1 as a")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("create table dst as select * from src")
+            .unwrap_err(),
+        "duplicate column a"
+    );
+}

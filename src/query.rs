@@ -644,6 +644,16 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
 }
 
 impl Table {
+    fn check_column_names(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for col in &self.data.names {
+            if !seen.insert(col) {
+                return Err(format!("duplicate column {col}"));
+            }
+        }
+        Ok(())
+    }
+
     fn promote_wide_doubles(&mut self) -> Result<()> {
         for (i, &ty) in self.types.iter().enumerate() {
             if ty == Type::Double {
@@ -1492,16 +1502,12 @@ impl Catalog {
             if source.table.data.rows.len() > MAX_PRODUCT_ROWS {
                 return Err("cross product limit".into());
             }
+            source.table.check_column_names()?;
             return Ok(source.copy_as(display_name));
         }
         let aliases = q.declared_aliases(self);
         let mut table = self.query(q)?;
-        let mut seen = HashSet::new();
-        for col in &table.data.names {
-            if !seen.insert(col) {
-                return Err(format!("duplicate column {col}"));
-            }
-        }
+        table.check_column_names()?;
         for ty in &mut table.types {
             match ty {
                 Type::Null => *ty = Type::Int,
