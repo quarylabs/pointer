@@ -1,5 +1,7 @@
 mod constraint;
 mod inspect;
+mod list_sort;
+pub(super) use list_sort::ListSort;
 mod mutation;
 mod reduction;
 mod storage;
@@ -242,12 +244,14 @@ struct SelectContext<'a> {
     order: &'a mut [SortKey],
 }
 
+#[derive(Clone)]
 struct SortKey<C = SortColumn> {
     column: C,
     descending: bool,
     null_order: NullPlacement,
 }
 
+#[derive(Clone)]
 enum NullPlacement {
     Explicit(bool),
     Session(Arc<std::sync::OnceLock<NullOrder>>),
@@ -361,7 +365,7 @@ pub(super) enum Item {
     Window(Window, Option<String>),
     Star,
     Expression(Expr, Option<String>),
-    Aggregate(Aggregate, Option<String>),
+    Aggregate(Aggregate, Option<String>, Option<ListSort>),
     QualifiedStar(String),
 }
 enum AggregateKind {
@@ -1188,8 +1192,15 @@ impl Parser {
                         self.expect(Token::Period)?;
                         self.expect(Token::Mul)?;
                         items.push(Item::QualifiedStar(table))
+                    } else if (self.at_keyword(2, "list") || self.at_keyword(2, "array_agg"))
+                        && matches!(self.tokens.as_slice().get(3), Some(Token::LParen))
+                        && let Some(reverse) = self.list_sort_start()
+                    {
+                        let agg = self.aggregate()?.ok_or("expected list aggregate")?;
+                        let sort = self.list_sort_end(reverse)?;
+                        items.push(Item::Aggregate(agg, self.alias()?, Some(sort)))
                     } else if let Some(agg) = self.aggregate()? {
-                        items.push(Item::Aggregate(agg, self.alias()?))
+                        items.push(Item::Aggregate(agg, self.alias()?, None))
                     } else if let Some(window) = self.ranking_window()? {
                         items.push(Item::Window(window, self.alias()?))
                     } else {
@@ -2219,6 +2230,7 @@ impl Catalog {
         let mut out = Output::default();
         let mut exprs = vec![];
         let mut aggregates = vec![];
+        let mut list_sorts = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
         for item in items {
@@ -2242,7 +2254,10 @@ impl Catalog {
                     exprs.push(Expr::Literal(Value::Null));
                     types.push(Type::Int);
                 }
-                Item::Aggregate(mut agg, alias) => {
+                Item::Aggregate(mut agg, alias, sort) => {
+                    if let Some(sort) = sort {
+                        list_sorts.push((exprs.len(), sort));
+                    }
                     out.names.push(
                         alias
                             .map(|a| a.to_ascii_lowercase())
@@ -2488,6 +2503,11 @@ impl Catalog {
         match rows {
             Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
+        }
+        for (i, sort) in list_sorts {
+            for row in &mut out.rows {
+                sort.apply(&mut row[i])?;
+            }
         }
         for (i, agg, _) in aggregates {
             if matches!(agg.kind, AggregateKind::Sum) && matches!(types[i], Type::Decimal(..)) {
