@@ -37,6 +37,61 @@ fn ordered_calendar_fields() {
 }
 
 #[test]
+fn strftime_week_boundaries_and_calendar_fields() {
+    assert_eq!(
+        row("select strftime(d, '%Y-%U-%w %Y-%W-%w %G-%V-%u %j %-j'),
+                    strftime('%a %A %b %h %B', d)
+             from (values (date '2021-01-03')) t(d)"),
+        [
+            "2021-01-0 2021-00-0 2020-53-7 003 3",
+            "Sun Sunday Jan Jan January"
+        ]
+    );
+    assert_eq!(
+        row("select strftime(date '-0005-02-03','%x %y %-y %-m %-d'),
+                    strftime(date '2000-12-31','%j %w %u %I %p %T.%f')"),
+        ["-5-02-03 05 5 2 3", "366 0 7 12 AM 00:00:00.000000"]
+    );
+}
+
+#[test]
+fn strftime_clock_and_microsecond_precision() {
+    assert_eq!(
+        row("select strftime(t,'雪%% %c %I:%M:%S %p %g %f %n [%z][%Z]'),
+                    strftime('%x %X %-H %-I %-M %-S', t)
+             from (values (timestamp '1969-12-31 13:02:03.004567')) v(t)"),
+        [
+            "雪% 1969-12-31 13:02:03 01:02:03 PM 004 004567 004567000 [+00][]",
+            "1969-12-31 13:02:03 13 1 2 3"
+        ]
+    );
+    assert_eq!(
+        row("select strftime(timestamp '2020-01-01 12:00:00','%I %p'),
+                    strftime(timestamp 'infinity','%c'), strftime(NULL::timestamp,'%n')"),
+        ["12 PM", "infinity", "NULL"]
+    );
+}
+
+#[test]
+fn strftime_validates_before_evaluating_rows() {
+    for pattern in ["", "%", "%-", "%-Y", "%-f", "%R", "%雪"] {
+        assert!(
+            Session::default()
+                .execute_one(&format!(
+                    "select strftime(null::date, '{pattern}') where false"
+                ))
+                .is_err(),
+            "{pattern}"
+        );
+    }
+    assert!(
+        Session::default()
+            .execute_one("select strftime(date 'epoch', f) from (values ('%Y')) t(f)")
+            .is_err()
+    );
+}
+
+#[test]
 fn week_formats_and_names() {
     assert_eq!(
         row(
