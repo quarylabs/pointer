@@ -582,9 +582,11 @@ fn returning_metadata_uses_the_execution_target_alias() {
     )
     .unwrap();
     assert_eq!(
-        db.execute_one("select result_types from duckdb_prepared_statements() order by name")
-            .unwrap()
-            .rows,
+        db.execute_one(
+            "select result_types from (select * from duckdb_prepared_statements() order by name) m"
+        )
+        .unwrap()
+        .rows,
         [vec![types(&["INTEGER"])], vec![Null]]
     );
     assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(1)]]);
