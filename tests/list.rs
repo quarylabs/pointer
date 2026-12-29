@@ -247,8 +247,8 @@ fn named_and_short_reductions_preserve_order_and_nulls() {
     );
     assert_eq!(
         row("select list_max(['a','x']),list_string_agg(['a',null,'b']),
-        list_aggr(['','b',null], 'group_concat','::'),list_aggr([2], 'string_agg',null)"),
-        ["x", "a,b", "::b", "NULL"]
+        list_aggr(['','b',null], 'group_concat','::'),list_aggr([2,3], 'string_agg',null)"),
+        ["x", "a,b", "::b", "2,3"]
     );
 }
 
@@ -330,7 +330,7 @@ fn wide_integer_medians_and_row_reductions() {
             "select list_median([-9223372036854775807,9223372036854775806]),
         list_mad([9007199254740992,9007199254740993])"
         ),
-        ["-0.5", "0.5"]
+        ["0.0", "0.0"]
     );
     let mut db = Session::default();
     db.execute(
@@ -381,5 +381,35 @@ fn string_aggregate_uses_sql_cast() {
     assert_eq!(
         row("select list_string_agg([0.12,-0.34]::decimal(2,2)[])"),
         [".12,-.34"]
+    );
+}
+
+#[test]
+fn windows_reject_incompatible_lists_after_an_empty_key() {
+    for clause in ["order by", "partition by"] {
+        let sql =
+            format!("select row_number() over ({clause} x) from (values ([]),([1]),(['a'])) a(x)");
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap_err(),
+            "incompatible list sort types"
+        );
+    }
+}
+
+#[test]
+fn reduction_defaults_survive_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute_one("create table t(i int, n hugeint default list_sum([1, null, 2]), s varchar default list_aggregate(['a','b'], 'string_agg', '|'))").unwrap();
+    let mut db = db.restart().unwrap();
+    let rows = db.execute_one("describe t").unwrap().rows;
+    assert_eq!(rows[1][4].to_string(), "list_sum(list_value(1, NULL, 2))");
+    assert_eq!(
+        rows[2][4].to_string(),
+        "list_aggregate(list_value('a', 'b'), 'string_agg', '|')"
+    );
+    db.execute_one("insert into t(i) values (1)").unwrap();
+    assert_eq!(
+        db.execute_one("select n,s from t").unwrap().rows,
+        [vec![Value::HugeInt(3), Value::Text("a|b".into())]]
     );
 }

@@ -213,8 +213,8 @@ impl Reduction {
             StringAgg => {
                 let sep = match args.get(2) {
                     Some(Value::Text(s)) => s.as_str(),
-                    None => ",",
-                    _ => return Ok(Null),
+                    None | Some(Null) => ",",
+                    _ => unreachable!(),
                 };
                 let mut out = String::new();
                 for (i, v) in all.enumerate() {
@@ -264,27 +264,17 @@ fn median<'a>(values: impl Iterator<Item = &'a Value>, ty: Type, mad: bool) -> R
         data.select_nth_unstable(index);
         return Ok(Value::BigNum(Box::new(data.swap_remove(index))));
     }
-    let mut values = values.peekable();
-    let integer = values.peek().is_some_and(|v| v.ty().integer());
-    if integer || matches!(ty, Type::Decimal(..)) {
-        let scale = match ty {
-            Type::Decimal(_, s) => s,
-            _ => 0,
-        };
+    if let Type::Decimal(width, scale) = ty {
         use num_bigint::BigInt;
-        use num_traits::{Signed, ToPrimitive};
+        use num_traits::Signed;
         let mut data = values
-            .map(|v| {
-                // Keep half units through both medians before converting wide integers.
-                let n = v.scaled(scale)?;
-                Ok(if integer { n << 1 } else { n })
-            })
+            .map(|v| v.scaled(scale))
             .collect::<Result<Vec<_>>>()?;
         let middle = |data: &mut [BigInt]| -> BigInt {
             data.sort_unstable();
             let lo = &data[(data.len() - 1) / 2];
             let hi = &data[data.len() / 2];
-            if matches!(ty,Type::Decimal(w,_) if w>38) {
+            if width > 38 {
                 lo + (hi - lo) / 2
             } else {
                 (lo + hi) / 2
@@ -297,11 +287,6 @@ fn median<'a>(values: impl Iterator<Item = &'a Value>, ty: Type, mad: bool) -> R
             }
             coefficient = middle(&mut data);
         }
-        let Type::Decimal(width, _) = ty else {
-            return Ok(Real(
-                coefficient.to_f64().ok_or("median out of range")? / 2.,
-            ));
-        };
         return Ok(Value::Decimal(Box::new(crate::Decimal {
             coefficient,
             width,
