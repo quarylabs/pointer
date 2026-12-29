@@ -123,6 +123,42 @@ fn typed_keys_sort_group_join_and_survive_null_union() {
 }
 
 #[test]
+fn values_only_promote_later_bare_strings_to_time() {
+    assert_eq!(
+        row("values (time '10:00'), ('2:00') order by 1 limit 1"),
+        ["02:00:00"]
+    );
+    for sql in [
+        "values ('2:00'), (time '10:00')",
+        "values (time '10:00'), ('2:00'::varchar)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn restart_preserves_time_list_defaults_and_group_keys() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table clocks(id int, t time[] default [time '24:00']);
+                insert into clocks(id) values (1)",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute_one("insert into clocks(id) values (2)").unwrap();
+    let groups = db
+        .execute_one("select t, count(*) from clocks group by t")
+        .unwrap();
+    assert_eq!(groups.rows.len(), 1);
+    assert_eq!(groups.rows[0][0].to_string(), "['24:00:00']");
+    assert_eq!(groups.rows[0][1].to_string(), "2");
+    assert_eq!(
+        db.execute_one("describe clocks").unwrap().rows[1][1].to_string(),
+        "TIME[]"
+    );
+}
+
+#[test]
 fn ordered_insert_uses_destination_clock_before_limit() {
     let mut db = Session::default();
     db.execute(

@@ -14,7 +14,7 @@ const DAY_US: i128 = DAY as i128;
 
 /// Calendar fields stay separate: one month compares equal to thirty days,
 /// but adding them to a date may give different results.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Interval {
     months: i32,
     days: i32,
@@ -168,7 +168,7 @@ impl Interval {
                 }
                 let clock = match clock.strip_suffix(':') {
                     _ if clock.is_empty() => "00",
-                    Some(mm) if !mm.contains(':') => mm,
+                    Some(fields) => fields,
                     _ => clock,
                 };
                 let rest = parse_time(&format!("00:{clock}"), super::ClockMode::Timestamp)
@@ -280,7 +280,7 @@ impl Interval {
         }
         let factor = value.real()?;
         if divide && factor == 0. {
-            return Ok(Value::Null);
+            return Err(Error::DivisionByZero);
         }
         let factor = if divide { factor.recip() } else { factor };
         let scale = |n: f64| n * factor;

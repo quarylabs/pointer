@@ -58,7 +58,7 @@ fn timestamp_differences_and_nulls() {
     assert_eq!(row("select typeof(date 'epoch' + null::interval), typeof(timestamp 'epoch' - date 'epoch'),
         timestamp '1969-12-30 23:59:59.999999' - date 'epoch',
         date 'epoch' - timestamp '1969-12-30 23:59:59.999999',
-        timestamp 'epoch' + null::interval, interval 5 day / 0, to_days(null)"),
+        timestamp 'epoch' + null::interval, null::interval / 0, to_days(null)"),
         ["TIMESTAMP","INTERVAL","-1 day -00:00:00.000001","1 day 00:00:00.000001","NULL","NULL","NULL"]);
 }
 
@@ -119,11 +119,12 @@ fn typed_columns_group_on_duration_not_components() {
 
 #[test]
 fn conversion_and_arithmetic_are_checked() {
+    assert_eq!(row("select '1:1:1:'::interval"), ["01:01:01"]);
     for s in [
         "",
         "1 nonsense",
         "12:60",
-        "1:1:1:",
+        "1:1:60:",
         "2562047788:00:54.775808",
         "2147483648 months",
         "-2147483648 days ago",
@@ -141,6 +142,7 @@ fn conversion_and_arithmetic_are_checked() {
         );
     }
     for expr in [
+        "interval 5 day / 0",
         "-interval '-2147483648 months'",
         "interval '2147483647 days' + interval 1 day",
         "interval '1952257854 days 3 months' * 1.1",
@@ -158,6 +160,53 @@ fn conversion_and_arithmetic_are_checked() {
             "{expr}"
         );
     }
+}
+
+#[test]
+fn described_interval_list_default_is_reusable_sql() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = [interval '1 month', interval '1 hour'];
+         create table t(spans interval[] default getvariable('v'))",
+    )
+    .unwrap();
+    let default = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(
+        row(&format!("select {default}, typeof({default})")),
+        ["[1 month, '01:00:00']", "INTERVAL[]"]
+    );
+}
+
+#[test]
+fn restart_preserves_interval_list_defaults() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(id int, spans interval[] default [to_days(1), interval '1 hour']);
+                insert into t(id) values (1)",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute_one("insert into t(id) values (2)").unwrap();
+    let out = db
+        .execute_one("select spans, count(*) from t group by spans")
+        .unwrap();
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.rows[0][0].to_string(), "[1 day, '01:00:00']");
+    assert_eq!(out.rows[0][1].to_string(), "2");
+}
+
+#[test]
+fn values_only_promote_later_bare_strings() {
+    for sql in [
+        "values ('1 day'), (interval '1 month')",
+        "values (interval '1 month'), ('1 day'::varchar)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        row("values (interval '10 days'), ('2 days') order by 1 limit 1"),
+        ["2 days"]
+    );
 }
 
 #[test]
