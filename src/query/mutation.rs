@@ -655,22 +655,29 @@ impl PendingAppend {
     }
 }
 
+impl super::Statement {
+    pub(crate) fn alter_target(&self) -> Option<(&String, &Mutation)> {
+        match self {
+            Self::Mutate(
+                _,
+                Mutation::Update { .. } | Mutation::Delete(..) | Mutation::DropTable { .. },
+                _,
+            ) => None,
+            Self::Mutate(name, change, _) => Some((name, change)),
+            _ => None,
+        }
+    }
+}
+
 impl Catalog {
     pub(crate) fn run(
         &mut self,
         stmt: super::Statement,
         pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
-        use super::Statement;
-        let Statement::Mutate(name, change, _) = &stmt else {
+        let Some((name, change)) = stmt.alter_target() else {
             return self.run_statement(stmt, pending);
         };
-        if matches!(
-            change,
-            Mutation::Update { .. } | Mutation::Delete(..) | Mutation::DropTable { .. }
-        ) {
-            return self.run_statement(stmt, pending);
-        }
         let Some(table) = self.tables.get(name) else {
             return self.run_statement(stmt, pending);
         };
