@@ -28,7 +28,7 @@ impl Schema {
             fields,
         }))
     }
-    fn find(&self, name: &str) -> Option<usize> {
+    pub(crate) fn find(&self, name: &str) -> Option<usize> {
         self.fields
             .iter()
             .position(|(n, _)| n.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(name)))
@@ -151,6 +151,7 @@ pub(super) enum StructFn {
     Modify { replace: bool, slots: Vec<usize> },
     Dot,
     UnionTag,
+    UnionValue(String),
     UnionExtract,
     Extract,
     ExtractAt,
@@ -187,6 +188,22 @@ impl Parser {
         Schema::checked(!tuple, fields)
     }
     pub(super) fn struct_expr(&mut self, depth: u8) -> Result<Option<Expr>> {
+        if self.function("union_value") {
+            let Some(Token::Word(name)) = self.tokens.next() else {
+                return Err("union_value requires one named argument".into());
+            };
+            if !self.eat(Token::Assignment) && !self.eat(Token::RArrow) {
+                return Err("union_value requires one named argument".into());
+            }
+            let arg = self.expr(0, depth + 1)?;
+            self.eat(Token::Comma);
+            self.expect(Token::RParen)?;
+            return Ok(Some(Expr::StructCall(
+                StructFn::UnionValue(name.value),
+                vec![arg],
+                Type::Null,
+            )));
+        }
         let brace = self.eat(Token::LBrace);
         let replace = self.function("struct_update");
         let modify = replace || self.function("struct_insert");
@@ -298,6 +315,11 @@ impl StructFn {
                 .map(|fields| fields.join(", "))
         };
         match self {
+            Self::UnionValue(name) => Ok(format!(
+                "union_value({} := {})",
+                field_sql(name),
+                args[0].default_sql()?
+            )),
             Self::Pack(true, keys) => Ok(format!("struct_pack({})", named_fields(keys, args)?)),
             Self::Modify { replace, .. } => {
                 let [base, Expr::StructCall(Self::Pack(true, keys), changes, _)] = args else {
@@ -390,6 +412,14 @@ impl StructFn {
                 }
                 Schema::checked(true, fields)
             }
+            Self::UnionValue(name) => {
+                let Type::Struct(schema) =
+                    Schema::checked(true, vec![(Some(name.clone()), args[0].ty(columns))])?
+                else {
+                    unreachable!()
+                };
+                Ok(Type::Union(schema))
+            }
             Self::Pack(named, keys) => Schema::checked(
                 *named,
                 keys.iter()
@@ -458,6 +488,16 @@ impl StructFn {
         }
     }
     pub(super) fn eval(&self, args: &[Expr], ty: &Type, row: &[Value]) -> Result<Value> {
+        if let Self::UnionValue(_) = self {
+            let Type::Union(schema) = ty else {
+                return Err("expected UNION type".into());
+            };
+            return Ok(Value::Union(Arc::new(super::Union {
+                schema: schema.clone(),
+                index: 0,
+                payload: args[0].eval(row)?.cast_to(&schema.fields[0].1)?,
+            })));
+        }
         if matches!(self, Self::UnionTag) {
             return match args[0].eval(row)? {
                 Value::Null => Ok(Value::Null),

@@ -23,6 +23,24 @@ impl Union {
         if *source == Type::Null || matches!(source, Type::Union(s) if *s == schema) {
             return Ok(value);
         }
+        // A constructor selects by name, even for NULL or duplicate payload types.
+        if let Type::Union(input) = source
+            && let [(Some(name), ty)] = input.fields.as_slice()
+            && let Some(index) = schema.find(name)
+        {
+            let Value::Union(u) = value else {
+                return Ok(Value::Null);
+            };
+            let payload =
+                Arc::unwrap_or_clone(u)
+                    .payload
+                    .cast_child(ty, &schema.fields[index].1, false)?;
+            return Ok(Value::Union(Arc::new(Self {
+                schema,
+                index,
+                payload,
+            })));
+        }
         let mut best = None;
         let mut ambiguous = false;
         for (index, (_, ty)) in schema.fields.iter().enumerate() {
