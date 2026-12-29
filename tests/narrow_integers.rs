@@ -215,10 +215,12 @@ fn leading_literals_in_values_resolve_before_later_narrow_rows() {
 fn narrow_capture_indexes_widen_to_integer() {
     let mut db = Session::default();
     for ty in ["tinyint", "smallint"] {
-        assert_eq!(
-            db.execute_one(&format!("select regexp_extract('ab','(a)b',1::{ty}), regexp_extract_all('abab','(a)b',1::{ty})")).unwrap().rows,
-            [vec![Text("a".into()), TextList(vec![Some("a".into()), Some("a".into())])]]
-        );
+        let result = db.execute_one(&format!("select regexp_extract('ab','(a)b',1::{ty}), regexp_extract_all('abab','(a)b',1::{ty})")).unwrap();
+        let [Text(a), List(xs)] = &result.rows[0][..] else {
+            panic!("expected text and list")
+        };
+        assert_eq!(a, "a");
+        assert_eq!(xs.as_slice(), [Text("a".into()), Text("a".into())]);
         assert!(
             db.execute_one(&format!("select regexp_extract('a','(a)',10::{ty})"))
                 .is_err()

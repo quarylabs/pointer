@@ -150,7 +150,8 @@ impl Type {
             Self::Double => "DOUBLE",
             Self::Decimal(w, s) => return Ok(format!("DECIMAL({w},{s})")),
             Self::Text => "VARCHAR",
-            Self::TextList => "VARCHAR[]",
+            Self::Timestamp => "TIMESTAMP",
+            Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("invalid stored type".into()),
         }
@@ -164,6 +165,43 @@ impl Expr {
         Ok(match self {
             Self::Case(case) => case.default_sql()?,
             Self::TypeOf(x, _) => format!("typeof({})", x.default_sql()?),
+            Self::ListCall(function, args, _) => {
+                use crate::list::ListFn::*;
+                let args = args
+                    .iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?;
+                let name = match function {
+                    Pack => "list_value",
+                    Extract => "list_extract",
+                    Slice {
+                        open_start,
+                        open_end,
+                    } if *open_start || *open_end => {
+                        let start = if *open_start { "" } else { &args[1] };
+                        let end = if !open_end {
+                            &args[2]
+                        } else if args.len() == 4 {
+                            "-"
+                        } else {
+                            ""
+                        };
+                        let step = args.get(3).map_or(String::new(), |s| format!(":{s}"));
+                        return Ok(format!("({})[{start}:{end}{step}]", args[0]));
+                    }
+                    Slice { .. } => "list_slice",
+                    Length => "array_length",
+                    Contains => "list_contains",
+                    Position => "list_position",
+                    Append => "list_append",
+                    Prepend => "list_prepend",
+                    Concat => "list_concat",
+                    Pipe => return Ok(format!("({})", args.join(" || "))),
+                    Reverse => "list_reverse",
+                    Flatten => "flatten",
+                };
+                format!("{name}({})", args.join(", "))
+            }
             Self::Calendar(function, args) => {
                 use crate::date::Calendar;
                 let args = args
@@ -246,8 +284,25 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::Literal(Value::Float(n)) if n.is_finite() => format!("CAST({n:?} AS FLOAT)"),
+            Self::Literal(Value::Float(n)) => format!("CAST('{n}' AS FLOAT)"),
+            Self::Literal(Value::Real(n)) if !n.is_finite() => format!("CAST('{n}' AS DOUBLE)"),
+            Self::Literal(Value::List(list)) => {
+                let items = list
+                    .as_slice()
+                    .iter()
+                    .map(|v| Self::Literal(v.clone()).default_sql())
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ");
+                if matches!(list.ty, Type::List(crate::value::Leaf::Null, _)) {
+                    format!("[{items}]")
+                } else {
+                    format!("CAST([{items}] AS {})", list.ty.sql_name()?)
+                }
+            }
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            Self::Literal(Value::Timestamp(t)) => format!("TIMESTAMP '{t}'"),
             Self::Literal(Value::Date(d)) => format!("DATE '{d}'"),
             Self::Literal(Value::Decimal(d)) => {
                 // Both leading zeros and a trailing point affect inferred precision.
@@ -315,7 +370,7 @@ impl Expr {
             Self::Variable(slot) => {
                 let (ty, value) = slot.get().ok_or("invalid column default")?;
                 match ty {
-                    Type::TinyInt | Type::SmallInt | Type::BigInt | Type::HugeInt | Type::Float => {
+                    Type::TinyInt | Type::SmallInt | Type::BigInt | Type::HugeInt => {
                         format!("CAST({value} AS {})", ty.sql_name()?)
                     }
                     _ => Self::Literal(value.clone()).default_sql()?,

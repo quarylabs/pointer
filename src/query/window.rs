@@ -219,11 +219,15 @@ impl Window {
                 .iter()
                 .map(|row| key.column.eval(row))
                 .collect::<Result<Vec<_>>>()?;
+            let ty = key.column.ty(columns);
             let mut sample = None;
             for value in values.iter().filter(|v| **v != Value::Null) {
+                // An empty list can compare equal without validating child types.
+                if ty == super::Type::Mixed && matches!(value, Value::List(_)) {
+                    return Err("incompatible list sort types".into());
+                }
                 value.compare(sample.get_or_insert(value))?;
             }
-            let ty = key.column.ty(columns);
             keys.push((key, values, ty));
         }
 

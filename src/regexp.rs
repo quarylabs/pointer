@@ -148,7 +148,7 @@ impl Call {
     pub(super) fn ty(&self) -> Type {
         match self.kind {
             Kind::Matches | Kind::Full => Type::Bool,
-            Kind::All => Type::TextList,
+            Kind::All => Type::Text.list(),
             _ => Type::Text,
         }
     }
@@ -255,7 +255,10 @@ fn extract_all(re: &Regex, input: &str, group: i32) -> Result<Value> {
                 )
                 .into());
             }
-            values.push(caps.get(index).map(|m| m.as_str().to_owned()));
+            values.push(
+                caps.get(index)
+                    .map_or(Value::Null, |m| Value::Text(m.as_str().to_owned())),
+            );
             let whole = caps.get(0).unwrap();
             pos = whole.end();
             if whole.is_empty() {
@@ -266,7 +269,7 @@ fn extract_all(re: &Regex, input: &str, group: i32) -> Result<Value> {
             }
         }
     }
-    Ok(Value::TextList(values))
+    super::List::build(Type::Text.list(), values)
 }
 
 // RE2 rewrites use \0 through \9 and \\, not Rust regex's $ syntax.

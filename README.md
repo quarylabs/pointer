@@ -22,7 +22,7 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
 UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), BIGNUM (VARINT), DECIMAL, FLOAT, DOUBLE,
-DATE, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+DATE, TIMESTAMP, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (zero divisor errors for unsigned pairs, DECIMAL and BIGNUM integer arithmetic, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
@@ -42,6 +42,19 @@ remaining rows. Both accept nonnegative integers, alone or in either order.
 
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
+
+Variable-length LISTs use a common child type, e.g. `INTEGER[]` or
+`VARCHAR[][]`. Construct them with `[1, NULL, 3]`, `ARRAY[...]` or LIST_VALUE.
+Indexing starts at one; negative indexes count from the end. Slices include
+both endpoints (`a[2:4]`, `a[:-:-1]`). LENGTH, ARRAY_LENGTH, LIST_EXTRACT,
+LIST_SLICE, LIST_CONTAINS, LIST_POSITION, LIST_APPEND, LIST_PREPEND,
+LIST_REVERSE, FLATTEN and LIST_CONCAT are supported. CONCAT skips NULL
+lists while `||` propagates them. LIST and ARRAY_AGG collect rows in input
+order, including NULLs, and return NULL on empty input. Lists compare
+lexicographically with NULL children last. Nesting is limited to 64 levels;
+computed projections and individual LIST aggregates have a 32 MiB list
+payload budget. No fixed-size arrays, string-to-list parsing, UNNEST,
+lambda expressions or aggregate-local ordering.
 
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
@@ -78,8 +91,7 @@ match by default. regexp_escape quotes literal text. Patterns may be columns.
 Literal flags: i/c (case), l (literal), s or m/n/p (dot matches or excludes
 newlines), g (global replacement), k (keep input on failed single extraction).
 The Rust regex crate implements a subset of DuckDB's RE2 behavior; syntax,
-limits and diagnostics can differ. No byte-mode \C, named struct extraction,
-or general list operations.
+limits and diagnostics can differ. No byte-mode \C or named struct extraction.
 
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
@@ -150,8 +162,15 @@ returns BIGINT days. MAKE_DATE, LAST_DAY, ISFINITE, ISINF, EXTRACT and
 constant-unit DATE_PART support calendar queries, including ISO weeks.
 DATE_DIFF counts year, quarter and month boundaries, whole weeks, or fixed
 units from days through microseconds. DATE casts validate an optional clock
-(e.g. 1:00:00 or 12:00:00Z) and retain the written day. TIMESTAMP, numeric
-offsets, named time zones and INTERVAL aren't supported.
+(e.g. 1:00:00 or 12:00:00Z) and retain the written day. Numeric offsets and
+named zones aren't supported for DATE.
+
+TIMESTAMP (alias DATETIME) stores signed microseconds
+from the Unix epoch. Excess fractional digits round to nearest, ties to even.
+The local clock is preserved for accepted zone suffixes such as Z or +05:30.
+DATE converts to midnight; converting back drops the time. Calendar functions
+also accept TIMESTAMP. TIME, TIMESTAMPTZ, other timestamp precisions and
+INTERVAL arithmetic aren't supported.
 
 In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
@@ -317,7 +336,7 @@ fails on regressions and uploads TSVs.
 
 Only nonempty, fully checked files pass. Supported records: statement ok, single
 queries with I/R/T width markers and tab-separated rows or one value per line in row-major order (nosort/none or rowsort/sort),
-and statement error with a single explicit numeric or DATE diagnostic.
+and statement error with a single explicit numeric or temporal diagnostic.
 `Session::execute_one_detailed` distinguishes checked numeric faults (range,
 overflow, conversion and integer division by zero) from all other errors.
 The runner checks an exact class, detail, full diagnostic or overflow category.

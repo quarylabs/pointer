@@ -26,7 +26,8 @@ enum GroupKey {
     Bool(bool),
     Date(super::Date),
     Text(Box<str>),
-    TextList(Box<[Option<String>]>),
+    Timestamp(super::Timestamp),
+    List(Box<[GroupKey]>),
     Number(u64),
     Integer([u8; 16]),
     BigNum(Box<num_bigint::BigInt>),
@@ -47,7 +48,8 @@ impl GroupKey {
                 return Self::Decimal(Box::new(d.coefficient.clone()), d.scale);
             }
             Value::Text(s) => return Self::Text(s.as_str().into()),
-            Value::TextList(v) => return Self::TextList(v.as_slice().into()),
+            Value::Timestamp(t) => return Self::Timestamp(*t),
+            Value::List(l) => return Self::List(l.values.iter().map(Self::new).collect()),
             Value::Decimal(_) => value.real().expect("validated DOUBLE key"),
             Value::BigNum(n) => return Self::BigNum(n.clone()),
             Value::TinyInt(_)
@@ -369,6 +371,7 @@ enum AggregateKind {
     Max,
     Sum,
     Product,
+    List(super::list::Budget),
 }
 
 pub(super) struct Aggregate {
@@ -512,6 +515,8 @@ impl Aggregate {
         }
         match &mut self.kind {
             Reduce(kind) => kind.bind_type(input),
+            List(_) if input.list() == Type::Mixed => Err("invalid LIST element type".into()),
+            List(_) => Ok(input.list()),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
             Sum if let Type::Decimal(w, s) = input => Type::decimal_sum(w, s),
@@ -542,6 +547,21 @@ impl Aggregate {
         use AggregateKind::*;
         match &mut self.kind {
             Reduce(kind) => kind.update(state, value, row, group)?,
+            List(budget) => {
+                let value = value.cast(result_type.child()?)?;
+                budget.charge(&value)?;
+                if *state == Value::Null {
+                    *state = super::List::build(result_type, vec![])?;
+                }
+                let Value::List(l) = state else {
+                    unreachable!()
+                };
+                let l = std::sync::Arc::make_mut(l);
+                l.values
+                    .try_reserve(1)
+                    .map_err(|_| "not enough memory for LIST")?;
+                l.values.push(value);
+            }
             Count => {
                 let Value::BigInt(n) = state else {
                     unreachable!()
@@ -906,6 +926,8 @@ impl Parser {
             Max
         } else if self.function("sum") {
             Sum
+        } else if self.function("list") || self.function("array_agg") {
+            List(Default::default())
         } else if self.function("product") {
             Product
         } else {
@@ -1449,12 +1471,24 @@ fn page_indices(
 fn order_by<'a>(
     order: &'a [SortKey],
     branches: &[Vec<String>],
-    untyped: &[super::Row],
+    untyped: &mut [super::Row],
     types: &[Type],
 ) -> Result<impl Fn(&super::Row, &super::Row) -> std::cmp::Ordering + use<'a>> {
     let mut keys = vec![];
     for key in order {
-        for slot in key.resolve(branches)? {
+        for mut slot in key.resolve(branches)? {
+            let ty = types[slot];
+            // Direct inserts retain exact elements; sort by a common-typed hidden key.
+            if matches!(ty, Type::List(..) | Type::Date | Type::Timestamp)
+                && untyped
+                    .iter()
+                    .any(|r| r[slot] != Value::Null && r[slot].ty() != ty)
+            {
+                for row in untyped.iter_mut() {
+                    row.push(row[slot].clone().cast(ty)?);
+                }
+                slot = untyped[0].len() - 1;
+            }
             // VALUES and UNION ALL may mix incomparable types.
             let mut sample = None;
             for value in untyped
@@ -1462,8 +1496,11 @@ fn order_by<'a>(
                 .map(|row| &row[slot])
                 .filter(|v| **v != Value::Null)
             {
+                if matches!(value, Value::List(_)) && ty == Type::Mixed {
+                    return Err("incompatible list sort types".into());
+                }
                 if matches!(value, Value::BigNum(_) | Value::Decimal(_)) {
-                    match types[slot] {
+                    match ty {
                         Type::Mixed => return Err("incompatible numeric sort types".into()),
                         Type::Double => {
                             value.real()?;
@@ -1473,7 +1510,7 @@ fn order_by<'a>(
                 }
                 value.compare(sample.get_or_insert(value))?;
             }
-            keys.push((slot, key, types[slot]));
+            keys.push((slot, key, ty));
         }
     }
     Ok(move |a: &super::Row, b: &super::Row| {
@@ -1585,9 +1622,6 @@ impl Catalog {
         let mut keys = vec![];
         for key in &q.order {
             for i in key.resolve(std::slice::from_ref(&names)).ok()? {
-                if table.types[slots[i]] == Type::TextList {
-                    return None;
-                }
                 keys.push((slots[i], key));
             }
         }
@@ -1658,6 +1692,9 @@ impl Catalog {
                 for ty in &mut table.types {
                     match ty {
                         Type::Null => *ty = Type::Int,
+                        Type::List(crate::value::Leaf::Null, depth) => {
+                            *ty = Type::List(crate::value::Leaf::Int, *depth)
+                        }
                         Type::Mixed => return Err("unsupported mixed column types".into()),
                         _ => {}
                     }
@@ -1782,7 +1819,7 @@ impl Catalog {
             let compare = order_by(
                 &q.order,
                 std::slice::from_ref(&table.data.names),
-                &[],
+                &mut [],
                 &table.types,
             )?;
             return Ok(Table {
@@ -1852,17 +1889,41 @@ impl Catalog {
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                         for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
-                            inputs[i].include(expr.ty(&[]));
+                            let next = expr.ty(&[]);
+                            inputs[i].include(next);
+                            // Only a later bare string can adopt an established temporal type.
+                            let previous = ty.resolve();
+                            if previous.temporal() && matches!(expr, Expr::Literal(Value::Text(_)))
+                            {
+                                continue;
+                            }
                             *ty = ty.combine(super::InferredType::of(&expr, &[]));
+                            if (!inserting || union)
+                                && (next == Type::Timestamp || previous == Type::Timestamp)
+                                && ty.resolve() == Type::Mixed
+                            {
+                                return Err("incompatible TIMESTAMP values".into());
+                            }
                         }
                     }
-                    Table {
-                        types: types
-                            .into_iter()
-                            .map(super::InferredType::resolve)
-                            .collect(),
-                        data,
+                    let types: Vec<_> = types
+                        .into_iter()
+                        .map(super::InferredType::resolve)
+                        .collect();
+                    // Apply the final VALUES type to bare strings before UNION widens it.
+                    // Direct INSERT instead interprets strings at the destination type.
+                    if union {
+                        for (i, &ty) in types.iter().enumerate() {
+                            if ty.temporal() {
+                                for row in &mut data.rows {
+                                    if matches!(row[i], Value::Text(_)) {
+                                        row[i] = row[i].clone().cast(ty)?;
+                                    }
+                                }
+                            }
+                        }
                     }
+                    Table { types, data }
                 }
                 Term::Select {
                     distinct,
@@ -1952,6 +2013,8 @@ impl Catalog {
                 }
                 let ty = types[i];
                 if ty.integer()
+                    || ((!inserting || union)
+                        && matches!(ty, Type::Date | Type::Timestamp | Type::List(..)))
                     || (!inserting && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!inserting
                         && ty == Type::Double
@@ -1966,7 +2029,7 @@ impl Catalog {
             }
         }
         if !q.order.is_empty() {
-            let compare = order_by(&q.order, &branches, &result.rows, &types)?;
+            let compare = order_by(&q.order, &branches, &mut result.rows, &types)?;
             match prefix {
                 _ if offset >= result.rows.len() => {}
                 Some(0) => {}
@@ -1985,7 +2048,12 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
-        if types.len() > result.names.len() {
+        if types.len() > result.names.len()
+            || result
+                .rows
+                .first()
+                .is_some_and(|r| r.len() > result.names.len())
+        {
             types.truncate(result.names.len());
             for row in &mut result.rows {
                 row.truncate(result.names.len());
@@ -2256,13 +2324,18 @@ impl Catalog {
                 }
             }
         }
+        let budget = std::sync::Mutex::new(super::list::Budget::default());
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
                 .try_reserve_exact(exprs.len())
                 .map_err(|_| "not enough memory for projection")?;
             for expr in &exprs {
-                values.push(expr.eval(row)?);
+                let value = expr.eval(row)?;
+                if !matches!(expr, Expr::Slot(_)) && matches!(value, Value::List(_)) {
+                    budget.lock().unwrap().charge(&value)?;
+                }
+                values.push(value);
             }
             Ok(values)
         };
@@ -2406,7 +2479,9 @@ impl Catalog {
             };
             for (i, agg, seen) in &mut aggregates {
                 let mut value = agg.arg.eval(row)?;
-                if value == Value::Null && !matches!(agg.kind, AggregateKind::Reduce(_)) {
+                if value == Value::Null
+                    && !matches!(agg.kind, AggregateKind::Reduce(_) | AggregateKind::List(_))
+                {
                     continue;
                 }
                 if let Some((seen, input)) = seen {

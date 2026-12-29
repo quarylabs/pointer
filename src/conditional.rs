@@ -118,9 +118,9 @@ pub(super) fn result_type<'a>(
     args: impl Iterator<Item = &'a Expr> + Clone,
     columns: &[Type],
 ) -> Result<Type> {
-    // Only bare strings adopt DATE. Cast the selected arm at evaluation time.
-    let date = args.clone().any(|x| x.ty(columns) == Type::Date);
-    let args = args.filter(|x| !date || !matches!(x, Expr::Literal(Value::Text(_))));
+    // Only bare strings adopt temporal types. Cast the selected arm at evaluation time.
+    let temporal = args.clone().any(|x| x.ty(columns).temporal());
+    let args = args.filter(|x| !temporal || !matches!(x, Expr::Literal(Value::Text(_))));
     // Preserve declared types unless a strict text call must fold to NULL to bind.
     let infer = |fold_nulls: bool| {
         args.clone()
