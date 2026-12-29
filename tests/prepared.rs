@@ -328,3 +328,21 @@ fn nested_parameter_casts_determine_the_bound_source_type() {
     assert_eq!(db.execute_one("execute b(3)").unwrap().rows, [[Null]]);
     assert_eq!(db.execute_one("execute c(3)").unwrap().rows, [[Int(7)]]);
 }
+
+#[test]
+fn repeated_source_parameters_force_returning_to_rebind() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i integer);
+         prepare a as insert into t values ($1::int + $1) returning getvariable('x');
+         prepare b as insert into t values ($1::int + $1::int) returning getvariable('x');
+         prepare c as insert into t values (nullif(?::int,2)) returning getvariable('x');
+         prepare d as insert into t values (nullif(2,?::int)) returning getvariable('x');
+         set variable x=7",
+    )
+    .unwrap();
+    for sql in ["execute a(3)", "execute b(3)", "execute c(3)"] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(7)]]);
+    }
+    assert_eq!(db.execute_one("execute d(3)").unwrap().rows, [[Null]]);
+}

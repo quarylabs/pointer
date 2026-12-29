@@ -326,11 +326,11 @@ enum Expr {
 }
 impl Expr {
     // Only a cast directly on the parameter determines its input type.
-    fn visit_cast_parameters(&self, visit: &mut impl FnMut(&prepared::Slot, Type)) {
-        let mut descend = |expr: &Expr| expr.visit_cast_parameters(visit);
+    fn visit_parameters(&self, visit: &mut dyn FnMut(&prepared::Slot, Option<Type>)) {
+        let mut descend = |expr: &Expr| expr.visit_parameters(visit);
         match self {
             Self::Cast(inner, ty) => match inner.as_ref() {
-                Self::Parameter(slot) => visit(slot, *ty),
+                Self::Parameter(slot) => visit(slot, Some(*ty)),
                 arg => descend(arg),
             },
             Self::Case(case) => case.for_each_expr(descend),
@@ -340,13 +340,19 @@ impl Expr {
             Self::Regex(call) => call.args.iter().for_each(descend),
             Self::Between(args) => args.iter().for_each(descend),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) => descend(x),
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+            // DuckDB expands NULLIF's first argument into two occurrences,
+            // so its parameters cannot have a single bound input type.
+            Self::NullIf(left, right) => {
+                descend(right);
+                left.visit_parameters(&mut |slot, _| visit(slot, None));
+            }
+            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) => {
                 descend(l);
                 descend(r);
             }
+            Self::Parameter(slot) => visit(slot, None),
             Self::Slot(_)
             | Self::Variable(_)
-            | Self::Parameter(_)
             | Self::Literal(_)
             | Self::Threads(_)
             | Self::Column(..) => {}

@@ -222,12 +222,14 @@ impl Query {
             .map(|(name, slot)| (Arc::as_ptr(slot), name))
             .collect();
         let mut types = vec![];
+        let mut unresolved = false;
         let mut record = |index, expr: &Expr, values| {
             if values && let Expr::Parameter(slot) = expr {
                 types.push((names[&Arc::as_ptr(slot)].clone(), index, None));
             } else {
-                expr.visit_cast_parameters(&mut |slot, ty| {
-                    types.push((names[&Arc::as_ptr(slot)].clone(), index, Some(ty)));
+                expr.visit_parameters(&mut |slot, ty| {
+                    unresolved |= ty.is_none();
+                    types.push((names[&Arc::as_ptr(slot)].clone(), index, ty));
                 });
             }
         };
@@ -247,6 +249,9 @@ impl Query {
                 }
             }
             _ => return None,
+        }
+        if unresolved || types.len() != slots.len() {
+            return None;
         }
         let seen: HashSet<_> = types.iter().map(|(name, _, _)| name).collect();
         (seen.len() == slots.len()).then_some(types)
