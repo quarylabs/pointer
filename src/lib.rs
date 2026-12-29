@@ -421,11 +421,65 @@ impl Expr {
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
+                if let Self::Binary(l, op, r) = self
+                    && matches!(
+                        op,
+                        Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
+                    )
+                    && let Some(value) = l
+                        .compare_constant_sum(op, r, false)
+                        .or_else(|| r.compare_constant_sum(op, l, true))
+                {
+                    *self = match value {
+                        Value::Null => Self::Cast(Box::new(Self::Literal(Value::Null)), Type::Bool),
+                        _ => Self::Literal(value),
+                    };
+                }
             }
             _ => {}
         }
         Ok(())
     }
+    fn is_constant_arithmetic(&self) -> bool {
+        match self {
+            Self::Literal(_) => true,
+            Self::Cast(x, ..) | Self::Neg(x) | Self::Abs(x) => x.is_constant_arithmetic(),
+            Self::Binary(l, _, r) => l.is_constant_arithmetic() && r.is_constant_arithmetic(),
+            _ => false,
+        }
+    }
+
+    // DuckDB's MoveConstantsRule compares b with c - a for a + b COMP c.
+    // A wider comparison casts the whole sum first, blocking the rewrite.
+    fn compare_constant_sum(&self, op: &Token, other: &Self, reversed: bool) -> Option<Value> {
+        let Self::Binary(a, Token::Plus, b) = self else {
+            return None;
+        };
+        if !self.is_constant_arithmetic() || !other.is_constant_arithmetic() {
+            return None;
+        }
+        let ty = self.ty(&[]);
+        if !ty.integer() || ty.common(other.ty(&[])) != ty {
+            return None;
+        }
+        let a = a.eval(&[]).ok()?.integer()?;
+        let b = b.eval(&[]).ok()?;
+        let c = other.eval(&[]).ok()?;
+        if b == Value::Null || c == Value::Null {
+            return Some(Value::Null);
+        }
+        let adjusted = c.integer()?.checked_sub(a)?;
+        let Ok(bound) = Value::HugeInt(adjusted).cast(ty) else {
+            // Only equality can fold an unrepresentable adjusted bound.
+            return (*op == Token::Eq).then_some(Value::Bool(false));
+        };
+        if reversed {
+            bound.binary(op, b).ok()
+        } else {
+            b.binary(op, bound).ok()
+        }
+    }
+
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
