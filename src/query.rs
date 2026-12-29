@@ -544,6 +544,13 @@ impl Aggregate {
 }
 
 impl AggregateKind {
+    fn initial_value(&self) -> Value {
+        match self {
+            Self::Count => Value::BigInt(0),
+            _ => Value::Null,
+        }
+    }
+
     fn update(
         &mut self,
         state: &mut Value,
@@ -555,6 +562,7 @@ impl AggregateKind {
         use AggregateKind::*;
         match self {
             Reduce(kind) => kind.update(state, value, row, group)?,
+            Count if value == Value::Null => (),
             Count => {
                 let Value::BigInt(n) = state else {
                     unreachable!()
@@ -2438,11 +2446,7 @@ impl Catalog {
                         key.bind(&names, &columns)?;
                     }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
-                    exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
-                        Value::BigInt(0)
-                    } else {
-                        Value::Null
-                    }));
+                    exprs.push(Expr::Literal(agg.kind.initial_value()));
                     // Extrema are duplicate-insensitive, so don't retain their inputs.
                     let seen = (agg.distinct
                         && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))

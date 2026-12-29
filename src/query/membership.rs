@@ -705,7 +705,11 @@ pub(crate) struct Probe {
 
 fn supports_scalar_reduction(agg: &Aggregate) -> bool {
     matches!(agg.kind, AggregateKind::Min | AggregateKind::Max)
-        || (!agg.distinct && matches!(agg.kind, AggregateKind::Reduce(Reduction::Avg { .. })))
+        || (!agg.distinct
+            && matches!(
+                agg.kind,
+                AggregateKind::Count | AggregateKind::Reduce(Reduction::Avg { .. })
+            ))
 }
 
 impl Prepared {
@@ -1036,10 +1040,10 @@ impl Probe {
 
     // Reset the accumulator per outer row, but share the bound argument
     // (which may contain a materialized IN lookup).
-    fn reduction(&self) -> Option<(AggregateKind, &Expr)> {
+    fn reduction(&self) -> Option<(AggregateKind, &Expr, Value)> {
         self.aggregate
             .as_ref()
-            .map(|agg| (agg.kind.clone(), &agg.arg))
+            .map(|agg| (agg.kind.clone(), &agg.arg, agg.kind.initial_value()))
     }
 
     fn materialize(&self, rows: &[crate::Row], skip_projection: bool) -> Result<Prepared> {
@@ -1049,8 +1053,8 @@ impl Probe {
         for row in rows {
             if self.matches(row)? {
                 if !skip_projection {
-                    if let Some((agg, arg)) = &mut aggregate {
-                        agg.update(&mut value, arg.eval(row)?, self.ty(), row, 0)?;
+                    if let Some((agg, arg, state)) = &mut aggregate {
+                        agg.update(state, arg.eval(row)?, self.ty(), row, 0)?;
                     } else {
                         let projected = self.projection[0].eval(row)?;
                         if count == 0 {
@@ -1063,11 +1067,11 @@ impl Probe {
         }
         let count = count.min(self.limit);
         if let Some(ty) = self.scalar_type {
-            if let Some((agg, _)) = aggregate {
+            if let Some((agg, _, state)) = aggregate {
                 let value = if skip_projection || self.limit == 0 {
                     Value::Null
                 } else {
-                    Self::finish(&agg, value)
+                    Self::finish(&agg, state)
                 };
                 return Prepared::scalar(ty, value);
             }
@@ -1107,14 +1111,8 @@ impl Probe {
             if self.scalar_type.is_none() {
                 return Ok(Value::Bool(true));
             }
-            if let Some((agg, arg)) = &mut aggregate {
-                agg.update(
-                    result.get_or_insert(Value::Null),
-                    arg.eval(row)?,
-                    self.ty(),
-                    row,
-                    0,
-                )?;
+            if let Some((agg, arg, state)) = &mut aggregate {
+                agg.update(state, arg.eval(row)?, self.ty(), row, 0)?;
                 // LIMIT applies to the aggregate row, not its inputs.
                 continue;
             }
@@ -1126,8 +1124,8 @@ impl Probe {
                 break;
             }
         }
-        if let Some((agg, _)) = aggregate {
-            result = Some(Self::finish(&agg, result.unwrap_or(Value::Null)));
+        if let Some((agg, _, state)) = aggregate {
+            result = Some(Self::finish(&agg, state));
         }
         match (result, self.scalar_type) {
             (Some(value), Some(ty)) => coerce(value, ty),
