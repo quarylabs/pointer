@@ -2050,11 +2050,11 @@ impl Catalog {
             return Ok(Table { types, data: out });
         }
         let mut groups = HashMap::new();
-        for row in rows.iter() {
+        let mut visit = |row: &super::Row| -> Result<()> {
             if let Some(x) = &filter
                 && !x.matches_filter(row, true)?
             {
-                continue;
+                return Ok(());
             }
             let index = if let Some(slot) = group {
                 match groups.entry(GroupKey::new(&row[slot])) {
@@ -2091,6 +2091,11 @@ impl Catalog {
                 }
                 agg.update(&mut out.rows[index][*i], value, types[*i], row, index)?;
             }
+            Ok(())
+        };
+        match rows {
+            Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
+            Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
             if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
