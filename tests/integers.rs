@@ -327,7 +327,7 @@ fn numeric_text_separators_respect_digit_runs_and_target_widths() {
                 '-170_141_183_460_469_231_731_687_303_715_884_105_728'::hugeint,
                 '-1_2.5_0'::int, '1_2e1_0'::bigint, '1_2.1_2E1_0'::double,
                 '1_2.5_0e-0_1'::float, '0xFF_FF'::int, '0B01_01'::int,
-                '12345678901234567890_1'::double, NULL::int,
+                '12345678901234567890_1'::double, '12345678901234569050_1'::double, NULL::int,
                 '\x0b1_2\x0b'::int, '\x0b12\x0b'::double",
         )
         .unwrap();
@@ -345,6 +345,7 @@ fn numeric_text_separators_respect_digit_runs_and_target_widths() {
             Int(65535),
             Int(5),
             Real(1.2345678901234568e21),
+            Real(1.234567890123457e19),
             Null,
             Int(12),
             Real(12.0),

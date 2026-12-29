@@ -199,7 +199,8 @@ impl Value {
         if !matches!(t, Type::Float | Type::Double) {
             return Err("invalid numeric cast".into());
         }
-        if s.contains('_') {
+        let separator = s.trim_start_matches(numeric_space).find('_');
+        if separator.is_some() {
             let padding = float_separator_padding(&s);
             remove_digit_separators(&mut s, 10)?;
             if padding > 0 {
@@ -211,9 +212,9 @@ impl Value {
         }
         let s = s.trim_matches(numeric_space);
         if t == Type::Float {
-            s.parse().map(Self::Float)
+            parse_float_text(s, separator).map(Self::Float)
         } else {
-            s.parse().map(Self::Real)
+            parse_float_text(s, separator).map(Self::Real)
         }
         .map_err(|_| "invalid numeric cast".into())
     }
@@ -334,6 +335,40 @@ fn float_separator_padding(s: &str) -> usize {
         }
     }
     padding
+}
+
+// When the first 19 significant digits don't determine rounding, pinned
+// fast_float reparses the original text, stopping at the first underscore.
+fn parse_float_text<T: std::str::FromStr + PartialEq>(
+    s: &str,
+    separator: Option<usize>,
+) -> std::result::Result<T, T::Err> {
+    let value = s.parse()?;
+    let Some(end) = separator.filter(|_| s.len() > 19) else {
+        return Ok(value);
+    };
+    let unsigned = s.trim_start_matches(['+', '-']);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = whole
+        .bytes()
+        .chain(fraction.bytes())
+        .skip_while(|&b| b == b'0');
+    let count = digits.clone().count();
+    if count > 19
+        && let Ok(exp) = exponent.parse::<i32>()
+    {
+        let prefix = digits
+            .take(19)
+            .fold(0u64, |n, b| n * 10 + u64::from(b - b'0'));
+        let scale = i64::from(exp) + count as i64 - 19 - fraction.len() as i64;
+        let lower = format!("{prefix}e{scale}").parse::<T>()?;
+        let upper = format!("{}e{scale}", prefix + 1).parse::<T>()?;
+        if lower != upper {
+            return s[..end].parse();
+        }
+    }
+    Ok(value)
 }
 
 fn remove_digit_separators(s: &mut String, radix: u32) -> Result<()> {
