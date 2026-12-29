@@ -173,3 +173,20 @@ fn boolean_array_text_preserves_nulls_and_rejects_invalid_elements() {
     assert_eq!(rows[0][1], rows[0][0]);
     assert!(db.execute_one("select '[bad]'::boolean[1]").is_err());
 }
+
+#[test]
+fn described_array_default_preserves_shape() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = array_value(1, NULL);
+         create table t(x integer[2] default getvariable('v'))",
+    )
+    .unwrap();
+    let description = db.execute_one("describe t").unwrap();
+    let default = &description.rows[0][4];
+    let result = db
+        .execute_one(&format!("select {default}, typeof({default})"))
+        .unwrap();
+    assert_eq!(result.rows[0][0].to_string(), "[1, NULL]");
+    assert_eq!(result.rows[0][1].to_string(), "INTEGER[2]");
+}
