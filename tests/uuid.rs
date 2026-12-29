@@ -106,3 +106,23 @@ fn typed_keys_and_unsigned_order_survive_restart() {
     );
     assert!(db.execute_one("select u from t where u = 'bad'").is_err());
 }
+
+#[test]
+fn uuid_variable_default_is_reusable_sql() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable x = uuid '00112233445566778899aabbccddeeff';
+        create table original(u uuid default getvariable('x'))",
+    )
+    .unwrap();
+    let info = db.execute_one("describe original").unwrap();
+    let Text(default) = &info.rows[0][4] else {
+        panic!("missing default")
+    };
+    db.execute_one(&format!("create table copied(u uuid default {default})"))
+        .unwrap();
+    assert_eq!(
+        db.execute_one(&format!("select {default}")).unwrap().rows,
+        [vec![Uuid(0x00112233_4455_6677_8899_aabbccddeeff)]]
+    );
+}
