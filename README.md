@@ -142,7 +142,9 @@ NULL bitmap. Identity copies share the snapshot. A projection of the form
 creates a new bitmap. These tables support direct COUNT and SUM, and
 `SELECT *` pages with a bounded LIMIT. A plain `INSERT INTO t SELECT * FROM range(...)`
 or `generate_series` can extend the snapshot at the next value with the same
-step, up to the same total row cap. Other scans and edits that require
+step, up to the same total row cap. If the append crosses one million rows,
+an ordinary dense, unconstrained BIGINT column can become a compact snapshot
+when every existing row matches the progression. Other scans and edits that require
 expansion still fail rather than bypassing the materialization limit.
 
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE

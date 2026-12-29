@@ -20,6 +20,22 @@ pub(super) struct RangeColumn {
 }
 
 impl RangeColumn {
+    fn progression(start: i128, step: i128, len: i128) -> Result<Arc<Batch>> {
+        if len > MAX_RANGE_ROWS {
+            return Err("range limit".into());
+        }
+        let last = start + (len - 1) * step;
+        Ok(Self {
+            start: start as i64,
+            step: step as i64,
+            len: len as usize,
+            nulls: vec![],
+            count: len as usize,
+            sum: (start + last) * len / 2,
+        }
+        .batch())
+    }
+
     fn batch(self) -> Arc<Batch> {
         Arc::new(Batch::Range(self))
     }
@@ -103,6 +119,42 @@ impl RangeColumn {
 }
 
 impl StoredTable {
+    fn promote_range(&self, start: i128, step: i128, len: i128) -> Result<Option<Self>> {
+        let rows = &self.table.data.rows;
+        let total = rows.len() as i128 + len;
+        if total <= MAX_PRODUCT_ROWS as i128 {
+            return Ok(None);
+        }
+        let first = start - rows.len() as i128 * step;
+        for (i, row) in rows.iter().enumerate() {
+            let [Value::BigInt(n)] = row.as_slice() else {
+                return Ok(None);
+            };
+            if i128::from(*n) != first + i as i128 * step {
+                return Ok(None);
+            }
+        }
+
+        // Preserve metadata without cloning the transaction's original rows.
+        let batch = RangeColumn::progression(first, step, total)?;
+        let table = Table {
+            types: self.table.types.clone(),
+            data: Output {
+                names: self.column_names.clone(),
+                rows: vec![],
+            },
+        };
+        let defaults = self
+            .defaults
+            .iter()
+            .cloned()
+            .zip(self.default_sql.iter().cloned())
+            .collect();
+        let mut next = Self::new(self.display_name.clone(), table, defaults);
+        next.install_batch(batch);
+        Ok(Some(next))
+    }
+
     pub(super) fn range_batch(&self) -> Option<&RangeColumn> {
         match self.batch.as_deref()? {
             Batch::Range(range) => Some(range),
@@ -153,9 +205,16 @@ impl Catalog {
         let Some(table) = self.tables.get(name) else {
             return Ok(None);
         };
-        let Some(range) = table.range_batch() else {
+        if table.range_batch().is_none()
+            && (table.batch.is_some()
+                || !table.dense()
+                || !table.constraints.is_empty()
+                || table.table.types != [Type::BigInt]
+                || table.len() == 0
+                || table.len() > MAX_PRODUCT_ROWS)
+        {
             return Ok(None);
-        };
+        }
         for input in std::mem::take(&mut q.inputs) {
             input.materialize(self)?;
         }
@@ -166,10 +225,17 @@ impl Catalog {
             return Ok(None);
         };
         let (start, step, len) = range_bounds(*kind, args)?;
-        if len != 0 {
+        if len != 0
+            && let Some(range) = table.range_batch()
+        {
             let batch = range.extend(start, step, len)?;
             let table = self.tables.get_mut(name).unwrap();
             Arc::make_mut(table).replace_range(batch);
+        } else if len != 0 {
+            let Some(next) = table.promote_range(start, step, len)? else {
+                return Ok(None);
+            };
+            self.tables.insert(name.to_owned(), Arc::new(next));
         }
         Ok(Some(Output {
             names: vec!["Count".into()],
@@ -191,21 +257,9 @@ impl Catalog {
                 if len <= MAX_PRODUCT_ROWS as i128 {
                     return Ok(None);
                 }
-                if len > MAX_RANGE_ROWS {
-                    return Err("range limit".into());
-                }
-                let last = start + (len - 1) * step;
                 (
                     kind.name().to_owned(),
-                    RangeColumn {
-                        start: start as i64,
-                        step: step as i64,
-                        len: len as usize,
-                        nulls: vec![],
-                        count: len as usize,
-                        sum: (start + last) * len / 2,
-                    }
-                    .batch(),
+                    RangeColumn::progression(start, step, len)?,
                 )
             }
             Relation::Table(name) => {
