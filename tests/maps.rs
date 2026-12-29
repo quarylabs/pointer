@@ -7,6 +7,45 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn histogram_counts_per_group_and_skips_nulls() {
+    let out = Session::default()
+        .execute_one(
+            "select g, histogram(i), histogram(distinct i), count(i)
+         from (values (1,2),(2,null),(1,1),(3,2),(1,2),(1,null),(4,null)) t(g,i)
+         group by g order by all",
+        )
+        .unwrap();
+    let Value::Map(m) = &out.rows[0][1] else {
+        panic!("expected a native MAP")
+    };
+    assert_eq!(
+        m.entries(),
+        &[
+            (Value::Int(1), Value::UBigInt(1)),
+            (Value::Int(2), Value::UBigInt(2)),
+        ]
+    );
+    assert_eq!(out.rows[0][2].to_string(), "{1=1, 2=1}");
+    assert_eq!(out.rows[0][3], Value::BigInt(3));
+    assert_eq!(out.rows[1][1], Value::Null);
+    assert_eq!(out.rows[2][1].to_string(), "{2=1}");
+    assert_eq!(out.rows[3][1], Value::Null);
+    assert_eq!(row("select histogram(i) from range(0) t(i)"), ["NULL"]);
+}
+
+#[test]
+fn histogram_sorts_coerced_and_nested_keys() {
+    assert_eq!(
+        row("select histogram(i) from (values (1),(1.0::double),(2)) t(i)"),
+        ["{1.0=2, 2.0=1}"]
+    );
+    assert_eq!(
+        row("select histogram(k) from (values (map([2],[1])),(map([1],[2])),(map([2],[1]))) t(k)"),
+        ["{{1=2}=1, {2=1}=2}"]
+    );
+}
+
+#[test]
 fn ordered_typed_storage_and_atomic_insert() {
     let mut db = Session::default();
     db.execute_one("create table t(m map(int,varchar))")

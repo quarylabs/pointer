@@ -382,10 +382,48 @@ enum AggregateKind {
     Sum,
     Product,
     List,
+    Histogram,
+}
+
+#[derive(Default)]
+struct Histogram {
+    bins: HashMap<GroupKey, (Value, u64)>,
+}
+
+impl Histogram {
+    fn add(&mut self, key: Value, distinct: bool, budget: &mut super::list::Budget) -> Result<()> {
+        match self.bins.entry(GroupKey::new(&key)) {
+            Entry::Occupied(mut bin) => {
+                if !distinct {
+                    bin.get_mut().1 += 1;
+                }
+            }
+            Entry::Vacant(bin) => {
+                budget.charge(&key)?;
+                budget.charge(&Value::UBigInt(1))?;
+                bin.insert((key, 1));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, types: Arc<(Type, Type)>) -> Result<Value> {
+        if self.bins.is_empty() {
+            return Ok(Value::Null);
+        }
+        let mut entries: Vec<_> = self
+            .bins
+            .into_values()
+            .map(|(key, n)| (key, Value::UBigInt(n)))
+            .collect();
+        entries.sort_unstable_by(|(a, _), (b, _)| a.compare(b).expect("same typed histogram keys"));
+        super::Map::build(types, entries, false)
+    }
 }
 
 pub(super) struct Aggregate {
     kind: AggregateKind,
+    histograms: Vec<Histogram>,
     budget: super::list::Budget,
     arg: Expr,
     distinct: bool,
@@ -506,6 +544,7 @@ impl Aggregate {
         match self.kind {
             List if input.clone().list() == Type::Mixed => Err("invalid LIST element type".into()),
             List => Ok(input.list()),
+            Histogram => Type::map(input, Type::UBigInt),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
             Sum if let Type::Decimal(w, s) = input => Type::decimal_sum(w, s),
@@ -525,9 +564,28 @@ impl Aggregate {
         }
     }
 
-    fn update(&mut self, state: &mut Value, value: Value, result_type: Type) -> Result<()> {
+    fn update(
+        &mut self,
+        group: usize,
+        state: &mut Value,
+        value: Value,
+        result_type: Type,
+    ) -> Result<()> {
         use AggregateKind::*;
         match self.kind {
+            Histogram => {
+                let Type::Map(types) = result_type else {
+                    unreachable!()
+                };
+                if self.histograms.len() <= group {
+                    self.histograms.resize_with(group + 1, Default::default);
+                }
+                self.histograms[group].add(
+                    value.cast_to(&types.0)?,
+                    self.distinct,
+                    &mut self.budget,
+                )?;
+            }
             List => {
                 let value = value.cast(result_type.child()?)?;
                 self.budget.charge(&value)?;
@@ -853,6 +911,8 @@ impl Parser {
             List
         } else if self.function("product") {
             Product
+        } else if self.function("histogram") {
+            Histogram
         } else {
             return Ok(None);
         };
@@ -868,6 +928,7 @@ impl Parser {
         self.expect(Token::RParen)?;
         Ok(Some(Aggregate {
             kind,
+            histograms: Vec::new(),
             budget: Default::default(),
             arg,
             distinct,
@@ -2155,9 +2216,12 @@ impl Catalog {
                     } else {
                         Value::Null
                     }));
-                    // Extrema are duplicate-insensitive, so don't retain their inputs.
+                    // Extrema ignore duplicates and histograms already track unique keys.
                     let seen = (agg.distinct
-                        && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))
+                        && !matches!(
+                            agg.kind,
+                            AggregateKind::Min | AggregateKind::Max | AggregateKind::Histogram
+                        ))
                     .then(|| (Distinct::default(), agg.arg.ty(&columns)));
                     aggregates.push((exprs.len() - 1, agg, seen));
                 }
@@ -2414,10 +2478,18 @@ impl Catalog {
                         continue;
                     }
                 }
-                agg.update(&mut out.rows[index][*i], value, types[*i].clone())?;
+                agg.update(index, &mut out.rows[index][*i], value, types[*i].clone())?;
             }
         }
         for (i, agg, _) in aggregates {
+            if agg.kind == AggregateKind::Histogram {
+                let Type::Map(types) = &types[i] else {
+                    unreachable!()
+                };
+                for (row, histogram) in out.rows.iter_mut().zip(agg.histograms) {
+                    row[i] = histogram.finish(types.clone())?;
+                }
+            }
             if agg.kind == AggregateKind::Sum && matches!(types[i], Type::Decimal(..)) {
                 for row in &out.rows {
                     if let Value::Decimal(d) = &row[i]
