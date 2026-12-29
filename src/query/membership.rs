@@ -1025,8 +1025,8 @@ impl Probe {
         }
     }
 
-    fn finish(aggregate: &Aggregate, value: Value) -> Value {
-        match &aggregate.kind {
+    fn finish(aggregate: &AggregateKind, value: Value) -> Value {
+        match aggregate {
             AggregateKind::Reduce(Reduction::Avg { counts, .. }) => {
                 super::reduction::finish_average(&value, counts, 0)
             }
@@ -1034,15 +1034,23 @@ impl Probe {
         }
     }
 
+    // Reset the accumulator per outer row, but share the bound argument
+    // (which may contain a materialized IN lookup).
+    fn reduction(&self) -> Option<(AggregateKind, &Expr)> {
+        self.aggregate
+            .as_ref()
+            .map(|agg| (agg.kind.clone(), &agg.arg))
+    }
+
     fn materialize(&self, rows: &[crate::Row], skip_projection: bool) -> Result<Prepared> {
-        let mut aggregate = self.aggregate.clone();
+        let mut aggregate = self.reduction();
         let mut count: usize = 0;
         let mut value = Value::Null;
         for row in rows {
             if self.matches(row)? {
                 if !skip_projection {
-                    if let Some(agg) = &mut aggregate {
-                        agg.update(&mut value, agg.arg.eval(row)?, self.ty(), row, 0)?;
+                    if let Some((agg, arg)) = &mut aggregate {
+                        agg.update(&mut value, arg.eval(row)?, self.ty(), row, 0)?;
                     } else {
                         let projected = self.projection[0].eval(row)?;
                         if count == 0 {
@@ -1055,7 +1063,7 @@ impl Probe {
         }
         let count = count.min(self.limit);
         if let Some(ty) = self.scalar_type {
-            if let Some(agg) = aggregate {
+            if let Some((agg, _)) = aggregate {
                 let value = if skip_projection || self.limit == 0 {
                     Value::Null
                 } else {
@@ -1081,7 +1089,7 @@ impl Probe {
         if self.limit == 0 {
             return Ok(empty);
         }
-        let mut aggregate = self.aggregate.clone();
+        let mut aggregate = self.reduction();
         let mut result = None;
         let mut joined = Vec::new();
         for inner in self.rows.iter() {
@@ -1099,10 +1107,10 @@ impl Probe {
             if self.scalar_type.is_none() {
                 return Ok(Value::Bool(true));
             }
-            if let Some(agg) = &mut aggregate {
+            if let Some((agg, arg)) = &mut aggregate {
                 agg.update(
                     result.get_or_insert(Value::Null),
-                    agg.arg.eval(row)?,
+                    arg.eval(row)?,
                     self.ty(),
                     row,
                     0,
@@ -1118,7 +1126,7 @@ impl Probe {
                 break;
             }
         }
-        if let Some(agg) = aggregate {
+        if let Some((agg, _)) = aggregate {
             result = Some(Self::finish(&agg, result.unwrap_or(Value::Null)));
         }
         match (result, self.scalar_type) {

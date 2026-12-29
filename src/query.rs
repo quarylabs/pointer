@@ -541,7 +541,9 @@ impl Aggregate {
             _ => Err("expected number in SUM or PRODUCT".into()),
         }
     }
+}
 
+impl AggregateKind {
     fn update(
         &mut self,
         state: &mut Value,
@@ -551,7 +553,7 @@ impl Aggregate {
         group: usize,
     ) -> Result<()> {
         use AggregateKind::*;
-        match &mut self.kind {
+        match self {
             Reduce(kind) => kind.update(state, value, row, group)?,
             Count => {
                 let Value::BigInt(n) = state else {
@@ -576,7 +578,7 @@ impl Aggregate {
                 *state = if *state == Value::Null {
                     value
                 } else {
-                    let op = if matches!(self.kind, Sum) {
+                    let op = if matches!(self, Sum) {
                         Token::Plus
                     } else {
                         Token::Mul
@@ -585,7 +587,7 @@ impl Aggregate {
                 };
             }
             Min | Max => {
-                let better = if matches!(self.kind, Min) {
+                let better = if matches!(self, Min) {
                     std::cmp::Ordering::Less
                 } else {
                     std::cmp::Ordering::Greater
@@ -2674,7 +2676,8 @@ impl Catalog {
                         continue;
                     }
                 }
-                agg.update(&mut out.rows[index][*i], value, types[*i], row, index)?;
+                agg.kind
+                    .update(&mut out.rows[index][*i], value, types[*i], row, index)?;
             }
             Ok(())
         };
