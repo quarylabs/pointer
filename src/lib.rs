@@ -42,6 +42,8 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    // Only a transaction's working catalog holds its ALTER reservations alive.
+    alter_owner: Option<Arc<()>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,

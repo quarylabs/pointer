@@ -63,6 +63,11 @@ impl Transaction {
             if local.is_some_and(|t| t.unchanged_from(base)) {
                 continue;
             }
+            if let Some(table) = local
+                && table.appended_to(base)
+            {
+                table.check_append(self.working.alter_owner.as_ref(), true)?;
+            }
             let current = next
                 .tables
                 .get_mut(name)

@@ -133,6 +133,109 @@ fn no_op_writes_do_not_conflict_with_schema_changes() {
 }
 
 #[test]
+fn pending_storage_alters_block_other_inserts_but_not_reads_or_owner_writes() {
+    for alter in [
+        "add k int",
+        "drop j",
+        "alter j type bigint",
+        "add primary key(i)",
+    ] {
+        let mut a = Session::default();
+        let mut b = a.connect();
+        a.execute("create table t(i int, j int); create table u(i int); begin; insert into t values (1,2)").unwrap();
+        a.execute_one(&format!("alter table t {alter}")).unwrap();
+        assert!(rows(&mut b).is_empty());
+        b.execute_one("insert into u values(1)").unwrap();
+        for insert in ["insert into t values(2,null)", "insert into t values(2,3)"] {
+            assert!(
+                b.execute_one(insert).unwrap_err().contains("conflict"),
+                "{alter}"
+            );
+        }
+        b.execute_one("begin").unwrap();
+        assert!(b.execute_one("insert into t values(3,4)").is_err());
+        b.execute_one("rollback").unwrap();
+        a.execute("insert into t(i) values(2); commit").unwrap();
+        assert_eq!(rows(&mut b).len(), 2);
+        b.execute_one("insert into t(i) values(3)").unwrap();
+    }
+}
+
+#[test]
+fn earlier_appends_cannot_publish_during_alter() {
+    for flush in [false, true] {
+        let mut a = Session::default();
+        let mut b = a.connect();
+        a.execute("create table t(i int); create table u(i int)")
+            .unwrap();
+        b.execute("begin; insert into u values(1); insert into t values(1)")
+            .unwrap();
+        if flush {
+            assert_eq!(rows(&mut b).len(), 1);
+        }
+        a.execute("begin; alter table t add j int").unwrap();
+        assert!(b.execute_one("commit").unwrap_err().contains("conflict"));
+        a.execute_one("commit").unwrap();
+        assert!(rows(&mut b).is_empty());
+        assert!(b.execute_one("select * from u").unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn alter_reservations_end_with_the_transaction() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    for end in ["rollback", "abort", "disconnect", "failed commit"] {
+        let mut a = db.connect();
+        a.execute("begin; alter table t add j int").unwrap();
+        match end {
+            "rollback" => {
+                a.execute_one("rollback").unwrap();
+            }
+            "abort" => {
+                assert!(a.execute_one("select * from missing").is_err());
+                a.execute_one("commit").unwrap();
+            }
+            "disconnect" => drop(a),
+            _ => {
+                a.execute_one("create table u(i int)").unwrap();
+                db.execute_one("create table u(i int)").unwrap();
+                assert!(a.execute_one("commit").is_err());
+            }
+        }
+        db.execute_one("insert into t values(1)").unwrap();
+    }
+}
+
+#[test]
+fn metadata_alter_conflicts_at_commit_not_at_explicit_insert() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("create table t(i int); begin; alter table t rename i to j")
+        .unwrap();
+    b.execute_one("insert into t select * from t").unwrap();
+    b.execute("begin; insert into t values(1)").unwrap();
+    assert!(b.execute_one("commit").unwrap_err().contains("conflict"));
+    a.execute_one("rollback").unwrap();
+    assert!(rows(&mut b).is_empty());
+}
+
+#[test]
+fn failed_or_rolled_back_alter_does_not_block_appends() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("create table t(i int); begin").unwrap();
+    assert!(a.execute_one("alter table t drop missing").is_err());
+    b.execute_one("insert into t values(1)").unwrap();
+    a.execute_one("rollback").unwrap();
+    b.execute("begin; insert into t values(2)").unwrap();
+    a.execute("begin; alter table t add j int; rollback")
+        .unwrap();
+    b.execute_one("commit").unwrap();
+    assert_eq!(rows(&mut a).len(), 2);
+}
+
+#[test]
 fn deleted_row_identity_is_not_reused_across_overlapping_snapshots() {
     let mut a = Session::default();
     let mut b = a.connect();

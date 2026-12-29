@@ -1550,7 +1550,7 @@ impl Catalog {
             data: Output { names, rows },
         })
     }
-    pub(super) fn run(
+    fn run_statement(
         &mut self,
         stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
@@ -1664,6 +1664,10 @@ impl Catalog {
                     data,
                     conflict,
                     returning,
+                )?;
+                table.check_append(
+                    self.alter_owner.as_ref(),
+                    pending.is_none() && !rows.is_empty(),
                 )?;
                 if !updates.is_empty() {
                     Arc::make_mut(table).apply_upsert_updates(updates);

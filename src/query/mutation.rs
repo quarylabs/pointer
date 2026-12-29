@@ -3,11 +3,26 @@ use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
 pub(crate) use conflict::ConflictClause;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+#[derive(Default)]
+struct PendingAlter {
+    owner: Weak<()>,
+    storage_changed: bool,
+}
+
+impl PendingAlter {
+    fn conflicts(&self, owner: Option<&Arc<()>>) -> bool {
+        self.owner.strong_count() != 0
+            && !owner.is_some_and(|id| self.owner.ptr_eq(&Arc::downgrade(id)))
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct StoredTable {
     schema: Arc<()>,
+    // Shared across copy-on-write versions, but not DROP and re-create.
+    alter: Arc<Mutex<PendingAlter>>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
@@ -233,9 +248,25 @@ impl StoredTable {
             defaults,
             constraints: vec![],
             schema: Arc::new(()),
+            alter: Default::default(),
             versions: OnceLock::new(),
             next_id,
         }
+    }
+
+    pub(crate) fn check_append(&self, owner: Option<&Arc<()>>, publishing: bool) -> Result<()> {
+        let alter = self.alter.lock().unwrap();
+        if (publishing || alter.storage_changed) && alter.conflicts(owner) {
+            return Err(format!(
+                "transaction conflict: table {} is being altered",
+                self.display_name
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn appended_to(&self, base: &Self) -> bool {
+        Arc::ptr_eq(&self.alter, &base.alter) && self.next_id > base.next_id
     }
 
     // Until the first edit, row IDs are dense and all revisions are zero.
@@ -625,6 +656,61 @@ impl PendingAppend {
 }
 
 impl Catalog {
+    pub(crate) fn run(
+        &mut self,
+        stmt: super::Statement,
+        pending: Option<&mut Option<PendingAppend>>,
+    ) -> Result<Output> {
+        use super::Statement;
+        let Statement::Mutate(name, change, _) = &stmt else {
+            return self.run_statement(stmt, pending);
+        };
+        if matches!(
+            change,
+            Mutation::Update { .. } | Mutation::Delete(..) | Mutation::DropTable { .. }
+        ) {
+            return self.run_statement(stmt, pending);
+        }
+        let table = self
+            .tables
+            .get(name)
+            .ok_or_else(|| format!("unknown table {name}"))?;
+        let state = table.alter.clone();
+        let mut alter = state.lock().unwrap();
+        if alter.conflicts(self.alter_owner.as_ref()) {
+            return Err(format!(
+                "transaction conflict: table {name} is being altered"
+            ));
+        }
+        if pending.is_none() {
+            return self.run_statement(stmt, pending);
+        }
+
+        let schema = table.schema.clone();
+        let constraints = table.constraints.len();
+        let name = name.clone();
+        let changes_storage = matches!(
+            change,
+            Mutation::Add { .. } | Mutation::DropColumn(_) | Mutation::ChangeType(..)
+        );
+        let staged_drop = matches!(change, Mutation::DropColumn(_));
+        let output = self.run_statement(stmt, pending)?;
+        let table = self.tables.get(&name);
+        // A buffered DROP changes storage before its schema is materialized.
+        if !staged_drop && table.is_some_and(|t| Arc::ptr_eq(&schema, &t.schema)) {
+            return Ok(output);
+        }
+        let owner = self.alter_owner.get_or_insert_with(Default::default);
+        // Layout changes and added constraints block even private inserts.
+        // Metadata-only ALTERs reject competing appends at publication.
+        let storage_changed =
+            changes_storage || table.is_some_and(|t| t.constraints.len() > constraints);
+        alter.storage_changed =
+            storage_changed || (alter.owner.strong_count() != 0 && alter.storage_changed);
+        alter.owner = Arc::downgrade(owner);
+        Ok(output)
+    }
+
     pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
