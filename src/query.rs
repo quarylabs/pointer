@@ -2006,6 +2006,7 @@ impl Catalog {
                 let rows = if let Some((slot, key)) =
                     filter.as_ref().and_then(Expr::integer_equality)
                     && table.types[slot] == Type::Int
+                    && demand.is_none()
                 {
                     *filter = None;
                     table

@@ -122,3 +122,13 @@ fn nested_positional_projection_evaluates_the_rest_of_the_vector() {
             .contains("invalid numeric cast")
     );
 }
+
+#[test]
+fn stored_integer_filter_preserves_source_vector_boundaries() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select range i, cast(range%2048 as int) k from range(6000)")
+        .unwrap();
+    let sql = "select x from (select case when i>=2048 then cast('bad' as bigint) else i end x
+        from t where k=0) a positional join range(1) b limit 1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [vec![BigInt(0)]]);
+}
