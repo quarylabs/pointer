@@ -230,7 +230,7 @@ impl Columns {
     }
 }
 
-fn unique(name: String, used: &mut HashSet<String>) -> String {
+pub(super) fn unique(name: String, used: &mut HashSet<String>) -> String {
     if used.insert(name.to_ascii_lowercase()) {
         return name;
     }

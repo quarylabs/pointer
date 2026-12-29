@@ -244,3 +244,14 @@ fn expansion_is_bounded_before_materializing() {
         .unwrap_err();
     assert!(err.to_string().contains("UNPIVOT row limit"));
 }
+
+#[test]
+fn created_star_disambiguates_retained_names() {
+    let mut s = Session::default();
+    s.execute_one("CREATE TABLE t AS SELECT *, 3 AS id FROM (UNPIVOT (SELECT 1 AS ID,2 a) ON a)")
+        .unwrap();
+    assert_eq!(
+        s.execute_one("SELECT id,id_1 FROM t").unwrap().rows,
+        [vec![Int(1), Int(3)]]
+    );
+}

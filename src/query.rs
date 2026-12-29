@@ -1690,11 +1690,13 @@ impl Catalog {
                     }
                     return Err(format!("table {name} already exists").into());
                 }
+                let expands_star = matches!(q.terms.first(), Some(Term::Select { items, .. })
+                    if items.iter().any(|item| matches!(item, Item::Star | Item::QualifiedStar(_))));
                 let aliases = q.declared_aliases(self);
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
-                    if !seen.insert(col) {
+                    if !expands_star && !seen.insert(col) {
                         return Err(format!("duplicate column {col}").into());
                     }
                 }
@@ -1705,9 +1707,13 @@ impl Catalog {
                         _ => {}
                     }
                 }
+                let mut used = HashSet::new();
                 for name in &mut table.data.names {
                     if let Some(alias) = aliases.get(name) {
                         name.clone_from(alias);
+                    }
+                    if expands_star {
+                        *name = unpivot::unique(std::mem::take(name), &mut used);
                     }
                 }
                 Table::cast_rows(&table.types, &mut table.data.rows)?;
