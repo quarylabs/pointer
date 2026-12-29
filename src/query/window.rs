@@ -301,7 +301,16 @@ impl Window {
                 let partition = &indices[start..end];
                 for (pos, &index) in partition.iter().enumerate() {
                     let offset = lead.offset.eval(rows[index])?.cast(Type::BigInt)?;
-                    let default = lead.default.eval(rows[index])?.cast(ty)?;
+                    let default = match lead.default.eval(rows[index])? {
+                        value
+                            if ty == Type::Bool
+                                && (value.ty().integer()
+                                    || matches!(value.ty(), Type::Float | Type::Double)) =>
+                        {
+                            Value::Bool(value.real()? != 0.0)
+                        }
+                        value => super::membership::coerce(value, ty)?,
+                    };
                     output[index][slot] = match offset {
                         Value::BigInt(n) => shifted(pos, n)
                             .and_then(|target| partition.get(target))

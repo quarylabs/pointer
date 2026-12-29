@@ -375,3 +375,12 @@ fn lead_aliases_resolve_case_insensitively() {
         .is_err()
     );
 }
+
+#[test]
+fn lead_casts_boolean_defaults_to_and_from_numbers() {
+    check(
+        "select lead(true,1,0) over (), lead(false,1,2) over (),
+                lead(3,1,false) over (), lead(true,1,'false') over ()",
+        &["false,true,0,false"],
+    );
+}
