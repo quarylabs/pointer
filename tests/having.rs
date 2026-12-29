@@ -101,3 +101,59 @@ fn guards_short_circuit_scalar_aliases_after_aggregation() {
         .unwrap();
     assert_eq!(result.rows, [vec![Int(1)]]);
 }
+
+#[test]
+fn group_by_all_adds_only_referenced_inputs() {
+    let mut db = Session::default();
+    let results = db.execute(
+        "select * from (select 1) t0(c0) group by c0 having c0>0;
+         select c0 from (select 1) t0(c0) group by all having c0>0;
+         select c0 from (select 1,1 union all select 1,2) t0(c0,c1) group by all order by c0;
+         select c0 from (select 1,1 union all select 1,2) t0(c0,c1) group by all having c1>0 order by c0;
+         select distinct a from (values (1,1),(1,2)) t(a,b) group by all having b>0;"
+    ).unwrap();
+    for result in &results[..3] {
+        assert_eq!(result.rows, [vec![Int(1)]]);
+    }
+    assert_eq!(results[3].names, ["c0"]);
+    assert_eq!(results[3].rows, [vec![Int(1)], vec![Int(1)]]);
+    assert_eq!(results[4].rows, [vec![Int(1)]]);
+}
+
+#[test]
+fn group_by_all_keeps_hidden_keys_separate_from_aggregate_arguments() {
+    let mut db = Session::default();
+    let results = db
+        .execute(
+            "select a, count(*) as n from
+            (values (1,1,5,1),(1,1,7,1),(1,2,9,1),(1,2,10,2),(1,2,11,null)) t(a,b,v,c)
+         group by all having t.c>0 and b in (1,2) and sum(v)>=9 and n>0 order by all;
+         select a as b, count(*) from (values (1,2),(1,3)) t(a,b) group by all having b=1;
+         select a%2 as k, count(*) from (values (1),(3),(4)) t(a) group by all having k=1;
+         select count(*) from range(0) group by all having count(*)=0;
+         select count(*) from range(3) t(x) group by all having x>0;
+         select * from (values (1,2),(1,2),(1,null)) t(a,b) group by all order by all;",
+        )
+        .unwrap();
+    assert_eq!(
+        results[0].rows,
+        [
+            vec![Int(1), BigInt(1)],
+            vec![Int(1), BigInt(1)],
+            vec![Int(1), BigInt(2)]
+        ]
+    );
+    for result in &results[1..3] {
+        assert_eq!(result.rows, [vec![Int(1), BigInt(2)]]);
+    }
+    assert_eq!(results[3].rows, [vec![BigInt(0)]]);
+    assert_eq!(results[4].rows, [vec![BigInt(1)], vec![BigInt(1)]]);
+    assert_eq!(results[5].rows, [vec![Int(1), Int(2)], vec![Int(1), Null]]);
+    for sql in [
+        "select a from (values (1,2)) t(a,b) group by a having b>0",
+        "select a from (values (1,2)) t(a,b) group by all having missing>0",
+        "select a%2 from (values (1),(3)) t(a) group by all having a%2=1",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+    }
+}

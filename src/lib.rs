@@ -371,28 +371,8 @@ impl Expr {
         input_width: usize,
         columns: &[Type],
     ) -> Result<()> {
-        match self {
-            Self::In(p) => p.bind(
-                |x| x.bind_scope(names, aliases, offset, input_width, columns),
-                columns,
-            )?,
-            Self::Case(case) => case.bind(
-                |x| x.bind_scope(names, aliases, offset, input_width, columns),
-                columns,
-            )?,
-            Self::Coalesce(args, ty) => {
-                for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
-                }
-                *ty = conditional::result_type(args.iter(), columns)?;
-            }
-            Self::Regex(call) => {
-                call.bind_pattern()?;
-                for arg in &mut call.args {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
-                }
-            }
-            Self::Column(qualifier, name) => {
+        self.bind_with(
+            &mut |qualifier, name| {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
@@ -408,24 +388,51 @@ impl Expr {
                 } else {
                     return Err(format!("unknown column {name}"));
                 };
-                *self = Self::Slot(offset + slot);
+                Ok(offset + slot)
+            },
+            columns,
+        )
+    }
+
+    fn bind_with(
+        &mut self,
+        resolve: &mut impl FnMut(&Option<String>, &str) -> Result<usize>,
+        columns: &[Type],
+    ) -> Result<()> {
+        match self {
+            Self::In(p) => p.bind(|x| x.bind_with(resolve, columns), columns)?,
+            Self::Case(case) => case.bind(|x| x.bind_with(resolve, columns), columns)?,
+            Self::Coalesce(args, ty) => {
+                for arg in args.iter_mut() {
+                    arg.bind_with(resolve, columns)?;
+                }
+                *ty = conditional::result_type(args.iter(), columns)?;
+            }
+            Self::Regex(call) => {
+                call.bind_pattern()?;
+                for arg in &mut call.args {
+                    arg.bind_with(resolve, columns)?;
+                }
+            }
+            Self::Column(qualifier, name) => {
+                *self = Self::Slot(resolve(qualifier, name)?);
             }
             Self::Concat(args) | Self::Like(_, args) => {
                 for arg in args {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_with(resolve, columns)?;
                 }
             }
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?
+                x.bind_with(resolve, columns)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_scope(names, aliases, offset, input_width, columns)?;
+                    x.bind_with(resolve, columns)?;
                 }
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.bind_scope(names, aliases, offset, input_width, columns)?;
-                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                l.bind_with(resolve, columns)?;
+                r.bind_with(resolve, columns)?;
             }
             _ => {}
         }

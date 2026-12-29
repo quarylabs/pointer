@@ -48,6 +48,20 @@ impl Predicate {
         }
     }
 
+    pub(super) fn bind_all(
+        &mut self,
+        resolve: &mut impl FnMut(&Option<String>, &str) -> Result<usize>,
+        columns: &[crate::Type],
+    ) -> Result<()> {
+        match self {
+            Self::And(l, r) | Self::Or(l, r) => {
+                l.bind_all(resolve, columns)?;
+                r.bind_all(resolve, columns)
+            }
+            Self::Leaf(expr, _) => expr.bind_with(resolve, columns),
+        }
+    }
+
     pub(super) fn matches(
         &self,
         eval: &mut impl FnMut(&Expr, &[usize]) -> Result<bool>,

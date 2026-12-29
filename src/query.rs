@@ -319,7 +319,8 @@ impl<C> SortKey<C> {
     }
 }
 pub(super) struct GroupBy {
-    key: Expr,
+    // None denotes GROUP BY ALL.
+    key: Option<Expr>,
     having: Option<window::Predicate>,
     hidden: usize,
 }
@@ -1194,7 +1195,11 @@ impl Parser {
                 };
                 let group = if self.keyword("group") {
                     self.require("by")?;
-                    let key = self.expr(0, 0)?;
+                    let key = if self.keyword("all") {
+                        None
+                    } else {
+                        Some(self.expr(0, 0)?)
+                    };
                     let mut group = GroupBy {
                         key,
                         having: None,
@@ -2125,8 +2130,9 @@ impl Catalog {
             }
             input
         };
+        let all = group.as_ref().is_some_and(|g| g.key.is_none());
         let (mut group, mut having, hidden_aggregates) = match group {
-            Some(group) => (Some(group.key), group.having, group.hidden),
+            Some(group) => (group.key, group.having, group.hidden),
             None => (None, None, 0),
         };
         let mut group_output = None;
@@ -2264,7 +2270,63 @@ impl Catalog {
             _ => None,
         };
         let width = exprs.len() - hidden_aggregates;
-        if let Some(predicate) = &mut having {
+        let mut all_keys = vec![];
+        let mut hidden_inputs = vec![];
+        if all {
+            let mut projected = vec![None; columns.len()];
+            for (i, expr) in exprs[..width].iter().enumerate() {
+                if !expr.depends_only_on(columns.len()) {
+                    all_keys.push(i);
+                    if let Expr::Slot(slot) = expr {
+                        projected[*slot] = Some(i);
+                    }
+                }
+            }
+            if let Some(predicate) = &mut having {
+                // Hidden aggregates precede outputs; input slots follow both.
+                let mut scope = types.clone();
+                scope.rotate_right(hidden_aggregates);
+                scope.extend_from_slice(&columns);
+                let mut used = vec![false; columns.len()];
+                predicate.bind_all(
+                    &mut |qualifier, name| {
+                        let input =
+                            super::Binding::lookup(&names, qualifier, name)?.map(|(_, slot)| slot);
+                        if let Some(i) = input.and_then(|slot| projected[slot]) {
+                            return Ok(hidden_aggregates + i);
+                        }
+                        if qualifier.as_deref().is_none_or(|q| q == "alias")
+                            && let Some(alias) = aliases.iter().find(|a| a.name == name)
+                        {
+                            return Ok(hidden_aggregates + alias.slot);
+                        }
+                        let slot = input.ok_or_else(|| format!("unknown column {name}"))?;
+                        used[slot] = true;
+                        Ok(types.len() + slot)
+                    },
+                    &scope,
+                )?;
+                // A repeated computed group must match as a whole before
+                // adding its operands as hidden keys.
+                if used.contains(&true)
+                    && all_keys.iter().any(|&i| !matches!(exprs[i], Expr::Slot(_)))
+                {
+                    return Err(
+                        "HAVING-only inputs with computed GROUP BY ALL keys are unsupported".into(),
+                    );
+                }
+                for (slot, _) in used.iter().enumerate().filter(|(_, used)| **used) {
+                    hidden_inputs.push(slot);
+                    all_keys.push(exprs.len());
+                    exprs.push(Expr::Slot(slot));
+                    types.push(columns[slot]);
+                }
+                out.names.truncate(width);
+            }
+            if all_keys.iter().any(|&i| types[i] == Type::Mixed) {
+                return Err("unsupported mixed GROUP BY types".into());
+            }
+        } else if let Some(predicate) = &mut having {
             // Predicate scope: hidden aggregates, SELECT outputs, then the
             // grouped input (even when it isn't projected). Only that input
             // can take precedence over a SELECT alias.
@@ -2308,7 +2370,7 @@ impl Catalog {
                 windows.push((exprs.len() + i, window));
             }
         }
-        if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
+        if !windows.is_empty() && (all || group.is_some() || !aggregates.is_empty()) {
             return Err("ranking over grouped results requires a derived table".into());
         }
         let group_type = group.as_ref().map(|key| key.ty(&columns));
@@ -2320,6 +2382,13 @@ impl Catalog {
             let slot = group_slot.unwrap_or(columns.len());
             if !exprs.iter().all(|x| x.depends_only_on(slot)) {
                 return Err("ungrouped column in projection".into());
+            }
+        } else if all {
+            if all_keys.is_empty()
+                && (!aggregates.is_empty() || having.is_some())
+                && !self.schema_only
+            {
+                out.rows.push(project(&[])?);
             }
         } else if !aggregates.is_empty() {
             if aggregates.len() != exprs.len() {
@@ -2333,8 +2402,10 @@ impl Catalog {
             types.truncate(width);
             return Ok(Table { types, data: out });
         }
+        let grouped = group.is_some() || !all_keys.is_empty();
+        let plain = !grouped && aggregates.is_empty() && having.is_none();
         // Reject a known oversized UNION before widening its next branch.
-        if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
+        if filter.is_none() && plain && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
         }
         if !windows.is_empty() {
@@ -2375,7 +2446,7 @@ impl Catalog {
                 .iter()
                 .enumerate()
                 .all(|(i, expr)| matches!(expr, Expr::Slot(j) if *j == i))
-            && (group.is_none() || group_slot.is_some_and(|slot| columns[slot] != Type::Double))
+            && (!grouped || group_slot.is_some_and(|slot| columns[slot] != Type::Double))
         {
             out.rows = if let Some(slot) = group_slot {
                 group_identity(rows, slot, columns[slot])?
@@ -2384,7 +2455,7 @@ impl Catalog {
             };
             return Ok(Table { types, data: out });
         }
-        if group.is_none() && aggregates.is_empty() {
+        if plain {
             out.rows = rows.into_owned();
             self.threads.for_rows(&mut out.rows, |_, chunk| {
                 for row in chunk {
@@ -2404,7 +2475,8 @@ impl Catalog {
             }
             return Ok(Table { types, data: out });
         }
-        if group.is_none()
+        if !all
+            && group.is_none()
             && filter.is_none()
             && let Some(values) = aggregates
                 .iter()
@@ -2415,13 +2487,28 @@ impl Catalog {
             return Ok(Table { types, data: out });
         }
         let mut groups = HashMap::new();
+        let mut tuples = HashMap::new();
         let mut visit = |row: &super::Row| -> Result<()> {
             if let Some(x) = &filter
                 && !x.matches_filter(row, true)?
             {
                 return Ok(());
             }
-            let index = if let Some(key) = &group {
+            let index = if !all_keys.is_empty() {
+                let mut output = project(row)?;
+                let mut key = Vec::with_capacity(all_keys.len());
+                for &i in &all_keys {
+                    if types[i] == Type::Double {
+                        output[i] =
+                            std::mem::replace(&mut output[i], Value::Null).cast(Type::Double)?;
+                    }
+                    key.push(GroupKey::typed(&output[i], types[i]));
+                }
+                *tuples.entry(key).or_insert_with(|| {
+                    out.rows.push(output);
+                    out.rows.len() - 1
+                })
+            } else if let Some(key) = &group {
                 let value = if let Some(slot) = group_slot {
                     &row[slot]
                 } else if group_type == Some(Type::Double) {
@@ -2489,7 +2576,7 @@ impl Catalog {
                 continue;
             }
             if types[i] == Type::Double
-                && (group.is_some()
+                && (grouped
                     || agg.distinct
                     || matches!(agg.kind, AggregateKind::Max | AggregateKind::Reduce(_)))
             {
@@ -2501,6 +2588,10 @@ impl Catalog {
         if let Some(predicate) = having {
             types.truncate(width);
             let mut input = vec![Value::Null; columns.len()];
+            // Reuse one sparse predicate row rather than storing all input columns per group.
+            let mut scope = hidden_inputs.last().map_or_else(Vec::new, |last| {
+                vec![Value::Null; width + hidden_aggregates + last + 1]
+            });
             let mut kept = 0;
             for i in 0..out.rows.len() {
                 let row = &mut out.rows[i];
@@ -2509,13 +2600,20 @@ impl Catalog {
                 if let Some(slot) = group_slot {
                     input[slot] = row[width + hidden_aggregates].clone();
                 }
+                if !hidden_inputs.is_empty() {
+                    let start = width + hidden_aggregates;
+                    scope[..start].clone_from_slice(&row[..start]);
+                    for (j, &slot) in hidden_inputs.iter().enumerate() {
+                        scope[start + slot] = row[start + j].clone();
+                    }
+                }
                 if predicate.matches(&mut |leaf, slots| {
                     for &slot in slots {
                         if let Ok(i) = deferred.binary_search_by_key(&slot, |(index, _)| *index) {
                             row[hidden_aggregates + slot] = deferred[i].1.eval(&input)?;
                         }
                     }
-                    leaf.matches_filter(row, true)
+                    leaf.matches_filter(if scope.is_empty() { row } else { &scope }, true)
                 })? {
                     row[..width + hidden_aggregates].rotate_left(hidden_aggregates);
                     row.truncate(width);
