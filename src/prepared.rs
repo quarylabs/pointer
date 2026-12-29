@@ -177,7 +177,7 @@ impl Session {
                         .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
                     slot.get_or_init(|| value.clone());
                 }
-                return self.run(command);
+                return self.run_scoped(command);
             }
         }
         Ok(Output::default())

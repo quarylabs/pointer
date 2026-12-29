@@ -122,7 +122,7 @@ impl Session {
         setting.scope(|| self.run_scoped(command))
     }
 
-    fn run_scoped(&mut self, command: Command) -> Result<Output> {
+    pub(super) fn run_scoped(&mut self, command: Command) -> Result<Output> {
         match command {
             Command::Checkpoint => {
                 if self.transaction.is_some() {
