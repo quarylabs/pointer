@@ -117,7 +117,12 @@ fn validates_before_scanning_and_rejects_unsupported_modifiers() {
         "first(i order by missing)",
         "last(i order by i nulls)",
         "any_value(i order by i) filter (where missing)",
-        "avg(i order by i)",
+        "avg(i order by missing)",
+        "avg(missing order by i)",
+        "avg(i order by i nulls)",
+        "avg(i order by 'x')",
+        "avg('x' order by i)",
+        "avg(i, i order by i)",
         "avg(distinct i)",
         "product()",
         "string_agg(i,i)",
@@ -127,6 +132,81 @@ fn validates_before_scanning_and_rejects_unsupported_modifiers() {
             db.execute_one(&format!("select {call} from range(0) t(i)"))
                 .is_err(),
             "{call}"
+        );
+    }
+}
+
+#[test]
+fn ordered_averages_accumulate_in_independent_key_order() {
+    assert_eq!(
+        Session::default()
+            .execute_one(
+                "select avg(i order by i desc) from (values (9007199254740993),(0),(0)) t(i)"
+            )
+            .unwrap()
+            .rows,
+        [vec![Real(3002399751580331.)]]
+    );
+    let result = Session::default()
+        .execute_one(
+            "select avg(v order by k), avg(v order by k desc), avg(v),
+                    mean(v order by k), first(v order by k desc), last(v)
+             from (values (1e16,1),(1e0,3),(-1e16,2)) t(v,k)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Real(1. / 3.),
+            Real(0.),
+            Real(0.),
+            Real(1. / 3.),
+            Real(1.),
+            Real(-1e16)
+        ]]
+    );
+}
+
+#[test]
+fn ordered_averages_skip_null_values_not_null_keys() {
+    let mut db = Session::default();
+    db.execute_one("set default_null_order='nulls_first'")
+        .unwrap();
+    let result = db
+        .execute_one(
+            "select g, avg(v order by t.k nulls last, n+1), avg(v order by k, n+1),
+                   avg(v order by k nulls last, n desc)
+         from (values (1,1e16,1,1),(2,NULL,1,2),(1,1e0,NULL,3),
+                      (1,-1e16,1,4),(1,NULL,1,5),(3,4e0,2,6),
+                      (4,1e16,1,1),(4,1e0,1,3),(4,-1e16,1,2)) t(g,v,k,n)
+         group by g order by g",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Int(1), Real(1. / 3.), Real(0.), Real(1. / 3.)],
+            vec![Int(2), Null, Null, Null],
+            vec![Int(3), Real(4.), Real(4.), Real(4.)],
+            vec![Int(4), Real(1. / 3.), Real(1. / 3.), Real(0.)],
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select avg(i order by i) from range(0) t(i)")
+            .unwrap()
+            .rows,
+        [vec![Null]]
+    );
+}
+
+#[test]
+fn ordered_average_evaluates_keys_even_for_direct_columns_and_nulls() {
+    for value in ["1", "NULL"] {
+        let sql =
+            format!("select avg(i order by cast(s as int)) from (values ({value},'bad')) t(i,s)");
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap_err(),
+            "invalid numeric cast"
         );
     }
 }

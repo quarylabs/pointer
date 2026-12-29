@@ -405,7 +405,7 @@ impl Aggregate {
                 Value::BigInt(n)
             }
             (
-                AggregateKind::Sum | AggregateKind::Reduce(Reduction::Avg { .. }),
+                AggregateKind::Sum | AggregateKind::Reduce(Reduction::Avg { order: None, .. }),
                 Expr::Slot(i),
                 false,
             ) if matches!(columns[*i], Type::Int | Type::BigInt | Type::Null) => {
@@ -2072,22 +2072,8 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names, &columns)?;
-                    if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
-                        if let Some(predicate) = &mut position.filter {
-                            predicate.bind(&names, &columns)?;
-                        }
-                        for key in &mut position.keys {
-                            let (expr, ty) = &mut key.column;
-                            expr.bind(&names, &columns)?;
-                            *ty = expr.ty(&columns);
-                            if *ty == Type::Mixed {
-                                return Err("invalid aggregate order key type".into());
-                            }
-                        }
-                    }
-                    if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
-                    {
-                        key.bind(&names, &columns)?;
+                    if let AggregateKind::Reduce(reduction) = &mut agg.kind {
+                        reduction.bind_inputs(&names, &columns)?;
                     }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
@@ -2304,9 +2290,12 @@ impl Catalog {
             Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
-        for (i, agg, _) in aggregates {
-            if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
+        for (i, mut agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::Avg { counts, order, .. }) = &mut agg.kind {
                 for (group, row) in out.rows.iter_mut().enumerate() {
+                    if let Some(order) = order {
+                        row[i] = order.sum(group)?;
+                    }
                     row[i] = match row[i] {
                         Value::Null => continue,
                         Value::HugeInt(sum) => {

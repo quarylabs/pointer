@@ -18,6 +18,7 @@ pub(crate) enum Reduction {
     Avg {
         counts: Vec<usize>,
         integer: bool,
+        order: Option<Box<AverageOrder>>,
     },
     Positional(Box<Position>),
     BoolAnd,
@@ -50,10 +51,70 @@ enum Endpoint {
     AnyValue,
 }
 
+struct AggregateKeys(Vec<super::SortKey<(Expr, Type)>>);
+
+impl AggregateKeys {
+    fn bind(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<()> {
+        for key in &mut self.0 {
+            let (expr, ty) = &mut key.column;
+            expr.bind(names, columns)?;
+            *ty = expr.ty(columns);
+            if *ty == Type::Mixed {
+                return Err("invalid aggregate order key type".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&self, row: &[Value]) -> Result<Vec<Value>> {
+        self.0
+            .iter()
+            .map(|key| key.column.0.eval(row)?.cast(key.column.1))
+            .collect()
+    }
+
+    fn compare(&self, a: &[Value], b: &[Value]) -> std::cmp::Ordering {
+        self.0
+            .iter()
+            .enumerate()
+            .map(|(i, key)| key.compare_as(&a[i], &b[i], key.column.1))
+            .find(|order| !order.is_eq())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }
+}
+
+pub(crate) struct AverageOrder {
+    keys: AggregateKeys,
+    groups: Vec<Vec<(Vec<Value>, Value)>>,
+}
+
+impl AverageOrder {
+    pub(super) fn sum(&mut self, group: usize) -> Result<Value> {
+        let Some(rows) = self.groups.get_mut(group) else {
+            return Ok(Value::Null);
+        };
+        rows.sort_by(|a, b| self.keys.compare(&a.0, &b.0));
+        let mut sum = Value::Null;
+        for (_, value) in rows.drain(..) {
+            add_average(&mut sum, value)?;
+        }
+        Ok(sum)
+    }
+}
+
+fn add_average(state: &mut Value, value: Value) -> Result<()> {
+    *state = if *state == Value::Null {
+        value
+    } else {
+        state.clone().binary(&Token::Plus, value)?
+    };
+    Ok(())
+}
+
 pub(crate) struct Position {
     endpoint: Endpoint,
-    pub(super) keys: Vec<super::SortKey<(Expr, Type)>>,
-    pub(super) filter: Option<Expr>,
+    keys: AggregateKeys,
+    filter: Option<Expr>,
     best: Vec<Option<Vec<Value>>>,
 }
 
@@ -65,11 +126,7 @@ impl Position {
         row: &[Value],
         group: usize,
     ) -> Result<()> {
-        let candidate = self
-            .keys
-            .iter()
-            .map(|key| key.column.0.eval(row)?.cast(key.column.1))
-            .collect::<Result<Vec<_>>>()?;
+        let candidate = self.keys.evaluate(row)?;
         if let Some(filter) = &self.filter
             && !filter.matches_filter(row, true)?
         {
@@ -84,15 +141,11 @@ impl Position {
         let last = self.endpoint == Endpoint::Last;
         if let Some(best) = &self.best[group] {
             // Ordered endpoints keep the first tie, like arg_min_null/arg_max_null.
-            let order = self
-                .keys
-                .iter()
-                .enumerate()
-                .map(|(i, key)| key.compare_as(&candidate[i], &best[i], key.column.1))
-                .find(|order| !order.is_eq());
-            let better = match order {
-                Some(order) => order.is_gt() == last,
-                None => last && self.keys.is_empty(),
+            let order = self.keys.compare(&candidate, best);
+            let better = if order.is_eq() {
+                last && self.keys.0.is_empty()
+            } else {
+                order.is_gt() == last
             };
             if !better {
                 return Ok(());
@@ -105,8 +158,7 @@ impl Position {
 }
 
 impl Parser {
-    fn positional(&mut self, endpoint: Endpoint) -> Result<Option<Aggregate>> {
-        let arg = self.expr(0, 0)?;
+    fn aggregate_keys(&mut self) -> Result<AggregateKeys> {
         let mut keys = vec![];
         if self.keyword("order") {
             self.require("by")?;
@@ -119,6 +171,12 @@ impl Parser {
             }
         }
         self.expect(Token::RParen)?;
+        Ok(AggregateKeys(keys))
+    }
+
+    fn positional(&mut self, endpoint: Endpoint) -> Result<Option<Aggregate>> {
+        let arg = self.expr(0, 0)?;
+        let keys = self.aggregate_keys()?;
         let filter = if self.function("filter") {
             self.keyword("where");
             let predicate = self.expr(0, 0)?;
@@ -139,10 +197,22 @@ impl Parser {
     }
     pub(super) fn reduction(&mut self) -> Result<Option<Aggregate>> {
         let kind = if self.function("avg") || self.function("mean") {
-            Reduction::Avg {
-                counts: vec![],
-                integer: false,
-            }
+            let arg = self.expr(0, 0)?;
+            let keys = self.aggregate_keys()?;
+            let order = (!keys.0.is_empty()).then(|| {
+                Box::new(AverageOrder {
+                    keys,
+                    groups: vec![],
+                })
+            });
+            return Ok(Some(Aggregate::reduction(
+                arg,
+                Reduction::Avg {
+                    counts: vec![],
+                    integer: false,
+                    order,
+                },
+            )));
         } else if self.function("first") || self.function("arbitrary") {
             return self.positional(Endpoint::First);
         } else if self.function("last") {
@@ -202,6 +272,36 @@ impl Parser {
 }
 
 impl Reduction {
+    pub(super) fn bind_inputs(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<()> {
+        match self {
+            Self::Positional(position) => {
+                if let Some(predicate) = &mut position.filter {
+                    predicate.bind(names, columns)?;
+                }
+                position.keys.bind(names, columns)?;
+            }
+            Self::Avg {
+                order: Some(order), ..
+            } => {
+                order.keys.bind(names, columns)?;
+                for key in &order.keys.0 {
+                    let (expr, ty) = &key.column;
+                    if *ty == Type::TextList {
+                        return Err("invalid aggregate order key type".into());
+                    }
+                    if let Expr::Literal(value) = expr
+                        && value.integer().is_none()
+                    {
+                        return Err("ORDER BY non-integer literal has no effect".into());
+                    }
+                }
+            }
+            Self::ArgExtreme { key, .. } => key.bind(names, columns)?,
+            _ => (),
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
             Self::Avg { integer, .. } => {
@@ -249,8 +349,15 @@ impl Reduction {
                     *state = value;
                 }
             }
-            _ if value == Value::Null => (),
-            Self::Avg { counts, integer } => {
+            Self::Avg {
+                counts,
+                integer,
+                order,
+            } => {
+                let keys = order.as_ref().map(|o| o.keys.evaluate(row)).transpose()?;
+                if value == Value::Null {
+                    return Ok(());
+                }
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);
                 }
@@ -260,12 +367,16 @@ impl Reduction {
                 } else {
                     Type::Double
                 })?;
-                *state = if *state == Value::Null {
-                    n
+                if let (Some(order), Some(keys)) = (order, keys) {
+                    if group >= order.groups.len() {
+                        order.groups.resize_with(group + 1, Vec::new);
+                    }
+                    order.groups[group].push((keys, n));
                 } else {
-                    state.clone().binary(&Token::Plus, n)?
-                };
+                    add_average(state, n)?;
+                }
             }
+            _ if value == Value::Null => (),
             Self::BoolAnd | Self::BoolOr => {
                 let Value::Bool(b) = value else {
                     return Err("expected boolean argument".into());
