@@ -154,3 +154,11 @@ fn invalid_positions_and_ungrouped_operands_fail_on_empty_input() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn computed_positions_use_bound_double_inputs_before_division() {
+    let out = Session::default()
+        .execute_one("select x,x//2,count(*) from (values(3),(3::double)) t(x) group by 1,2")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Real(3.0), Real(1.5), BigInt(2)]]);
+}

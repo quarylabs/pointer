@@ -1,5 +1,6 @@
 use super::{Expr, GroupKey, Parser, Result, Token, Type, Value, check_union_size};
 use crate::{Binding, Row};
+use std::borrow::Cow;
 use std::collections::{HashMap, hash_map::Entry};
 
 const MAX_SETS: usize = 65_535;
@@ -173,8 +174,18 @@ pub(super) fn aggregate_sets(
         for (i, &row) in selected.iter().enumerate() {
             let mut key = Vec::new();
             key.try_reserve_exact(set.len()).map_err(memory_error)?;
+            // VALUES may retain integer storage for DOUBLE inputs. Widen before
+            // key arithmetic (notably //), without changing aggregate inputs.
+            let mut input = Cow::Borrowed(row.as_slice());
+            if !grouping.computed.is_empty() {
+                for (slot, &ty) in columns.iter().enumerate() {
+                    if ty == Type::Double && !matches!(row[slot], Value::Real(_) | Value::Null) {
+                        input.to_mut()[slot] = row[slot].clone().cast(ty)?;
+                    }
+                }
+            }
             for (slot, (expr, ty)) in grouping.computed.iter().enumerate() {
-                let value = expr.eval(row)?;
+                let value = expr.eval(&input)?;
                 projected[columns.len() + slot] = if *ty == Type::Double {
                     value.cast(*ty)?
                 } else {
