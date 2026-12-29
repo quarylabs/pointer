@@ -44,6 +44,8 @@ fn aliases_and_quoted_text_are_not_separators() {
         ("1/*1_2*/_2", "_2", Int(1)),
         ("1_2_foo", "_foo", Int(12)),
         ("1_2L", "l", Int(12)),
+        ("1_2e3 e4", "e4", Real(12000.0)),
+        ("1_2e3e_4", "e_4", Real(12000.0)),
         ("1_2 as _3", "_3", Int(12)),
         ("1_2 \"3_4\"", "3_4", Int(12)),
     ] {
@@ -69,6 +71,14 @@ fn aliases_and_quoted_text_are_not_separators() {
 
 #[test]
 fn malformed_numbers_do_not_become_valid_arithmetic() {
+    for expr in ["1_2e+3e4", "1_2e3E-4", "1e0_2e4"] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select {expr}"))
+                .is_err(),
+            "{expr}"
+        );
+    }
     for expr in ["1__2", "1_", "1._2", "1_.2", "1e_2", "1_2.3_4.", "1_2e+_3"] {
         assert!(
             Session::default()

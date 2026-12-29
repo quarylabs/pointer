@@ -11,8 +11,9 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>> {
         .map_err(|e| e.to_string())?;
     static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
         let digits = "[0-9](?:_?[0-9])*";
+        let exponent = format!("[eE][+-]?{digits}");
         Regex::new(&format!(
-            r"^(?:{digits}(?:\.(?:{digits})?)?|\.{digits})(?:[eE][+-]?{digits})?"
+            r"^(?:{digits}(?:\.(?:{digits})?)?|\.{digits})(?:{exponent}({exponent})?)?"
         ))
         .unwrap()
     });
@@ -41,7 +42,11 @@ pub(super) fn tokenize(sql: &str) -> Result<Vec<Token>> {
         if offset < copied {
             continue;
         }
-        if let Some(number) = NUMBER.find(&sql[offset..]) {
+        if let Some(parts) = NUMBER.captures(&sql[offset..]) {
+            if parts.get(1).is_some() {
+                return Err("repeated numeric exponent".into());
+            }
+            let number = parts.get(0).unwrap();
             normalized.push_str(&sql[copied..offset]);
             normalized.extend(number.as_str().chars().filter(|&c| c != '_'));
             copied = offset + number.end();
