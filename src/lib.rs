@@ -50,6 +50,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    generated_refs: Option<Vec<usize>>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -181,6 +182,9 @@ impl Parser {
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
+                    if let Some(refs) = &mut self.generated_refs {
+                        refs.push(self.tokens.len());
+                    }
                     if self.eat(Token::Period) {
                         Expr::Column(Some(name), self.ident()?)
                     } else {

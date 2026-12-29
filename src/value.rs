@@ -155,6 +155,16 @@ impl Value {
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
+        if t == Type::Bool {
+            return Ok(Self::Bool(match self {
+                Self::Text(s) => match s.to_ascii_lowercase().as_str() {
+                    "true" | "t" | "yes" | "y" | "on" | "1" => true,
+                    "false" | "f" | "no" | "n" | "off" | "0" => false,
+                    _ => return Err("invalid boolean cast".into()),
+                },
+                _ => self.real()? != 0.0,
+            }));
+        }
         if t.integer() {
             if let Some(n) = self.integer() {
                 return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());

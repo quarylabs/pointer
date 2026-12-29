@@ -93,14 +93,19 @@ impl StoredTable {
         if let Some(update) = clause.update {
             let mut bindings = self.bindings(name);
             let width = bindings.len();
-            bindings.extend(self.bindings("excluded").into_iter().map(|mut b| {
-                b.visible = None;
-                b.offset(width)
-            }));
+            bindings.extend(
+                self.bindings("excluded")
+                    .into_iter()
+                    .filter(|b| !self.generated.contains(b.slot))
+                    .map(|mut b| {
+                        b.visible = None;
+                        b.offset(width)
+                    }),
+            );
             let columns = self.table.types.repeat(2);
             let bind = |expr: &mut Expr| expr.bind(&bindings, &columns);
             for (col, expr) in update.assignments {
-                let slot = self.slot(&col)?;
+                let slot = self.update_slot(&col)?;
                 if assignments.iter().any(|(i, _)| *i == slot) {
                     return Err(format!("duplicate assignment to {col}"));
                 }
@@ -145,6 +150,7 @@ impl StoredTable {
                     continue;
                 }
                 let mut input = stored[i].clone();
+                self.generated.fill(&mut input, &self.table.types)?;
                 input.extend(row);
                 if let Some(expr) = &filter
                     && !expr.matches_filter(&input, true)?
@@ -155,6 +161,7 @@ impl StoredTable {
                 for (slot, expr) in &assignments {
                     updated[*slot] = expr.eval(&input)?.cast(self.table.types[*slot])?;
                 }
+                self.generated.read(&updated, &self.table.types)?;
                 updates.insert(i, updated);
             }
         }
@@ -169,7 +176,7 @@ impl StoredTable {
         }
         if !projection.exprs.is_empty() {
             for row in updates.values().chain(&inserts) {
-                projection.push(row)?;
+                projection.push(&self.generated.read(row, &self.table.types)?)?;
             }
         }
         projection.set_count(updates.len() + inserts.len())?;

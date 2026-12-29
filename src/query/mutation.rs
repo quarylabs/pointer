@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 #[derive(Clone)]
 pub(crate) struct StoredTable {
     schema: Arc<()>,
+    pub(super) generated: super::generated::Plan,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
@@ -104,6 +105,9 @@ impl Projection {
     }
 
     fn push(&mut self, row: &[Value]) -> Result<()> {
+        if self.exprs.is_empty() {
+            return Ok(());
+        }
         self.result.rows.push(
             self.exprs
                 .iter()
@@ -135,7 +139,7 @@ pub(crate) enum Mutation {
         default: Option<Expr>,
         if_missing: bool,
     },
-    DropColumn(String),
+    DropColumn(String, bool),
     ChangeType(String, Type, Option<Expr>),
     Default(String, Option<Expr>),
 }
@@ -177,7 +181,7 @@ impl Parser {
         }
         if self.keyword("drop") {
             self.keyword("column");
-            return Ok(Mutation::DropColumn(self.ident()?));
+            return Ok(Mutation::DropColumn(self.ident()?, self.keyword("cascade")));
         }
         self.require("alter")?;
         self.keyword("column");
@@ -232,6 +236,7 @@ impl StoredTable {
             table,
             defaults,
             constraints: vec![],
+            generated: Default::default(),
             schema: Arc::new(()),
             versions: OnceLock::new(),
             next_id,
@@ -326,6 +331,9 @@ impl StoredTable {
             return Err("multiple primary keys".into());
         }
         let key = def.bind(&self.table.data.names)?;
+        if self.generated.slots().any(|i| key.includes(i)) {
+            return Err("Binder Error: Constraints on generated columns are not supported".into());
+        }
         key.check(self.table.data.rows.iter())?;
         self.constraints.push(key);
         Ok(())
@@ -340,9 +348,19 @@ impl StoredTable {
             .ok_or_else(|| format!("unknown column {column}"))
     }
 
+    fn update_slot(&self, column: &str) -> Result<usize> {
+        let slot = self.slot(column)?;
+        if self.generated.contains(slot) {
+            return Err(format!(
+                "Binder Error: Cant update column \"{column}\" because it is a generated column!"
+            ));
+        }
+        Ok(slot)
+    }
+
     pub(super) fn can_buffer_append(&self) -> bool {
         // Key checks need the full post-edit row set before the statement returns.
-        !self.table.data.rows.is_empty() && self.constraints.is_empty()
+        !self.table.data.rows.is_empty() && self.constraints.is_empty() && self.generated.is_empty()
     }
 
     pub(super) fn prepare_insert(
@@ -353,17 +371,33 @@ impl StoredTable {
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
     ) -> Result<PreparedInsert> {
-        if let Some(columns) = columns {
-            if columns.len() != data.names.len() {
-                return Err("wrong insert width".into());
-            }
+        let slots = if let Some(columns) = columns {
             let mut slots = vec![];
             for column in columns {
                 let slot = self.slot(&column)?;
+                if self.generated.contains(slot) {
+                    return Err(format!(
+                        "Binder Error: Cannot insert into a generated column {column}"
+                    ));
+                }
                 if slots.contains(&slot) {
                     return Err(format!("duplicate column {column}"));
                 }
                 slots.push(slot);
+            }
+            Some(slots)
+        } else if !self.generated.is_empty() {
+            Some(
+                (0..self.table.types.len())
+                    .filter(|&i| !self.generated.contains(i))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        if let Some(slots) = slots {
+            if slots.len() != data.names.len() {
+                return Err("wrong insert width".into());
             }
             for row in &mut data.rows {
                 let values = std::mem::replace(row, self.defaults.clone());
@@ -375,6 +409,11 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
+        if !self.generated.is_empty() {
+            for row in &data.rows {
+                self.generated.read(row, &self.table.types)?;
+            }
+        }
         if let Some(clause) = conflict {
             if !clause.ignore_all_keys() {
                 let projection = Projection::bind(self, name, returning)?;
@@ -393,7 +432,7 @@ impl StoredTable {
         let mut projection = Projection::bind(self, name, returning)?;
         if !projection.exprs.is_empty() {
             for row in &data.rows {
-                projection.push(row)?;
+                projection.push(&self.generated.read(row, &self.table.types)?)?;
             }
         }
         projection.set_count(data.rows.len())?;
@@ -429,6 +468,7 @@ impl StoredTable {
         }
         for (index, original) in rows.iter().enumerate() {
             let mut row = original.clone();
+            self.generated.fill(&mut row, &self.table.types)?;
             let width = row.len();
             let start = values.len();
             for right in source {
@@ -471,7 +511,7 @@ impl StoredTable {
         filter.bind(&self.bindings(name), &self.table.types)?;
         let mut indices = vec![];
         for (i, row) in rows.iter().chain(tail).enumerate() {
-            if filter.matches_filter(row, true)? {
+            if filter.matches_filter(&self.generated.read(row, &self.table.types)?, true)? {
                 indices.push(i);
             }
         }
@@ -515,7 +555,7 @@ impl StoredTable {
                     values,
                 }
             }
-            Mutation::DropColumn(column) => {
+            Mutation::DropColumn(column, _) => {
                 let i = self.slot(&column)?;
                 if self.table.types.len() == 1 {
                     return Err("cannot drop last column".into());
@@ -596,7 +636,7 @@ impl PendingAppend {
                     sources, returning, ..
                 } => sources.is_empty() && returning.is_empty(),
                 Mutation::Delete(_, returning) => returning.is_empty(),
-                Mutation::DropColumn(_) => true,
+                Mutation::DropColumn(..) => true,
                 _ => false,
             }
     }
@@ -661,7 +701,11 @@ impl Catalog {
                 projection.set_count(indices.len())?;
                 if !projection.exprs.is_empty() {
                     for &i in &indices {
-                        projection.push(&stored.table.data.rows[i])?;
+                        projection.push(
+                            &stored
+                                .generated
+                                .read(&stored.table.data.rows[i], &stored.table.types)?,
+                        )?;
                     }
                 }
                 stored.delete(indices);
@@ -685,7 +729,7 @@ impl Catalog {
                 }
                 let mut updates = vec![];
                 for (col, mut expr) in assignments {
-                    let slot = stored.slot(&col)?;
+                    let slot = stored.update_slot(&col)?;
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}"));
                     }
@@ -701,9 +745,11 @@ impl Catalog {
                     let indices = stored.matching_rows(target, filter, &[])?;
                     let mut values = vec![];
                     for &index in &indices {
-                        let row = &stored.table.data.rows[index];
+                        let row = stored
+                            .generated
+                            .read(&stored.table.data.rows[index], &stored.table.types)?;
                         for (slot, expr) in &updates {
-                            values.push(expr.eval(row)?.cast(stored.table.types[*slot])?);
+                            values.push(expr.eval(&row)?.cast(stored.table.types[*slot])?);
                         }
                     }
                     let matched = indices.len();
@@ -734,9 +780,13 @@ impl Catalog {
                         return Err(err);
                     }
                 }
-                if !projection.exprs.is_empty() {
+                if !stored.generated.is_empty() || !projection.exprs.is_empty() {
                     for &index in &indices {
-                        if let Err(err) = projection.push(&rows[index]) {
+                        if let Err(err) = stored
+                            .generated
+                            .read(&rows[index], &stored.table.types)
+                            .and_then(|row| projection.push(&row))
+                        {
                             swap(rows, &mut values);
                             return Err(err);
                         }
@@ -754,6 +804,7 @@ impl Catalog {
                 if new != old && stored.table.data.names.contains(&new) {
                     return Err(format!("duplicate column {new}"));
                 }
+                stored.rename_dependencies(i, &new)?;
                 stored.column_names[i] = display_name;
                 stored.table.data.names[i] = new;
             }
@@ -782,31 +833,19 @@ impl Catalog {
                 stored.column_names.push(display_name);
                 stored.default_sql.push(sql);
             }
-            Mutation::DropColumn(column) => {
-                let i = stored.slot(&column)?;
-                if stored.table.types.len() == 1 {
-                    return Err("cannot drop last column".into());
-                }
-                if stored.constraints.iter().any(|key| key.indexes(i)) {
-                    return Err("cannot drop a key column".into());
-                }
-                stored.constraints.retain_mut(|key| key.drop_column(i));
-                stored.table.data.names.remove(i);
-                stored.table.types.remove(i);
-                stored.defaults.remove(i);
-                stored.column_names.remove(i);
-                stored.default_sql.remove(i);
-                for row in &mut stored.table.data.rows {
-                    row.remove(i);
-                }
+            Mutation::DropColumn(column, cascade) => {
+                stored.drop_columns(stored.slot(&column)?, cascade)?;
             }
             Mutation::Default(column, expr) => {
-                let i = stored.slot(&column)?;
+                let i = stored.update_slot(&column)?;
                 (stored.defaults[i], stored.default_sql[i]) =
                     default_value(expr, stored.table.types[i])?;
             }
             Mutation::ChangeType(column, ty, using) => {
-                let i = stored.slot(&column)?;
+                let i = stored.update_slot(&column)?;
+                if stored.generated.depends_on(i) {
+                    return Err("cannot change type of a generated column dependency".into());
+                }
                 if stored.constraints.iter().any(|key| key.indexes(i)) {
                     return Err("cannot change type of a key column".into());
                 }
@@ -819,7 +858,10 @@ impl Catalog {
                     .try_reserve_exact(rows.len())
                     .map_err(|_| "not enough memory for column conversion")?;
                 for row in rows.iter() {
-                    values.push(expr.eval(row)?.cast(ty)?);
+                    values.push(
+                        expr.eval(&stored.generated.read(row, &stored.table.types)?)?
+                            .cast(ty)?,
+                    );
                 }
                 if stored.constraints.iter().any(|key| key.requires_value(i))
                     && values.contains(&Value::Null)

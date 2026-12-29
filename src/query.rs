@@ -1,4 +1,5 @@
 mod constraint;
+mod generated;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
@@ -171,6 +172,7 @@ pub(super) enum Statement {
         Vec<Type>,
         Vec<Option<Expr>>,
         Vec<constraint::Definition>,
+        Vec<generated::Definition>,
     ),
     CreateAs(String, Query, bool),
     Insert(
@@ -930,6 +932,7 @@ impl Parser {
             let mut types = vec![];
             let mut defaults = vec![];
             let mut constraints = vec![];
+            let mut generated = vec![];
             loop {
                 if let Some(key) = self.table_key()? {
                     constraints.push(key);
@@ -938,18 +941,31 @@ impl Parser {
                     if names.iter().any(|n: &String| n.eq_ignore_ascii_case(&col)) {
                         return Err(format!("duplicate column {col}"));
                     }
-                    types.push(self.ty()?);
-                    defaults.push(
-                        self.column_constraints(&col.to_ascii_lowercase(), &mut constraints)?,
-                    );
+                    let inferred = self.at_keyword(0, "as") || self.at_keyword(0, "generated");
+                    types.push(if inferred { Type::Null } else { self.ty()? });
+                    if self.at_keyword(0, "as") || self.at_keyword(0, "generated") {
+                        generated.push(self.generated_column(names.len())?);
+                        defaults.push(None);
+                    } else {
+                        defaults.push(
+                            self.column_constraints(&col.to_ascii_lowercase(), &mut constraints)?,
+                        );
+                    }
                     names.push(col);
                 }
-                if !self.eat(Token::Comma) {
+                if !self.eat(Token::Comma) || self.peek() == &Token::RParen {
                     break;
                 }
             }
             self.expect(Token::RParen)?;
-            Ok(Statement::Create(name, names, types, defaults, constraints))
+            Ok(Statement::Create(
+                name,
+                names,
+                types,
+                defaults,
+                constraints,
+                generated,
+            ))
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
@@ -1497,7 +1513,11 @@ impl Catalog {
         if !from.joins.is_empty() || !from.first.columns.is_empty() {
             return None;
         }
-        let table = &self.tables.get(name)?.table;
+        let stored = self.tables.get(name)?;
+        if !stored.generated.is_empty() {
+            return None;
+        }
+        let table = &stored.table;
         let rows = &table.data.rows;
         if rows.len() > MAX_PRODUCT_ROWS {
             return None;
@@ -1619,7 +1639,7 @@ impl Catalog {
                 );
                 return Ok(result);
             }
-            Statement::Create(display_name, names, types, defaults, constraints) => {
+            Statement::Create(display_name, names, types, defaults, constraints, generated) => {
                 let name = display_name.to_ascii_lowercase();
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
@@ -1637,6 +1657,7 @@ impl Catalog {
                     },
                 };
                 let mut stored = StoredTable::new(display_name, table, defaults);
+                stored.bind_generated(generated)?;
                 for def in constraints {
                     stored.add_constraint(def)?;
                 }
@@ -1722,6 +1743,7 @@ impl Catalog {
             && !q.order.is_empty()
             && let Some(name) = q.direct_scan()
             && let Some(stored) = self.tables.get(name)
+            && stored.generated.is_empty()
         {
             let table = &stored.table;
             let rows = &table.data.rows;
@@ -1889,13 +1911,11 @@ impl Catalog {
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
-            Relation::Table(n) => Cow::Borrowed(
-                &self
-                    .tables
-                    .get(&n)
-                    .ok_or_else(|| format!("unknown table {n}"))?
-                    .table,
-            ),
+            Relation::Table(n) => self
+                .tables
+                .get(&n)
+                .ok_or_else(|| format!("unknown table {n}"))?
+                .scan_table(self.schema_only)?,
             Relation::Derived(q) => {
                 let mut table = self.query(q)?;
                 table.promote_wide_doubles()?;
