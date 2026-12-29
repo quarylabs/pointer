@@ -377,6 +377,9 @@ impl Expr {
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
                 let (ty, value) = slot.get().ok_or("invalid column default")?;
+                if *ty == Type::TimestampNs && *value == Value::Null {
+                    return Ok(format!("CAST(NULL AS {})", ty.sql_name()?));
+                }
                 match ty {
                     Type::TinyInt | Type::SmallInt | Type::BigInt | Type::HugeInt => {
                         format!("CAST({value} AS {})", ty.sql_name()?)

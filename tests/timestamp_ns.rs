@@ -255,3 +255,21 @@ fn precision_ten_uses_nanoseconds_but_eleven_is_invalid() {
         ["1970-01-01 00:00:00.000000001|NULL"]
     );
 }
+
+#[test]
+fn described_epoch_default_preserves_null_variable_type() {
+    let db = &mut Session::default();
+    db.execute(
+        "set variable v = null::timestamp_ns;
+        create table t(i bigint default epoch_ns(getvariable('v')))",
+    )
+    .unwrap();
+    let default = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(
+        rows(
+            &mut Session::default(),
+            &format!("select {default},typeof({default})")
+        ),
+        ["NULL|BIGINT"]
+    );
+}
