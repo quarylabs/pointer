@@ -1,0 +1,250 @@
+use super::{Expr, Parser, Result, SortKey, Token, Value};
+use crate::Row;
+use std::cmp::Ordering;
+
+pub(crate) struct Qualify {
+    predicate: Predicate,
+    pub(super) windows: Vec<Window>,
+}
+
+// Keep alias evaluation behind the same short-circuit as matches_filter.
+enum Predicate {
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Leaf(Expr, Vec<usize>),
+}
+
+impl Predicate {
+    fn new(expr: Expr) -> Self {
+        match expr {
+            Expr::And(l, r) => Self::And(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
+            Expr::Or(l, r) => Self::Or(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
+            expr => Self::Leaf(expr, vec![]),
+        }
+    }
+
+    fn bind(
+        &mut self,
+        names: &[(Option<String>, String)],
+        aliases: &mut [super::SelectAlias],
+        offset: usize,
+    ) -> Result<()> {
+        match self {
+            Self::And(l, r) | Self::Or(l, r) => {
+                l.bind(names, aliases, offset)?;
+                r.bind(names, aliases, offset)
+            }
+            Self::Leaf(expr, slots) => {
+                expr.bind_scope(names, aliases, offset)?;
+                for alias in aliases {
+                    if std::mem::take(&mut alias.used) {
+                        slots.push(alias.slot);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn matches(&self, eval: &mut impl FnMut(&Expr, &[usize]) -> Result<bool>) -> Result<bool> {
+        match self {
+            Self::And(l, r) => Ok(l.matches(eval)? && r.matches(eval)?),
+            Self::Or(l, r) => Ok(l.matches(eval)? || r.matches(eval)?),
+            Self::Leaf(expr, slots) => eval(expr, slots),
+        }
+    }
+}
+
+impl Parser {
+    pub(super) fn qualify(&mut self) -> Result<Option<Box<Qualify>>> {
+        if !self.keyword("qualify") {
+            return Ok(None);
+        }
+        self.qualify_windows = Some(Vec::new());
+        let predicate = self.expr(0, 0)?;
+        let windows = self.qualify_windows.take().unwrap();
+        Ok(Some(Box::new(Qualify {
+            predicate: Predicate::new(predicate),
+            windows,
+        })))
+    }
+
+    pub(crate) fn qualify_window(&mut self) -> Result<Option<usize>> {
+        // Disable capture inside OVER: ranking functions cannot be nested.
+        let Some(mut windows) = self.qualify_windows.take() else {
+            return Ok(None);
+        };
+        let slot = self.ranking_window()?.map(|window| {
+            windows.push(window);
+            windows.len() - 1
+        });
+        self.qualify_windows = Some(windows);
+        Ok(slot)
+    }
+}
+
+impl Qualify {
+    pub(super) fn bind(
+        &mut self,
+        names: &[(Option<String>, String)],
+        aliases: &mut [super::SelectAlias],
+    ) -> Result<()> {
+        for window in &mut self.windows {
+            for key in &mut window.keys {
+                key.column.bind(names)?;
+            }
+        }
+        self.predicate.bind(names, aliases, self.windows.len())
+    }
+
+    pub(super) fn filter(
+        self,
+        input: &[&Row],
+        output: &mut Vec<Row>,
+        exprs: &[Expr],
+        ranks: &[usize],
+        project: impl Fn(&[Value]) -> Result<Row>,
+    ) -> Result<()> {
+        // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
+        let mut scope = Vec::new();
+        let mut kept = 0;
+        for (i, row) in input.iter().enumerate() {
+            scope.clear();
+            scope.extend(output[i].drain(exprs.len()..));
+            scope.extend_from_slice(row);
+            let offset = scope.len();
+            scope.extend_from_slice(&output[i]);
+            if !self.predicate.matches(&mut |predicate, slots| {
+                for &slot in slots {
+                    if !ranks.contains(&slot) {
+                        scope[offset + slot] = exprs[slot].eval(row)?;
+                    }
+                }
+                predicate.matches_filter(&scope)
+            })? {
+                continue;
+            }
+            let mut values = project(row)?;
+            for &slot in ranks {
+                values[slot] = output[i][slot].clone();
+            }
+            output[kept] = values;
+            kept += 1;
+        }
+        output.truncate(kept);
+        Ok(())
+    }
+}
+
+enum Function {
+    RowNumber,
+    Rank,
+    DenseRank,
+}
+
+pub(crate) struct Window {
+    function: Function,
+    pub(super) keys: Vec<SortKey<Expr>>,
+    partition_len: usize,
+}
+
+impl Parser {
+    pub(super) fn ranking_window(&mut self) -> Result<Option<Window>> {
+        let function = if self.function("row_number") {
+            Function::RowNumber
+        } else if self.function("rank") {
+            Function::Rank
+        } else if self.function("dense_rank") {
+            Function::DenseRank
+        } else {
+            return Ok(None);
+        };
+        self.expect(Token::RParen)?;
+        self.require("over")?;
+        self.expect(Token::LParen)?;
+        let mut keys = vec![];
+        if self.keyword("partition") {
+            self.require("by")?;
+            loop {
+                keys.push(SortKey {
+                    column: self.expr(0, 0)?,
+                    descending: false,
+                    nulls_first: false,
+                });
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        let partition_len = keys.len();
+        if self.keyword("order") {
+            self.require("by")?;
+            loop {
+                let expr = self.expr(0, 0)?;
+                keys.push(self.sort_key(expr)?);
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(Token::RParen)?;
+        Ok(Some(Window {
+            function,
+            keys,
+            partition_len,
+        }))
+    }
+}
+
+impl Window {
+    pub(super) fn apply(self, rows: &[&Row], output: &mut [Row], slot: usize) -> Result<()> {
+        // Evaluate keys once, after WHERE. Validate before infallible sorting.
+        let mut keys = Vec::new();
+        for key in self.keys {
+            let values = rows
+                .iter()
+                .map(|row| key.column.eval(row))
+                .collect::<Result<Vec<_>>>()?;
+            let mut sample = None;
+            for value in values.iter().filter(|v| **v != Value::Null) {
+                value.compare(sample.get_or_insert(value))?;
+            }
+            keys.push((key, values));
+        }
+
+        let compare = |a: usize, b: usize, count: usize| {
+            keys.iter()
+                .take(count)
+                .map(|(key, values)| key.compare(&values[a], &values[b]))
+                .find(|ord| !ord.is_eq())
+                .unwrap_or(Ordering::Equal)
+        };
+        // Stable ties use input order for ROW_NUMBER, never for peer equality.
+        let mut indices: Vec<_> = (0..rows.len()).collect();
+        indices.sort_by(|&a, &b| compare(a, b, keys.len()));
+        let mut start = 0;
+        let mut rank = 1;
+        let mut dense = 1;
+        for (pos, &index) in indices.iter().enumerate() {
+            if pos > 0 {
+                let prev = indices[pos - 1];
+                if !compare(prev, index, self.partition_len).is_eq() {
+                    start = pos;
+                    rank = 1;
+                    dense = 1;
+                } else if !compare(prev, index, keys.len()).is_eq() {
+                    rank = pos - start + 1;
+                    dense += 1;
+                }
+            }
+            let number = match self.function {
+                Function::RowNumber => pos - start + 1,
+                Function::Rank => rank,
+                Function::DenseRank => dense,
+            };
+            output[index][slot] =
+                Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
+        }
+        Ok(())
+    }
+}
