@@ -3,6 +3,7 @@ use super::{Catalog, HashSet, Output, Parser, Result, Table, Token, Type, Value}
 #[derive(Clone, Default)]
 pub(super) struct Scan {
     path: String,
+    auto_detect: bool,
     header: Option<bool>,
     delimiter: Option<char>,
     quote: Option<char>,
@@ -45,11 +46,11 @@ impl Parser {
         let mut scan = Scan {
             path: self.csv_string()?,
             quote: Some('"'),
+            auto_detect: true,
             quoted_nulls: true,
             ..Scan::default()
         };
         let mut seen = HashSet::new();
-        let mut detect = true;
         while self.eat(Token::Comma) {
             let mut key = self.ident()?;
             if matches!(key.as_str(), "sep" | "delimiter") {
@@ -61,7 +62,7 @@ impl Parser {
             self.expect(Token::Eq)?;
             match key.as_str() {
                 "header" => scan.header = Some(self.csv_bool()?),
-                "auto_detect" => detect = self.csv_bool()?,
+                "auto_detect" => scan.auto_detect = self.csv_bool()?,
                 "all_varchar" => scan.all_varchar = self.csv_bool()?,
                 "allow_quoted_nulls" => scan.quoted_nulls = self.csv_bool()?,
                 "nullstr" => scan.null = self.csv_string()?,
@@ -107,7 +108,7 @@ impl Parser {
             }
         }
         self.expect(Token::RParen)?;
-        if !detect {
+        if !scan.auto_detect {
             if scan.columns.is_empty() {
                 return Err("CSV columns required without detection".into());
             }
@@ -115,7 +116,11 @@ impl Parser {
             scan.delimiter.get_or_insert(',');
         }
         if !seen.contains("escape") {
-            scan.escape = if detect { scan.quote } else { Some('"') };
+            scan.escape = if scan.auto_detect {
+                scan.quote
+            } else {
+                Some('"')
+            };
         }
         if scan.delimiter.is_some()
             && (scan.delimiter == scan.quote || scan.delimiter == scan.escape)
@@ -251,7 +256,7 @@ impl Scan {
     pub(super) fn read(&self, catalog: &Catalog) -> Result<Table> {
         let reader = catalog.csv.as_ref().ok_or("CSV fixtures disabled")?;
         let input = reader(&self.path)?;
-        if catalog.schema_only && !self.columns.is_empty() {
+        if catalog.schema_only && !self.auto_detect {
             return Ok(self.declared_schema());
         }
         let input = input.strip_prefix('\u{feff}').unwrap_or(&input);
@@ -337,6 +342,15 @@ impl Scan {
             }
             (names, types)
         };
+        if catalog.schema_only {
+            return Ok(Table {
+                types,
+                data: Output {
+                    names,
+                    rows: vec![],
+                },
+            });
+        }
         let mut rows = vec![];
         for record in records.into_iter().skip(start) {
             let mut row = vec![];
