@@ -176,7 +176,7 @@ impl Parser {
                 keys.push(SortKey {
                     column: self.expr(0, 0)?,
                     descending: false,
-                    nulls_first: false,
+                    null_order: super::NullPlacement::Explicit(false),
                 });
                 if !self.eat(Token::Comma) {
                     break;

@@ -32,6 +32,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,
@@ -52,6 +53,7 @@ struct Parser {
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
+    current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
