@@ -66,6 +66,9 @@ impl Value {
                 let entries = list.cast_payload(entries)?;
                 crate::maps::construct_with_key_error(ty, vec![entries], Error::Conversion)
             }
+            (Self::List(l), Type::Struct(schema)) => {
+                crate::structs::Struct::variant_tuple(schema, Arc::unwrap_or_clone(l).values)
+            }
             (Self::Struct(s), Type::Struct(schema)) => Arc::unwrap_or_clone(s)
                 .convert(schema, false)
                 .map_err(|_| invalid),

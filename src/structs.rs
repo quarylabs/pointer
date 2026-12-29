@@ -94,6 +94,20 @@ impl Schema {
     }
 }
 impl Struct {
+    pub(crate) fn variant_tuple(schema: Arc<Schema>, values: Vec<Value>) -> Result<Value> {
+        if schema.named || values.len() < schema.fields.len() {
+            return Err(crate::Error::Conversion(
+                "cannot convert VARIANT array to tuple",
+            ));
+        }
+        let values = values
+            .into_iter()
+            .zip(&schema.fields)
+            .map(|(value, (_, ty))| value.cast(ty.clone()))
+            .collect::<Result<_>>()?;
+        Ok(Value::Struct(Arc::new(Self { schema, values })))
+    }
+
     // VARIANT objects use case-sensitive, sorted keys regardless of STRUCT declaration order.
     pub(crate) fn variant_object(self) -> Result<Value> {
         if !self.schema.named {

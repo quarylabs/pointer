@@ -1,6 +1,24 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn variant_map_tuples_cast_positionally_and_atomically() {
+    let row = Session::default()
+        .execute_one(
+            "select map([row(1,2)],[row(3,null)])::variant::map(tuple(int,int),tuple(int,int)),
+        try_cast(map([1],[row(2,128)])::variant as map(int,tuple(int,tinyint))),
+        try_cast([1]::variant as tuple(int,int)), [1,2,3]::variant::tuple(int,int),
+        try_cast([1,2]::variant as struct(a int,b int))",
+        )
+        .unwrap()
+        .rows
+        .remove(0);
+    assert_eq!(row[0].to_string(), "{(1, 2)=(3, NULL)}");
+    assert_eq!(row[1..3], [Null, Null]);
+    assert_eq!(row[3].to_string(), "(1, 2)");
+    assert_eq!(row[4], Null);
+}
+
+#[test]
 fn variant_map_cast_uses_named_fields_and_target_types() {
     let row = Session::default()
         .execute_one(
