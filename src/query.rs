@@ -196,6 +196,19 @@ pub(super) struct Query {
 }
 
 impl Query {
+    pub(super) fn scalar_input(&self) -> Option<InputType> {
+        let expr = match self.terms.as_slice() {
+            [Term::Grouped(query)] => return query.scalar_input(),
+            [Term::Select { items, .. }] => match items.as_slice() {
+                [Item::Expression(expr, _)] => expr,
+                _ => return None,
+            },
+            [Term::Values(rows)] if rows.len() == 1 && rows[0].len() == 1 => &rows[0][0],
+            _ => return None,
+        };
+        Some(InputType::of(expr, Type::Double))
+    }
+
     pub(super) fn reads_table(&self) -> bool {
         self.inputs.iter().any(membership::Input::reads_table)
             || self.terms.iter().any(|term| {
