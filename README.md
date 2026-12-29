@@ -197,6 +197,9 @@ PREPARE validates syntax and stores tokens, not a cached query plan.
 For INSERT it also binds RETURNING against the current target schema;
 parameters are not allowed in that projection. Qualify columns with the
 table name, or with the target alias when using ON CONFLICT with an alias.
+INSERT sources containing IN predicates are bound against the catalog
+at PREPARE without running their subqueries. Invalid names and subquery
+widths therefore do not replace an existing statement.
 For plain INSERTs with a known source signature (including literal and
 direct parameter VALUES), RETURNING keeps the variable values bound at
 PREPARE. A different argument type, changed target schema, ON CONFLICT,

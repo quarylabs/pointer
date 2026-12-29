@@ -12,6 +12,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 pub(super) struct Parameters {
     pub(super) returning_lookup_start: usize,
     pub(super) returning_parameter: bool,
+    pub(super) source_membership: bool,
     highest_position: usize,
     slots: HashMap<String, Slot>,
 }
@@ -22,9 +23,18 @@ pub(super) struct InsertReturning {
     items: Vec<Returning>,
     has_parameter: bool,
     columns: Option<Vec<String>>,
-    source_types: Option<Vec<(String, usize, Option<Type>)>>,
+    source: InsertSource,
     threads: Option<Arc<OnceLock<i32>>>,
     lookups: Vec<Lookup>,
+}
+
+enum InsertSource {
+    Inferred(Option<super::query::SourceSignature>),
+    Membership {
+        query: super::query::Query,
+        slots: HashMap<String, Slot>,
+        can_reuse: bool,
+    },
 }
 
 pub(super) enum Action {
@@ -139,23 +149,42 @@ impl Parser {
                     threads,
                     _,
                     mut lookups,
-                ) if !items.is_empty() => {
-                    let source_types = if conflict.is_none()
+                ) if !items.is_empty() || params.source_membership => {
+                    let can_reuse = conflict.is_none()
                         && !source.reads_table()
-                        && params.returning_lookup_start == 0
-                    {
-                        source
-                            .insert_parameter_types(&params.slots)
-                            .and_then(|signature| signature.reusable(&template.tokens))
+                        && params.returning_lookup_start == 0;
+                    let returning = if items.is_empty() {
+                        vec![]
                     } else {
-                        None
+                        lookups.split_off(params.returning_lookup_start)
+                    };
+                    let source = if params.source_membership {
+                        // These slots belong only to the PREPARE binder, never EXECUTE.
+                        for slot in params
+                            .slots
+                            .values()
+                            .chain(lookups.iter().map(|lookup| &lookup.value))
+                        {
+                            slot.get_or_init(|| (Type::Null, Value::Null));
+                        }
+                        InsertSource::Membership {
+                            query: source,
+                            slots: params.slots.clone(),
+                            can_reuse,
+                        }
+                    } else {
+                        InsertSource::Inferred(if can_reuse {
+                            source.insert_parameter_types(&params.slots)
+                        } else {
+                            None
+                        })
                     };
                     Some(Box::new(InsertReturning {
                         columns,
-                        source_types,
+                        source,
                         threads,
                         // Source and conflict lookups can still depend on EXECUTE arguments.
-                        lookups: lookups.split_off(params.returning_lookup_start),
+                        lookups: returning,
                         table,
                         alias,
                         items,
@@ -204,6 +233,7 @@ impl Session {
     fn bind_insert_returning(
         &mut self,
         insert: InsertReturning,
+        tokens: &[Token],
     ) -> Result<Option<Arc<BoundReturning>>> {
         if insert.has_parameter {
             return Err(
@@ -224,11 +254,27 @@ impl Session {
                 .tables
                 .get(&insert.table)
                 .ok_or_else(|| format!("unknown table {}", insert.table))?;
+            let signature = match insert.source {
+                InsertSource::Membership {
+                    query,
+                    slots,
+                    can_reuse,
+                } => query
+                    .bind_membership_source(catalog, &slots)?
+                    .filter(|_| can_reuse),
+                InsertSource::Inferred(signature) => signature,
+            };
+            if insert.items.is_empty() {
+                return Ok(None);
+            }
             table.bind_returning(
                 insert.alias.as_deref().unwrap_or(&insert.table),
                 insert.items,
             )?;
-            let Some(source) = insert.source_types.filter(|_| !values.is_empty()) else {
+            let Some(source) = signature
+                .filter(|_| !values.is_empty())
+                .and_then(|s| s.reusable(tokens))
+            else {
                 return Ok(None);
             };
             let mut types = HashMap::new();
@@ -257,7 +303,7 @@ impl Session {
             Action::Prepare(name, mut template, returning) => {
                 if let Some(insert) = returning {
                     let insert = *insert;
-                    template.returning = self.bind_insert_returning(insert)?;
+                    template.returning = self.bind_insert_returning(insert, &template.tokens)?;
                 }
                 self.prepared.insert(name, template);
             }

@@ -51,6 +51,7 @@ struct Catalog {
 #[derive(Default)]
 struct Parser {
     inputs: Vec<membership::Input>,
+    has_membership: bool,
     query_depth: u8,
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,

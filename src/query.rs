@@ -196,19 +196,37 @@ pub(super) struct Query {
 
 impl Query {
     pub(super) fn reads_table(&self) -> bool {
-        self.terms.iter().any(|term| {
-            let Term::Select { sources, .. } = term else {
-                return false;
-            };
-            sources.iter().any(|from| {
-                std::iter::once(&from.first)
-                    .chain(from.joins.iter().map(|(_, source, _)| source))
-                    .any(|source| match &source.relation {
-                        Relation::Derived(query) => query.reads_table(),
-                        other => matches!(other, Relation::Table(_)),
-                    })
+        self.inputs.iter().any(membership::Input::reads_table)
+            || self.terms.iter().any(|term| {
+                let sources = match term {
+                    Term::Grouped(query) => return query.reads_table(),
+                    Term::Select { sources, .. } => sources,
+                    _ => return false,
+                };
+                sources.iter().any(|from| {
+                    std::iter::once(&from.first)
+                        .chain(from.joins.iter().map(|(_, source, _)| source))
+                        .any(|source| match &source.relation {
+                            Relation::Derived(query) => query.reads_table(),
+                            other => matches!(other, Relation::Table(_)),
+                        })
+                })
             })
-        })
+    }
+
+    pub(super) fn bind_membership_source(
+        mut self,
+        catalog: &Catalog,
+        slots: &HashMap<String, crate::prepared::Slot>,
+    ) -> Result<Option<SourceSignature>> {
+        let mut scope = catalog.clone();
+        scope.schema_only = true;
+        for input in std::mem::take(&mut self.inputs) {
+            input.materialize(&scope)?;
+        }
+        let signature = self.insert_parameter_types(slots);
+        scope.query(self)?;
+        Ok(signature)
     }
 
     pub(super) fn insert_parameter_types(
@@ -312,8 +330,7 @@ impl SourceParameters {
             if role != BranchRole::Comparison
                 && let Expr::Parameter(slot) = expr
             {
-                self.occurrences += 1;
-                self.rebind |= self.types.contains_key(&Arc::as_ptr(slot));
+                self.defer(slot);
                 pending.push((slot, role));
             } else {
                 let ty = self.infer(expr)?;
@@ -328,21 +345,32 @@ impl SourceParameters {
             } else {
                 common
             };
-            if matches!(common, Type::Mixed | Type::Null) {
-                return None;
-            }
-            let (_, ty) = self
-                .types
-                .entry(Arc::as_ptr(slot))
-                .or_insert((self.index, Some(common)));
-            self.rebind |= *ty != Some(common);
+            self.coerce(slot, common)?;
         }
         Some(common)
+    }
+
+    fn defer(&mut self, slot: &crate::prepared::Slot) {
+        self.occurrences += 1;
+        self.rebind |= self.types.contains_key(&Arc::as_ptr(slot));
+    }
+
+    fn coerce(&mut self, slot: &crate::prepared::Slot, common: Type) -> Option<()> {
+        if matches!(common, Type::Mixed | Type::Null) {
+            return None;
+        }
+        let (_, ty) = self
+            .types
+            .entry(Arc::as_ptr(slot))
+            .or_insert((self.index, Some(common)));
+        self.rebind |= *ty != Some(common);
+        Some(())
     }
 
     fn infer(&mut self, expr: &Expr) -> Option<Type> {
         Some(match expr {
             Expr::Parameter(_) => return None,
+            Expr::In(predicate) => predicate.infer_parameters(self)?,
             Expr::Cast(inner, ty) => {
                 if let Expr::Parameter(slot) = inner.as_ref() {
                     self.bind(slot, Some(*ty));
@@ -419,7 +447,7 @@ impl SourceParameters {
                 }
                 call.ty()
             }
-            _ => Type::Mixed,
+            Expr::Slot(_) | Expr::Variable(_) | Expr::Threads(_) | Expr::Column(..) => Type::Mixed,
         })
     }
 }
@@ -1195,6 +1223,9 @@ impl Parser {
                 None
             };
             let query = self.query(0)?;
+            if let Some(params) = &mut self.parameters {
+                params.source_membership = self.has_membership;
+            }
             let conflict = self.conflict_clause()?;
             // Only ON CONFLICT introduces the target alias into DuckDB's binder.
             let alias = alias.filter(|_| conflict.is_some());

@@ -10,6 +10,10 @@ pub(crate) struct Input {
 }
 
 impl Input {
+    pub(super) fn reads_table(&self) -> bool {
+        self.query.reads_table()
+    }
+
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
         let table = catalog.query(self.query)?;
         let [ty] = table.types.as_slice() else {
@@ -77,6 +81,7 @@ impl Parser {
     }
 
     pub(crate) fn membership(&mut self, probe: Expr, depth: u8) -> Result<Expr> {
+        self.has_membership = true;
         let negated = self.keyword("not");
         self.require("in")?;
         let list = self.eat(Token::LBracket);
@@ -194,6 +199,45 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
 }
 
 impl Predicate {
+    pub(super) fn infer_parameters(&self, binder: &mut super::SourceParameters) -> Option<Type> {
+        let mut pending = Vec::new();
+        let mut operand = |expr: &Expr| {
+            if let Expr::Parameter(slot) = expr {
+                binder.defer(slot);
+                pending.push(slot.clone());
+                Some(Type::Null)
+            } else {
+                binder.infer(expr)
+            }
+        };
+        let probe = operand(&self.probe)?;
+        let ty = match &self.candidates {
+            Candidates::Query(column) => comparison_type(probe, column.get()?.0).ok()?,
+            Candidates::Expressions(xs) => {
+                let mut ty = probe;
+                for x in xs {
+                    ty = comparison_with(ty, operand(x)?, input_type).ok()?;
+                }
+                ty
+            }
+            Candidates::List(xs, _) => {
+                let mut element = Type::Null;
+                for x in xs {
+                    element = comparison_type(element, operand(x)?).ok()?;
+                }
+                if element == Type::Null && !pending.is_empty() {
+                    return None;
+                }
+                comparison_type(probe, element).ok()?
+            }
+            Candidates::Bound(_) => return None,
+        };
+        for slot in pending {
+            binder.coerce(&slot, ty)?;
+        }
+        Some(Type::Bool)
+    }
+
     pub(super) fn default_sql(&self) -> Result<String> {
         let (items, open, close) = match &self.candidates {
             Candidates::Expressions(xs) => (xs, "(", ")"),
