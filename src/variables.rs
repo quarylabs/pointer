@@ -17,7 +17,7 @@ pub(super) enum Action {
 pub(super) struct Lookup {
     name: Expr,
     required: bool,
-    value: Arc<OnceLock<(Type, Value)>>,
+    pub(super) value: Arc<OnceLock<(Type, Value)>>,
 }
 
 impl Parser {
