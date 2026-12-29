@@ -10,8 +10,8 @@ pub(crate) struct Input {
 }
 
 impl Input {
-    pub(super) fn reads_table(&self) -> bool {
-        self.query.reads_table()
+    pub(super) fn reads_table(&self, catalog: &Catalog) -> bool {
+        self.query.reads_table(catalog)
     }
 
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {

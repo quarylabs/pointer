@@ -27,18 +27,12 @@ pub(super) struct InsertReturning {
     items: Vec<Returning>,
     has_parameter: bool,
     columns: Option<Vec<String>>,
-    source: InsertSource,
+    source: super::query::Query,
+    slots: HashMap<String, Slot>,
+    membership: bool,
+    can_reuse: bool,
     threads: Option<Arc<OnceLock<i32>>>,
     lookups: Vec<Lookup>,
-}
-
-enum InsertSource {
-    Inferred(Option<super::query::SourceSignature>),
-    Membership {
-        query: super::query::Query,
-        slots: HashMap<String, Slot>,
-        can_reuse: bool,
-    },
 }
 
 pub(super) enum Action {
@@ -166,15 +160,13 @@ impl Parser {
                     mut lookups,
                     _,
                 ) if !items.is_empty() || params.source_membership => {
-                    let can_reuse = conflict.is_none()
-                        && !source.reads_table()
-                        && params.returning_lookup_start == 0;
+                    let can_reuse = conflict.is_none() && params.returning_lookup_start == 0;
                     let returning = if items.is_empty() {
                         vec![]
                     } else {
                         lookups.split_off(params.returning_lookup_start)
                     };
-                    let source = if params.source_membership {
+                    if params.source_membership {
                         // These slots belong only to the PREPARE binder, never EXECUTE.
                         for slot in params
                             .slots
@@ -183,21 +175,13 @@ impl Parser {
                         {
                             slot.get_or_init(|| (Type::Null, Value::Null));
                         }
-                        InsertSource::Membership {
-                            query: source,
-                            slots: params.slots.clone(),
-                            can_reuse,
-                        }
-                    } else {
-                        InsertSource::Inferred(if can_reuse {
-                            source.insert_parameter_types(&params.slots)
-                        } else {
-                            None
-                        })
-                    };
+                    }
                     Some(Box::new(InsertReturning {
                         columns,
                         source,
+                        slots: params.slots.clone(),
+                        membership: params.source_membership,
+                        can_reuse,
                         threads,
                         // Source and conflict lookups can still depend on EXECUTE arguments.
                         lookups: returning,
@@ -276,15 +260,14 @@ impl Session {
                 .tables
                 .get(&insert.table)
                 .ok_or_else(|| format!("unknown table {}", insert.table))?;
-            let signature = match insert.source {
-                InsertSource::Membership {
-                    query,
-                    slots,
-                    can_reuse,
-                } => query
-                    .bind_membership_source(catalog, &slots)?
-                    .filter(|_| insert.items.is_empty() || can_reuse),
-                InsertSource::Inferred(signature) => signature,
+            // An unqualified metadata view can resolve to a user table.
+            let reusable = insert.can_reuse && !insert.source.reads_table(catalog);
+            let signature = if insert.membership {
+                insert
+                    .source
+                    .bind_membership_source(catalog, &insert.slots)?
+            } else {
+                insert.source.insert_parameter_types(&insert.slots)
             };
             if insert.items.is_empty() {
                 if signature.is_some() {
@@ -296,7 +279,10 @@ impl Session {
                 insert.alias.as_deref().unwrap_or(&insert.table),
                 insert.items,
             )?;
-            let Some(source) = signature.and_then(|s| s.reusable(tokens)) else {
+            let Some(source) = signature
+                .filter(|_| reusable)
+                .and_then(|s| s.reusable(tokens))
+            else {
                 return Ok(None);
             };
             *result_types = type_list(projection_types);

@@ -1134,3 +1134,26 @@ fn membership_binding_does_not_evaluate_select_or_returning() {
     }
     assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
 }
+
+#[test]
+fn shadowed_metadata_sources_rebind_returning_lookups() {
+    let mut db = Session::default();
+    db.execute("create table pg_prepared_statements(i int);
+        insert into pg_prepared_statements values (1);
+        create table t(b bool);
+        set variable x=1;
+        prepare p as insert into t select 1 in (select i from pg_prepared_statements) returning getvariable('x');
+        prepare q as insert into t select 1 in (select 1 from pg_catalog.pg_prepared_statements) returning getvariable('x');
+        set variable x=2").unwrap();
+    assert_eq!(
+        db.execute_one("select name,result_types from duckdb_prepared_statements() order by name")
+            .unwrap()
+            .rows,
+        [
+            [Text("p".into()), Null],
+            [Text("q".into()), types(&["INTEGER"])]
+        ]
+    );
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(2)]]);
+    assert_eq!(db.execute_one("execute q").unwrap().rows, [[Int(1)]]);
+}

@@ -202,11 +202,11 @@ pub(super) struct Query {
 }
 
 impl Query {
-    pub(super) fn reads_table(&self) -> bool {
-        self.inputs.iter().any(membership::Input::reads_table)
+    pub(super) fn reads_table(&self, catalog: &Catalog) -> bool {
+        self.inputs.iter().any(|input| input.reads_table(catalog))
             || self.terms.iter().any(|term| {
                 let sources = match term {
-                    Term::Grouped(query) => return query.reads_table(),
+                    Term::Grouped(query) => return query.reads_table(catalog),
                     Term::Select { sources, .. } => sources,
                     _ => return false,
                 };
@@ -214,7 +214,10 @@ impl Query {
                     std::iter::once(&from.first)
                         .chain(from.joins.iter().map(|(_, source, _)| source))
                         .any(|source| match &source.relation {
-                            Relation::Derived(query) => query.reads_table(),
+                            Relation::Derived(query) => query.reads_table(catalog),
+                            Relation::Prepared(_, MetadataSource::PgView) => {
+                                catalog.tables.contains_key("pg_prepared_statements")
+                            }
                             other => matches!(other, Relation::Table(_)),
                         })
                 })
