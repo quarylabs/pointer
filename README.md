@@ -234,7 +234,7 @@ and prepared statements, discards open transactions and writes committed tables 
 declared names, types, default values and expressions, constraints and rows).
 It rebuilds a new catalog from the file and restores the thread limit. Clean
 completion also flushes before disposal. This is a private paged snapshot
-(MessagePack metadata and typed values, packed INT and all-NULL pages),
+(MessagePack metadata and typed values, packed INT, non-null BIGINT and all-NULL pages),
 not a DuckDB file, WAL or crash recovery. No existing files, modes, storage
 versions or lifecycle operations inside parallel workers are supported.
 Neither directive counts as a SQL check.

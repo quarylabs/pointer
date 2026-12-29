@@ -25,6 +25,7 @@ struct Schema {
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Page {
     Integers,
+    BigInts,
     Nulls,
     Values,
 }
@@ -42,15 +43,21 @@ fn write_rows(writer: &mut impl Write, rows: &[Row], width: usize) -> Result<(),
     for page in rows.chunks(page_rows(width)) {
         words.clear();
         let mut all_null = true;
+        // BIGINT needs every bit, so only pack homogeneous, non-null pages.
+        let wide = matches!(page[0].first(), Some(Value::BigInt(_)));
         if (1..=PAGE_CELLS).contains(&width) {
             'pack: for row in page {
                 for value in row {
                     let n = match value {
-                        Value::Int(n) => {
+                        Value::BigInt(n) if wide => {
+                            all_null = false;
+                            *n
+                        }
+                        Value::Int(n) if !wide => {
                             all_null = false;
                             i64::from(*n)
                         }
-                        Value::Null => NULL_WORD,
+                        Value::Null if !wide => NULL_WORD,
                         _ => break 'pack,
                     };
                     words.push(n.to_le_bytes());
@@ -62,7 +69,8 @@ fn write_rows(writer: &mut impl Write, rows: &[Row], width: usize) -> Result<(),
                 rmp_serde::encode::write(writer, &Page::Nulls).map_err(storage_error)?;
                 continue;
             }
-            rmp_serde::encode::write(writer, &Page::Integers).map_err(storage_error)?;
+            let kind = if wide { Page::BigInts } else { Page::Integers };
+            rmp_serde::encode::write(writer, &kind).map_err(storage_error)?;
             writer
                 .write_all(words.as_flattened())
                 .map_err(storage_error)?;
@@ -81,7 +89,7 @@ fn read_rows(reader: &mut impl Read, count: usize, width: usize) -> Result<Vec<R
     while rows.len() < count {
         let n = (count - rows.len()).min(page_rows(width));
         match rmp_serde::from_read(&mut *reader).map_err(storage_error)? {
-            Page::Integers => {
+            kind @ (Page::Integers | Page::BigInts) => {
                 if !(1..=PAGE_CELLS).contains(&width) {
                     return Err("invalid integer page width".into());
                 }
@@ -93,6 +101,7 @@ fn read_rows(reader: &mut impl Read, count: usize, width: usize) -> Result<Vec<R
                     let mut values = Vec::with_capacity(width);
                     for &word in row {
                         values.push(match i64::from_le_bytes(word) {
+                            n if matches!(kind, Page::BigInts) => Value::BigInt(n),
                             NULL_WORD => Value::Null,
                             n => Value::Int(i32::try_from(n).map_err(storage_error)?),
                         });
@@ -493,6 +502,15 @@ mod tests {
             3 * n,
             vec![Value::Null, Value::Int(i32::MIN), Value::Int(i32::MAX)],
         );
+        rows.resize(
+            4 * n,
+            vec![
+                Value::BigInt(i64::MIN),
+                Value::BigInt(0),
+                Value::BigInt(i64::MAX),
+            ],
+        );
+        rows.push(vec![Value::BigInt(i64::MIN), Value::Null, Value::Int(1)]);
         rows.push(vec![Value::Null, Value::Int(1), Value::Bool(true)]);
         let mut bytes = vec![];
         write_rows(&mut bytes, &rows, 3).unwrap();
