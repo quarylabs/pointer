@@ -85,6 +85,19 @@ fn unfiltered_counts_preserve_constants_and_finish_reductions() {
 }
 
 #[test]
+fn nested_membership_preserves_outer_aggregate_slots() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select count(*) in (select count(*) from range(2)) and count(x) = 1,
+                1 in (select 1) from (values (1),(null)) t(x)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+    assert!(db.execute_one("select 1 in (values (count(*)))").is_err());
+}
+
+#[test]
 fn invalid_count_projections_fail() {
     let mut db = Session::default();
     for sql in [
