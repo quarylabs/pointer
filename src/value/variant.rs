@@ -231,11 +231,21 @@ fn parse_list(text: &str, ty: Type) -> Result<Value> {
                     Value::Null
                 } else {
                     let text = if token.starts_with(['\'', '"']) {
-                        token[1..].strip_suffix(&token[..1]).ok_or_else(invalid)?
+                        let inner = token[1..].strip_suffix(&token[..1]).ok_or_else(invalid)?;
+                        let mut chars = inner.chars();
+                        let mut decoded = String::with_capacity(inner.len());
+                        while let Some(c) = chars.next() {
+                            decoded.push(if c == '\\' {
+                                chars.next().ok_or_else(invalid)?
+                            } else {
+                                c
+                            });
+                        }
+                        decoded
                     } else {
-                        token
+                        token.to_owned()
                     };
-                    let value = Value::Text(text.to_owned());
+                    let value = Value::Text(text);
                     if child == Type::Variant {
                         value.cast(Type::Variant)?
                     } else {

@@ -224,3 +224,13 @@ fn mixed_comparisons_canonicalize_objects() {
         .unwrap();
     assert_eq!(out.rows, [vec![Int(1), Bool(true), Bool(true)]]);
 }
+
+#[test]
+fn quoted_list_elements_round_trip() {
+    let out = Session::default()
+        .execute_one(
+            r"select ['a''b','a\b','a,b']::varchar::variant::varchar[] = ['a''b','a\b','a,b']",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true)]]);
+}
