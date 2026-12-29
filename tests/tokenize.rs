@@ -332,3 +332,13 @@ fn unicode_space_pass_precedes_comment_handling() {
         .unwrap_err();
     assert!(err.contains("unterminated string literal"));
 }
+
+#[test]
+fn skipped_ctas_still_binds_checker_input() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    let err = db
+        .execute_one("create table if not exists t as from check_peg_parser('/*')")
+        .unwrap_err();
+    assert!(err.contains("unterminated /* comment"));
+}
