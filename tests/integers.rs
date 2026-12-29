@@ -1,6 +1,41 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn wide_keys_survive_series_constraints_and_distinct_aggregates() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i hugeint primary key);
+         insert into t select * from generate_series(9007199254740992,9007199254740993)",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("insert into t values (9007199254740993)")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select count(distinct i), sum(distinct i), sum(distinct i > 0) from t")
+            .unwrap()
+            .rows,
+        [vec![BigInt(2), HugeInt(18014398509481985), HugeInt(1)]]
+    );
+}
+
+#[test]
+fn minimum_remainder_matches_pinned_duckdb() {
+    // test/sql/function/numeric/test_mod_min_negative_one.test
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select (-9223372036854775808)::bigint % (-1)::bigint,
+            (-170141183460469231731687303715884105728)::hugeint % (-1)::hugeint"
+        )
+        .unwrap()
+        .rows,
+        [vec![BigInt(0), HugeInt(0)]]
+    );
+}
+
+#[test]
 fn signed_literals_casts_and_arithmetic_are_exact() {
     let mut db = Session::default();
     let out = db
@@ -8,7 +43,7 @@ fn signed_literals_casts_and_arithmetic_are_exact() {
             "select -2147483648, 2147483648, -9223372036854775808, 9223372036854775808,
                 -170141183460469231731687303715884105728,
                 '9007199254740993'::bigint + 1, 1::hugeint + 9223372036854775807,
-                9223372036854775807 // 2, -9223372036854775808 % -1,
+                9223372036854775807 // 2,
                 abs(-2147483649), 9007199254740993 > 9007199254740992",
         )
         .unwrap();
@@ -23,7 +58,6 @@ fn signed_literals_casts_and_arithmetic_are_exact() {
             BigInt(9007199254740994),
             HugeInt(1 << 63),
             BigInt(i64::MAX / 2),
-            BigInt(0),
             BigInt(2147483649),
             Bool(true)
         ]]
@@ -212,4 +246,74 @@ fn decimal_text_rounds_without_binary_floating_point() {
     for s in ["1e9999", "-.", "1.2.3", "1.e", "9223372036854775807.5"] {
         assert!(db.execute_one(&format!("select '{s}'::bigint")).is_err());
     }
+}
+
+#[test]
+fn derived_double_filters_use_the_group_key_width() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select x,count(*) from (values (9007199254740993),(9007199254740992.0),
+         (9007199254740993::hugeint)) t(x) where x=9007199254740992 group by x"
+        )
+        .unwrap()
+        .rows,
+        [vec![Real(9007199254740992.), BigInt(3)]]
+    );
+}
+
+#[test]
+fn distinct_uses_the_inferred_double_width() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select distinct x+9007199254740992 from (values (1),(0e0)) t(x)")
+            .unwrap()
+            .rows,
+        [vec![Real(9007199254740992.)]]
+    );
+    assert_eq!(db.execute_one("select count(distinct x+9007199254740992), sum(distinct x+9007199254740992) from (values (1),(0e0)) t(x)").unwrap().rows, [vec![BigInt(1),Real(9007199254740992.)]]);
+}
+
+#[test]
+fn ranking_uses_the_inferred_double_width() {
+    let mut db = Session::default();
+    assert_eq!(db.execute_one("select rank() over(order by x+9007199254740992),row_number() over(partition by x+9007199254740992) from (values (1),(0),(0e0)) t(x)").unwrap().rows, [vec![Int(1),Int(1)],vec![Int(1),Int(2)],vec![Int(1),Int(3)]]);
+}
+
+#[test]
+fn distinct_preserves_wide_values_for_integer_destinations() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i bigint);
+                insert into t select distinct x+9007199254740992 from (values (1),(2.0)) t(x)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select i from t order by i").unwrap().rows,
+        [
+            vec![BigInt(9007199254740993)],
+            vec![BigInt(9007199254740994)]
+        ]
+    );
+}
+
+#[test]
+fn mixed_union_keeps_distinct_integers_until_the_destination_cast() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i bigint);
+         insert into t select * from (
+             select distinct x+9007199254740992 from (values (1),(2.0)) t(x)
+             union all select '3'
+         ) u",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select i from t order by i").unwrap().rows,
+        [
+            vec![BigInt(3)],
+            vec![BigInt(9007199254740993)],
+            vec![BigInt(9007199254740994)]
+        ]
+    );
 }
