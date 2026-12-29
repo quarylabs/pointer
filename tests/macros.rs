@@ -127,3 +127,23 @@ fn aborted_commit_and_conflicting_definitions_do_not_publish() {
         [vec![Int(2)]]
     );
 }
+
+#[test]
+fn macro_names_respect_sql_syntax_and_projection_scope() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            r#"
+        create macro "not"(x) as x;
+        select not (true), "not"(true);
+        create macro sum(x) as x;
+        select sum(i), (sum(i)) from range(2) t(i);
+    "#,
+        )
+        .unwrap();
+    assert_eq!(out[1].rows, [vec![Bool(false), Bool(true)]]);
+    assert_eq!(
+        out[3].rows,
+        [vec![BigInt(0), BigInt(0)], vec![BigInt(1), BigInt(1)]]
+    );
+}

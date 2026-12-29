@@ -158,6 +158,9 @@ pub(crate) struct Window {
 
 impl Parser {
     pub(super) fn ranking_window(&mut self) -> Result<Option<Window>> {
+        if self.macro_definition().is_some() {
+            return Ok(None);
+        }
         let function = if self.function("row_number") {
             Function::RowNumber
         } else if self.function("rank") {

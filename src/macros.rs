@@ -116,18 +116,26 @@ impl Parser {
         Ok(Command::CreateMacro(name, definition))
     }
 
+    pub(super) fn macro_definition(&self) -> Option<&Arc<Definition>> {
+        if self.macros.is_empty() {
+            return None;
+        }
+        let [Token::Word(word), Token::LParen, ..] = self.tokens.as_slice() else {
+            return None;
+        };
+        let name = word.value.to_ascii_lowercase();
+        if word.quote_style.is_none() && matches!(name.as_str(), "not" | "case" | "cast") {
+            return None;
+        }
+        self.macros.get(&name)
+    }
+
     pub(super) fn macro_call(&mut self, depth: u8) -> Result<Option<Expr>> {
         if self.expansion.nesting != 0 {
             self.expansion
                 .visit(depth, self.tokens.as_slice().first().unwrap_or(&Token::EOF))?;
         }
-        if self.macros.is_empty() {
-            return Ok(None);
-        }
-        let [Token::Word(word), Token::LParen, ..] = self.tokens.as_slice() else {
-            return Ok(None);
-        };
-        let Some(definition) = self.macros.get(&word.value.to_ascii_lowercase()).cloned() else {
+        let Some(definition) = self.macro_definition().cloned() else {
             return Ok(None);
         };
         self.tokens.nth(1);

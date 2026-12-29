@@ -815,6 +815,9 @@ impl Table {
 
 impl Parser {
     fn aggregate(&mut self) -> Result<Option<Aggregate>> {
+        if self.macro_definition().is_some() {
+            return Ok(None);
+        }
         use AggregateKind::*;
         let kind = if self.function("count") {
             Count
