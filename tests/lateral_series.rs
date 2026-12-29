@@ -111,3 +111,99 @@ fn lateral_remains_a_table_name_outside_series_calls() {
     let out = db.execute_one("from lateral, lateral range(n)").unwrap();
     assert_eq!(out.rows, [vec![Int(1), BigInt(0)]]);
 }
+
+#[test]
+fn timestamp_table_calls_shift_calendar_bounds() {
+    for (sql, expected) in [
+        (
+            "select * from range(date '2024-01-31', timestamp '2024-04-29', interval '1 month') order by 1",
+            vec![
+                "2024-01-31 00:00:00",
+                "2024-02-29 00:00:00",
+                "2024-03-29 00:00:00",
+            ],
+        ),
+        (
+            "select * from generate_series(date '2024-03-31', date '2024-01-29', -interval '1 month') order by 1",
+            vec![
+                "2024-01-29 00:00:00",
+                "2024-02-29 00:00:00",
+                "2024-03-31 00:00:00",
+            ],
+        ),
+        (
+            "select * from generate_series(timestamp '2024-01-01', '2024-01-01 00:00:00.000003', interval '2 microseconds') order by 1",
+            vec!["2024-01-01 00:00:00", "2024-01-01 00:00:00.000002"],
+        ),
+        (
+            "from range(NULL, date '2024-01-01', interval 0 day)",
+            vec![],
+        ),
+        (
+            "from generate_series(date '2024-01-01', date '2024-01-01', NULL)",
+            vec![],
+        ),
+        (
+            "from range(date '2024-01-01', date '2024-01-02', -interval 1 day)",
+            vec![],
+        ),
+    ] {
+        let out = Session::default().execute_one(sql).unwrap();
+        assert_eq!(
+            out.rows
+                .iter()
+                .map(|r| r[0].to_string())
+                .collect::<Vec<_>>(),
+            expected,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn timestamp_range_restarts_for_each_input_across_chunks() {
+    let mut db = Session::default();
+    db.execute_one("SET threads = 4").unwrap();
+    db.execute_one("CREATE TABLE t AS SELECT i AS val1 FROM range(1, 6001) t(i)")
+        .unwrap();
+    let out = db
+        .execute_one(
+            "SELECT count(*), count(DISTINCT x), max(x) FROM t,
+         LATERAL range(TIMESTAMP '2020-01-01',
+                       TIMESTAMP '2020-01-01' + (t.val1 % 3) * INTERVAL 1 DAY,
+                       INTERVAL 1 DAY) r(x)",
+        )
+        .unwrap();
+    assert_eq!(out.rows[0][..2], [BigInt(6000), BigInt(2)]);
+    assert_eq!(out.rows[0][2].to_string(), "2020-01-02 00:00:00");
+}
+
+#[test]
+fn timestamp_lateral_steps_and_null_padding() {
+    let out = Session::default()
+        .execute_one(
+            "select i, typeof(x), x from (values (1),(2),(null)) t(i)
+         left join generate_series(date '2020-01-01',date '2020-01-03',i*interval 1 day) r(x)
+         on x=date '2020-01-02' order by i",
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 3);
+    assert!(out.rows.iter().all(|r| r[1].to_string() == "TIMESTAMP"));
+    assert_eq!(out.rows[0][2].to_string(), "2020-01-02 00:00:00");
+    assert_eq!(out.rows[1][2], Null);
+    assert_eq!(out.rows[2][2], Null);
+}
+
+#[test]
+fn timestamp_range_rejects_invalid_bounds_and_steps() {
+    for sql in [
+        "from range(date '2020-01-01', date '2020-01-02', interval 0 day)",
+        "from generate_series(date '2020-01-01', date '2020-01-02', interval '1 day -1 hour')",
+        "from range(timestamp 'infinity', date '2020-01-01', interval 1 day)",
+        "from range('2020-01-01', '2020-01-02', interval 1 day)",
+        "from range(date '2020-01-01', date '2020-01-02')",
+        "from range(0) t(i), range(date '2020-01-01', date '2020-01-02', i)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}

@@ -648,7 +648,7 @@ impl Input<'_> {
         kind: Join,
         right: Input<'_>,
         mut on: Option<Expr>,
-        lateral: Option<(RangeKind, Vec<Expr>)>,
+        lateral: Option<BoundRange>,
     ) -> Result<()> {
         let left_width = self.names.len();
         let right_width = right.names.len();
@@ -667,35 +667,38 @@ impl Input<'_> {
         }
         let mut rows = vec![];
         let mut remaining = MAX_PRODUCT_ROWS;
+        let matches = |row: &[Value]| match &on {
+            Some(expr) => expr.matches_filter(row, false),
+            None => Ok(true),
+        };
         let mut matched_right = vec![false; right.rows.len()];
         for mut left in std::mem::take(&mut self.rows).into_owned() {
             let mut matched = false;
-            let series = lateral
-                .as_ref()
-                .map(|(kind, args)| range_bounds(*kind, args, &left))
-                .transpose()?;
-            let count = series.as_ref().map_or(right.rows.len(), |s| s.len);
-            remaining = remaining.checked_sub(count).ok_or("cross product limit")?;
-            for i in 0..count {
-                if let Some(series) = &series {
-                    left.push(series.value(i));
-                } else {
-                    left.extend_from_slice(&right.rows[i]);
-                }
-                let hit = match &on {
-                    Some(expr) => expr.matches_filter(&left, false)?,
-                    None => true,
-                };
-                if hit && !existence {
-                    rows.push(left.clone());
-                }
-                left.truncate(left_width);
-                if hit {
-                    matched = true;
-                    if existence {
-                        break;
+            if let Some(series) = &lateral {
+                series.generate(&left, |value| {
+                    remaining = remaining.checked_sub(1).ok_or("cross product limit")?;
+                    let mut joined = Vec::with_capacity(left_width + 1);
+                    joined.extend_from_slice(&left);
+                    joined.push(value);
+                    if matches(&joined)? {
+                        matched = true;
+                        rows.push(joined);
                     }
-                    if matches!(kind, Join::Right | Join::Full) {
+                    Ok(())
+                })?;
+            } else {
+                for (i, r) in right.rows.iter().enumerate() {
+                    left.extend_from_slice(r);
+                    let hit = matches(&left)?;
+                    if hit && !existence {
+                        rows.push(left.clone());
+                    }
+                    left.truncate(left_width);
+                    if hit {
+                        matched = true;
+                        if existence {
+                            break;
+                        }
                         matched_right[i] = true;
                     }
                 }
@@ -765,20 +768,97 @@ impl RangeKind {
     }
 }
 
-fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
-    let mut args = args;
-    for arg in &mut args {
-        arg.bind(&[], &[])?;
+struct BoundRange {
+    kind: RangeKind,
+    args: Vec<Expr>,
+    ty: Type,
+}
+
+impl BoundRange {
+    fn bind(
+        kind: RangeKind,
+        mut args: Vec<Expr>,
+        names: &[(Option<String>, String)],
+        columns: &[Type],
+    ) -> Result<Self> {
+        for arg in &mut args {
+            arg.bind(names, columns)?;
+        }
+        let types: Vec<_> = args.iter().map(|arg| arg.ty(columns)).collect();
+        let ty = if types.iter().any(|t| t.temporal() || *t == Type::Interval) {
+            super::date::series::bind(&mut args, &types)?;
+            Type::Timestamp
+        } else {
+            if !types.iter().all(|t| {
+                matches!(
+                    t,
+                    Type::TinyInt
+                        | Type::SmallInt
+                        | Type::Int
+                        | Type::BigInt
+                        | Type::UTinyInt
+                        | Type::USmallInt
+                        | Type::UInt
+                        | Type::Null
+                )
+            }) {
+                return Err("expected integer range bound".into());
+            }
+            Type::BigInt
+        };
+        Ok(Self { kind, args, ty })
     }
-    let series = range_bounds(kind, &args, &[])?;
-    let mut rows = vec![vec![]; series.len];
-    threads.for_rows(&mut rows, |offset, chunk| {
-        for (i, row) in chunk.iter_mut().enumerate() {
-            *row = vec![series.value(offset + i)];
+
+    fn generate(&self, row: &[Value], mut emit: impl FnMut(Value) -> Result<()>) -> Result<()> {
+        if self.ty == Type::Timestamp {
+            let [start, stop, step] = self.args.as_slice() else {
+                unreachable!()
+            };
+            let values = [start.eval(row)?, stop.eval(row)?, step.eval(row)?];
+            return super::date::series::generate(
+                &values,
+                matches!(self.kind, RangeKind::GenerateSeries),
+                false,
+                emit,
+            );
+        }
+        let series = range_bounds(self.kind, &self.args, row)?;
+        for i in 0..series.len {
+            emit(series.value(i))?;
         }
         Ok(())
-    })?;
-    Ok(Table::range(kind, rows))
+    }
+
+    fn scan(&self, catalog: &Catalog) -> Result<Table> {
+        let mut rows = Vec::new();
+        if !catalog.schema_only {
+            if self.ty == Type::Timestamp {
+                self.generate(&[], |value| {
+                    if rows.len() == MAX_PRODUCT_ROWS {
+                        return Err("range limit".into());
+                    }
+                    rows.push(vec![value]);
+                    Ok(())
+                })?;
+            } else {
+                let series = range_bounds(self.kind, &self.args, &[])?;
+                rows = vec![vec![]; series.len];
+                catalog.threads.for_rows(&mut rows, |offset, chunk| {
+                    for (i, row) in chunk.iter_mut().enumerate() {
+                        *row = vec![series.value(offset + i)];
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(Table {
+            types: vec![self.ty],
+            data: Output {
+                names: vec![self.kind.name().into()],
+                rows,
+            },
+        })
+    }
 }
 
 #[derive(Default)]
@@ -851,16 +931,6 @@ impl Table {
             }
         }
         Ok(())
-    }
-
-    fn range(kind: RangeKind, rows: Vec<super::Row>) -> Self {
-        Self {
-            types: vec![Type::BigInt],
-            data: Output {
-                names: vec![kind.name().into()],
-                rows,
-            },
-        }
     }
 
     fn cast_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
@@ -2039,13 +2109,9 @@ impl Catalog {
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
-            Relation::Range(kind, args) if self.schema_only => {
-                for mut arg in args {
-                    arg.bind(&[], &[])?;
-                }
-                Cow::Owned(Table::range(kind, vec![]))
+            Relation::Range(kind, args) => {
+                Cow::Owned(BoundRange::bind(kind, args, &[], &[])?.scan(self)?)
             }
-            Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
         };
         if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
@@ -2119,28 +2185,13 @@ impl Catalog {
             return Err("unsupported lateral join type".into());
         }
         let qualifier = source.qualifier().map(str::to_owned);
-        let Relation::Range(kind, mut args) = source.relation else {
+        let Relation::Range(kind, args) = source.relation else {
             unreachable!()
         };
         if source.columns.len() > 1 {
             return Err("too many column aliases".into());
         }
-        for arg in &mut args {
-            arg.bind(&left.names, &left.columns)?;
-            if !matches!(
-                arg.ty(&left.columns),
-                Type::TinyInt
-                    | Type::SmallInt
-                    | Type::Int
-                    | Type::BigInt
-                    | Type::UTinyInt
-                    | Type::USmallInt
-                    | Type::UInt
-                    | Type::Null
-            ) {
-                return Err("expected integer range bound".into());
-            }
-        }
+        let series = BoundRange::bind(kind, args, &left.names, &left.columns)?;
         let name = source
             .columns
             .into_iter()
@@ -2148,10 +2199,10 @@ impl Catalog {
             .unwrap_or_else(|| kind.name().into());
         let right = Input {
             names: vec![(qualifier, name)],
-            columns: vec![Type::BigInt],
+            columns: vec![series.ty],
             rows: Cow::Owned(vec![]),
         };
-        left.join(join, right, condition, Some((kind, args)))
+        left.join(join, right, condition, Some(series))
     }
 
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {

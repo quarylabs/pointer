@@ -66,7 +66,11 @@ accept numeric predicates (zero is false); JOIN ON requires booleans.
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
-Step defaults to one and can be negative but not zero. Ranges and intermediate
+Integer steps default to one and can be negative but not zero.
+The three-argument table calls also take DATE or TIMESTAMP bounds and a
+nonzero INTERVAL, returning TIMESTAMP rows. Each calendar step shifts the
+previous result. Both integer and timestamp calls can refer to earlier
+columns in comma, CROSS, INNER and LEFT joins, with or without LATERAL. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.
@@ -95,7 +99,7 @@ project alongside expressions of the group key or constants when grouped.
 Each single-expression aggregate accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
-Range and generate_series values and counts use BIGINT. UHUGEINT sums use
+Integer range and generate_series values and counts use BIGINT. UHUGEINT sums use
 checked UHUGEINT; other integer and boolean sums use checked HUGEINT.
 BIGNUM sums retain arbitrary precision. Floating sums and all products use DOUBLE.
 
