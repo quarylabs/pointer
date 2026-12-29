@@ -59,8 +59,14 @@ fn overlay_default_preserves_duckdb_expression() {
     let mut db = Session::default();
     db.execute("create table t(s varchar default overlay('abc' placing 'x' from 2))")
         .unwrap();
+    let default = &db.execute_one("describe t").unwrap().rows[0][4];
+    assert_eq!(default, &Text("\"overlay\"('abc', 'x', 2)".into()));
+    db.execute(&format!(
+        "create table copy_t(i int, s varchar default {default}); insert into copy_t(i) values (1)"
+    ))
+    .unwrap();
     assert_eq!(
-        db.execute_one("describe t").unwrap().rows[0][4],
-        Text("\"overlay\"('abc', 'x', 2)".into())
+        db.execute_one("select s from copy_t").unwrap().rows,
+        [vec![Text("axc".into())]]
     );
 }

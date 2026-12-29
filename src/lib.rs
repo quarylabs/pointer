@@ -136,8 +136,9 @@ impl Parser {
             self.expect(Token::RParen)?;
             Expr::TextCall(TextFn::Instr, vec![haystack, needle])
         } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
-            && w.quote_style.is_none()
             && let Some(function) = TextFn::parse(&w.value)
+            && (w.quote_style.is_none()
+                || (w.quote_style == Some('"') && matches!(function, TextFn::Overlay)))
         {
             self.tokens.next();
             self.tokens.next();
