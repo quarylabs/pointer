@@ -86,3 +86,14 @@ fn direct_insert_still_uses_destination_types() {
         [vec![Text("1".into())], vec![Text("002".into())]]
     );
 }
+
+#[test]
+fn a_boolean_prefix_can_widen_to_integer_after_a_string() {
+    let mut db = Session::default();
+    db.execute_one("create table t as values (true), ('2'), (1)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(1)], vec![Int(2)], vec![Int(1)]]
+    );
+}

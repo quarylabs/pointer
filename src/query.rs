@@ -1778,6 +1778,7 @@ impl Catalog {
                     // after several numeric rows, or before the final widening.
                     let mut ordered = vec![Type::Null; width];
                     let mut numeric_strings = vec![false; width];
+                    let mut has_text = vec![false; width];
                     for row in &mut rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
@@ -1786,23 +1787,23 @@ impl Catalog {
                             expr.bind(&[], &[])?;
                             let next = expr.ty(&[]);
                             if standalone {
-                                let numeric = |t: Type| {
-                                    t.integer() || matches!(t, Type::Float | Type::Double)
-                                };
-                                numeric_strings[i] |= (ordered[i] == Type::Text && numeric(next))
-                                    || (numeric(ordered[i]) && next == Type::Text);
+                                has_text[i] |= next == Type::Text;
+                                numeric_strings[i] |=
+                                    next.integer() || matches!(next, Type::Float | Type::Double);
                             }
                             if standalone || q.membership {
                                 ordered[i] = membership::values_type(ordered[i], next, expr);
                             }
-                            if numeric_strings[i] && ordered[i] == Type::Mixed {
-                                return Err("incompatible VALUES input types".into());
-                            }
-                            types[i] = if q.membership || numeric_strings[i] {
-                                ordered[i]
-                            } else {
-                                types[i].common(next)
-                            };
+                            types[i] = types[i].common(next);
+                        }
+                    }
+                    for i in 0..width {
+                        numeric_strings[i] &= has_text[i];
+                        if numeric_strings[i] && ordered[i] == Type::Mixed {
+                            return Err("incompatible VALUES input types".into());
+                        }
+                        if q.membership || numeric_strings[i] {
+                            types[i] = ordered[i];
                         }
                     }
                     let mut data = Output {
