@@ -15,6 +15,12 @@ SQL
 Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The library exposes
 `Session::execute` (batch) and `Session::execute_one` (one statement).
 
+Use `execute_bytes` or `execute_one_bytes` for raw SQL. Like the CLI, these
+validate the entire input before executing anything. Diagnostics are bytes:
+the source line can contain invalid UTF-8. For these encoding errors only,
+`SET errors_as_json=true` on the same connection in a preceding call selects
+JSON with a zero-based byte position. RESET restores plain diagnostics.
+
 ## Scope
 
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
@@ -231,6 +237,13 @@ rev=0a7e8df597f639b8e9d582962b9ae329a76e38e9
 curl -fsSL "https://codeload.github.com/duckdb/duckdb/tar.gz/$rev" |
   tar xz "duckdb-$rev/test/sql"
 cargo run --locked --bin score -- "duckdb-$rev/test/sql" > score.tsv
+```
+
+The scorer reads UTF-8 text. Replay the pinned binary parser fixture separately
+without changing its bytes or counting it as a score pass:
+
+```sh
+DUCKDB_SQL="duckdb-$rev/test/sql" cargo test --locked --test sql_bytes upstream_invalid_utf8 -- --ignored
 ```
 
 The scorer inventories every .test and .test_slow recursively and checks the

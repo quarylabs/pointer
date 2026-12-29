@@ -6,6 +6,7 @@ mod query;
 mod regexp;
 mod threads;
 mod transaction;
+mod utf8;
 mod value;
 mod variables;
 use query::StoredTable;
@@ -32,6 +33,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    errors_as_json: bool,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,

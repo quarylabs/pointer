@@ -328,6 +328,7 @@ impl Snapshot {
         }
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
         Ok(Session {
+            errors_as_json: false,
             temporary_owner: true,
             variables: Default::default(),
             prepared: Default::default(),

@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
+    ErrorsAsJson(bool),
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
@@ -80,7 +81,11 @@ impl Parser {
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
-        if null_order {
+        if name == "errors_as_json" {
+            if global {
+                return Err("global errors_as_json is not supported".into());
+            }
+        } else if null_order {
             if global {
                 return Err("global null order is not supported".into());
             }
@@ -94,6 +99,13 @@ impl Parser {
             self.expect(Token::Eq)?;
         }
         let default = reset || (!pragma && self.keyword("default"));
+        if name == "errors_as_json" {
+            let enabled = !default && !self.keyword("false");
+            if enabled {
+                self.require("true")?;
+            }
+            return Ok(Action::ErrorsAsJson(enabled));
+        }
         if null_order {
             let order = if default {
                 NullOrder::default()
@@ -185,6 +197,7 @@ impl Session {
         self.resolve_variables(lookups)?;
         match action {
             Action::NullOrder(order) => self.default_null_order = order,
+            Action::ErrorsAsJson(enabled) => self.errors_as_json = enabled,
             Action::Statement(stmt) => {
                 return self
                     .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
