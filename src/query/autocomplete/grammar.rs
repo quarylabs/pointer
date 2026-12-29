@@ -163,11 +163,16 @@ fn identifier_kind(name: Name) -> Option<Name> {
     })
 }
 
-fn identifier(name: Name, kind: Name, token: &str) -> bool {
+fn identifier(name: Name, kind: Name, token: &str, highlight: bool) -> bool {
     if token.starts_with('\'') {
         return kind == "table";
     }
-    if !token.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '"' | '`')) {
+    if highlight && token.ends_with('\'') {
+        return false; // prefixed string literal
+    }
+    if !token.starts_with(|c: char| {
+        (highlight && !c.is_ascii()) || c.is_alphabetic() || matches!(c, '_' | '"' | '`')
+    }) {
         return false;
     }
     if name.starts_with("Reserved") || name == "CopyOptionName" {
@@ -196,6 +201,8 @@ pub(super) enum Expected {
 #[derive(Default)]
 struct Matcher<'a> {
     tokens: &'a [&'a str],
+    labels: Option<&'a mut [Name]>,
+    heads: HashMap<(Name, usize), Name>,
     memo: HashMap<(Name, usize), Option<usize>>,
     seen: HashSet<Expected>,
     expected: Vec<Expected>,
@@ -212,10 +219,34 @@ impl Matcher<'_> {
             if token.is_none() && !kind.is_empty() {
                 self.add(Expected::Names(kind))
             }
-            identifier(name, kind, token?)
+            if !identifier(name, kind, token?, self.labels.is_some()) {
+                return None;
+            }
+            // DuckDB labels identifiers as they match, even if a later
+            // terminal fails (in particular for incomplete statements).
+            if let Some(labels) = &mut self.labels
+                && name != "ReservedKeyword"
+            {
+                labels[i] = match kind {
+                    "catalog" => "CATALOG_NAME",
+                    "schema" => "SCHEMA_NAME",
+                    "table" => "TABLE_NAME",
+                    "column" => "COLUMN_NAME",
+                    "type" => "TYPE_NAME",
+                    "scalar_function" => "SCALAR_FUNCTION",
+                    "table_function" => "TABLE_FUNCTION",
+                    "pragma_function" => "PRAGMA_FUNCTION",
+                    "setting" => "SETTING_NAME",
+                    _ => "IDENTIFIER",
+                };
+            }
+            true
         } else {
             match name {
                 "NumberLiteral" => token?.parse::<f64>().is_ok(),
+                "StringLiteral" if self.labels.is_some() => {
+                    self.labels.as_ref()?.get(i) == Some(&"STRING_LITERAL")
+                }
                 "StringLiteral" => {
                     token?.starts_with('\'') || token?.starts_with('$') && token?.len() > 1
                 }
@@ -248,6 +279,11 @@ impl Matcher<'_> {
                 "ShowDeprecatedQualifiedTableName" | "ShowDeprecatedSelect" => false,
                 _ => {
                     if let Some(result) = self.memo.get(&(name, i)) {
+                        if let Some(labels) = &mut self.labels
+                            && let Some(&label) = self.heads.get(&(name, i))
+                        {
+                            labels[i] = label;
+                        }
                         return *result;
                     }
                     if self.memo.len() >= 100_000 {
@@ -255,6 +291,13 @@ impl Matcher<'_> {
                     }
                     self.memo.insert((name, i), None);
                     let result = self.walk(&GRAMMAR.rules[name], i, depth + 1);
+                    // A speculative match may relabel the first identifier
+                    // before a cached alternative wins (e.g. named arguments).
+                    if let Some(labels) = &self.labels
+                        && result.is_some_and(|end| end > i)
+                    {
+                        self.heads.insert((name, i), labels[i]);
+                    }
                     self.memo.insert((name, i), result);
                     return result;
                 }
@@ -331,4 +374,14 @@ pub(super) fn expected(tokens: &[&str]) -> Vec<Expected> {
         }
     }
     matcher.expected
+}
+
+// Highlight the engine grammar, without the shell-only expression fallback.
+pub(super) fn annotate(tokens: &[&str], labels: &mut [Name]) {
+    let mut matcher = Matcher {
+        tokens,
+        labels: Some(labels),
+        ..Default::default()
+    };
+    matcher.rule("Program", 0, 0);
 }

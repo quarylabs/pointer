@@ -1,0 +1,146 @@
+use pointer::{Session, Value, Value::Int};
+
+fn text(s: &str) -> Value {
+    Value::Text(s.into())
+}
+
+fn check(sql: &str, expected: &[(i32, &str, &str)]) {
+    let out = Session::default()
+        .execute_one(&format!("from sql_tokenize($input${sql}$input$)"))
+        .unwrap();
+    assert_eq!(out.names, ["start", "token_type", "word"]);
+    assert_eq!(out.rows.len(), expected.len());
+    for (row, &(start, kind, word)) in out.rows.iter().zip(expected) {
+        assert_eq!(row, &[Int(start), text(kind), text(word)]);
+        assert!(sql[start as usize..].starts_with(word));
+    }
+}
+
+#[test]
+fn source_bytes_and_context() {
+    check(
+        r#"select π, t."é", sum(x) from foo t;"#,
+        &[
+            (0, "KEYWORD", "select"),
+            (7, "COLUMN_NAME", "π"),
+            (9, "OPERATOR", ","),
+            (11, "TABLE_NAME", "t"),
+            (12, "OPERATOR", "."),
+            (13, "COLUMN_NAME", "\"é\""),
+            (17, "OPERATOR", ","),
+            (19, "SCALAR_FUNCTION", "sum"),
+            (22, "OPERATOR", "("),
+            (23, "COLUMN_NAME", "x"),
+            (24, "OPERATOR", ")"),
+            (26, "KEYWORD", "from"),
+            (31, "TABLE_NAME", "foo"),
+            (35, "IDENTIFIER", "t"),
+            (36, "TERMINATOR", ";"),
+        ],
+    );
+    check(
+        "select 'a''b', \"a\"\"b\", 1.2e-3",
+        &[
+            (0, "KEYWORD", "select"),
+            (7, "STRING_LITERAL", "'a''b'"),
+            (13, "OPERATOR", ","),
+            (15, "COLUMN_NAME", "\"a\"\"b\""),
+            (21, "OPERATOR", ","),
+            (23, "NUMBER_LITERAL", "1.2e-3"),
+        ],
+    );
+}
+
+#[test]
+fn comments_and_operator_runs() {
+    check(
+        ":@ :=*",
+        &[
+            (0, "OPERATOR", ":"),
+            (1, "OPERATOR", "@"),
+            (3, "OPERATOR", ":=*"),
+        ],
+    );
+    check(
+        "1+--hi\n2 !+-4 **-3 x::T := [:-1] /*a/*b*/c*/",
+        &[
+            (0, "NUMBER_LITERAL", "1"),
+            (1, "OPERATOR", "+"),
+            (2, "COMMENT", "--hi\n"),
+            (7, "NUMBER_LITERAL", "2"),
+            (9, "OPERATOR", "!+-"),
+            (12, "NUMBER_LITERAL", "4"),
+            (14, "OPERATOR", "**"),
+            (16, "OPERATOR", "-"),
+            (17, "NUMBER_LITERAL", "3"),
+            (19, "IDENTIFIER", "x"),
+            (20, "OPERATOR", "::"),
+            (22, "IDENTIFIER", "T"),
+            (24, "OPERATOR", ":="),
+            (27, "OPERATOR", "["),
+            (28, "OPERATOR", ":"),
+            (29, "OPERATOR", "-"),
+            (30, "NUMBER_LITERAL", "1"),
+            (31, "OPERATOR", "]"),
+            (33, "COMMENT", "/*a/*b*/c*/"),
+        ],
+    );
+}
+
+#[test]
+fn unfinished_input_does_not_need_to_parse() {
+    check(
+        "select x::json from",
+        &[
+            (0, "KEYWORD", "select"),
+            (7, "COLUMN_NAME", "x"),
+            (8, "OPERATOR", "::"),
+            (10, "TYPE_NAME", "json"),
+            (15, "KEYWORD", "from"),
+        ],
+    );
+    for (token, kind) in [
+        ("'path", "STRING_LITERAL"),
+        ("'path'", "TABLE_NAME"),
+        ("$tag$open", "STRING_LITERAL"),
+        ("\"name", "IDENTIFIER"),
+        ("/* nested /* */", "COMMENT"),
+    ] {
+        check(
+            &format!("from {token}"),
+            &[(0, "KEYWORD", "from"), (5, kind, token)],
+        );
+    }
+    check("   ", &[]);
+    check(
+        "select $$a;b$$",
+        &[(0, "KEYWORD", "select"), (7, "STRING_LITERAL", "$$a;b$$")],
+    );
+}
+
+#[test]
+fn outer_dollar_strings_and_table_binding() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select $$a;'b$$, $tag$x$$y$tag$")
+            .unwrap()
+            .rows,
+        [vec![text("a;'b"), text("x$$y")]]
+    );
+    assert!(db.execute_one("select $tag$open").is_err());
+    let result = db
+        .execute_one(
+            "select t.w, t.i from sql_tokenize(concat('select ', 'abc')) as t(i,k,w)
+         where k='COLUMN_NAME'",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![text("abc"), Int(7)]]);
+    for arg in ["", "NULL", "42", "'a','b'", "col"] {
+        assert!(
+            db.execute_one(&format!("from sql_tokenize({arg})"))
+                .is_err()
+        );
+    }
+    db.execute_one(&format!("from sql_tokenize('select {}')", "(".repeat(500)))
+        .unwrap();
+}
