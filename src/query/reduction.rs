@@ -15,6 +15,8 @@ pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
 }
 
 pub(crate) enum Reduction {
+    UnboundQuantile(Box<Expr>, super::quantile::Projection),
+    ApproxQuantile(Box<super::quantile::Quantiles>),
     Avg {
         counts: Vec<usize>,
         sum_type: Type,
@@ -47,6 +49,29 @@ impl Aggregate {
 
 impl Parser {
     pub(super) fn reduction(&mut self) -> Result<Option<Aggregate>> {
+        let type_of = self.at_keyword(2, "approx_quantile")
+            && self.tokens.as_slice().get(3) == Some(&Token::LParen)
+            && self.function("typeof");
+        if self.function("approx_quantile") {
+            let arg = self.expr(0, 0)?;
+            self.expect(Token::Comma)?;
+            let fractions = Box::new(self.expr(0, 0)?);
+            self.expect(Token::RParen)?;
+            use super::quantile::Projection;
+            let projection = if type_of {
+                self.expect(Token::RParen)?;
+                Projection::TypeOf
+            } else if self.keyword("is") {
+                self.require("null")?;
+                Projection::IsNull
+            } else {
+                Projection::Value
+            };
+            return Ok(Some(Aggregate::reduction(
+                arg,
+                Reduction::UnboundQuantile(fractions, projection),
+            )));
+        }
         let kind = if self.function("avg") || self.function("mean") {
             Reduction::Avg {
                 counts: vec![],
@@ -113,6 +138,15 @@ impl Parser {
 impl Reduction {
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
+            Self::UnboundQuantile(fractions, projection) => {
+                // Parameter and session slots are populated after parsing.
+                fractions.bind(&[], &[])?;
+                let mut q = super::quantile::Quantiles::new(fractions.eval(&[])?, *projection)?;
+                let ty = q.bind(input)?;
+                *self = Self::ApproxQuantile(Box::new(q));
+                Ok(ty)
+            }
+            Self::ApproxQuantile(q) => q.bind(input),
             Self::Avg { sum_type, .. } => {
                 *sum_type = match input {
                     Type::Decimal(..) => input,
@@ -167,6 +201,8 @@ impl Reduction {
                 }
             }
             _ if value == Value::Null => (),
+            Self::UnboundQuantile(..) => unreachable!(),
+            Self::ApproxQuantile(q) => q.add(group, value)?,
             Self::AnyValue => {
                 if *state == Value::Null {
                     *state = value;

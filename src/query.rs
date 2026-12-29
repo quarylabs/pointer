@@ -1,6 +1,7 @@
 mod constraint;
 mod inspect;
 mod mutation;
+mod quantile;
 mod reduction;
 mod storage;
 mod window;
@@ -2265,6 +2266,12 @@ impl Catalog {
                         key.bind(&names, &columns)?;
                     }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
+                    if let AggregateKind::Reduce(Reduction::ApproxQuantile(q)) = &agg.kind
+                        && q.type_only()
+                    {
+                        // Keep aggregate cardinality but do not evaluate TYPEOF's operand.
+                        agg.arg = Expr::Literal(Value::Null);
+                    }
                     exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
                         Value::BigInt(0)
                     } else {
@@ -2501,6 +2508,12 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::ApproxQuantile(mut q)) = agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    row[i] = q.finish(group)?;
+                }
+                continue;
+            }
             if matches!(agg.kind, AggregateKind::Sum) && matches!(types[i], Type::Decimal(..)) {
                 for row in &out.rows {
                     if let Value::Decimal(d) = &row[i]
