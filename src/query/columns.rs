@@ -7,13 +7,36 @@ pub(crate) enum Selector {
     Star {
         qualifier: Option<String>,
         exclude: HashSet<String>,
+        replace: HashMap<String, Expr>,
     },
     Regex(String),
     Names(HashSet<String>),
 }
 
 impl Parser {
-    pub(crate) fn columns_selector(&mut self) -> Result<Selector> {
+    // Distinguish REPLACE (a + b AS a) from REPLACE (a + b) AS a.
+    fn replacement_list(&self) -> bool {
+        if self.peek() != &Token::LParen {
+            return false;
+        }
+        let mut depth = 0;
+        let tokens = self.tokens.as_slice();
+        for (i, token) in tokens.iter().enumerate() {
+            match token {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return tokens.get(i + 1) == Some(&Token::RParen);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(crate) fn columns_selector(&mut self, depth: u8) -> Result<Selector> {
         let selector = if let Token::SingleQuotedString(pattern) = self.peek() {
             let pattern = pattern.clone();
             self.tokens.next();
@@ -55,7 +78,35 @@ impl Parser {
                     self.expect(Token::RParen)?;
                 }
             }
-            Selector::Star { qualifier, exclude }
+            let mut replace = HashMap::new();
+            if self.keyword("replace") {
+                let list = self.replacement_list();
+                if list {
+                    self.tokens.next();
+                }
+                // Replacements are ordinary expressions, not another expansion.
+                let projection = self.projection_columns.take();
+                loop {
+                    let expr = self.expr(0, depth)?;
+                    self.require("as")?;
+                    let name = self.ident()?;
+                    if exclude.contains(&name) || replace.insert(name, expr).is_some() {
+                        return Err("duplicate or excluded REPLACE column".into());
+                    }
+                    if !list || !self.eat(Token::Comma) || self.peek() == &Token::RParen {
+                        break;
+                    }
+                }
+                self.projection_columns = projection;
+                if list {
+                    self.expect(Token::RParen)?;
+                }
+            }
+            Selector::Star {
+                qualifier,
+                exclude,
+                replace,
+            }
         };
         self.expect(Token::RParen)?;
         Ok(selector)
@@ -145,7 +196,41 @@ fn output_name(alias: Option<&str>, name: &str, regex: Option<&Regex>) -> Result
     Ok(result)
 }
 
+fn node_cost(x: &Expr) -> usize {
+    size_of::<Expr>()
+        + match x {
+            Expr::Literal(Value::Text(s)) => s.len(),
+            Expr::Column(table, name) => table.as_ref().map_or(0, String::len) + name.len(),
+            _ => 0,
+        }
+}
+
 impl Item {
+    fn replacement_label(&self) -> Option<String> {
+        match self {
+            Item::Expression(expr, _) => expr.default_sql().ok(),
+            Item::Aggregate(agg, _) => {
+                let function = match agg.kind {
+                    AggregateKind::Min => "min",
+                    AggregateKind::Max => "max",
+                    AggregateKind::Count => "count",
+                    AggregateKind::Sum => "sum",
+                    AggregateKind::Product => "product",
+                    AggregateKind::Reduce(Reduction::Avg { .. }) => "avg",
+                    AggregateKind::Reduce(Reduction::BoolAnd) => "bool_and",
+                    AggregateKind::Reduce(Reduction::BoolOr) => "bool_or",
+                    _ => return None,
+                };
+                let distinct = if agg.distinct { "DISTINCT " } else { "" };
+                Some(format!(
+                    "{function}({distinct}{})",
+                    agg.arg.default_sql().ok()?
+                ))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn visit_projection(
         &mut self,
         mut f: impl FnMut(&mut Expr) -> Result<()>,
@@ -172,15 +257,22 @@ impl Item {
         Ok(())
     }
 
-    fn at_slot(&self, slot: usize, name: String) -> Result<Self> {
+    fn projection_alias(&mut self) -> &mut Option<String> {
+        match self {
+            Item::Expression(_, alias) | Item::Aggregate(_, alias) => alias,
+            _ => unreachable!(),
+        }
+    }
+
+    fn substitute(&self, value: &Expr) -> Result<Self> {
         let mut item = match self {
-            Item::Expression(x, _) => Item::Expression(x.clone(), Some(name)),
-            Item::Aggregate(agg, _) => Item::Aggregate(agg.clone(), Some(name)),
+            Item::Expression(x, _) => Item::Expression(x.clone(), None),
+            Item::Aggregate(agg, _) => Item::Aggregate(agg.clone(), None),
             _ => unreachable!(),
         };
         item.visit_projection(|x| {
             if matches!(x, Expr::Columns(_)) {
-                *x = Expr::Slot(slot);
+                *x = value.clone();
             }
             Ok(())
         })?;
@@ -196,18 +288,13 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
     for mut item in items {
         let mut selector = None;
         let mut cost = 0usize;
+        let mut occurrences = 0;
         item.visit_projection(|x| {
-            cost += size_of::<Expr>();
-            match x {
-                Expr::Literal(Value::Text(s)) => cost += s.len(),
-                Expr::Column(table, name) => {
-                    cost += table.as_ref().map_or(0, String::len) + name.len()
-                }
-                _ => {}
-            }
+            cost += node_cost(x);
             let Expr::Columns(s) = x else {
                 return Ok(());
             };
+            occurrences += 1;
             if selector.as_ref().is_some_and(|other| other != s.as_ref()) {
                 return Err("different COLUMNS selectors in one expression".into());
             }
@@ -218,12 +305,17 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
             expanded.push(item);
             continue;
         };
-        let alias = match &mut item {
-            Item::Expression(_, alias) | Item::Aggregate(_, alias) => alias.take(),
-            _ => unreachable!(),
-        };
+        let alias = item.projection_alias().take();
+        let mut replacements = HashMap::new();
         let (qualifier, mut required, include, regex) = match selector {
-            Selector::Star { qualifier, exclude } => (qualifier, exclude, false, None),
+            Selector::Star {
+                qualifier,
+                exclude,
+                replace,
+            } => {
+                replacements = replace;
+                (qualifier, exclude, false, None)
+            }
             Selector::Names(set) => (None, set, true, None),
             Selector::Regex(pattern) => (
                 None,
@@ -246,12 +338,42 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
             if listed != include || regex.as_ref().is_some_and(|r| !r.is_match(name)) {
                 continue;
             }
+            let mut replacement = replacements.get_mut(name);
+            // A replacement consumes its name once even across multiple sources.
+            if replacement.is_some() && !found.insert(name) {
+                continue;
+            }
             remaining = remaining.checked_sub(1).ok_or("COLUMNS expansion limit")?;
-            let label = output_name(alias.as_deref(), name, regex.as_ref())?;
+            let mut copy_cost = cost;
+            if let Some(expr) = replacement.as_deref_mut() {
+                visit(expr, &mut |x| {
+                    copy_cost += occurrences * node_cost(x);
+                    Ok(())
+                })?;
+            }
             bytes = bytes
-                .checked_sub(cost + label.len())
+                .checked_sub(copy_cost)
                 .ok_or("COLUMNS expansion limit")?;
-            expanded.push(item.at_slot(slot, label)?);
+            let original = Expr::Slot(slot);
+            let value = replacement.as_deref().unwrap_or(&original);
+            let mut output = item.substitute(value)?;
+            // A bare replacement keeps its target. Wrapped expressions inherit a
+            // column reference's name, or render the substituted expression.
+            let label = match (value, alias.as_deref()) {
+                (Expr::Slot(_), _) => output_name(alias.as_deref(), name, regex.as_ref())?,
+                (_, None) if matches!(item, Item::Expression(Expr::Columns(_), _)) => name.clone(),
+                (Expr::Column(_, column), alias) => output_name(alias, column, None)?,
+                (_, Some(alias)) => alias.to_owned(),
+                (_, None) => output.replacement_label().unwrap_or_else(|| name.clone()),
+            };
+            bytes = bytes
+                .checked_sub(label.len())
+                .ok_or("COLUMNS expansion limit")?;
+            *output.projection_alias() = Some(label);
+            expanded.push(output);
+        }
+        if let Some(missing) = replacements.keys().find(|n| !found.contains(n)) {
+            return Err(format!("unknown REPLACE column {missing}"));
         }
         required.retain(|n| !found.contains(n));
         if let Some(missing) = required.iter().next() {

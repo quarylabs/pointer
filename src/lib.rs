@@ -134,7 +134,7 @@ impl Parser {
             self.conditional_call(depth + 1)?
         } else if self.projection_columns.is_some() && self.function("columns") {
             self.projection_columns = Some(true);
-            Expr::Columns(Arc::new(self.columns_selector()?))
+            Expr::Columns(Arc::new(self.columns_selector(depth + 1)?))
         } else if self.function("concat") {
             let mut args = vec![self.expr(0, depth + 1)?];
             while self.eat(Token::Comma) {
@@ -313,7 +313,7 @@ impl Binding {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Expr {
     Columns(Arc<query::Selector>),
     Case(Box<Case>),

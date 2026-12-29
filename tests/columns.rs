@@ -144,3 +144,112 @@ fn qualified_columns_reject_ambiguous_source_aliases() {
         .unwrap_err();
     assert_eq!(err, "ambiguous table t");
 }
+
+// DuckDB 0a7e8df597, parser/test_columns.test and schema controls.
+#[test]
+fn replacements_feed_aggregates_and_keep_wrapped_output_names() {
+    let mut db = Session::default();
+    db.execute_one("create table integers as select 42 i,84 j union all select 13,14")
+        .unwrap();
+    let query = "select min(columns(* replace (i+j as i))) from integers";
+    let result = db.execute_one(query).unwrap();
+    assert_eq!(result.names, ["min((i + j))", "j"]);
+    assert_eq!(result.rows, [vec![Value::Int(27), Value::Int(14)]]);
+    let outer = db
+        .execute_one(&format!(r#"select j, "min((i + j))" from ({query})"#))
+        .unwrap();
+    assert_eq!(outer.rows, [vec![Value::Int(14), Value::Int(27)]]);
+
+    let result = db
+        .execute_one(
+            "select columns(* replace(i+j as i)) + columns(* replace(i+j as i)) from integers",
+        )
+        .unwrap();
+    assert_eq!(result.names, ["((i + j) + (i + j))", "j"]);
+    assert_eq!(
+        result.rows,
+        [
+            vec![Value::Int(252), Value::Int(168)],
+            vec![Value::Int(54), Value::Int(28)]
+        ]
+    );
+}
+
+#[test]
+fn replacements_bind_original_inputs_in_visible_order() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select 42 i,84 j")
+        .unwrap();
+    for (query, explicit) in [
+        (
+            "select columns(* replace a as a) from range(1) t1(a) join range(1) t2(a) using(a)",
+            "select 0::bigint a",
+        ),
+        (
+            "select columns(* replace (i+j) as i) from t",
+            "select 126 i,84 j",
+        ),
+        (
+            "select columns(* replace i+1 as i) from t full join (select 23 i,32 k) u using(i)",
+            "select 43 i,84 j,null k union all select 24,null,32",
+        ),
+        (
+            "select columns(* replace(i as j,j as i)) from t",
+            "select 84 i,42 j",
+        ),
+        (
+            "select columns(* exclude j replace(j as i)) from t",
+            "select 84 i",
+        ),
+        (
+            "select columns(* replace(cast(j as varchar) as i)) from t",
+            "select '84' i,84 j",
+        ),
+        (
+            "select columns(t.* replace(u.k as i)) from t,(select 23 i,32 k) u",
+            "select 32 i,84 j",
+        ),
+        (
+            "select columns(* replace(1 as i)) from t,(select 2 i,3 k) u",
+            "select 1 i,84 j,3 k",
+        ),
+        (
+            r#"select columns(* replace(i+j as i)) as "x_\0" from t"#,
+            r#"select 126 as "x_\0",84 x_j"#,
+        ),
+        (
+            r#"select columns(* replace(j as i)) as "x_\0" from t"#,
+            "select 84 x_j,84 x_j",
+        ),
+    ] {
+        let actual = db.execute_one(query).unwrap();
+        let expected = db.execute_one(explicit).unwrap();
+        assert_eq!(actual.names, expected.names, "{query}");
+        assert_eq!(actual.rows, expected.rows, "{query}");
+        let empty = db.execute_one(&format!("{query} where false")).unwrap();
+        assert_eq!(empty.names, actual.names);
+        assert!(empty.rows.is_empty());
+    }
+}
+
+#[test]
+fn replacements_validate_targets_and_expressions_before_evaluation() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select 42 i,84 j")
+        .unwrap();
+    for expr in [
+        "columns(* replace(missing as i))",
+        "columns(* replace(j as missing))",
+        "columns(* replace(j i))",
+        "columns(* replace(j as i,1 as I))",
+        "columns(* exclude i replace(j as i))",
+        "columns(* replace(columns(*) as i))",
+        "columns(* replace())",
+        "columns(* replace(i as i))",
+        "columns(t.* replace(1 as k))",
+        "columns(* replace(1 as i))+columns(* replace(2 as i))",
+    ] {
+        let sql = format!("select {expr} from t,(select 1 i,2 k) u where false");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+}

@@ -11,7 +11,7 @@ enum Kind {
     Escape,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Options {
     insensitive: bool,
     literal: bool,
@@ -27,6 +27,16 @@ pub(super) struct Call {
     options: Options,
     group: Option<usize>,
     compiled: Option<Regex>,
+}
+
+// The compiled pattern is a binding cache, not part of the expression.
+impl PartialEq for Call {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.args == other.args
+            && self.options == other.options
+            && self.group == other.group
+    }
 }
 
 impl Parser {

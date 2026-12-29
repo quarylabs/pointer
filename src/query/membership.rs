@@ -22,7 +22,7 @@ impl Input {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
@@ -30,7 +30,7 @@ enum Candidates {
     Bound(HashSet<GroupKey>),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Predicate {
     probe: Expr,
     candidates: Candidates,
