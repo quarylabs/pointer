@@ -191,6 +191,8 @@ impl Expr {
                         return Ok(format!("({})[{start}:{end}{step}]", args[0]));
                     }
                     Slice { .. } => "list_slice",
+                    Range => "range",
+                    GenerateSeries => "generate_series",
                     Length => "array_length",
                     Contains => "list_contains",
                     Position => "list_position",

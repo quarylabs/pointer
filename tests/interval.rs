@@ -7,6 +7,63 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn timestamp_lists_step_from_the_previous_calendar_date() {
+    assert_eq!(
+        row(
+            "select range(date '2024-01-31', timestamp '2024-04-29', interval '1 month'),
+                    generate_series(date '2024-03-31', date '2024-01-29', -interval '1 month')"
+        ),
+        [
+            "['2024-01-31 00:00:00', '2024-02-29 00:00:00', '2024-03-29 00:00:00']",
+            "['2024-03-31 00:00:00', '2024-02-29 00:00:00', '2024-01-29 00:00:00']"
+        ]
+    );
+    assert_eq!(
+        row("select typeof(range(a,b,s)), array_length(range(a,b,s)), range(a,b,s)[4]
+             from (values (timestamp '2000-01-01', timestamp '2005-01-01', interval '1 year')) t(a,b,s)"),
+        ["TIMESTAMP[]", "5", "2003-01-01 00:00:00"]
+    );
+    assert_eq!(
+        row(
+            "select generate_series(timestamp '2024-01-01', '2024-01-01 00:00:00.000003',
+                                    interval '2 microseconds')"
+        ),
+        ["['2024-01-01 00:00:00', '2024-01-01 00:00:00.000002']"]
+    );
+}
+
+#[test]
+fn timestamp_list_empty_null_and_invalid_steps() {
+    assert_eq!(
+        row(
+            "select range(d,d,s), generate_series(d,d,s), range(d,d,interval '0 days'),
+                    generate_series(d,date '2020-01-01',s), range(null,d,s), range(d,d,null)
+             from (values (date '2024-01-01',interval '1 day')) t(d,s)"
+        ),
+        ["[]", "['2024-01-01 00:00:00']", "[]", "[]", "NULL", "NULL"]
+    );
+    for args in [
+        "date '2020-01-01', date '2020-01-02', interval '1 month -30 days'",
+        "timestamp '-infinity', timestamp '2020-01-01', interval '1 day'",
+        "date '2020-01-01', date '2020-01-02', interval '1000000 years'",
+        "date '2020-01-01', date '2020-01-02', 1",
+        "'2020-01-01', '2020-01-02', interval '1 day'",
+        "date '2020-01-01', date '2020-01-02'",
+    ] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select range({args})"))
+                .is_err(),
+            "{args}"
+        );
+    }
+    let err = Session::default().execute_one(
+        "select generate_series(timestamp '2020-01-01', timestamp '2020-01-01 00:00:01', interval '1 microsecond')"
+    ).unwrap_err();
+    assert!(err.contains("list length limit"), "{err}");
+}
+
+#[test]
 fn components_and_text_round_trip() {
     assert_eq!(
         row(

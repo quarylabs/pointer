@@ -248,7 +248,17 @@ impl Interval {
         }))
     }
 
-    fn shift(self, ts: Timestamp) -> Result<Timestamp> {
+    pub(crate) fn series_direction(self) -> Result<Ordering> {
+        let fields = [i64::from(self.months), i64::from(self.days), self.micros];
+        match (fields.iter().any(|&n| n > 0), fields.iter().any(|&n| n < 0)) {
+            (true, true) => Err("mixed-sign interval step".into()),
+            (true, false) => Ok(Ordering::Greater),
+            (false, true) => Ok(Ordering::Less),
+            _ => Ok(Ordering::Equal),
+        }
+    }
+
+    pub(crate) fn shift(self, ts: Timestamp) -> Result<Timestamp> {
         let date = ts.date();
         if !date.finite() {
             return Ok(ts);
