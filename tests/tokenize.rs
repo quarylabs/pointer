@@ -208,6 +208,35 @@ fn unicode_markers_match_exactly_only_at_token_boundaries() {
 }
 
 #[test]
+fn division_before_block_comments() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("select 8//**/2, 9///**/2, 9//2, '8//**/2', $$//**/$$")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Value::Real(4.0),
+            Int(4),
+            Int(4),
+            text("8//**/2"),
+            text("//**/")
+        ]]
+    );
+    assert!(db.execute_one("select 8//* unfinished").is_err());
+    check(
+        "select 8//**/2",
+        &[
+            (0, "KEYWORD", "select"),
+            (7, "NUMBER_LITERAL", "8"),
+            (8, "OPERATOR", "/"),
+            (9, "COMMENT", "/**/"),
+            (13, "NUMBER_LITERAL", "2"),
+        ],
+    );
+}
+
+#[test]
 fn carriage_return_ends_line_comment_before_nested_comment() {
     for comment in ["", "/* outer /* inner */ end */"] {
         let sql = format!("select 1 -- text\r + 4 {comment} + 2\n");
