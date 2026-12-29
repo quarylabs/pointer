@@ -263,3 +263,19 @@ fn nested_defaults_remain_deferred_across_alter_and_conflict() {
     s.execute("alter table t drop column id; drop sequence s")
         .unwrap();
 }
+
+#[test]
+fn exhausted_backfill_preserves_original_rows() {
+    let mut s = Session::default();
+    s.execute("create sequence s maxvalue 2 start 2; create table t(k bigint); insert into t values (1),(2)").unwrap();
+    assert!(
+        s.execute_one("alter table t add column id bigint default nextval('s')")
+            .is_err()
+    );
+    scalar(&mut s, "select currval('s')", 2);
+    assert_eq!(
+        s.execute_one("select * from t order by k").unwrap().rows,
+        [vec![BigInt(1)], vec![BigInt(2)]]
+    );
+    s.execute("drop sequence s").unwrap();
+}

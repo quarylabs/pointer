@@ -789,11 +789,20 @@ impl Catalog {
                     return Err(format!("duplicate column {column}"));
                 }
                 let (default, sql) = default_value(default, ty)?;
-                let values = (0..stored.table.data.rows.len())
-                    .map(|_| default.eval(&[])?.cast(ty))
-                    .collect::<Result<Vec<_>>>()?;
-                for (row, value) in stored.table.data.rows.iter_mut().zip(values) {
-                    row.push(value);
+                let rows = &mut stored.table.data.rows;
+                if let Expr::Literal(value) = default.as_ref() {
+                    let value = value.clone().cast(ty)?;
+                    for row in rows {
+                        row.push(value.clone());
+                    }
+                } else {
+                    // A counter can exhaust midway; stage the column before changing any row.
+                    let values = (0..rows.len())
+                        .map(|_| default.eval(&[])?.cast(ty))
+                        .collect::<Result<Vec<_>>>()?;
+                    for (row, value) in rows.iter_mut().zip(values) {
+                        row.push(value);
+                    }
                 }
                 stored.table.data.names.push(column);
                 stored.table.types.push(ty);
