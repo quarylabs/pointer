@@ -278,7 +278,15 @@ impl Predicate {
             Candidates::Expressions(xs) => {
                 for x in xs {
                     bind(x)?;
-                    ty = comparison_with(ty, x.ty(columns), input_type)?;
+                    ty = comparison_with(ty, x.ty(columns), |a, b| match (a, b) {
+                        (Type::Enum(_), t) | (t, Type::Enum(_))
+                            if t.integer()
+                                || matches!(t, Type::Float | Type::Double | Type::Bool) =>
+                        {
+                            t
+                        }
+                        (a, b) => input_type(a, b),
+                    })?;
                 }
             }
         }

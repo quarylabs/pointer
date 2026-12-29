@@ -272,6 +272,23 @@ fn between_uses_one_domain_for_both_bounds() {
 }
 
 #[test]
+fn scalar_membership_coerces_enum_labels_regardless_of_candidate_order() {
+    let mut db = Session::default();
+    db.execute_one("create type e as enum ('01','03')").unwrap();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select '01'::e in (2,'1'), '01'::e in ('1',2),
+            '03'::e in (2,'1'), '01'::e in ('1'), 1 in ('01'::e)"
+        ),
+        ["true", "true", "false", "false", "true"]
+    );
+    for sql in ["select '01'::e in [2,'1']", "select '01'::e in (select 1)"] {
+        assert!(db.execute_one(sql).is_err());
+    }
+}
+
+#[test]
 fn membership_uses_labels_for_other_domains() {
     let mut db = Session::default();
     db.execute_one("create type e as enum ('z','a')").unwrap();
