@@ -97,7 +97,8 @@ impl StoredTable {
                 b.visible = None;
                 b.offset(width)
             }));
-            let columns = self.table.types.repeat(2);
+            let mut columns = self.table.types.clone();
+            columns.extend_from_within(..);
             let bind = |expr: &mut Expr| expr.bind(&bindings, &columns);
             for (col, expr) in update.assignments {
                 let slot = self.slot(&col)?;
@@ -153,7 +154,7 @@ impl StoredTable {
                 }
                 let mut updated = stored[i].clone();
                 for (slot, expr) in &assignments {
-                    updated[*slot] = expr.eval(&input)?.cast(self.table.types[*slot])?;
+                    updated[*slot] = expr.eval(&input)?.cast(self.table.types[*slot].clone())?;
                 }
                 updates.insert(i, updated);
             }

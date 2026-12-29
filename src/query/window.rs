@@ -222,6 +222,9 @@ impl Window {
             let ty = key.column.ty(columns);
             let mut sample = None;
             for value in values.iter().filter(|v| **v != Value::Null) {
+                if ty == super::Type::Mixed && matches!(value, Value::Struct(_)) {
+                    return Err("incompatible struct sort types".into());
+                }
                 // An empty list can compare equal without validating child types.
                 if ty == super::Type::Mixed && matches!(value, Value::List(_)) {
                     return Err("incompatible list sort types".into());
@@ -234,7 +237,7 @@ impl Window {
         let compare = |a: usize, b: usize, count: usize| {
             keys.iter()
                 .take(count)
-                .map(|(key, values, ty)| key.compare_as(&values[a], &values[b], *ty))
+                .map(|(key, values, ty)| key.compare_as(&values[a], &values[b], ty))
                 .find(|ord| !ord.is_eq())
                 .unwrap_or(Ordering::Equal)
         };

@@ -151,6 +151,7 @@ impl Type {
             Self::Decimal(w, s) => return Ok(format!("DECIMAL({w},{s})")),
             Self::Text => "VARCHAR",
             Self::Timestamp => "TIMESTAMP",
+            Self::Struct(schema) => return schema.sql_name(),
             Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("invalid stored type".into()),
@@ -165,6 +166,7 @@ impl Expr {
         Ok(match self {
             Self::Case(case) => case.default_sql()?,
             Self::TypeOf(x, _) => format!("typeof({})", x.default_sql()?),
+            Self::StructCall(function, args, _) => function.default_sql(args)?,
             Self::ListCall(function, args, _) => {
                 use crate::list::ListFn::*;
                 let args = args
@@ -284,6 +286,14 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::Literal(Value::Struct(record)) => {
+                let items = record
+                    .fields()
+                    .map(|(_, v)| Self::Literal(v.clone()).default_sql())
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ");
+                format!("CAST(row({items}) AS {})", record.schema.sql_name()?)
+            }
             Self::Literal(Value::Float(n)) if n.is_finite() => format!("CAST({n:?} AS FLOAT)"),
             Self::Literal(Value::Float(n)) => format!("CAST('{n}' AS FLOAT)"),
             Self::Literal(Value::Real(n)) if !n.is_finite() => format!("CAST('{n}' AS DOUBLE)"),
@@ -294,7 +304,11 @@ impl Expr {
                     .map(|v| Self::Literal(v.clone()).default_sql())
                     .collect::<Result<Vec<_>>>()?
                     .join(", ");
-                if matches!(list.ty, Type::List(crate::value::Leaf::Null, _)) {
+                let mut leaf = &list.ty;
+                while let Type::List(child) = leaf {
+                    leaf = child;
+                }
+                if *leaf == Type::Null {
                     format!("[{items}]")
                 } else {
                     format!("CAST([{items}] AS {})", list.ty.sql_name()?)
@@ -369,6 +383,9 @@ impl Expr {
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
                 let (ty, value) = slot.get().ok_or("invalid column default")?;
+                if matches!(value, Value::Null) && matches!(ty, Type::Struct(_) | Type::List(_)) {
+                    return Ok(format!("CAST(NULL AS {})", ty.sql_name()?));
+                }
                 match ty {
                     Type::TinyInt | Type::SmallInt | Type::BigInt | Type::HugeInt => {
                         format!("CAST({value} AS {})", ty.sql_name()?)

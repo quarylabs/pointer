@@ -452,7 +452,7 @@ impl StoredTable {
                 matched += 1;
                 values.truncate(start);
                 for (slot, expr) in updates {
-                    let value = expr.eval(&row)?.cast(self.table.types[*slot])?;
+                    let value = expr.eval(&row)?.cast(self.table.types[*slot].clone())?;
                     if matches!(value, Value::Null)
                         && self.constraints.iter().any(|key| key.requires_value(*slot))
                     {
@@ -515,7 +515,7 @@ impl StoredTable {
                 for &index in &indices {
                     let row = rows.get(index).unwrap_or_else(|| &tail[index - rows.len()]);
                     for (slot, expr) in &updates {
-                        values.push(expr.eval(row)?.cast(self.table.types[*slot])?);
+                        values.push(expr.eval(row)?.cast(self.table.types[*slot].clone())?);
                     }
                 }
                 Edit::Update {
@@ -712,7 +712,7 @@ impl Catalog {
                     for &index in &indices {
                         let row = &stored.table.data.rows[index];
                         for (slot, expr) in &updates {
-                            values.push(expr.eval(row)?.cast(stored.table.types[*slot])?);
+                            values.push(expr.eval(row)?.cast(stored.table.types[*slot].clone())?);
                         }
                     }
                     let matched = indices.len();
@@ -780,8 +780,8 @@ impl Catalog {
                     }
                     return Err(format!("duplicate column {column}").into());
                 }
-                let (default, sql) = default_value(default, ty)?;
-                let value = default.clone().cast(ty)?;
+                let (default, sql) = default_value(default, ty.clone())?;
+                let value = default.clone().cast(ty.clone())?;
                 for row in &mut stored.table.data.rows {
                     row.push(value.clone());
                 }
@@ -812,14 +812,14 @@ impl Catalog {
             Mutation::Default(column, expr) => {
                 let i = stored.slot(&column)?;
                 (stored.defaults[i], stored.default_sql[i]) =
-                    default_value(expr, stored.table.types[i])?;
+                    default_value(expr, stored.table.types[i].clone())?;
             }
             Mutation::ChangeType(column, ty, using) => {
                 let i = stored.slot(&column)?;
                 if stored.constraints.iter().any(|key| key.indexes(i)) {
                     return Err("cannot change type of a key column".into());
                 }
-                stored.defaults[i].clone().cast(ty)?;
+                stored.defaults[i].clone().cast(ty.clone())?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;
@@ -828,7 +828,7 @@ impl Catalog {
                     .try_reserve_exact(rows.len())
                     .map_err(|_| "not enough memory for column conversion")?;
                 for row in rows.iter() {
-                    values.push(expr.eval(row)?.cast(ty)?);
+                    values.push(expr.eval(row)?.cast(ty.clone())?);
                 }
                 if stored.constraints.iter().any(|key| key.requires_value(i))
                     && values.contains(&Value::Null)

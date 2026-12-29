@@ -181,7 +181,7 @@ impl Reduction {
                     total.coefficient += value.scaled(total.scale)?;
                     return Ok(());
                 }
-                let n = value.cast(*sum_type)?;
+                let n = value.cast(sum_type.clone())?;
                 *state = if *state == Value::Null {
                     n
                 } else {

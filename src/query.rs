@@ -28,6 +28,7 @@ enum GroupKey {
     Text(Box<str>),
     Timestamp(super::Timestamp),
     List(Box<[GroupKey]>),
+    Struct(Box<[GroupKey]>),
     Number(u64),
     Integer([u8; 16]),
     BigNum(Box<num_bigint::BigInt>),
@@ -49,6 +50,7 @@ impl GroupKey {
             }
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::Timestamp(t) => return Self::Timestamp(*t),
+            Value::Struct(l) => return Self::Struct(l.values.iter().map(Self::new).collect()),
             Value::List(l) => return Self::List(l.values.iter().map(Self::new).collect()),
             Value::Decimal(_) => value.real().expect("validated DOUBLE key"),
             Value::BigNum(n) => return Self::BigNum(n.clone()),
@@ -127,7 +129,7 @@ fn group_identity<'a>(
 ) -> Result<Vec<super::Row>> {
     let mut unique = Vec::with_capacity(rows.len());
     let mut emit = |row| unique.push(row);
-    let ordered = match ty {
+    let ordered = match &ty {
         Type::Text => ordered_unique(&rows, slot, text_key, &mut emit),
         Type::UHugeInt => ordered_unique(&rows, slot, Value::unsigned, &mut emit),
         ty if ty.integer() => ordered_unique(&rows, slot, Value::integer, &mut emit),
@@ -284,6 +286,7 @@ impl NullOrder {
 }
 
 enum SortColumn {
+    Field(Box<Expr>),
     Hidden(usize),
     All,
     Name(String),
@@ -293,6 +296,7 @@ enum SortColumn {
 impl SortKey {
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
+            SortColumn::Field(_) => return Err("unsupported ORDER BY field".into()),
             SortColumn::Hidden(i) => *i,
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
@@ -313,7 +317,7 @@ impl SortKey {
     }
 }
 impl<C> SortKey<C> {
-    fn compare_as(&self, a: &Value, b: &Value, ty: Type) -> std::cmp::Ordering {
+    fn compare_as(&self, a: &Value, b: &Value, ty: &Type) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
             let first = match &self.null_order {
@@ -332,7 +336,7 @@ impl<C> SortKey<C> {
         // Compare mixed numeric keys at a single width without rounding stored values.
         let exact =
             |v: &Value| v.ty().integer() || matches!(v, Value::BigNum(_) | Value::Decimal(_));
-        let order = if ty == Type::Double && exact(a) && exact(b) {
+        let order = if *ty == Type::Double && exact(a) && exact(b) {
             a.real().unwrap().partial_cmp(&b.real().unwrap()).unwrap()
         } else {
             a.compare(b).expect("validated sort column")
@@ -515,7 +519,9 @@ impl Aggregate {
         }
         match &mut self.kind {
             Reduce(kind) => kind.bind_type(input),
-            List(_) if input.list() == Type::Mixed => Err("invalid LIST element type".into()),
+            List(_) if input.clone().list() == Type::Mixed => {
+                Err("invalid LIST element type".into())
+            }
             List(_) => Ok(input.list()),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
@@ -704,7 +710,7 @@ impl Input<'_> {
                     if kind == Join::Right {
                         self.names[li].visible = Some(r);
                     } else if kind == Join::Full {
-                        let ty = self.columns[l].common(self.columns[r]);
+                        let ty = self.columns[l].clone().common(self.columns[r].clone());
                         if ty == Type::Mixed {
                             return Err(format!("incompatible USING types for {key}").into());
                         }
@@ -779,7 +785,7 @@ impl Input<'_> {
                     } else {
                         &row[l]
                     };
-                    row.push(value.clone().cast(self.columns[row.len()])?);
+                    row.push(value.clone().cast(self.columns[row.len()].clone())?);
                 }
             }
         }
@@ -876,11 +882,11 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
 
 impl Table {
     fn promote_wide_doubles(&mut self) -> Result<()> {
-        for (i, &ty) in self.types.iter().enumerate() {
-            if ty == Type::Double {
+        for (i, ty) in self.types.iter().enumerate() {
+            if *ty == Type::Double {
                 for row in &mut self.data.rows {
                     if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
-                        row[i] = row[i].clone().cast(ty)?;
+                        row[i] = row[i].clone().cast(Type::Double)?;
                     }
                 }
             }
@@ -906,8 +912,8 @@ impl Table {
         }
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
-                if v.ty() != *t {
-                    *v = v.clone().cast(*t)?;
+                if v.needs_cast(t) {
+                    *v = v.clone().cast(t.clone())?;
                 }
             }
         }
@@ -1234,6 +1240,25 @@ impl Parser {
                     SortColumn::All
                 } else if matches!(self.peek(), Token::Number(..)) {
                     SortColumn::Position(self.nonnegative_integer()?)
+                } else if matches!(self.peek(), Token::LParen | Token::LBrace | Token::LBracket)
+                    || matches!(
+                        self.tokens.as_slice().get(1),
+                        Some(Token::Period | Token::LBracket | Token::LParen)
+                    )
+                {
+                    let expr = self.expr(0, 0)?;
+                    if !matches!(
+                        expr,
+                        Expr::StructCall(
+                            super::StructFn::Extract
+                                | super::StructFn::ExtractAt
+                                | super::StructFn::Subscript,
+                            ..
+                        ) | Expr::Column(Some(_), _)
+                    ) {
+                        return Err("expected ORDER BY field".into());
+                    }
+                    SortColumn::Field(Box::new(expr))
                 } else {
                     SortColumn::Name(self.ident()?)
                 };
@@ -1477,15 +1502,17 @@ fn order_by<'a>(
     let mut keys = vec![];
     for key in order {
         for mut slot in key.resolve(branches)? {
-            let ty = types[slot];
+            let ty = types[slot].clone();
             // Direct inserts retain exact elements; sort by a common-typed hidden key.
-            if matches!(ty, Type::List(..) | Type::Date | Type::Timestamp)
-                && untyped
-                    .iter()
-                    .any(|r| r[slot] != Value::Null && r[slot].ty() != ty)
+            if matches!(
+                ty,
+                Type::List(..) | Type::Struct(_) | Type::Date | Type::Timestamp
+            ) && untyped
+                .iter()
+                .any(|r| r[slot] != Value::Null && r[slot].ty() != ty)
             {
                 for row in untyped.iter_mut() {
-                    row.push(row[slot].clone().cast(ty)?);
+                    row.push(row[slot].clone().cast(ty.clone())?);
                 }
                 slot = untyped[0].len() - 1;
             }
@@ -1496,6 +1523,9 @@ fn order_by<'a>(
                 .map(|row| &row[slot])
                 .filter(|v| **v != Value::Null)
             {
+                if matches!(value, Value::Struct(_)) && ty == Type::Mixed {
+                    return Err("incompatible struct sort types".into());
+                }
                 if matches!(value, Value::List(_)) && ty == Type::Mixed {
                     return Err("incompatible list sort types".into());
                 }
@@ -1514,7 +1544,7 @@ fn order_by<'a>(
         }
     }
     Ok(move |a: &super::Row, b: &super::Row| {
-        for &(slot, key, ty) in &keys {
+        for &(slot, key, ref ty) in &keys {
             let ord = key.compare_as(&a[slot], &b[slot], ty);
             if !ord.is_eq() {
                 return ord;
@@ -1627,7 +1657,7 @@ impl Catalog {
         }
         let page = page_indices(rows.len(), offset, limit, |&a, &b| {
             for &(i, key) in &keys {
-                let ord = key.compare_as(&rows[a][i], &rows[b][i], table.types[i]);
+                let ord = key.compare_as(&rows[a][i], &rows[b][i], &table.types[i]);
                 if !ord.is_eq() {
                     return ord;
                 }
@@ -1635,7 +1665,7 @@ impl Catalog {
             // Preserve input order across unstable partitions, including boundary ties.
             a.cmp(&b)
         });
-        let types = slots.iter().map(|&i| table.types[i]).collect();
+        let types = slots.iter().map(|&i| table.types[i].clone()).collect();
         let rows = page
             .iter()
             .map(|&i| slots.iter().map(|&j| rows[i][j].clone()).collect())
@@ -1691,12 +1721,8 @@ impl Catalog {
                 }
                 for ty in &mut table.types {
                     match ty {
-                        Type::Null => *ty = Type::Int,
-                        Type::List(crate::value::Leaf::Null, depth) => {
-                            *ty = Type::List(crate::value::Leaf::Int, *depth)
-                        }
                         Type::Mixed => return Err("unsupported mixed column types".into()),
-                        _ => {}
+                        _ => *ty = ty.stored(),
                     }
                 }
                 for name in &mut table.data.names {
@@ -1723,7 +1749,7 @@ impl Catalog {
                 let defaults = defaults
                     .into_iter()
                     .zip(&types)
-                    .map(|(expr, ty)| mutation::default_value(expr, *ty))
+                    .map(|(expr, ty)| mutation::default_value(expr, ty.clone()))
                     .collect::<Result<_>>()?;
                 let table = Table {
                     types,
@@ -1848,7 +1874,8 @@ impl Catalog {
                 self.unsigned |= ty.unsigned();
                 self.bignum |= ty == Type::BigNum;
                 if matches!(ty, Type::Decimal(..)) {
-                    self.decimal = Some(self.decimal.unwrap_or(Type::Null).common(ty));
+                    self.decimal =
+                        Some(self.decimal.take().unwrap_or(Type::Null).common(ty.clone()));
                 }
                 self.floating |= matches!(ty, Type::Float | Type::Double);
             }
@@ -1890,17 +1917,17 @@ impl Catalog {
                         }
                         for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
                             let next = expr.ty(&[]);
-                            inputs[i].include(next);
+                            inputs[i].include(next.clone());
                             // Only a later bare string can adopt an established temporal type.
-                            let previous = ty.resolve();
+                            let previous = ty.clone().resolve();
                             if previous.temporal() && matches!(expr, Expr::Literal(Value::Text(_)))
                             {
                                 continue;
                             }
-                            *ty = ty.combine(super::InferredType::of(&expr, &[]));
+                            *ty = ty.clone().combine(super::InferredType::of(&expr, &[]));
                             if (!inserting || union)
                                 && (next == Type::Timestamp || previous == Type::Timestamp)
-                                && ty.resolve() == Type::Mixed
+                                && ty.clone().resolve() == Type::Mixed
                             {
                                 return Err("incompatible TIMESTAMP values".into());
                             }
@@ -1924,11 +1951,7 @@ impl Catalog {
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
-                    let order = if union || distinct {
-                        &mut [][..]
-                    } else {
-                        &mut q.order[..]
-                    };
+                    let order = if union { &mut [][..] } else { &mut q.order[..] };
                     let mut table = self.select(
                         items,
                         sources,
@@ -1942,12 +1965,15 @@ impl Catalog {
                     )?;
                     if distinct {
                         has_distinct = true;
+                        // Hidden sort keys are not part of the DISTINCT projection.
+                        let visible = table.data.names.len();
                         let mut seen = HashSet::new();
                         table.data.rows.retain(|row| {
                             seen.insert(
-                                row.iter()
+                                row[..visible]
+                                    .iter()
                                     .zip(&table.types)
-                                    .map(|(value, &ty)| GroupKey::typed(value, ty))
+                                    .map(|(value, ty)| GroupKey::typed(value, ty.clone()))
                                     .collect::<Vec<_>>(),
                             )
                         });
@@ -1966,15 +1992,15 @@ impl Catalog {
             }
             if !values {
                 inputs.resize_with(branch_types.len(), Inputs::default);
-                for (input, &ty) in inputs.iter_mut().zip(&branch_types) {
-                    input.include(ty);
+                for (input, ty) in inputs.iter_mut().zip(&branch_types) {
+                    input.include(ty.clone());
                 }
             }
             if branches.is_empty() {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
+                    *ty = ty.clone().common(other);
                 }
             }
             branches.push(data.names);
@@ -1994,24 +2020,27 @@ impl Catalog {
                 // An earlier signed/UHUGEINT pair can select DOUBLE before
                 // encountering an exact BIGNUM or DECIMAL type.
                 if types[i] == Type::Double && !input.floating {
-                    match (input.bignum, input.decimal) {
+                    match (input.bignum, input.decimal.clone()) {
                         (true, None) => types[i] = Type::BigNum,
                         (false, Some(decimal)) => types[i] = decimal.common(Type::UHugeInt),
                         _ => {}
                     }
                 }
-                let ty = types[i];
+                let ty = types[i].clone();
                 if ty.integer()
                     || ((!inserting || union)
-                        && matches!(ty, Type::Date | Type::Timestamp | Type::List(..)))
+                        && matches!(
+                            ty,
+                            Type::Date | Type::Timestamp | Type::List(..) | Type::Struct(_)
+                        ))
                     || (!inserting && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!inserting
                         && ty == Type::Double
                         && (input.unsigned || input.bignum || input.decimal.is_some()))
                 {
                     for row in &mut result.rows {
-                        if row[i].ty() != ty {
-                            row[i] = row[i].clone().cast(ty)?;
+                        if row[i].needs_cast(&ty) {
+                            row[i] = row[i].clone().cast(ty.clone())?;
                         }
                     }
                 }
@@ -2276,7 +2305,7 @@ impl Catalog {
                         if let Some(i) = binding.resolve(&qualifier) {
                             out.names.push(binding.name.clone());
                             exprs.push(Expr::Slot(i));
-                            types.push(columns[i]);
+                            types.push(columns[i].clone());
                         }
                     }
                     if exprs.len() == start {
@@ -2300,28 +2329,75 @@ impl Catalog {
             }
         }
         // Keep input sort keys out of the visible schema and positional ORDER BY.
+        let mut alias_keys = vec![];
         if group.is_none() && aggregates.is_empty() {
             for key in order {
-                if let SortColumn::Name(name) = &key.column
-                    && !out.names.contains(name)
-                {
-                    let mut expr = Expr::Column(None, name.clone());
-                    expr.bind(&names, &columns)?;
-                    key.column = SortColumn::Hidden(exprs.len());
-                    types.push(expr.ty(&columns));
-                    exprs.push(expr);
+                if let SortColumn::Field(expr) = &key.column {
+                    let mut root = expr.as_ref();
+                    while let Expr::StructCall(_, args, _) = root {
+                        let Some(first) = args.first() else { break };
+                        root = first;
+                    }
+                    if let Expr::Column(None, name) = root
+                        && out.names.contains(name)
+                        && !names.iter().any(|b| b.visible.is_some() && &b.name == name)
+                    {
+                        alias_keys.push(key);
+                        continue;
+                    }
                 }
+                let mut expr = match &mut key.column {
+                    SortColumn::Field(x) => {
+                        std::mem::replace(x.as_mut(), Expr::Literal(Value::Null))
+                    }
+                    SortColumn::Name(name) if !out.names.contains(name) => {
+                        Expr::Column(None, name.clone())
+                    }
+                    _ => continue,
+                };
+                expr.bind(&names, &columns)?;
+                key.column = SortColumn::Hidden(exprs.len());
+                types.push(expr.ty(&columns));
+                exprs.push(expr);
             }
         }
+        let input_end = exprs.len();
+        if !alias_keys.is_empty() {
+            let aliases: Vec<_> = out
+                .names
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, n)| super::Binding::new(None, n, i))
+                .collect();
+            for key in alias_keys {
+                let SortColumn::Field(mut expr) =
+                    std::mem::replace(&mut key.column, SortColumn::Hidden(exprs.len()))
+                else {
+                    unreachable!()
+                };
+                expr.bind(&aliases, &types)?;
+                types.push(expr.ty(&types));
+                exprs.push(*expr);
+            }
+        }
+        // Alias sort keys must see computed ranks, not the projection placeholders.
+        let after_ranking = if windows.is_empty() {
+            Vec::new()
+        } else {
+            exprs.split_off(input_end)
+        };
         let budget = std::sync::Mutex::new(super::list::Budget::default());
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
                 .try_reserve_exact(exprs.len())
                 .map_err(|_| "not enough memory for projection")?;
-            for expr in &exprs {
-                let value = expr.eval(row)?;
-                if !matches!(expr, Expr::Slot(_)) && matches!(value, Value::List(_)) {
+            for (i, expr) in exprs.iter().enumerate() {
+                let value = expr.eval(if i < input_end { row } else { &values })?;
+                if !matches!(expr, Expr::Slot(_))
+                    && matches!(value, Value::List(_) | Value::Struct(_))
+                {
                     budget.lock().unwrap().charge(&value)?;
                 }
                 values.push(value);
@@ -2391,6 +2467,15 @@ impl Catalog {
                 q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
                 check_union_size(prior_rows, out.rows.len())?;
             }
+            for expr in after_ranking {
+                for row in &mut out.rows {
+                    let value = expr.eval(row)?;
+                    if matches!(value, Value::List(_) | Value::Struct(_)) {
+                        budget.lock().unwrap().charge(&value)?;
+                    }
+                    row.push(value);
+                }
+            }
             return Ok(Table { types, data: out });
         }
         // Identity projections can reuse the scan, unless grouping must widen the key.
@@ -2403,7 +2488,7 @@ impl Catalog {
             && group.is_none_or(|slot| columns[slot] != Type::Double)
         {
             out.rows = if let Some(slot) = group {
-                group_identity(rows, slot, columns[slot])?
+                group_identity(rows, slot, columns[slot].clone())?
             } else {
                 rows.into_owned()
             };
@@ -2481,7 +2566,13 @@ impl Catalog {
                         continue;
                     }
                 }
-                agg.update(&mut out.rows[index][*i], value, types[*i], row, index)?;
+                agg.update(
+                    &mut out.rows[index][*i],
+                    value,
+                    types[*i].clone(),
+                    row,
+                    index,
+                )?;
             }
             Ok(())
         };
