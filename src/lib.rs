@@ -391,6 +391,8 @@ impl Expr {
                 return Err("unresolved scalar subquery".into());
             }
             Self::In(p) => p.bind(
+                names,
+                offset,
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
             )?,

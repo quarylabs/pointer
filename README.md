@@ -54,11 +54,16 @@ join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.
 IN and NOT IN accept parenthesized scalar expressions, bracketed list literals
-and uncorrelated single-column SELECT or VALUES queries. A match wins over a NULL
+and single-column SELECT or VALUES queries. A match wins over a NULL
 in the candidates. Otherwise a NULL makes the result unknown, except that
 bracketed lists ignore NULL elements and an empty list or subquery never matches,
-even for a NULL probe. Subqueries are materialized once per enclosing query
-or UPDATE/DELETE. Correlated and multi-column membership are unsupported.
+even for a NULL probe. Uncorrelated inputs are materialized once per enclosing
+query or UPDATE/DELETE. Simple SELECT inputs can reference outer columns in
+projections and filters, including inside derived tables on either side of a
+join. Each derived table is filtered before the join adds unmatched rows.
+Correlated JOIN conditions, lateral references to sibling sources, grouping,
+aggregates, DISTINCT, QUALIFY, ORDER BY, OFFSET, set operations, correlated
+VALUES and multi-column membership are unsupported.
 Parenthesized SELECT, FROM and VALUES expressions require one column. Zero rows
 produce a typed NULL, one returns its value, and more than one raises an error
 after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.
@@ -67,7 +72,7 @@ EXISTS and NOT EXISTS also support outer columns in the WHERE and projection
 of a simple SELECT, including nested EXISTS. Inner columns shadow bare names;
 qualified names fall back to the outer row if the inner alias lacks that column.
 These probes scan a statement snapshot
-until the first true predicate, without evaluating the projection. No correlation
+until the first true predicate, without evaluating the projection. EXISTS does not support correlation
 inside FROM, inner JOIN conditions, grouped, aggregate, ordered, DISTINCT, QUALIFY, OFFSET or set queries.
 CONCAT accepts one or more arguments and skips NULLs, returning an empty string if all are NULL.
 Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,

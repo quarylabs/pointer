@@ -555,6 +555,7 @@ pub(super) struct FromItem {
     joins: Vec<(Join, Source, Condition)>,
 }
 
+#[derive(Clone)]
 enum Condition {
     Cross,
     On(Expr),
@@ -572,6 +573,7 @@ enum Join {
     Anti,
 }
 
+#[derive(Default, Clone)]
 struct Input<'a> {
     names: Vec<super::Binding>,
     columns: Vec<Type>,

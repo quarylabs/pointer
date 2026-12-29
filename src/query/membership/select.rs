@@ -1,0 +1,301 @@
+use super::extend_scope;
+use crate::query::{
+    Catalog, Condition, FromItem, Input, Item, Join, Query, Relation, Source, Term,
+    validate_star_sources,
+};
+use crate::{Binding, Expr, Result, Type, Value};
+use std::{borrow::Cow, sync::Arc};
+
+#[derive(Clone)]
+enum Scan {
+    Fixed(Arc<Input<'static>>),
+    Derived(Box<Select>),
+}
+
+#[derive(Clone)]
+struct Chain {
+    first: Scan,
+    joins: Vec<(Join, Scan, Condition)>,
+}
+
+#[derive(Clone)]
+pub(super) struct Select {
+    sources: Vec<Chain>,
+    filter: Option<Expr>,
+    items: Arc<Vec<Item>>,
+    projection: Vec<Expr>,
+    schema: Input<'static>,
+    limit: usize,
+    alias: Option<String>,
+    aliases: Vec<String>,
+    width: usize,
+}
+
+impl Scan {
+    fn prepare(catalog: &Catalog, source: Source) -> Result<Self> {
+        match source.relation {
+            Relation::Derived(q) if Select::supported(&q) => {
+                let mut select = Select::prepare(catalog, q)?;
+                select.alias = source.alias;
+                select.aliases = source.columns;
+                select.fold(catalog.schema_only)
+            }
+            _ => Ok(Self::Fixed(Arc::new(
+                catalog.scan(source, &mut None)?.into_owned(),
+            ))),
+        }
+    }
+
+    fn bind(&mut self, names: &[Binding], types: &[Type]) -> Result<Input<'static>> {
+        match self {
+            Self::Fixed(input) => Ok(Input {
+                names: input.names.clone(),
+                columns: input.columns.clone(),
+                rows: Cow::Owned(vec![]),
+            }),
+            Self::Derived(select) => select.bind(names, types),
+        }
+    }
+
+    fn eval(&self, outer: &[Value]) -> Result<Input<'_>> {
+        match self {
+            Self::Fixed(input) => Ok(Input {
+                names: input.names.clone(),
+                columns: input.columns.clone(),
+                rows: Cow::Borrowed(&input.rows),
+            }),
+            Self::Derived(select) => select.eval(outer),
+        }
+    }
+
+    fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
+        match self {
+            Self::Fixed(_) => true,
+            Self::Derived(select) => select.slots_match(allowed),
+        }
+    }
+}
+
+impl Select {
+    pub(super) fn supported(q: &Query) -> bool {
+        q.order.is_empty()
+            && q.offset.is_none()
+            && matches!(q.terms.as_slice(),
+            [Term::Select { items, group: None, qualify: None, distinct: false, .. }]
+            if items.iter().all(|i| matches!(i, Item::Expression(..) | Item::Star | Item::QualifiedStar(_))))
+    }
+
+    fn prepare(catalog: &Catalog, mut q: Query) -> Result<Self> {
+        for input in q.inputs {
+            input.materialize(catalog)?;
+        }
+        let Some(Term::Select {
+            items,
+            sources,
+            filter,
+            ..
+        }) = q.terms.pop()
+        else {
+            unreachable!()
+        };
+        validate_star_sources(&items, &sources)?;
+        let mut chains = vec![];
+        for FromItem { first, joins } in sources {
+            let first = Scan::prepare(catalog, first)?;
+            let joins = joins
+                .into_iter()
+                .map(|(kind, source, condition)| {
+                    Ok((kind, Scan::prepare(catalog, source)?, condition))
+                })
+                .collect::<Result<_>>()?;
+            chains.push(Chain { first, joins });
+        }
+        Ok(Self {
+            sources: chains,
+            filter,
+            items: Arc::new(items),
+            projection: vec![],
+            schema: Input::default(),
+            limit: q
+                .limit
+                .map(|n| n.count(usize::MAX, catalog.schema_only))
+                .transpose()?
+                .unwrap_or(usize::MAX),
+            alias: None,
+            aliases: vec![],
+            width: 0,
+        })
+    }
+
+    // A local bind must not consume unresolved expressions needed for the outer bind.
+    fn fold(self, schema_only: bool) -> Result<Scan> {
+        let mut local = self.clone();
+        let Ok(schema) = local.bind(&[], &[]) else {
+            return Ok(Scan::Derived(Box::new(self)));
+        };
+        Ok(Scan::Fixed(Arc::new(if schema_only {
+            schema
+        } else {
+            local.eval(&[])?
+        })))
+    }
+
+    pub(super) fn bind(&mut self, names: &[Binding], types: &[Type]) -> Result<Input<'static>> {
+        // Build the joined schema without any rows. Each derived input sees the
+        // enclosing row, not its siblings or the NULLs introduced by their join.
+        let mut input: Option<Input> = None;
+        for chain in &mut self.sources {
+            let mut left = chain.first.bind(names, types)?;
+            for (kind, right, condition) in &mut chain.joins {
+                left.join(*kind, right.bind(names, types)?, condition.clone())?;
+            }
+            if let Some(input) = &mut input {
+                input.join(Join::Cross, left, Condition::Cross)?;
+            } else {
+                input = Some(left);
+            }
+        }
+        let Input {
+            names: mut scope,
+            mut columns,
+            ..
+        } = input.unwrap_or_default();
+        self.width = columns.len();
+        let mut expanded = vec![];
+        for item in self.items.iter() {
+            match item {
+                Item::Expression(x, alias) => expanded.push((x.clone(), alias.clone())),
+                Item::Star | Item::QualifiedStar(_) => {
+                    let qualifier = if let Item::QualifiedStar(t) = item {
+                        Some(t.clone())
+                    } else {
+                        None
+                    };
+                    let start = expanded.len();
+                    for b in &scope {
+                        if let Some(slot) = b.resolve(&qualifier) {
+                            expanded.push((Expr::Slot(slot), Some(b.name.clone())));
+                        }
+                    }
+                    if expanded.len() == start {
+                        return Err("star requires a source".into());
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        extend_scope(&mut scope, names, self.width);
+        columns.extend_from_slice(types);
+        if let Some(filter) = &mut self.filter {
+            filter.bind(&scope, &columns)?;
+        }
+        if self.aliases.len() > expanded.len() {
+            return Err("too many column aliases".into());
+        }
+        let mut output = Input::default();
+        for (i, (mut expr, alias)) in expanded.into_iter().enumerate() {
+            let name = self
+                .aliases
+                .get(i)
+                .cloned()
+                .or(alias)
+                .unwrap_or_else(|| match &expr {
+                    Expr::Column(_, n) => n.clone(),
+                    _ => format!("expr{i}"),
+                });
+            expr.bind(&scope, &columns)?;
+            output.names.push(Binding::new(self.alias.clone(), name, i));
+            output.columns.push(expr.ty(&columns));
+            self.projection.push(expr);
+        }
+        self.items = Arc::default();
+        self.schema = output.clone();
+        Ok(output)
+    }
+
+    pub(super) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
+        let local = |i| i < self.width || allowed(i - self.width);
+        self.sources.iter().all(|chain| {
+            chain.first.slots_match(allowed)
+                && chain
+                    .joins
+                    .iter()
+                    .all(|(_, scan, _)| scan.slots_match(allowed))
+        }) && self.filter.iter().all(|x| x.slots_match(&local))
+            && self.projection.iter().all(|expr| expr.slots_match(&local))
+    }
+
+    pub(super) fn eval(&self, outer: &[Value]) -> Result<Input<'static>> {
+        let mut input: Option<Input> = None;
+        for chain in &self.sources {
+            let mut left = chain.first.eval(outer)?;
+            for (kind, right, condition) in &chain.joins {
+                left.join(*kind, right.eval(outer)?, condition.clone())?;
+            }
+            if let Some(input) = &mut input {
+                input.join(Join::Cross, left, Condition::Cross)?;
+            } else {
+                input = Some(left);
+            }
+        }
+        let input = input.unwrap_or_else(|| Input {
+            rows: Cow::Owned(vec![vec![]]),
+            ..Input::default()
+        });
+        let mut row = Vec::with_capacity(self.width + outer.len());
+        let mut rows = vec![];
+        for inner in input.rows.iter() {
+            row.clear();
+            row.extend_from_slice(inner);
+            row.extend_from_slice(outer);
+            if let Some(filter) = &self.filter
+                && !filter.matches_filter(&row, true)?
+            {
+                continue;
+            }
+            let values = self
+                .projection
+                .iter()
+                .map(|expr| expr.eval(&row))
+                .collect::<Result<_>>()?;
+            if rows.len() < self.limit {
+                rows.push(values);
+            }
+        }
+        let mut output = self.schema.clone();
+        output.rows = Cow::Owned(rows);
+        Ok(output)
+    }
+}
+
+pub(super) enum ColumnData {
+    Values(Type, Vec<Value>),
+    Deferred(Box<Select>),
+}
+impl ColumnData {
+    pub(super) fn new(catalog: &Catalog, q: Query) -> Result<Self> {
+        let (columns, rows) = if Select::supported(&q) {
+            match Select::prepare(catalog, q)?.fold(catalog.schema_only)? {
+                Scan::Derived(select) => return Ok(Self::Deferred(select)),
+                Scan::Fixed(input) => {
+                    let input = Arc::unwrap_or_clone(input);
+                    (input.columns, input.rows.into_owned())
+                }
+            }
+        } else {
+            let table = catalog.query(q)?;
+            (table.types, table.data.rows)
+        };
+        Ok(Self::Values(
+            single(&columns)?,
+            rows.into_iter().flatten().collect(),
+        ))
+    }
+}
+
+pub(super) fn single(columns: &[Type]) -> Result<Type> {
+    let [ty] = columns else {
+        return Err("IN query must return one column".into());
+    };
+    Ok(*ty)
+}

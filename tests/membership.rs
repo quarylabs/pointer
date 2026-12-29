@@ -80,7 +80,7 @@ fn membership_binds_both_sides_in_joins_and_groups() {
         "select 1 in (values (true), (null::double), (2))",
         "select 1 not in (1,,2)",
         "select 1 in (select 1, 2 where false)",
-        "select i in (select t.i) from range(2) t(i)",
+        "select i in (select t.missing) from range(2) t(i)",
         "select 1 in (select '1'::varchar)",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
@@ -399,4 +399,69 @@ fn boolean_float_membership_requires_explicit_cast_for_typed_inputs() {
         )
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(true); 4]]);
+}
+
+#[test]
+fn correlated_membership_binds_innermost_names_first() {
+    let result = Session::default()
+        .execute_one(
+            "select i in (select t.i),
+                i in (select x from (select 1 as x where t.i=1) d),
+                i not in (select * from (select i from (values (1), (null)) u(i)
+                    where t.i is not null) d),
+                i in (select t.i from (values (2)) t(j) where j=i)
+         from (values (1),(2),(null)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Bool(true), Bool(true), Bool(false), Bool(false)],
+            vec![Bool(true), Bool(false), Null, Bool(true)],
+            vec![Null, Bool(false), Bool(true), Bool(false)],
+        ]
+    );
+}
+
+#[test]
+fn correlated_membership_preserves_outer_join_rows_on_either_side() {
+    let derived = "(select a.* from integers a where a.i=integers.i) d(x)";
+    let series = "generate_series(1,2,1) s(y)";
+    let mut db = Session::default();
+    db.execute("create table integers(i integer); insert into integers values (1),(2),(3),(null);")
+        .unwrap();
+    for (left, join, right, third, last) in [
+        (derived, "join", series, Bool(false), Bool(false)),
+        (derived, "left join", series, Bool(true), Bool(false)),
+        (derived, "right join", series, Null, Null),
+        (series, "left join", derived, Null, Null),
+        (series, "right join", derived, Bool(true), Bool(false)),
+    ] {
+        let sql = format!(
+            "select i, i in (select d.x from {left} {join} {right} on d.x=s.y)
+             from integers order by i nulls last"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [
+                vec![Int(1), Bool(true)],
+                vec![Int(2), Bool(true)],
+                vec![Int(3), third],
+                vec![Null, last],
+            ],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn correlated_membership_checks_width_types_and_outer_dependencies_before_execution() {
+    for sql in [
+        "select i in (select t.i,1) from range(0) t(i)",
+        "select i in (select '1'::varchar where t.i=1) from range(0) t(i)",
+        "select i in (select x from (select t.j as x) d) from (values (1,2)) t(i,j) group by i",
+        "select i in (select i from (values (1)) a(i),(values (2)) b(i)) from range(1) t(i)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
 }
