@@ -319,6 +319,80 @@ fn filters_guard_casts_on_rejected_rows() {
 }
 
 #[test]
+fn computed_group_keys_use_filtered_rows_and_original_aggregate_inputs() {
+    let mut db = Session::default();
+    db.execute("create table t(i integer); insert into t values (1),(2),(3),(4),(null)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select sum(i), i%2 as \"K\", count(*) from t
+             where i<4 or i is null group by k order by k"
+        )
+        .unwrap()
+        .rows,
+        [
+            vec![HugeInt(2), Int(0), BigInt(1)],
+            vec![HugeInt(4), Int(1), BigInt(2)],
+            vec![Null, Null, BigInt(1)],
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select sum(i) from t group by i in (1,3) order by 1")
+            .unwrap()
+            .rows,
+        [vec![HugeInt(4)], vec![HugeInt(6)], vec![Null]]
+    );
+    assert_eq!(
+        db.execute_one("select 42 k,sum(i) from t group by k")
+            .unwrap()
+            .rows,
+        [vec![Int(42), HugeInt(10)]]
+    );
+    assert!(
+        db.execute_one("select 42 k,sum(i) from t where false group by k")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn group_names_prefer_inputs_then_the_last_alias() {
+    let mut db = Session::default();
+    db.execute("create table t(i integer); insert into t values (1),(3)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select i%2 as i,count(*) from t group by i")
+            .unwrap()
+            .rows,
+        [vec![Int(1), BigInt(1)], vec![Int(1), BigInt(1)]]
+    );
+    assert_eq!(
+        db.execute_one("select i%2 as i,count(*) from t group by alias.i")
+            .unwrap()
+            .rows,
+        [vec![Int(1), BigInt(2)]]
+    );
+    assert_eq!(
+        db.execute_one("select 1 as k,i as k,i+1 from t group by k order by 2")
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(1), Int(2)], vec![Int(1), Int(3), Int(4)]]
+    );
+    for sql in [
+        "select 1 as i from t a,t b group by i",
+        "select i as k,1 as k from t group by k",
+        "select i%2 k,i from t group by k",
+        "select i%2 k from t group by t.k",
+        "select i%2 k from t group by k+1",
+        "select sum(i) k from t group by k",
+        "select row_number() over () k from t group by k",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn grouping_normalizes_numeric_width_before_projection() {
     for rows in ["(3),(3e0)", "(3e0),(3)"] {
         let sql = format!("select x//2,count(*) from (values {rows}) r(x) group by x");

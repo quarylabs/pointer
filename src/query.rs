@@ -339,6 +339,34 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
+
+fn group_alias(key: &Expr, names: &[super::Binding], items: &[Item]) -> Result<Option<usize>> {
+    let Expr::Column(qualifier, name) = key else {
+        return Ok(None);
+    };
+    if qualifier.as_deref().is_some_and(|q| q != "alias")
+        || super::Binding::lookup(names, qualifier, name)?.is_some()
+    {
+        return Ok(None);
+    }
+    // DuckDB resolves duplicate output aliases from right to left.
+    for (i, item) in items.iter().enumerate().rev() {
+        let alias = match item {
+            Item::Expression(_, alias) | Item::Aggregate(_, alias) | Item::Window(_, alias) => {
+                alias
+            }
+            _ => continue,
+        };
+        if alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(name)) {
+            if !matches!(item, Item::Expression(..)) {
+                return Err("GROUP BY cannot contain aggregates or windows".into());
+            }
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
 enum AggregateKind {
     Reduce(Reduction),
     Count,
@@ -2030,21 +2058,27 @@ impl Catalog {
             }
             input
         };
-        let group = if let Some(mut key) = group {
-            key.bind(&names, &columns)?;
-            let Expr::Slot(slot) = key else {
-                return Err("expected GROUP BY column".into());
-            };
-            Some(slot)
-        } else {
-            None
-        };
+        let mut group = group;
+        let mut group_output = None;
+        let mut alias_item = None;
+        if let Some(key) = &mut group {
+            alias_item = group_alias(key, &names, &items)?;
+            if alias_item.is_none() {
+                if matches!(key, Expr::Literal(_)) {
+                    return Err("GROUP BY positions are unsupported".into());
+                }
+                key.bind(&names, &columns)?;
+            }
+        }
         let mut out = Output::default();
         let mut exprs = vec![];
         let mut aggregates = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
-        for item in items {
+        for (i, item) in items.into_iter().enumerate() {
+            if alias_item == Some(i) {
+                group_output = Some(exprs.len());
+            }
             if qualify.is_some()
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
             {
@@ -2135,6 +2169,20 @@ impl Catalog {
                 }
             }
         }
+        // Column aliases keep the input-slot fast path. A computed key supplies
+        // its own output value without making its operands available to siblings.
+        if let Some(i) = group_output {
+            if let Expr::Slot(slot) = exprs[i] {
+                group = Some(Expr::Slot(slot));
+                group_output = None;
+            } else {
+                group = Some(std::mem::replace(&mut exprs[i], Expr::Literal(Value::Null)));
+            }
+        }
+        let group_slot = match &group {
+            Some(Expr::Slot(slot)) => Some(*slot),
+            _ => None,
+        };
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
@@ -2158,10 +2206,12 @@ impl Catalog {
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
             return Err("ranking over grouped results requires a derived table".into());
         }
-        if let Some(slot) = group {
-            if columns[slot] == Type::Mixed {
+        if let Some(key) = &group {
+            if key.ty(&columns) == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
+            // No input slot is grouped for a computed key.
+            let slot = group_slot.unwrap_or(columns.len());
             if !exprs.iter().all(|x| x.depends_only_on(slot)) {
                 return Err("ungrouped column in projection".into());
             }
@@ -2217,9 +2267,9 @@ impl Catalog {
                 .iter()
                 .enumerate()
                 .all(|(i, expr)| matches!(expr, Expr::Slot(j) if *j == i))
-            && group.is_none_or(|slot| columns[slot] != Type::Double)
+            && (group.is_none() || group_slot.is_some_and(|slot| columns[slot] != Type::Double))
         {
-            out.rows = if let Some(slot) = group {
+            out.rows = if let Some(slot) = group_slot {
                 group_identity(rows, slot, columns[slot])?
             } else {
                 rows.into_owned()
@@ -2263,19 +2313,29 @@ impl Catalog {
             {
                 return Ok(());
             }
-            let index = if let Some(slot) = group {
-                match groups.entry(GroupKey::new(&row[slot])) {
+            let index = if let Some(key) = &group {
+                let value = if let Some(slot) = group_slot {
+                    &row[slot]
+                } else {
+                    &key.eval(row)?
+                };
+                match groups.entry(GroupKey::new(value)) {
                     Entry::Occupied(e) => *e.get(),
                     Entry::Vacant(e) => {
                         // Widen only the projected key, not filter or aggregate inputs.
-                        if columns[slot] == Type::Double
+                        if let Some(slot) = group_slot
+                            && columns[slot] == Type::Double
                             && !matches!(row[slot], Value::Real(_) | Value::Null)
                         {
                             let mut widened = row.clone();
                             widened[slot] = row[slot].clone().cast(Type::Double)?;
                             out.rows.push(project(&widened)?);
                         } else {
-                            out.rows.push(project(row)?);
+                            let mut output = project(row)?;
+                            if let Some(i) = group_output {
+                                output[i] = value.clone();
+                            }
+                            out.rows.push(output);
                         }
                         *e.insert(out.rows.len() - 1)
                     }

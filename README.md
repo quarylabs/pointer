@@ -83,7 +83,11 @@ The Rust regex crate implements a subset of DuckDB's RE2 behavior; syntax,
 limits and diagnostics can differ. No byte-mode \C, named struct extraction,
 or general list operations.
 
-Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
+Each SELECT can group by one input column or scalar expression after filtering.
+A bare GROUP BY name resolves to an input column first, then to the last
+matching SELECT alias. Use an alias to project a computed key; grouping by
+an expression does not match repeated expressions in the SELECT list.
+GROUP BY positions and HAVING are unsupported. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
 project alongside expressions of the group key or constants when grouped.
 Each of these single-expression aggregates accepts DISTINCT independently, per group
