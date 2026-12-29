@@ -468,3 +468,19 @@ fn projected_page_uses_the_cte_inside_a_view() {
         [vec![Int(7)]]
     );
 }
+
+#[test]
+fn rename_checks_dependencies_without_resolving_variables() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable x=1; create view v as select $x; reset variable x;
+        alter view v rename to w",
+    )
+    .unwrap();
+    assert!(db.execute_one("select * from w").is_err());
+    db.execute_one("set variable x=2").unwrap();
+    assert_eq!(
+        db.execute_one("select * from w").unwrap().rows,
+        [vec![Int(2)]]
+    );
+}
