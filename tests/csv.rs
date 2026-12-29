@@ -22,39 +22,6 @@ fn custom_quotes_drive_detection_and_null_handling() {
 }
 
 #[test]
-fn consistent_delimiter_takes_priority_over_skipping_a_preamble() {
-    let rows = csv("a,b;c\nd;e|x\nf;g|y")
-        .execute_one("from read_csv_auto('test', header=false)")
-        .unwrap()
-        .rows;
-    assert_eq!(
-        rows,
-        vec![
-            vec![Text("a,b".into()), Text("c".into())],
-            vec![Text("d".into()), Text("e|x".into())],
-            vec![Text("f".into()), Text("g|y".into())],
-        ]
-    );
-}
-
-#[test]
-fn preamble_detection_requires_consistent_data_and_an_implicit_delimiter() {
-    let sql = "from read_csv_auto('test', header=false)";
-    for input in ["notes\n1,2\n3,4", "\nnotes\n1,2\n3,4"] {
-        assert_eq!(
-            csv(input).execute_one(sql).unwrap().rows,
-            vec![vec![Int(1), Int(2)], vec![Int(3), Int(4)]]
-        );
-    }
-    assert!(csv("notes\n1,2\n3,4,5").execute_one(sql).is_err());
-    assert!(
-        csv("notes\n1,2\n3,4")
-            .execute_one("from read_csv_auto('test', header=false, delim=',')")
-            .is_err()
-    );
-}
-
-#[test]
 fn distinct_escape_only_consumes_inside_quotes() {
     let out = csv("\"a]\",b]]c]z\";]x\r\n\"]\"bla]\"\";x\"y")
         .execute_one("from read_csv('test', escape=']', header=false, new_line='\\r\\n')")
@@ -317,4 +284,37 @@ fn rejects_invalid_input_without_partial_results() {
     ] {
         assert!(db.execute_one(&format!("from read_csv({args})")).is_err());
     }
+}
+
+#[test]
+fn consistent_delimiter_takes_priority_over_skipping_a_preamble() {
+    let rows = csv("a,b;c\nd;e|x\nf;g|y")
+        .execute_one("from read_csv_auto('test', header=false)")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![
+            vec![Text("a,b".into()), Text("c".into())],
+            vec![Text("d".into()), Text("e|x".into())],
+            vec![Text("f".into()), Text("g|y".into())],
+        ]
+    );
+}
+
+#[test]
+fn preamble_detection_requires_consistent_data_and_an_implicit_delimiter() {
+    let sql = "from read_csv_auto('test', header=false)";
+    for input in ["notes\n1,2\n3,4", "\nnotes\n1,2\n3,4"] {
+        assert_eq!(
+            csv(input).execute_one(sql).unwrap().rows,
+            vec![vec![Int(1), Int(2)], vec![Int(3), Int(4)]]
+        );
+    }
+    assert!(csv("notes\n1,2\n3,4,5").execute_one(sql).is_err());
+    assert!(
+        csv("notes\n1,2\n3,4")
+            .execute_one("from read_csv_auto('test', header=false, delim=',')")
+            .is_err()
+    );
 }

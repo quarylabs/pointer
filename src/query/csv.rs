@@ -135,6 +135,7 @@ impl Parser {
 }
 
 type Record = Vec<Option<String>>;
+
 const DELIMITERS: [char; 4] = [',', ';', '|', '\t'];
 
 impl Scan {
