@@ -63,7 +63,13 @@ also supported. Conditional branches bind before evaluation; only the selected
 result is evaluated. Numeric results widen to a common type. WHERE and WHEN
 accept numeric predicates (zero is false); JOIN ON requires booleans.
 
-range(end), range(start, end) and range(start, end, step) exclude the end.
+Scalar range(end), range(start, end) and range(start, end, step) return
+BIGINT[] excluding the end. Scalar generate_series includes the end if
+reached. Both default to start zero and step one. A NULL argument returns
+NULL; zero or wrong-direction steps return an empty list. Each call is
+limited to one million elements, subject to the list budget above.
+
+In FROM, range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
 Step defaults to one and can be negative but not zero. Ranges and intermediate
