@@ -376,7 +376,7 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
-            Self::Reduce(_) | Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
+            Self::ListLambda(_) | Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
                 return Err("invalid column default".into());
             }
         })

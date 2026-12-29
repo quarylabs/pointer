@@ -103,7 +103,17 @@ impl Parser {
                         "list_reduce" | "array_reduce" | "reduce" => {
                             self.tokens.next();
                             self.tokens.next();
-                            return self.reduce(depth + 1).map(Some);
+                            return self
+                                .list_lambda(depth + 1, super::lambda::Op::Reduce)
+                                .map(Some);
+                        }
+                        "list_apply" | "list_transform" | "array_apply" | "array_transform"
+                        | "apply" => {
+                            self.tokens.next();
+                            self.tokens.next();
+                            return self
+                                .list_lambda(depth + 1, super::lambda::Op::Transform)
+                                .map(Some);
                         }
                         "list_value" | "list_pack" => ListFn::Pack,
                         "list_extract" | "list_element" | "array_extract" | "array_element" => {

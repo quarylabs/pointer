@@ -1,5 +1,5 @@
+mod lambda;
 mod list;
-mod reduce;
 pub use list::List;
 use list::ListFn;
 mod date;
@@ -444,7 +444,7 @@ impl Binding {
 
 #[derive(Clone)]
 enum Expr {
-    Reduce(Box<reduce::Reduce>),
+    ListLambda(Box<lambda::ListLambda>),
     ListCall(ListFn, Vec<Expr>, Type),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
@@ -512,7 +512,7 @@ impl InferredType {
 impl Expr {
     fn depends_only_on(&self, slot: &dyn Fn(usize) -> bool) -> bool {
         match self {
-            Self::Reduce(call) => call.depends_only_on(slot),
+            Self::ListLambda(call) => call.depends_only_on(slot),
             Self::Case(case) => case.depends_only_on(slot),
             Self::ListCall(_, args, _)
             | Self::Calendar(_, args)
@@ -547,7 +547,7 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
-            Self::Reduce(call) => call.bind(names, aliases, offset, input_width, columns)?,
+            Self::ListLambda(call) => call.bind(names, aliases, offset, input_width, columns)?,
             Self::Case(case) => case.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -816,7 +816,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
-            Self::Reduce(call) => call.ty,
+            Self::ListLambda(call) => call.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::TypeOf(..) => Type::Text,
             Self::ListCall(_, _, ty) | Self::Numeric(_, _, ty) => *ty,
@@ -955,7 +955,7 @@ impl Expr {
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
             Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?)),
-            Self::Reduce(call) => call.eval(row),
+            Self::ListLambda(call) => call.eval(row),
             Self::ListCall(function, args, ty) => function.eval(args, *ty, row),
             Self::Numeric(function, args, ty) => function.eval(args, *ty, row),
             Self::Calendar(function, args) => function.eval(args, row),
