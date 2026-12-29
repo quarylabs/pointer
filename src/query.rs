@@ -924,12 +924,21 @@ impl Parser {
         Ok(Box::new(sql))
     }
 
+    fn checker_argument(&mut self) -> Result<Box<Expr>> {
+        let start = self.inputs.len();
+        let arg = self.sql_argument()?;
+        if self.inputs.len() != start {
+            return Err("Table function cannot contain subqueries".into());
+        }
+        Ok(arg)
+    }
+
     pub(super) fn statement(&mut self) -> Result<Statement> {
         if self.at_keyword(1, "check_peg_parser") && self.keyword("call") {
             self.require("check_peg_parser")?;
             self.expect(Token::LParen)?;
             return Ok(Statement::Read(Query {
-                terms: vec![Term::CheckPeg(self.sql_argument()?)],
+                terms: vec![Term::CheckPeg(self.checker_argument()?)],
                 ..Query::default()
             }));
         }
@@ -1318,7 +1327,7 @@ impl Parser {
             self.expect(Token::RParen)?;
             Relation::Derived(q)
         } else if self.function("check_peg_parser") {
-            Relation::CheckPeg(self.sql_argument()?)
+            Relation::CheckPeg(self.checker_argument()?)
         } else if self.function("sql_tokenize") {
             Relation::Tokenize(self.sql_argument()?)
         } else if self.function("sql_auto_complete") {

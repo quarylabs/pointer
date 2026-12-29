@@ -342,3 +342,15 @@ fn skipped_ctas_still_binds_checker_input() {
         .unwrap_err();
     assert!(err.contains("unterminated /* comment"));
 }
+
+#[test]
+fn checker_arguments_cannot_contain_subqueries() {
+    for form in ["call", "from"] {
+        let err = Session::default()
+            .execute_one(&format!(
+                "{form} check_peg_parser(if(1 in (select 1),'select 1','/*'))"
+            ))
+            .unwrap_err();
+        assert!(err.contains("cannot contain subqueries"));
+    }
+}
