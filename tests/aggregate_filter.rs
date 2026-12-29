@@ -13,7 +13,10 @@ fn filters_are_independent_after_where() {
         )
         .unwrap();
     assert_eq!(out.names[0], "accepted");
-    assert_eq!(out.rows, [vec![Int(2), Int(1), Int(5), Int(3), Int(4)]]);
+    assert_eq!(
+        out.rows,
+        [vec![BigInt(2), BigInt(1), HugeInt(5), Int(3), BigInt(4)]]
+    );
 }
 
 #[test]
@@ -29,8 +32,8 @@ fn rejected_rows_still_create_groups() {
     assert_eq!(
         out.rows,
         [
-            vec![Int(1), Int(0), Null, Null],
-            vec![Int(2), Int(2), Int(4), Int(1)]
+            vec![Int(1), BigInt(0), Null, Null],
+            vec![Int(2), BigInt(2), HugeInt(4), Int(1)]
         ]
     );
 }
@@ -44,13 +47,13 @@ fn empty_input_and_null_predicates_keep_initial_states() {
         );
         assert_eq!(
             Session::default().execute_one(&sql).unwrap().rows,
-            [vec![Int(0), Null, Null]]
+            [vec![BigInt(0), Null, Null]]
         );
     }
 }
 
 #[test]
-fn filters_bind_even_on_empty_input_and_guard_argument_evaluation() {
+fn filters_bind_even_on_empty_input() {
     let mut db = Session::default();
     assert!(
         db.execute_one("SELECT count(*) FILTER (missing) FROM range(0)")
@@ -61,12 +64,35 @@ fn filters_bind_even_on_empty_input_and_guard_argument_evaluation() {
         db.execute_one("SELECT count(*) FILTER (true) FILTER (false)")
             .is_err()
     );
-    assert_eq!(
-        db.execute_one("SELECT sum(2147483647 + x) FILTER (x = 0) FROM (VALUES (1)) t(x)")
-            .unwrap()
-            .rows,
-        [vec![Null]]
-    );
+}
+
+#[test]
+fn excluded_rows_still_evaluate_aggregate_arguments() {
+    let mut db = Session::default();
+    for distinct in ["", "DISTINCT "] {
+        let sql = format!(
+            "SELECT sum({distinct}CAST(x AS INTEGER)) FILTER (WHERE keep_row)
+             FROM (VALUES ('bad',false), ('3',true)) t(x,keep_row)"
+        );
+        assert!(db.execute_one(&sql).is_err());
+        assert_eq!(
+            db.execute_one(&format!("{sql} WHERE keep_row"))
+                .unwrap()
+                .rows,
+            [vec![HugeInt(3)]]
+        );
+    }
+}
+
+#[test]
+fn direct_reductions_respect_independent_numeric_filters() {
+    let out = Session::default()
+        .execute_one(
+            "SELECT count(*) FILTER (x), sum(x) FILTER (x > 1), max(x) FILTER (x < 2)
+         FROM (VALUES (0), (1), (2)) t(x)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(2), HugeInt(2), Int(1)]]);
 }
 
 #[test]
@@ -83,7 +109,7 @@ fn filtered_ctas_preserves_declared_alias_and_binds_case_insensitively() {
     );
     assert_eq!(
         db.execute_one("SELECT keptrows FROM totals").unwrap().rows,
-        [vec![Int(2)]]
+        [vec![BigInt(2)]]
     );
 }
 
@@ -102,9 +128,9 @@ fn filter_precedes_distinct_and_keeps_per_group_state_independent() {
     assert_eq!(
         out.rows,
         [
-            vec![Int(1), Int(1), Int(5), Real(2.0), Int(2)],
-            vec![Int(2), Int(2), Int(6), Real(8.0), Int(4)],
-            vec![Int(3), Int(0), Null, Null, Null]
+            vec![Int(1), BigInt(1), HugeInt(5), Real(2.0), Int(2)],
+            vec![Int(2), BigInt(2), HugeInt(6), Real(8.0), Int(4)],
+            vec![Int(3), BigInt(0), Null, Null, Null]
         ]
     );
 }
