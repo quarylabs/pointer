@@ -383,13 +383,19 @@ pub(crate) struct Probe {
 impl Prepared {
     fn new(catalog: &Catalog, mut query: Query, kind: Kind, update: bool) -> Result<Self> {
         use super::{Item, Term};
-        if query.inputs.is_empty()
-            && query.order.is_empty()
-            && query.limit.is_none()
+        let mut outer_limit = usize::MAX;
+        while query.order.is_empty()
+            && (query.limit.is_none() || (update && kind == Kind::Scalar))
             && query.offset.is_none()
             && let [Term::Grouped(inner)] = query.terms.as_mut_slice()
         {
-            return Self::new(catalog, std::mem::take(inner.as_mut()), kind, update);
+            for input in query.inputs {
+                input.materialize(catalog)?;
+            }
+            if let Some(limit) = query.limit {
+                outer_limit = outer_limit.min(limit.count(usize::MAX, catalog.schema_only)?);
+            }
+            query = std::mem::take(inner.as_mut());
         }
         // Keep the full executor for shapes where grouping or set operations
         // can change cardinality, or ORDER BY needs output-name resolution.
@@ -411,7 +417,8 @@ impl Prepared {
             _ => false,
         };
         if !plain_select || !query.order.is_empty() || query.offset.is_some() {
-            let table = catalog.query(query)?;
+            let mut table = catalog.query(query)?;
+            table.data.rows.truncate(outer_limit);
             if kind == Kind::Exists {
                 return Ok(Self::Constant(Expr::Literal(Value::Bool(
                     !table.data.rows.is_empty(),
@@ -468,7 +475,8 @@ impl Prepared {
                 .limit
                 .map(|n| n.count(usize::MAX, catalog.schema_only))
                 .transpose()?
-                .unwrap_or(usize::MAX),
+                .unwrap_or(usize::MAX)
+                .min(outer_limit),
         };
         // Release a self-contained scan before materializing sibling inputs.
         // A failed local bind is retried with the enclosing scope at bind time.

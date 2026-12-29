@@ -455,6 +455,21 @@ fn update_scalar_checks_cardinality_per_row_before_publishing() {
 }
 
 #[test]
+fn update_scalar_applies_group_limits_before_cardinality_checks() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int); insert into t values (1),(2);
+         update t set x=((select x+1 from range(2) limit 2) limit 1)
+         where ((select x) limit 0) is null;",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t order by x").unwrap().rows,
+        [vec![Int(2)], vec![Int(3)]]
+    );
+}
+
+#[test]
 fn nested_scalar_and_exists_share_update_scopes() {
     let mut db = Session::default();
     db.execute(
