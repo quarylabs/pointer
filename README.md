@@ -35,6 +35,8 @@ and resets affect the same setting as SET SESSION and RESET SESSION.
 Quote "all" to sort by a column of that name.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
+Instead of LIMIT, use `FETCH FIRST [count] ROWS ONLY` (NEXT and ROW also
+work). The count defaults to one. OFFSET accepts an optional ROW or ROWS.
 
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).

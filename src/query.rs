@@ -1153,8 +1153,11 @@ impl Parser {
         loop {
             if limit.is_none() && self.keyword("limit") {
                 limit = Some(self.row_count()?);
+            } else if limit.is_none() && self.keyword("fetch") {
+                limit = Some(self.fetch_count()?);
             } else if offset.is_none() && self.keyword("offset") {
                 offset = Some(self.row_count()?);
+                self.row_unit();
             } else {
                 break;
             }
@@ -1184,6 +1187,25 @@ impl Parser {
             descending,
             null_order,
         })
+    }
+    fn row_unit(&mut self) -> bool {
+        self.keyword("row") || self.keyword("rows")
+    }
+    fn fetch_count(&mut self) -> Result<RowCount> {
+        if !self.keyword("first") {
+            self.require("next")?;
+        }
+        let count = if self.row_unit() {
+            RowCount::Literal(1)
+        } else {
+            let count = self.row_count()?;
+            if !self.row_unit() {
+                return Err("expected ROW or ROWS".into());
+            }
+            count
+        };
+        self.require("only")?;
+        Ok(count)
     }
     fn row_count(&mut self) -> Result<RowCount> {
         // Bare row counts can be wider than the engine's INT.
