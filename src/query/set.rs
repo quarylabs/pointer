@@ -1,4 +1,6 @@
-use super::{GroupKey, Parser, Result, Table, Term, Type, Value, check_union_size};
+use super::{
+    GroupKey, Parser, Result, Table, Term, Value, check_union_size, coerce_input_rows, membership,
+};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -33,6 +35,7 @@ pub(super) fn evaluate(
     terms: Vec<Term>,
     ops: Vec<SetOp>,
     compare: bool,
+    membership: bool,
     mut run: impl FnMut(Term, usize, &mut Vec<Vec<String>>) -> Result<Table>,
 ) -> Result<(Table, Vec<Vec<String>>)> {
     let mut names = Vec::new();
@@ -47,7 +50,7 @@ pub(super) fn evaluate(
         // VALUES can carry integers in a DOUBLE column. Stage the operand's
         // declared type before a wider set cast (e.g. to VARCHAR).
         if compare {
-            Table::cast_set(&table.types, &mut table.data.rows)?;
+            coerce_input_rows(&table.types, &mut table.data.rows, true)?;
         }
         names.push(std::mem::take(&mut table.data.names));
         names.append(&mut nested);
@@ -76,11 +79,11 @@ pub(super) fn evaluate(
             SetOp::Union { all } => {
                 let right = group(result.data.rows.len(), &mut ops)?;
                 check_union_size(result.data.rows.len(), right.data.rows.len())?;
-                result.set_types(&right, compare)?;
+                result.set_types(&right, compare || membership)?;
                 result.data.rows.extend(right.data.rows);
                 // Like-kind UNION chains share one type resolution and distinct pass.
                 if compare && ops.first() != Some(&op) {
-                    Table::cast_set(&result.types, &mut result.data.rows)?;
+                    coerce_input_rows(&result.types, &mut result.data.rows, true)?;
                     if !all {
                         let mut seen = HashSet::new();
                         result.data.rows.retain(|row| seen.insert(key(row)));
@@ -104,39 +107,19 @@ impl Table {
             return Err("set operation width mismatch".into());
         }
         for (left, right) in self.types.iter_mut().zip(&other.types) {
-            *left = match (*left, *right) {
-                (a, b) if !compare => a.common(b),
-                (Type::Mixed, _) | (_, Type::Mixed) => return Err("mixed set operand".into()),
-                (Type::Text, _) | (_, Type::Text) => Type::Text,
-                (Type::Bool, t) | (t, Type::Bool) if t != Type::Null => t,
-                (Type::Float, t) | (t, Type::Float) if t.integer() => Type::Float,
-                (a, b) => a.common(b),
+            *left = if compare {
+                membership::union_type(*left, *right)
+            } else {
+                left.common(*right)
             };
-        }
-        Ok(())
-    }
-
-    fn cast_set(types: &[Type], rows: &mut [crate::Row]) -> Result<()> {
-        for row in rows {
-            for (value, &ty) in row.iter_mut().zip(types) {
-                if value.ty() != ty {
-                    let mut input = std::mem::replace(value, Value::Null);
-                    if let Value::Bool(b) = input
-                        && ty != Type::Text
-                    {
-                        input = Value::Int(i32::from(b));
-                    }
-                    *value = input.cast(ty)?;
-                }
-            }
         }
         Ok(())
     }
 
     fn filter_set(&mut self, mut right: Self, intersect: bool, all: bool) -> Result<()> {
         self.set_types(&right, true)?;
-        Self::cast_set(&self.types, &mut self.data.rows)?;
-        Self::cast_set(&self.types, &mut right.data.rows)?;
+        coerce_input_rows(&self.types, &mut self.data.rows, true)?;
+        coerce_input_rows(&self.types, &mut right.data.rows, true)?;
         let mut counts = HashMap::new();
         for row in right.data.rows {
             *counts.entry(key(&row)).or_insert(0usize) += 1;

@@ -127,6 +127,27 @@ fn set_comparisons_preserve_wide_keys_and_branch_distinct() {
 }
 
 #[test]
+fn ordered_aggregates_and_membership_in_set_operands() {
+    let mut db = Session::default();
+    for (sql, expected) in [
+        (
+            "select first(i order by i desc) from range(4) t(i) where i in (select 2 union select 3) intersect select 3",
+            BigInt(3),
+        ),
+        (
+            "select 2 in ((select 1 union all select 2) except select 1)",
+            Bool(true),
+        ),
+        (
+            "select 1 in ((select true union all select 2) intersect select 1)",
+            Bool(true),
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![expected]], "{sql}");
+    }
+}
+
+#[test]
 fn insert_distinguishes_columns_from_set_operands() {
     let mut db = Session::default();
     db.execute(
