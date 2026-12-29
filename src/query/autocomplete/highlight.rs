@@ -1,7 +1,7 @@
 //! Source-preserving highlighting, adapted from DuckDB's PEG base_tokenizer.cpp
 //! and highlight_tokenizer.cpp (see LICENSE.duckdb). Unlike completion, keep
 //! comments, statement boundaries and unfinished tokens.
-use super::{Catalog, Expr, Output, Result, Table, Type, Value, grammar};
+use super::{Catalog, Expr, Output, Result, Table, Token, Type, Value, grammar};
 
 const OPERATORS: &[u8] = b"+-*/%^<>=~!@&|";
 const SINGLE: &[u8] = b"(){}[],:?$#";
@@ -24,7 +24,7 @@ fn quoted(bytes: &[u8], prefix: usize) -> Option<usize> {
     None
 }
 
-fn block_comment(bytes: &[u8]) -> usize {
+fn block_comment(bytes: &[u8]) -> Option<usize> {
     let mut depth = 1;
     let mut i = 2;
     while i + 1 < bytes.len() {
@@ -33,7 +33,7 @@ fn block_comment(bytes: &[u8]) -> usize {
             b"*/" => {
                 depth -= 1;
                 if depth == 0 {
-                    return i + 2;
+                    return Some(i + 2);
                 }
             }
             _ => {
@@ -43,7 +43,7 @@ fn block_comment(bytes: &[u8]) -> usize {
         }
         i += 2;
     }
-    bytes.len()
+    None
 }
 
 fn dollar_marker(bytes: &[u8]) -> Option<usize> {
@@ -83,10 +83,10 @@ fn number(b: &[u8]) -> usize {
     i
 }
 
-fn highlight(sql: &str) -> Result<Vec<crate::Row>> {
-    let mut starts = Vec::new();
-    let mut labels = Vec::new();
-    let mut words = Vec::new();
+fn scan<'a>(
+    sql: &'a str,
+    mut emit: impl FnMut(usize, &'static str, &'a str, bool) -> Result<()>,
+) -> Result<bool> {
     let mut pos = 0;
     let mut unfinished = false;
     while pos < sql.len() {
@@ -103,7 +103,11 @@ fn highlight(sql: &str) -> Result<Vec<crate::Row>> {
                 rest.find(['\r', '\n']).map_or(b.len(), |i| i + 1),
                 "COMMENT",
             ),
-            b'/' if rest.starts_with("/*") => (block_comment(b), "COMMENT"),
+            b'/' if rest.starts_with("/*") => {
+                let end = block_comment(b);
+                unfinished = end.is_none();
+                (end.unwrap_or(b.len()), "COMMENT")
+            }
             b'$' if b.len() == 1 => (1, "IDENTIFIER"),
             b'$' => {
                 if let Some(n) = dollar_marker(b) {
@@ -163,30 +167,85 @@ fn highlight(sql: &str) -> Result<Vec<crate::Row>> {
                             || b"';\".".contains(&c)
                     })
                     .unwrap_or(b.len());
-                (
-                    n,
-                    if grammar::keyword(&rest[..n]) {
-                        "KEYWORD"
-                    } else {
-                        "IDENTIFIER"
-                    },
-                )
+                (n, "IDENTIFIER")
             }
         };
-        if words.len() + signs >= super::super::MAX_PRODUCT_ROWS {
-            return Err("token limit".into());
-        }
-        starts.push(pos);
-        labels.push(label);
-        words.push(&rest[..len]);
+        emit(pos, label, &rest[..len], unfinished)?;
         pos += len;
         for _ in 0..signs {
-            starts.push(pos);
-            labels.push("OPERATOR");
-            words.push(&sql[pos..pos + 1]);
+            emit(pos, "OPERATOR", &sql[pos..pos + 1], false)?;
             pos += 1;
         }
     }
+    Ok(unfinished)
+}
+
+// sqlparser restricts tags to alphanumerics and underscores and stops at
+// the first */ even in a nested comment. Keep those spans opaque to it.
+pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
+    use sqlparser::{ast::DollarQuotedString, dialect::DuckDbDialect, tokenizer::Tokenizer};
+
+    let ordinary = |part: &str| {
+        Tokenizer::new(&DuckDbDialect {}, part)
+            .tokenize()
+            .map_err(|e| e.to_string())
+    };
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    if (sql.contains('$') && !sql.is_ascii()) || sql.matches("/*").nth(1).is_some() {
+        scan(sql, |pos, label, word, unfinished| {
+            if label == "STRING_LITERAL" && word.starts_with('$') {
+                let n = dollar_marker(word.as_bytes()).unwrap();
+                let tag = &word[1..n - 1];
+                if tag.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    return Ok(());
+                }
+                if unfinished {
+                    return Err("unterminated dollar-quoted string".into());
+                }
+                tokens.extend(ordinary(&sql[start..pos])?);
+                tokens.push(Token::DollarQuotedString(DollarQuotedString {
+                    tag: Some(tag.into()),
+                    value: word[n..word.len() - n].into(),
+                }));
+            } else if label == "COMMENT" && word.starts_with("/*") && word[2..].contains("/*") {
+                if unfinished {
+                    return Err("unterminated block comment".into());
+                }
+                tokens.extend(ordinary(&sql[start..pos])?);
+            } else {
+                return Ok(());
+            }
+            start = pos + word.len();
+            Ok(())
+        })?;
+    }
+    if start == 0 {
+        tokens = ordinary(sql)?;
+    } else {
+        tokens.extend(ordinary(&sql[start..])?);
+    }
+    tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+    Ok(tokens)
+}
+
+fn highlight(sql: &str) -> Result<Vec<crate::Row>> {
+    let mut starts = Vec::new();
+    let mut labels = Vec::new();
+    let mut words = Vec::new();
+    let unfinished = scan(sql, |pos, label, word, _| {
+        if words.len() >= super::super::MAX_PRODUCT_ROWS {
+            return Err("token limit".into());
+        }
+        starts.push(pos);
+        labels.push(if label == "IDENTIFIER" && grammar::keyword(word) {
+            "KEYWORD"
+        } else {
+            label
+        });
+        words.push(word);
+        Ok(())
+    })?;
     let complete = words.len() - usize::from(unfinished);
     grammar::annotate(&words[..complete], &mut labels[..complete]);
     Ok(starts

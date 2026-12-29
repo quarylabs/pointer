@@ -168,3 +168,41 @@ fn numeric_context_uses_sql_syntax_not_float_parsing() {
         ],
     );
 }
+
+#[test]
+fn unicode_markers_match_exactly_only_at_token_boundaries() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select $🦆$du ck$🦆$ = $🦆$du　ck$🦆$, $a🦆2$';--$🦆$/*$a🦆2$,
+         $é$$é$, $ü$x　x$ü$, '$🦆$', $$a$🦆$b$$ /* outer /* $🦆$ */ comment */",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Value::Bool(false),
+            text("';--$🦆$/*"),
+            text(""),
+            text("x　x"),
+            text("$🦆$"),
+            text("a$🦆$b")
+        ]]
+    );
+    for sql in [
+        "select 1 /* outer /* $🦆$ */",
+        "select $A🦆$x$a🦆$",
+        "select $🦆$open",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    check(
+        "select $🦆$a;$🦆$,1",
+        &[
+            (0, "KEYWORD", "select"),
+            (7, "STRING_LITERAL", "$🦆$a;$🦆$"),
+            (21, "OPERATOR", ","),
+            (22, "NUMBER_LITERAL", "1"),
+        ],
+    );
+}
