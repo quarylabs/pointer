@@ -167,17 +167,24 @@ impl Parser {
         } else if matches!(
             self.tokens.as_slice().get(1),
             Some(Token::SingleQuotedString(_))
-        ) && (self.keyword("blob") || self.keyword("bytea"))
+        ) && (self.at_keyword(0, "blob")
+            || self.at_keyword(0, "bytea")
+            || self.at_keyword(0, "uuid"))
         {
+            let ty = self.ty()?;
             let Some(Token::SingleQuotedString(s)) = self.tokens.next() else {
                 unreachable!()
             };
-            Expr::Cast(Box::new(Expr::Literal(Value::Text(s))), Type::Blob)
+            Expr::Cast(Box::new(Expr::Literal(Value::Text(s))), ty)
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))
-        } else if self.keyword("cast") {
+        } else if (self.at_keyword(0, "cast") || self.at_keyword(0, "try_cast"))
+            && matches!(self.tokens.as_slice().get(1), Some(Token::LParen))
+        {
+            let tolerant = self.at_keyword(0, "try_cast");
+            self.tokens.next();
             self.expect(Token::LParen)?;
             let x = self.expr(0, depth + 1)?;
             if !self.keyword("as") {
@@ -185,7 +192,11 @@ impl Parser {
             }
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+            if tolerant {
+                Expr::TryCast(Box::new(x), ty)
+            } else {
+                Expr::Cast(Box::new(x), ty)
+            }
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -347,6 +358,7 @@ enum Expr {
     Abs(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
+    TryCast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
     Between(Box<[Expr; 3]>),
@@ -372,7 +384,8 @@ impl Expr {
             | Self::IsNull(x, _)
             | Self::Neg(x)
             | Self::Abs(x)
-            | Self::Cast(x, _) => x.depends_only_on(slot),
+            | Self::Cast(x, _)
+            | Self::TryCast(x, _) => x.depends_only_on(slot),
             Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
@@ -446,9 +459,12 @@ impl Expr {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?
-            }
+            Self::Not(x)
+            | Self::IsNull(x, _)
+            | Self::Neg(x)
+            | Self::Abs(x)
+            | Self::Cast(x, _)
+            | Self::TryCast(x, _) => x.bind_scope(names, aliases, offset, input_width, columns)?,
             Self::Between(args) => {
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
@@ -478,7 +494,7 @@ impl Expr {
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
-            Self::Cast(_, t) => *t,
+            Self::Cast(_, t) | Self::TryCast(_, t) => *t,
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
@@ -642,7 +658,10 @@ impl Expr {
             Self::NullIf(x, y) => {
                 let value = x.eval(row)?;
                 let other = y.eval(row)?;
-                if value != Value::Null && other != Value::Null && value.compare(&other)?.is_eq() {
+                if value != Value::Null
+                    && other != Value::Null
+                    && value.compare_sql(&other)?.is_eq()
+                {
                     Ok(Value::Null)
                 } else {
                     Ok(value)
@@ -662,6 +681,7 @@ impl Expr {
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::TryCast(x, t) => Ok(x.eval(row)?.cast(*t).unwrap_or(Value::Null)),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
             Self::Between(args) => {
                 let [input, lower, upper] = args.as_ref();
