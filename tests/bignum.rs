@@ -1,6 +1,23 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn distinct_sum_keeps_conditional_bignums_exact() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select sum(distinct x), count(distinct x) from
+         (select if(i = 0, 1::uhugeint, 340282366920938463463374607431768211456) as x
+          from range(3) t(i)) q",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0][0].to_string(),
+        "340282366920938463463374607431768211457"
+    );
+    assert_eq!(result.rows[0][1], BigInt(2));
+}
+
+#[test]
 fn typed_null_does_not_force_integers_through_bignum_on_insert() {
     let mut db = Session::default();
     db.execute("create table f(v float); insert into f values (1), (2::uhugeint), (null::bignum)")
