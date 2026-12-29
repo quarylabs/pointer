@@ -207,8 +207,10 @@ fn alias_order() {
 #[test]
 fn nested_boolean_needle_widens_through_integer_to_double() {
     assert_eq!(
-        row("select struct_position(row([true], [2], [1::double]), [true]),
-            struct_position(row([null::bool], [2], [null::double]), [null::bool])"),
+        row(
+            "select struct_position(row([true], [2], [1::double]), [true]),
+            struct_position(row([null::bool], [2], [null::double]), [null::bool])"
+        ),
         ["3", "3"]
     );
 }
