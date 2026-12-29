@@ -217,3 +217,83 @@ fn quote_delimiters_in_map_text() {
         ["{'a=b'=c}", "{a='b=c'}", "{'{}'='(a:b)'}"]
     );
 }
+
+#[test]
+fn histogram_uses_inclusive_sorted_bounds_and_sparse_overflow() {
+    let out = Session::default()
+        .execute_one(
+            "select histogram(i, [30, 10, 20, 10]), histogram(distinct i, [10,20]),
+                histogram(i, []), histogram(i::double, [10,20])
+         from (values (null),(-1),(10),(11),(20),(20),(31)) t(i)",
+        )
+        .unwrap();
+    let Value::Map(m) = &out.rows[0][0] else {
+        panic!("expected a MAP")
+    };
+    assert_eq!(
+        m.entries(),
+        &[
+            (Value::Int(10), Value::UBigInt(2)),
+            (Value::Int(20), Value::UBigInt(3)),
+            (Value::Int(30), Value::UBigInt(0)),
+            (Value::Int(i32::MAX), Value::UBigInt(1)),
+        ]
+    );
+    assert_eq!(out.rows[0][1].to_string(), "{10=2, 20=2, 2147483647=1}");
+    assert_eq!(out.rows[0][2].to_string(), "{2147483647=6}");
+    assert_eq!(out.rows[0][3].to_string(), "{10.0=2, 20.0=3, inf=1}");
+}
+
+#[test]
+fn histogram_boundaries_are_local_to_the_first_non_null_row_per_group() {
+    let out = Session::default()
+        .execute_one(
+            "select g, histogram(x,b), histogram(distinct x,b) from
+        (values (1,null,[1]),(2,null,null),(1,4,[5]),(3,2,[2]),(1,6,[10]),
+                (3,2,[2]),(3,2,[3]),(4,null,[5])) t(g,x,b) group by g order by g",
+        )
+        .unwrap();
+    assert_eq!(out.rows[0][1].to_string(), "{5=1, 2147483647=1}");
+    assert_eq!(out.rows[1][1], Value::Null);
+    assert_eq!(out.rows[2][1].to_string(), "{2=3}");
+    assert_eq!(out.rows[2][2].to_string(), "{2=2}");
+    assert_eq!(out.rows[3][1], Value::Null);
+    assert_eq!(row("select histogram(i,[0]) from range(0) t(i)"), ["NULL"]);
+}
+
+#[test]
+fn histogram_promotes_and_compares_exact_keys() {
+    assert_eq!(
+        row("select histogram(x, [9007199254740992::bigint]) from
+            (values (9007199254740992::bigint),(9007199254740993::bigint)) t(x)"),
+        ["{9007199254740992=1, 9223372036854775807=1}"]
+    );
+    assert_eq!(
+        row("select histogram(x,[0.1,0.25,1.5]) from
+            (values (0.10::decimal(4,2)),(0.30),(0.25),(-5.00),(99.99),(null)) t(x)"),
+        ["{0.10=2, 0.25=1, 1.50=1, 99.99=1}"]
+    );
+    assert_eq!(
+        row("select histogram(1,[0.5,1.5]),histogram(true,[0,1]),histogram(1::tinyint,[])"),
+        ["{0.5=0, 1.5=1}", "{0=0, 1=1}", "{127=1}"]
+    );
+    assert_eq!(
+        row("select histogram('z',['a']),histogram([3],[[1]]),histogram(true,[])"),
+        ["{a=0, ''=1}", "{[1]=0, []=1}", "{}"]
+    );
+}
+
+#[test]
+fn histogram_rejects_null_incompatible_and_colliding_bounds() {
+    for sql in [
+        "select histogram(1, [null, 2])",
+        "select histogram(1, null::int[])",
+        "select histogram(1, 2)",
+        "select histogram(1, []::date[]) from range(0)",
+        "select histogram([1], [1])",
+        "select histogram('z', ['', 'a'])",
+        "select histogram(1, [2], [3])",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}

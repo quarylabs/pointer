@@ -1,4 +1,5 @@
 mod constraint;
+mod histogram;
 mod inspect;
 mod mutation;
 mod storage;
@@ -386,13 +387,22 @@ enum AggregateKind {
 }
 
 #[derive(Default)]
-struct Histogram {
-    bins: HashMap<GroupKey, (Value, u64)>,
+enum Histogram {
+    #[default]
+    Empty,
+    Frequencies(HashMap<GroupKey, (Value, u64)>),
+    Binned(Box<histogram::Bins>),
 }
 
 impl Histogram {
     fn add(&mut self, key: Value, distinct: bool, budget: &mut super::list::Budget) -> Result<()> {
-        match self.bins.entry(GroupKey::new(&key)) {
+        if matches!(self, Self::Empty) {
+            *self = Self::Frequencies(HashMap::new());
+        }
+        let Self::Frequencies(bins) = self else {
+            unreachable!()
+        };
+        match bins.entry(GroupKey::new(&key)) {
             Entry::Occupied(mut bin) => {
                 if !distinct {
                     bin.get_mut().1 += 1;
@@ -408,11 +418,12 @@ impl Histogram {
     }
 
     fn finish(self, types: Arc<(Type, Type)>) -> Result<Value> {
-        if self.bins.is_empty() {
-            return Ok(Value::Null);
-        }
-        let mut entries: Vec<_> = self
-            .bins
+        let bins = match self {
+            Self::Empty => return Ok(Value::Null),
+            Self::Binned(bins) => return bins.finish(types),
+            Self::Frequencies(bins) => bins,
+        };
+        let mut entries: Vec<_> = bins
             .into_values()
             .map(|(key, n)| (key, Value::UBigInt(n)))
             .collect();
@@ -424,6 +435,7 @@ impl Histogram {
 pub(super) struct Aggregate {
     kind: AggregateKind,
     histograms: Vec<Histogram>,
+    boundaries: Option<Box<Expr>>,
     budget: super::list::Budget,
     arg: Expr,
     distinct: bool,
@@ -570,6 +582,7 @@ impl Aggregate {
         state: &mut Value,
         value: Value,
         result_type: Type,
+        row: &[Value],
     ) -> Result<()> {
         use AggregateKind::*;
         match self.kind {
@@ -580,11 +593,17 @@ impl Aggregate {
                 if self.histograms.len() <= group {
                     self.histograms.resize_with(group + 1, Default::default);
                 }
-                self.histograms[group].add(
-                    value.cast_to(&types.0)?,
-                    self.distinct,
-                    &mut self.budget,
-                )?;
+                let state = &mut self.histograms[group];
+                if let Some(bounds) = &self.boundaries {
+                    state.add_binned(
+                        histogram::cast(value, &types.0)?,
+                        bounds.eval(row)?,
+                        self.distinct,
+                        &mut self.budget,
+                    )?;
+                } else {
+                    state.add(value.cast_to(&types.0)?, self.distinct, &mut self.budget)?;
+                }
             }
             List => {
                 let value = value.cast(result_type.child()?)?;
@@ -925,9 +944,15 @@ impl Parser {
         } else {
             self.expr(0, 0)?
         };
+        let boundaries = if kind == Histogram && self.eat(Token::Comma) {
+            Some(Box::new(self.expr(0, 0)?))
+        } else {
+            None
+        };
         self.expect(Token::RParen)?;
         Ok(Some(Aggregate {
             kind,
+            boundaries,
             histograms: Vec::new(),
             budget: Default::default(),
             arg,
@@ -2210,7 +2235,12 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names, &columns)?;
-                    types.push(agg.result_type(agg.arg.ty(&columns))?);
+                    let mut input = agg.arg.ty(&columns);
+                    if let Some(bounds) = &mut agg.boundaries {
+                        bounds.bind(&names, &columns)?;
+                        input = histogram::key_type(input, bounds.ty(&columns))?;
+                    }
+                    types.push(agg.result_type(input)?);
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
                         Value::BigInt(0)
                     } else {
@@ -2478,7 +2508,13 @@ impl Catalog {
                         continue;
                     }
                 }
-                agg.update(index, &mut out.rows[index][*i], value, types[*i].clone())?;
+                agg.update(
+                    index,
+                    &mut out.rows[index][*i],
+                    value,
+                    types[*i].clone(),
+                    &row,
+                )?;
             }
         }
         for (i, agg, _) in aggregates {

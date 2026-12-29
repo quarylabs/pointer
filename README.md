@@ -110,6 +110,11 @@ project alongside expressions of the group key or constants when grouped.
 Each single-expression aggregate accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
+HISTOGRAM(expr) returns a sorted MAP of keys to UBIGINT frequencies.
+HISTOGRAM(expr, boundaries) uses the first non-NULL input's list per group,
+sorting and deduplicating inclusive upper bounds. Empty bins have zero counts.
+Values above the last bound add a type-specific overflow bin when available
+(e.g. the integer maximum or positive infinity for floating point).
 Range and generate_series values and counts use BIGINT. UHUGEINT sums use
 checked UHUGEINT; other integer and boolean sums use checked HUGEINT.
 BIGNUM sums retain arbitrary precision. Floating sums and all products use DOUBLE.
