@@ -192,3 +192,18 @@ fn prepared_insert_retains_policy_without_a_table_scan() {
     .unwrap();
     assert_eq!(row(&mut db, "select i from t"), [Real(f64::INFINITY)]);
 }
+
+#[test]
+fn prepared_conflict_rebinds_but_returning_alone_keeps_policy() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int primary key,i double); insert into t values (1,4);
+        prepare up as insert into t values (1,3) on conflict do update set i=t.i/0;
+        prepare ins as insert into t values (2,4) returning i/0;
+        set ieee_floating_point_ops=false; set error_on_division_by_zero=false;
+        execute up",
+    )
+    .unwrap();
+    assert_eq!(row(&mut db, "select i from t"), [Null]);
+    assert_eq!(row(&mut db, "execute ins"), [Real(f64::INFINITY)]);
+}

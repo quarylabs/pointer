@@ -203,7 +203,7 @@ impl Session {
                     &command,
                     Command::Sql(
                         super::variables::Action::Statement(
-                            Statement::Read(_) | Statement::Insert(..)
+                            Statement::Read(_) | Statement::Insert(.., None, _)
                         ),
                         ..
                     )
