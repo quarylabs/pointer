@@ -1,15 +1,15 @@
-use super::{Expr, GroupKey, Parser, Result, Token, Value};
+use super::{Expr, GroupKey, Parser, Result, StoredTable, Token, Value};
 use crate::{Conflict, Error, KeyKind, Row, Violation};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Kind {
     Primary,
     Unique,
     NotNull,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Constraint<C = usize> {
     kind: Kind,
     columns: Vec<C>,
@@ -147,26 +147,19 @@ pub(super) enum Check<'a> {
         is_local: &'a dyn Fn(usize) -> bool,
         failure: &'a mut InsertFailure,
     },
-    Update(&'a [usize]),
+    Update(&'a dyn Fn(usize) -> bool),
     Build,
     Commit,
 }
 
-fn ordered_ints(rows: &[Row], slot: usize) -> bool {
-    let mut previous = i64::MIN;
-    for row in rows {
-        let Value::Int(n) = row[slot] else {
-            return false;
-        };
-        if i64::from(n) <= previous {
-            return false;
-        }
-        previous = i64::from(n);
-    }
-    true
-}
-
 impl Constraint {
+    pub(super) fn definition(&self, names: &[String]) -> Definition {
+        Definition {
+            kind: self.kind,
+            columns: self.columns.iter().map(|&i| names[i].clone()).collect(),
+        }
+    }
+
     pub(super) fn includes(&self, slot: usize) -> bool {
         self.columns.contains(&slot)
     }
@@ -191,41 +184,72 @@ impl Constraint {
         true
     }
 
+    pub(super) fn has_null(&self, row: &Row) -> bool {
+        self.columns.iter().any(|&i| matches!(row[i], Value::Null))
+    }
+
+    pub(super) fn key(&self, row: &Row) -> Vec<GroupKey> {
+        self.columns
+            .iter()
+            .map(|&i| GroupKey::new(&row[i]))
+            .collect()
+    }
+
     pub(super) fn check_insert(
         &self,
-        table: &str,
-        names: &[String],
-        stored: &[Row],
-        input: &[Row],
-        check: Check<'_>,
+        table: &StoredTable,
+        incoming: &[Row],
+        ends: &[usize],
+        is_local: &dyn Fn(usize) -> bool,
+        failure: &mut InsertFailure,
     ) -> Result<()> {
+        let stored = &table.table.data.rows;
+        // A dense integer batch is already unique. Check its interval against
+        // the validated table without rebuilding a key set for either side.
         if self.primary()
             && let &[slot] = self.columns.as_slice()
-            && ordered_ints(input, slot)
-            && ordered_ints(stored, slot)
+            && let Some((first, rest)) = incoming.split_first()
+            && let Value::Int(start) = first[slot]
+            && let Some(end) = rest.iter().try_fold(start, |prev, row| match row[slot] {
+                Value::Int(n) if prev.checked_add(1) == Some(n) => Some(n),
+                _ => None,
+            })
         {
-            let Some(first) = stored.first() else {
-                return Ok(());
-            };
-            // Only the overlapping interval can collide. Keep the original
-            // input offsets for chunk ordering and stored indices for local keys.
-            let key = |row: &Row| match row[slot] {
-                Value::Int(n) => n,
-                _ => unreachable!(),
-            };
-            let low = key(first);
-            let high = key(stored.last().unwrap());
-            let begin = input.partition_point(|row| key(row) < low);
-            let end = input.partition_point(|row| key(row) <= high);
-            let overlap = input[begin..end]
-                .iter()
-                .enumerate()
-                .map(|(i, row)| (stored.len() + begin + i, row));
-            return self.check_keys(table, names, overlap, check, |row, _| {
-                stored.binary_search_by_key(&key(row), key).ok()
-            });
+            // Stored rows need not be in input order. Only the first collision
+            // in each phase can win, even across vector boundaries.
+            let mut first = [None, None];
+            for (index, row) in stored.iter().enumerate() {
+                if let Value::Int(n) = row[slot]
+                    && (start..=end).contains(&n)
+                {
+                    let offset = (i64::from(n) - i64::from(start)) as usize;
+                    let hit = &mut first[usize::from(is_local(index))];
+                    *hit = Some(offset.min(hit.unwrap_or(offset)));
+                }
+            }
+            for (offset, phase, conflict) in [
+                (first[0], Phase::Committed, Conflict::Existing),
+                (first[1], Phase::Local, Conflict::Batch),
+            ] {
+                if let Some(offset) = offset {
+                    failure.record(ends, offset, phase, || {
+                        self.duplicate(&table.column_names, &incoming[offset], conflict)
+                    });
+                }
+            }
+            return Ok(());
         }
-        self.check(table, names, stored.iter().chain(input), check)
+        self.check(
+            &table.display_name,
+            &table.column_names,
+            stored.iter().chain(incoming),
+            Check::Insert {
+                start: stored.len(),
+                ends,
+                is_local,
+                failure,
+            },
+        )
     }
 
     pub(super) fn check<'a>(
@@ -297,12 +321,7 @@ impl Constraint {
             0
         });
         self.check_keys(table, names, rows.enumerate(), check, |row, index| {
-            let key: Vec<_> = self
-                .columns
-                .iter()
-                .map(|&i| GroupKey::new(&row[i]))
-                .collect();
-            seen.insert(key, index)
+            seen.insert(self.key(row), index)
         })
     }
 
@@ -368,10 +387,7 @@ impl Constraint {
                         }
                         continue;
                     }
-                    Check::Update(indices)
-                        if indices.binary_search(&previous).is_ok()
-                            && indices.binary_search(&index).is_ok() =>
-                    {
+                    Check::Update(is_local) if is_local(previous) && is_local(index) => {
                         Conflict::Batch
                     }
                     Check::Update(_) => Conflict::Existing,
@@ -408,4 +424,79 @@ impl Constraint {
             conflict,
         })
     }
+}
+
+pub(super) fn conflict_target<'a>(
+    constraints: &'a [Constraint],
+    slots: &[usize],
+) -> Result<&'a Constraint> {
+    let mut keys = constraints.iter().filter(|key| key.kind != Kind::NotNull);
+    if slots.is_empty() {
+        let key = keys
+            .next()
+            .ok_or("ON CONFLICT requires a PRIMARY KEY or UNIQUE constraint")?;
+        if keys.next().is_some() {
+            return Err("Binder Error: Conflict target has to be provided for a DO UPDATE operation when the table has multiple UNIQUE/PRIMARY KEY constraints".into());
+        }
+        return Ok(key);
+    }
+    keys.find(|key| key.columns.len() == slots.len() && slots.iter().all(|&i| key.includes(i)))
+        .ok_or_else(|| "Binder Error: The specified columns as conflict target are not referenced by a UNIQUE/PRIMARY KEY CONSTRAINT".into())
+}
+
+pub(super) fn check_required(table: &StoredTable, rows: &[Row]) -> Result<()> {
+    for constraint in &table.constraints {
+        if constraint.kind != Kind::Unique
+            && let Some(slot) = rows.iter().find_map(|row| {
+                constraint
+                    .columns
+                    .iter()
+                    .copied()
+                    .find(|&i| matches!(row[i], Value::Null))
+            })
+        {
+            return Err(table.not_null(slot));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn skip_conflicts(table: &StoredTable, rows: &mut Vec<Row>) -> Result<()> {
+    check_required(table, rows)?;
+    let stored = &table.table.data.rows;
+    let constraints = &table.constraints;
+    let mut indexes = vec![];
+    for constraint in constraints {
+        if constraint.kind != Kind::NotNull {
+            let seen: HashSet<_> = stored
+                .iter()
+                .filter(|row| !constraint.has_null(row))
+                .map(|row| constraint.key(row))
+                .collect();
+            indexes.push((constraint, seen));
+        }
+    }
+    if indexes.is_empty() {
+        return Err("ON CONFLICT requires a PRIMARY KEY or UNIQUE constraint".into());
+    }
+
+    // A rejected row must not reserve any of its other keys.
+    let mut pending = Vec::with_capacity(indexes.len());
+    rows.retain(|row| {
+        pending.clear();
+        for (i, (constraint, seen)) in indexes.iter().enumerate() {
+            if !constraint.has_null(row) {
+                let key = constraint.key(row);
+                if seen.contains(&key) {
+                    return false;
+                }
+                pending.push((i, key));
+            }
+        }
+        for (i, key) in pending.drain(..) {
+            indexes[i].1.insert(key);
+        }
+        true
+    });
+    Ok(())
 }
