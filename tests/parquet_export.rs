@@ -188,6 +188,15 @@ fn rejecting_non_queries_does_not_abort_pending_writes() {
         assert!(db.copy_to_parquet(&copy, "x.parquet", &mut bytes).is_err());
         assert!(bytes.is_empty());
     }
+    for sql in [
+        "copy (select i from t) to 'x.parquet' (format csv)",
+        "copy (select i from t) to 'x.parquet' (format parquet, compression gzip)",
+        "copy (select i from t) to 'other.parquet'",
+    ] {
+        let mut bytes = Vec::new();
+        assert!(db.copy_to_parquet(sql, "x.parquet", &mut bytes).is_err());
+        assert!(bytes.is_empty());
+    }
     db.execute_one("commit").unwrap();
     assert_eq!(
         db.execute_one("from t").unwrap().rows,

@@ -13,9 +13,13 @@ use parquet::{
 use std::io::Write;
 
 impl Parser {
-    fn parquet_copy_query(&mut self) -> Result<(Command, String, bool)> {
+    fn parquet_copy_query(&mut self) -> Result<Command> {
         let command = self.sql_command()?;
         self.expect(Token::RParen)?;
+        Ok(command)
+    }
+
+    fn parquet_destination(&mut self, destination: &str) -> Result<()> {
         self.require("to")?;
         let Some(Token::SingleQuotedString(target)) = self.tokens.next() else {
             return Err("expected a quoted COPY destination".into());
@@ -30,7 +34,17 @@ impl Parser {
         if self.peek() != &Token::EOF {
             return Err("expected exactly one COPY statement".into());
         }
-        Ok((command, target, explicit_format))
+        if target.is_empty() || target != destination {
+            return Err("unbound COPY destination".into());
+        }
+        if !explicit_format
+            && !target
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("parquet"))
+        {
+            return Err("expected FORMAT PARQUET or a .parquet destination".into());
+        }
+        Ok(())
     }
 }
 
@@ -52,18 +66,8 @@ impl Session {
         if !parser.starts_query(0) {
             return Err("expected a query".into());
         }
-        let (command, target, explicit_format) =
-            parser.parquet_copy_query().inspect_err(|_| self.abort())?;
-        if target.is_empty() || target != destination {
-            return Err("unbound COPY destination".into());
-        }
-        if !explicit_format
-            && !target
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("parquet"))
-        {
-            return Err("expected FORMAT PARQUET or a .parquet destination".into());
-        }
+        let command = parser.parquet_copy_query().inspect_err(|_| self.abort())?;
+        parser.parquet_destination(destination)?;
         let mut bytes = Vec::new();
         let count = self.write_parquet(command, &mut bytes)?;
         *sink = bytes;
