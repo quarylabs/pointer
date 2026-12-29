@@ -180,3 +180,15 @@ fn invalid_static_group_still_rejects_batch_before_writes() {
     );
     assert_eq!(row(&mut db, "select count(*) from t"), [BigInt(0)]);
 }
+
+#[test]
+fn prepared_insert_retains_policy_without_a_table_scan() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i double); prepare ins as insert into t values (4/0);
+        set ieee_floating_point_ops=false; set error_on_division_by_zero=false;
+        execute ins",
+    )
+    .unwrap();
+    assert_eq!(row(&mut db, "select i from t"), [Real(f64::INFINITY)]);
+}

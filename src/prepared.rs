@@ -1,3 +1,4 @@
+use super::query::Statement;
 use super::variables::Lookup;
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
@@ -197,11 +198,13 @@ impl Session {
                         .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
                     slot.get_or_init(|| value.clone());
                 }
-                // Reuse the PREPARE policy only for resolved, catalog-independent queries.
+                // Keep bound expressions in SELECT and INSERT with no table scan.
                 if matches!(
                     &command,
                     Command::Sql(
-                        super::variables::Action::Statement(super::query::Statement::Read(_)),
+                        super::variables::Action::Statement(
+                            Statement::Read(_) | Statement::Insert(..)
+                        ),
                         ..
                     )
                 ) && !params.rebind_policy
