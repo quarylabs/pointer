@@ -307,3 +307,10 @@ fn ranking_alias_wins_over_hidden_sort_key_case_insensitively() {
         .unwrap();
     assert_eq!(out.rows[0][0], Int(1));
 }
+
+#[test]
+fn union_sort_keeps_exact_alias_when_another_branch_has_an_uppercase_alias() {
+    let mut db = Session::default();
+    let out = db.execute_one("select 2 as rowid,3 as b union all select 1 as x,row_number() over() as ROWID order by rowid").unwrap();
+    assert_eq!(out.rows[0][0], Int(1));
+}

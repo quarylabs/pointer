@@ -276,7 +276,7 @@ impl SortKey {
                 let mut slot = None;
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
-                        if n.eq_ignore_ascii_case(name)
+                        if (n == name || (branches.len() == 1 && n.eq_ignore_ascii_case(name)))
                             && slot.replace(i).is_some_and(|old| old != i)
                         {
                             return Err(format!("ambiguous ORDER BY column {name}"));
