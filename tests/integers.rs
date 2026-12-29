@@ -296,3 +296,24 @@ fn distinct_preserves_wide_values_for_integer_destinations() {
         ]
     );
 }
+
+#[test]
+fn mixed_union_keeps_distinct_integers_until_the_destination_cast() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i bigint);
+         insert into t select * from (
+             select distinct x+9007199254740992 from (values (1),(2.0)) t(x)
+             union all select '3'
+         ) u",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select i from t order by i").unwrap().rows,
+        [
+            vec![BigInt(3)],
+            vec![BigInt(9007199254740993)],
+            vec![BigInt(9007199254740994)]
+        ]
+    );
+}

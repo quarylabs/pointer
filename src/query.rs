@@ -1398,6 +1398,7 @@ impl Catalog {
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let union = q.terms.len() > 1;
+        let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         for term in q.terms {
             let Table {
@@ -1443,7 +1444,7 @@ impl Catalog {
                     let prior = if distinct { 0 } else { result.rows.len() };
                     let mut table = self.select(items, sources, filter, group, qualify, prior)?;
                     if distinct {
-                        // Keep the exact integer payload until the destination cast.
+                        has_distinct = true;
                         let mut seen = HashSet::new();
                         table.data.rows.retain(|row| {
                             seen.insert(
@@ -1453,9 +1454,6 @@ impl Catalog {
                                     .collect::<Vec<_>>(),
                             )
                         });
-                        if !inserting {
-                            table.promote_wide_doubles()?;
-                        }
                     }
                     table
                 }
@@ -1516,10 +1514,15 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
-        Ok(Table {
+        let mut table = Table {
             types,
             data: result,
-        })
+        };
+        // Resolve UNION types before rounding DISTINCT results for reads.
+        if has_distinct && !inserting {
+            table.promote_wide_doubles()?;
+        }
+        Ok(table)
     }
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input> {
         use std::borrow::Cow;
