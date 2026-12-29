@@ -108,3 +108,18 @@ fn union_preserves_state_signatures_when_widening_to_the_accumulator() {
     }
     assert!(db.execute_one("select finalize(s) from (select false as s union all select bool_or(true) export_state) t").is_err());
 }
+
+#[test]
+fn ordered_pages_compare_stored_accumulators() {
+    let mut db = Session::default();
+    db.execute_one("create table states as select product(3) export_state as p, bool_and(true) export_state as b union all select product(2) export_state, bool_and(false) export_state").unwrap();
+    for sql in [
+        "select * from states order by p limit 1",
+        "select p, b from states order by b limit 1",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            [vec![Real(2.0), Bool(false)]]
+        );
+    }
+}

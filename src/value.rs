@@ -221,6 +221,9 @@ impl Value {
             return Ok(a.cmp(&b));
         }
         match (self, other) {
+            (Self::State(a), Self::State(b)) if a.kind() == b.kind() => {
+                a.finalize().compare(&b.finalize())
+            }
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
