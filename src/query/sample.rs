@@ -1,6 +1,8 @@
 use super::{Parser, Result, Token};
 use crate::{Row, random::Pcg};
 use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 pub(crate) struct Sample {
     size: Size,
@@ -206,11 +208,94 @@ fn reservoir(
         for (i, j) in swaps.drain(..).enumerate().rev() {
             slots.swap(i, j);
         }
+        // DuckDB transitions only after a vector actually replaces a slot.
+        if seen >= 60 * VECTOR {
+            weighted(&mut output[start..], input, seen, rng);
+            return;
+        }
     }
     // GetChunk drains from the back, preserving order inside each vector.
     let sample = &mut output[start..];
     sample.reverse();
     for chunk in sample.chunks_mut(VECTOR) {
         chunk.reverse();
+    }
+}
+
+// Uniform integer in [0, bound) with multiply-high and rejection.
+fn bounded(rng: &mut Pcg, bound: u32) -> usize {
+    let threshold = bound.wrapping_neg() % bound;
+    loop {
+        let product = u64::from(rng.next()) * u64::from(bound);
+        if product as u32 >= threshold {
+            return (product >> 32) as usize;
+        }
+    }
+}
+
+// The pinned Linux build's std::shuffle packs two successive choices
+// into one draw when their product fits in the generator's range.
+fn shuffle_weights(weights: &mut [f64], rng: &mut Pcg) {
+    let mut i = 1;
+    if weights.len() <= u16::MAX as usize {
+        if weights.len().is_multiple_of(2) {
+            weights.swap(1, bounded(rng, 2));
+            i += 1;
+        }
+        while i < weights.len() {
+            let pair = bounded(rng, ((i + 1) * (i + 2)) as u32);
+            weights.swap(i, pair / (i + 2));
+            weights.swap(i + 1, pair % (i + 2));
+            i += 2;
+        }
+    } else {
+        for i in 1..weights.len() {
+            weights.swap(i, bounded(rng, (i + 1) as u32));
+        }
+    }
+}
+
+fn weighted(
+    sample: &mut [usize],
+    mut input: impl ExactSizeIterator<Item = usize>,
+    seen: usize,
+    rng: &mut Pcg,
+) {
+    // Reconstruct the top k uniform order statistics for the rows already seen.
+    let mut bound = 1.0;
+    let mut weights: Vec<_> = (0..sample.len())
+        .map(|i| {
+            let draw = rng.word() as f64 / (1_u128 << 64) as f64;
+            bound *= draw.powf(1.0 / (seen - i) as f64);
+            bound.max(f64::MIN_POSITIVE)
+        })
+        .collect();
+    shuffle_weights(&mut weights, rng);
+    // Positive floats sort by bits. At equal weights pop the larger slot first.
+    let mut heap: BinaryHeap<_> = weights
+        .into_iter()
+        .enumerate()
+        .map(|(i, w)| (Reverse(w.to_bits()), i))
+        .collect();
+    while let Some(mut top) = heap.peek_mut() {
+        let (Reverse(bits), slot) = *top;
+        let threshold = f64::from_bits(bits);
+        let draw = f64::from(rng.next()) / 4294967296.0;
+        let distance = draw.ln() / threshold.ln();
+        let skip = if distance.is_finite() {
+            (distance.ceil() as usize).saturating_sub(1)
+        } else {
+            1
+        };
+        if skip >= input.len() {
+            break;
+        }
+        sample[slot] = input.nth(skip).unwrap();
+        let weight = threshold + f64::from(rng.next()) / 4294967296.0 * (1.0 - threshold);
+        *top = (Reverse(weight.to_bits()), slot);
+    }
+    let slots = sample.to_vec();
+    for row in sample {
+        *row = slots[heap.pop().unwrap().1];
     }
 }

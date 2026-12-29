@@ -126,3 +126,28 @@ fn unsupported_methods_and_invalid_bounds_fail() {
             .is_err()
     );
 }
+
+#[test]
+fn weighted_reservoir_switch_and_skips() {
+    for (n, expected) in [
+        (122879, [17340, 3007, 3616, 13712, 53558]),
+        (122880, [3133, 29119, 45895, 31094, 1528]),
+        (122881, [3133, 29119, 45895, 31094, 1528]),
+        (124928, [10577, 25253, 120746, 51280, 53323]),
+        (200000, [73553, 48789, 74373, 6463, 164495]),
+    ] {
+        let sql = format!("from range({n}) using sample 5000 (reservoir,42) limit 5");
+        assert_eq!(rows(&sql), expected.map(|i| vec![BigInt(i)]));
+    }
+    assert_eq!(
+        rows("from range(1000000) using sample 10 (reservoir,1)"),
+        [
+            991046, 553195, 159494, 803675, 464129, 685564, 508946, 10987, 153940, 178124
+        ]
+        .map(|i| vec![BigInt(i)])
+    );
+    assert_eq!(
+        rows("select max(i) from range(122881) t(i) using sample 122879 (reservoir,1)"),
+        [vec![BigInt(122880)]]
+    );
+}
