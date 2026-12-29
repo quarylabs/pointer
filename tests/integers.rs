@@ -16,7 +16,7 @@ fn comparisons_cast_string_literals_to_the_integer_operand() {
             "select 2 < '10', '02' <= 2, '1.5' >= 2, 3 > '2e0',
              9007199254740993::bigint = '9007199254740992',
              '9223372036854775808' = 9223372036854775808::hugeint,
-             null::int = 'bad', '2' <> null::bigint, '2' < '10',
+             null::int = 'bad', (null::int + 1) = 'bad', '2' <> null::bigint, '2' < '10',
              case when false then 1 = 'bad' else true end"
         )
         .unwrap()
@@ -28,6 +28,7 @@ fn comparisons_cast_string_literals_to_the_integer_operand() {
             Bool(true),
             Bool(false),
             Bool(true),
+            Null,
             Null,
             Null,
             Bool(false),

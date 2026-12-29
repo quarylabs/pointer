@@ -440,19 +440,13 @@ impl Expr {
         right: &mut Self,
         columns: &[Type],
     ) -> Result<()> {
-        let null_left =
-            matches!(left, Self::Cast(x, _) if matches!(**x, Self::Literal(Value::Null)));
-        let (text, ty) = match (left.ty(columns), right.ty(columns)) {
-            (t, Type::Text) if t.integer() => (right, t),
-            (Type::Text, t) if t.integer() => (left, t),
+        let (text, ty, number_on_left) = match (left.ty(columns), right.ty(columns)) {
+            (t, Type::Text) if t.integer() => (right, t, Some(left)),
+            (Type::Text, t) if t.integer() => (left, t, None),
             _ => return Ok(()),
         };
         if !matches!(text, Self::Literal(Value::Text(_))) && !matches!(op, Token::Eq | Token::Neq) {
             return Err("ordering VARCHAR and integer requires an explicit cast".into());
-        }
-        // DuckDB folds a constant NULL on the left before converting the right.
-        if null_left {
-            return Ok(());
         }
         // Keep failed conversions lazy for unevaluated CASE arms and empty inputs.
         if let Self::Literal(v) = text
@@ -460,6 +454,13 @@ impl Expr {
         {
             *text = Self::Literal(value);
         } else {
+            // DuckDB folds a constant NULL on the left before converting the right.
+            if let Some(number) = number_on_left
+                && number.depends_only_on(usize::MAX)
+                && number.eval(&[]) == Ok(Value::Null)
+            {
+                return Ok(());
+            }
             let expr = std::mem::replace(text, Self::Literal(Value::Null));
             *text = Self::Cast(Box::new(expr), ty);
         }
