@@ -294,3 +294,51 @@ fn from_first_scalar_keeps_qualify_windows_local() {
         .unwrap();
     assert_eq!(result.rows, [vec![Int(1)]]);
 }
+
+#[test]
+fn exists_coerces_trailing_string_literals_but_not_varchar_columns() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select exists(values (1), ('2'))")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    for sql in [
+        "select exists(values ('2'), (1))",
+        "select exists(values (1), ('bad'))",
+        "select exists(values (1), ('2'::varchar))",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn scalar_union_with_parenthesized_first_branch() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select ((select 1) union all select 2 order by 1 limit 1),
+                    ((values (1)) union all select 2 order by 1 desc limit 1),
+                    exists((select 1 where false) union all select 2),
+                    ((select 1) + 2), ((select 4))",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![Int(1), Int(2), Bool(true), Int(3), Int(4)]]
+    );
+    assert!(
+        db.execute_one("select ((select 1) union all select 2)")
+            .unwrap_err()
+            .contains("More than one row returned")
+    );
+}
+
+#[test]
+fn scalar_first_list_item_is_not_a_grouped_query() {
+    let result = Session::default()
+        .execute_one("select 2 in ((select 1), 2), 3 in (((select 1) + 2), 4)")
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+}

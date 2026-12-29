@@ -294,3 +294,67 @@ fn null_in_empty_tuple_differs_from_empty_list() {
         .unwrap();
     assert_eq!(out.rows, [vec![Null, Null, Bool(false), Bool(true)]]);
 }
+
+#[test]
+fn values_string_literals_adopt_an_established_input_type() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select 2 in (values (1), ('2')), 2 in (values (null), (1), ('2.4')),
+                2 in (values (1), ('2.5'), (2.5::double)),
+                '2' in (values (1), ('02') union all select '3'),
+                true in (values (false), ('yes'))",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Bool(true),
+            Bool(true),
+            Bool(false),
+            Bool(true),
+            Bool(true)
+        ]]
+    );
+    for sql in [
+        "select 2 in (values ('2'), (1))",
+        "select 2 in (values (1), ('2'::varchar))",
+        "select 1 in (values (1), ('bad'))",
+        "select 1 in (values (1), ('bad') limit 1)",
+        "select 'x' in (values (1), ('bad') union all select 'x')",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn grouped_membership_queries_keep_branch_and_outer_limits_separate() {
+    let out = Session::default()
+        .execute_one(
+            "select 2 in ((select 1) union all select 2),
+            2 not in ((select 1) union all (select 2) order by 1 limit 1),
+            2 in (((values (1), (2) order by 1 desc limit 1)) union all select 3),
+            1 in ((select 1 where false)), null in ((select 1 limit 0)),
+            2 in ((1), (2)), 2 in (((1 + 1))), 2 not in ((3), (null))",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Bool(true),
+            Bool(true),
+            Bool(true),
+            Bool(false),
+            Bool(false),
+            Bool(true),
+            Bool(true),
+            Null
+        ]]
+    );
+}
+
+#[test]
+fn grouped_queries_obey_depth_limit() {
+    let sql = format!("select 1 in ({}select 1{})", "(".repeat(26), ")".repeat(26));
+    assert!(Session::default().execute_one(&sql).is_err());
+}

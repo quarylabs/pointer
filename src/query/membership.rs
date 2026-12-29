@@ -81,9 +81,42 @@ pub(crate) struct Predicate {
 
 impl Parser {
     pub(crate) fn starts_query(&self, offset: usize) -> bool {
-        self.at_keyword(offset, "select")
-            || self.at_keyword(offset, "from")
-            || self.at_keyword(offset, "values")
+        let tokens = self.tokens.as_slice();
+        let mut first = offset;
+        while tokens.get(first) == Some(&Token::LParen) {
+            first += 1;
+        }
+        if !["select", "from", "values"]
+            .iter()
+            .any(|k| self.at_keyword(first, k))
+        {
+            return false;
+        }
+
+        // Each leading group must contain a query, not a scalar expression
+        // such as ((SELECT 1) + 2) or a list starting with (SELECT 1), ...
+        let mut pos = first;
+        for _ in offset..first {
+            let mut depth = 0;
+            while let Some(token) = tokens.get(pos) {
+                pos += 1;
+                match token {
+                    Token::LParen => depth += 1,
+                    Token::RParen if depth == 0 => break,
+                    Token::RParen => depth -= 1,
+                    Token::SemiColon => return false,
+                    _ => {}
+                }
+            }
+            if tokens.get(pos) != Some(&Token::RParen)
+                && !["union", "except", "intersect", "order", "limit", "offset"]
+                    .iter()
+                    .any(|k| self.at_keyword(pos, k))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn nested_input(&mut self, depth: u8) -> Result<Query> {
@@ -155,11 +188,18 @@ impl Parser {
 }
 
 // VALUES combines rows in order, unlike the more permissive UNION and comparison casts.
-pub(super) fn values_type(left: Type, right: Type) -> Type {
+pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
     use Type::*;
-    match (left, right) {
+    // A string literal can adopt an established type, but a leading string
+    // establishes VARCHAR and an explicit VARCHAR never acts as a literal.
+    if matches!(expr, Expr::Literal(Value::Text(_)))
+        && (left.integer() || matches!(left, Float | Double | Bool))
+    {
+        return left;
+    }
+    match (left, expr.ty(&[])) {
         (Bool, Float | Double) | (Float | Double, Bool) => Mixed,
-        _ => input_type(left, right),
+        (a, b) => input_type(a, b),
     }
 }
 
