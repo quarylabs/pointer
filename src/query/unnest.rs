@@ -25,9 +25,10 @@ impl Input<'_> {
         let mut exprs: Vec<_> = (0..width).map(Expr::Slot).collect();
         exprs.push(arg);
         self.rows = Cow::Owned(expand(&self.rows, None, &exprs, &[width])?);
-        self.names.push((
+        self.names.push(crate::Binding::new(
             Some(alias.unwrap_or_else(|| "unnest".into())),
             columns.pop().unwrap_or_else(|| "unnest".into()),
+            width,
         ));
         self.columns.push(ty);
         Ok(())
