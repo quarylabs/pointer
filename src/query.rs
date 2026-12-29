@@ -191,6 +191,59 @@ pub(super) struct Query {
     offset: Option<RowCount>,
 }
 
+// DuckDB resolves functions (including arithmetic operators) through the catalog,
+// but literal SELECT and VALUES statements need no database transaction.
+impl Expr {
+    pub(super) fn needs_snapshot(&self) -> bool {
+        match self {
+            Self::Literal(_) | Self::Parameter(_) | Self::Variable(_) | Self::Column(..) => false,
+            Self::Cast(x, _) | Self::Not(x) | Self::IsNull(x, _) => x.needs_snapshot(),
+            Self::Neg(x) if matches!(**x, Self::Literal(_)) => false,
+            Self::And(l, r)
+            | Self::Or(l, r)
+            | Self::Binary(
+                l,
+                Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq,
+                r,
+            ) => l.needs_snapshot() || r.needs_snapshot(),
+            Self::Case(case) => case.any_expr(Self::needs_snapshot),
+            Self::Between(args) => args.iter().any(Self::needs_snapshot),
+            Self::Coalesce(args, _) => args.iter().any(Self::needs_snapshot),
+            _ => true,
+        }
+    }
+}
+
+impl Query {
+    pub(super) fn needs_snapshot(&self) -> bool {
+        [&self.limit, &self.offset]
+            .into_iter()
+            .any(|n| matches!(n, Some(RowCount::Expression(e)) if e.needs_snapshot()))
+            || self.terms.iter().any(|term| match term {
+                Term::Values(rows) => rows.iter().flatten().any(Expr::needs_snapshot),
+                Term::Select {
+                    items,
+                    sources,
+                    filter,
+                    group,
+                    qualify,
+                    ..
+                } => {
+                    sources.iter().any(FromItem::needs_snapshot)
+                        || filter.as_ref().is_some_and(Expr::needs_snapshot)
+                        || group.as_ref().is_some_and(Expr::needs_snapshot)
+                        || qualify.is_some()
+                        || items.iter().any(|item| match item {
+                            Item::Expression(expr, _) => expr.needs_snapshot(),
+                            Item::Star | Item::QualifiedStar(_) => false,
+                            _ => true,
+                        })
+                }
+                _ => true,
+            })
+    }
+}
+
 enum RowCount {
     Literal(usize),
     Expression(Box<Expr>),
@@ -549,6 +602,20 @@ impl Aggregate {
 pub(super) struct FromItem {
     first: Source,
     joins: Vec<(Join, Source, Condition)>,
+}
+
+impl FromItem {
+    fn needs_snapshot(&self) -> bool {
+        let accesses_catalog = |source: &Source| match &source.relation {
+            Relation::Derived(query) => query.needs_snapshot(),
+            _ => true,
+        };
+        accesses_catalog(&self.first)
+            || self.joins.iter().any(|(_, source, condition)| {
+                accesses_catalog(source)
+                    || matches!(condition, Condition::On(expr) if expr.needs_snapshot())
+            })
+    }
 }
 
 enum Condition {

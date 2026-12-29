@@ -172,14 +172,16 @@ impl Case {
     }
 
     pub(super) fn depends_only_on(&self, slot: usize) -> bool {
-        self.operand
-            .as_ref()
-            .is_none_or(|x| x.depends_only_on(slot))
-            && self.fallback.depends_only_on(slot)
-            && self.arms.iter().all(|a| {
-                a.result.depends_only_on(slot)
-                    && a.tests.iter().all(|(_, x)| x.depends_only_on(slot))
-            })
+        !self.any_expr(|x| !x.depends_only_on(slot))
+    }
+
+    pub(super) fn any_expr(&self, test: impl Fn(&Expr) -> bool) -> bool {
+        self.operand.as_ref().is_some_and(&test)
+            || test(&self.fallback)
+            || self
+                .arms
+                .iter()
+                .any(|a| test(&a.result) || a.tests.iter().any(|(_, x)| test(x)))
     }
 
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {

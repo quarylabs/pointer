@@ -14,7 +14,7 @@ pub(super) struct Parameters {
 }
 
 pub(super) enum Action {
-    Prepare(String, Template),
+    Prepare(String, Template, bool),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -99,8 +99,12 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
-            return Ok(Some(Action::Prepare(name, template)));
+            let (command, _) = template.instantiate()?;
+            return Ok(Some(Action::Prepare(
+                name,
+                template,
+                command.needs_snapshot(),
+            )));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -139,7 +143,7 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template) => {
+            Action::Prepare(name, template, _) => {
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {

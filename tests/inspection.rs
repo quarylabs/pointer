@@ -50,6 +50,10 @@ fn visibility_follows_local_ddl_and_connection_snapshots() {
     .unwrap();
     b.execute_one("begin").unwrap();
     assert_eq!(
+        b.execute_one("show tables").unwrap().rows,
+        [vec![text("z")]]
+    );
+    assert_eq!(
         a.execute_one("SHOW TABLES").unwrap().rows,
         [vec![text("Beta")], vec![text("alpha")]]
     );
