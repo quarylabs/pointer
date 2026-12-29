@@ -466,6 +466,15 @@ impl Calendar {
     pub(super) fn check(self, t: Type) -> Result<()> {
         let valid = match self {
             Self::Make => t.integer(),
+            Self::Finite | Self::Infinite
+                if t.integer()
+                    || matches!(
+                        t,
+                        Type::Float | Type::Double | Type::Decimal(..) | Type::BigNum
+                    ) =>
+            {
+                true
+            }
             _ => t == Type::Date,
         };
         if t == Type::Null || valid {
@@ -479,6 +488,13 @@ impl Calendar {
         let first = args[0].eval(row)?;
         if first == Value::Null {
             return Ok(Value::Null);
+        }
+        if !matches!(first, Value::Date(_)) {
+            match self {
+                Self::Finite => return Ok(Value::Bool(first.real()?.is_finite())),
+                Self::Infinite => return Ok(Value::Bool(first.real()?.is_infinite())),
+                _ => {}
+            }
         }
         if matches!(self, Self::Make) {
             let integer = |v: Value| {
