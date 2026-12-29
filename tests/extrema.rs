@@ -50,6 +50,18 @@ fn equal_zeros_keep_the_first_non_null_sign() {
 }
 
 #[test]
+fn qualify_binds_extrema_arguments_to_projection_aliases() {
+    let rows = Session::default()
+        .execute_one(
+            "select i::float as f from range(3) t(i)
+             qualify row_number() over () > 0 and greatest(f, 1::float) > 1::float",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Float(2.0)]]);
+}
+
+#[test]
 fn require_nonempty_float_arguments_and_bind_every_column() {
     for sql in [
         "select least()",
