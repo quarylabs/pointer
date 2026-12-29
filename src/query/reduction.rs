@@ -1,5 +1,19 @@
 use super::{Aggregate, Expr, Parser, Result, Token, Type, Value};
 
+pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
+    let magnitude = sum.unsigned_abs();
+    if magnitude <= 1 << f64::MANTISSA_DIGITS {
+        return sum as f64 / count as f64;
+    }
+    // Keep two guard bits beyond the 53-bit mantissa. The low bit records
+    // any discarded fraction so only exact halfway cases round to even.
+    let shift = (f64::MANTISSA_DIGITS + 2 + count.ilog2()).saturating_sub(magnitude.ilog2());
+    let scaled = magnitude << shift;
+    let divisor = count as u128;
+    let quotient = (scaled / divisor) | u128::from(!scaled.is_multiple_of(divisor));
+    (quotient as f64 / (1_u128 << shift) as f64).copysign(sum as f64)
+}
+
 pub(crate) enum Reduction {
     Avg {
         counts: Vec<usize>,

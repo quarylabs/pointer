@@ -2072,9 +2072,14 @@ impl Catalog {
         for (i, agg, _) in aggregates {
             if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
                 for (group, row) in out.rows.iter_mut().enumerate() {
-                    if row[i] != Value::Null {
-                        row[i] = Value::Real(row[i].real()? / counts[group] as f64);
-                    }
+                    row[i] = match row[i] {
+                        Value::Null => continue,
+                        Value::HugeInt(sum) => {
+                            Value::Real(reduction::integer_average(sum, counts[group]))
+                        }
+                        Value::Real(sum) => Value::Real(sum / counts[group] as f64),
+                        _ => unreachable!(),
+                    };
                 }
                 continue;
             }

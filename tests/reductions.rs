@@ -143,6 +143,24 @@ fn numeric_winners_use_the_declared_double_type() {
 }
 
 #[test]
+fn wide_integer_averages_round_after_division() {
+    let result = Session::default()
+        .execute_one(
+            "select avg(i), avg(-i::hugeint), avg(i+2)
+             from (values (9007199254740993),(0),(0)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Real(3002399751580331.),
+            Real(-3002399751580331.),
+            Real(3002399751580333.)
+        ]]
+    );
+}
+
+#[test]
 fn wide_integer_averages_preserve_precision_until_division() {
     let result = Session::default()
         .execute_one(
