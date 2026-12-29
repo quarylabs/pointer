@@ -97,18 +97,19 @@ fn visit(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> Result<()>) -> Result
 pub(super) fn unique_names(names: &mut [String]) {
     let mut seen = HashMap::new();
     for name in names {
-        if seen.contains_key(name) {
+        let folded = name.to_ascii_lowercase();
+        if seen.contains_key(&folded) {
             loop {
-                let suffix = seen.get_mut(name).unwrap();
+                let suffix = seen.get_mut(&folded).unwrap();
                 *suffix += 1;
                 let candidate = format!("{name}_{suffix}");
-                if !seen.contains_key(&candidate) {
+                if !seen.contains_key(&candidate.to_ascii_lowercase()) {
                     *name = candidate;
                     break;
                 }
             }
         }
-        seen.insert(name.clone(), 0usize);
+        seen.insert(name.to_ascii_lowercase(), 0usize);
     }
 }
 
@@ -239,11 +240,11 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
                 continue;
             };
             let name = &binding.name;
-            let listed = required.contains(name);
-            if listed {
-                found.insert(name);
+            let listed = required.get(&name.to_ascii_lowercase());
+            if let Some(key) = listed {
+                found.insert(key.clone());
             }
-            if listed != include || regex.as_ref().is_some_and(|r| !r.is_match(name)) {
+            if listed.is_some() != include || regex.as_ref().is_some_and(|r| !r.is_match(name)) {
                 continue;
             }
             remaining = remaining.checked_sub(1).ok_or("COLUMNS expansion limit")?;

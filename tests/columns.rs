@@ -144,3 +144,66 @@ fn qualified_columns_reject_ambiguous_source_aliases() {
         .unwrap_err();
     assert_eq!(err, "ambiguous table t");
 }
+
+#[test]
+fn declared_names_are_disambiguated_before_regex_matching() {
+    let mut db = Session::default();
+    for (sql, names, values) in [
+        (
+            r#"select * from (select columns(*) as x from (select 1 a,2 b,3 c)) t(y)"#,
+            &["y", "x", "x_1"][..],
+            &["1", "2", "3"][..],
+        ),
+        (
+            r#"select columns('^C')::varchar from (select 42 Col1,13 Col2)"#,
+            &["Col1", "Col2"][..],
+            &["42", "13"][..],
+        ),
+        (
+            r#"select columns(*)::varchar from (select 42 Col1,13 Col2)"#,
+            &["Col1", "Col2"][..],
+            &["42", "13"][..],
+        ),
+        (
+            r#"select columns('^a$') from (select 1 a, 2 a)"#,
+            &["a"][..],
+            &["1"][..],
+        ),
+        (
+            r#"select columns(*) from (select 1 a,2 a,3 a_1)"#,
+            &["a", "a_1", "a_1_1"][..],
+            &["1", "2", "3"][..],
+        ),
+        (
+            r#"select columns('col([12])') as "Item_\1" from (select 1 col1,2 col2)"#,
+            &["Item_1", "Item_2"][..],
+            &["1", "2"][..],
+        ),
+        (
+            r#"select columns(*) from (select 1 as "A",2 as "a")"#,
+            &["A", "a_1"][..],
+            &["1", "2"][..],
+        ),
+        (
+            r#"select a_1 from (select columns(*) from (select 1 a,2 a))"#,
+            &["a_1"][..],
+            &["2"][..],
+        ),
+    ] {
+        let out = db.execute_one(sql).unwrap();
+        assert_eq!(out.names, names, "{sql}");
+        assert_eq!(out.rows.len(), 1);
+        assert_eq!(
+            out.rows[0]
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            values,
+            "{sql}"
+        );
+    }
+    assert!(
+        db.execute_one("select columns('^c')::varchar from (select 42 Col1,13 Col2)")
+            .is_err()
+    );
+}

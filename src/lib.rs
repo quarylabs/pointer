@@ -289,7 +289,7 @@ impl Binding {
         let mut matches = names
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.name == name)
+            .filter(|(_, b)| b.name.eq_ignore_ascii_case(name))
             .filter_map(|(i, b)| b.resolve(qualifier).map(|slot| (i, slot)));
         let found = matches.next();
         if matches.next().is_some() {
@@ -399,7 +399,9 @@ impl Expr {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
-                    let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
+                    let mut matches = aliases
+                        .iter_mut()
+                        .filter(|a| a.name.eq_ignore_ascii_case(name));
                     let alias = matches
                         .next()
                         .ok_or_else(|| format!("unknown column {name}"))?;
