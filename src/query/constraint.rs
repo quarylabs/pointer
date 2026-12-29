@@ -195,7 +195,15 @@ impl Constraint {
             .collect()
     }
 
-    pub(super) fn dense_disjoint(&self, stored: &[Row], incoming: &[Row]) -> bool {
+    pub(super) fn check_insert(
+        &self,
+        table: &StoredTable,
+        incoming: &[Row],
+        ends: &[usize],
+        is_local: &dyn Fn(usize) -> bool,
+        failure: &mut InsertFailure,
+    ) -> Result<()> {
+        let stored = &table.table.data.rows;
         // A dense integer batch is already unique. Check its interval against
         // the validated table without rebuilding a key set for either side.
         if self.primary()
@@ -207,11 +215,41 @@ impl Constraint {
                 _ => None,
             })
         {
-            return !stored
-                .iter()
-                .any(|row| matches!(row[slot], Value::Int(n) if (start..=end).contains(&n)));
+            // Stored rows need not be in input order. Only the first collision
+            // in each phase can win, even across vector boundaries.
+            let mut first = [None, None];
+            for (index, row) in stored.iter().enumerate() {
+                if let Value::Int(n) = row[slot]
+                    && (start..=end).contains(&n)
+                {
+                    let offset = (i64::from(n) - i64::from(start)) as usize;
+                    let hit = &mut first[usize::from(is_local(index))];
+                    *hit = Some(offset.min(hit.unwrap_or(offset)));
+                }
+            }
+            for (offset, phase, conflict) in [
+                (first[0], Phase::Committed, Conflict::Existing),
+                (first[1], Phase::Local, Conflict::Batch),
+            ] {
+                if let Some(offset) = offset {
+                    failure.record(ends, offset, phase, || {
+                        self.duplicate(&table.column_names, &incoming[offset], conflict)
+                    });
+                }
+            }
+            return Ok(());
         }
-        false
+        self.check(
+            &table.display_name,
+            &table.column_names,
+            stored.iter().chain(incoming),
+            Check::Insert {
+                start: stored.len(),
+                ends,
+                is_local,
+                failure,
+            },
+        )
     }
 
     pub(super) fn check<'a>(

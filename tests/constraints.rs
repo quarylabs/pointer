@@ -230,6 +230,31 @@ fn detailed_errors_distinguish_update_conflicts_and_keep_the_original_rows() {
 }
 
 #[test]
+fn dense_collisions_use_input_order_and_chunk_precedence() {
+    for (keys, expected) in [
+        (
+            "(4),(3)",
+            r#"Duplicate key "i: 3" violates primary key constraint."#,
+        ),
+        (
+            "(2049)",
+            r#"PRIMARY KEY or UNIQUE constraint violation: duplicate key "1""#,
+        ),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i int primary key); insert into t values {keys};
+            begin; insert into t values(1)"
+        ))
+        .unwrap();
+        let err = db
+            .execute_one_detailed("insert into t select x from generate_series(1,2049) r(x)")
+            .unwrap_err();
+        assert_eq!(err.to_string(), format!("Constraint Error: {expected}"));
+    }
+}
+
+#[test]
 fn insert_checks_committed_keys_before_local_keys_only_within_a_chunk() {
     for (stored, expected) in [
         (

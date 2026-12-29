@@ -432,20 +432,7 @@ impl StoredTable {
                 i >= self.table.data.rows.len() || local.is_some_and(|keys| keys.contains(self, i))
             };
             for key in &self.constraints {
-                if key.dense_disjoint(&self.table.data.rows, &data.rows) {
-                    continue;
-                }
-                key.check(
-                    &self.display_name,
-                    &self.column_names,
-                    self.table.data.rows.iter().chain(&data.rows),
-                    Check::Insert {
-                        start: self.table.data.rows.len(),
-                        ends,
-                        is_local: &is_local,
-                        failure: &mut failure,
-                    },
-                )?;
+                key.check_insert(self, &data.rows, ends, &is_local, &mut failure)?;
             }
             failure.finish()?;
         }
