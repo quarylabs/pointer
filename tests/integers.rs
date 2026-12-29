@@ -452,3 +452,18 @@ fn constant_conditional_bounds_distinguish_null_and_row_inputs() {
         "integer overflow"
     );
 }
+
+#[test]
+fn null_bound_does_not_hide_invalid_arithmetic_types() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select 1+('bad'+1)::int=NULL").unwrap_err(),
+        "expected number"
+    );
+    assert_eq!(
+        db.execute_one("select 1+'bad'::int=NULL, 1+(2147483647+1)::int=NULL")
+            .unwrap()
+            .rows,
+        [vec![Null, Null]]
+    );
+}

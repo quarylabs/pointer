@@ -445,14 +445,32 @@ impl Expr {
             Self::Literal(_) => true,
             Self::Case(case) => case.all(Self::is_constant_scalar),
             Self::Coalesce(args, _) => args.iter().all(Self::is_constant_scalar),
-            Self::Cast(x, ..) | Self::Neg(x) | Self::Abs(x) | Self::Not(x) | Self::IsNull(x, _) => {
-                x.is_constant_scalar()
-            }
+            // A cast around invalid arithmetic must not hide a type error under NULL.
+            Self::Neg(x) | Self::Abs(x) => x.is_constant_number(),
+            Self::Binary(
+                l,
+                Token::Plus
+                | Token::Minus
+                | Token::Mul
+                | Token::Div
+                | Token::DuckIntDiv
+                | Token::Mod,
+                r,
+            ) => l.is_constant_number() && r.is_constant_number(),
+            Self::Cast(x, ..) | Self::Not(x) | Self::IsNull(x, _) => x.is_constant_scalar(),
             Self::Binary(l, _, r) | Self::NullIf(l, r) | Self::And(l, r) | Self::Or(l, r) => {
                 l.is_constant_scalar() && r.is_constant_scalar()
             }
             _ => false,
         }
+    }
+
+    fn is_constant_number(&self) -> bool {
+        self.is_constant_scalar()
+            && match self.ty(&[]) {
+                Type::Null | Type::Float | Type::Double => true,
+                ty => ty.integer(),
+            }
     }
 
     // DuckDB's MoveConstantsRule compares b with c - a for a + b COMP c.
