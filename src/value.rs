@@ -366,6 +366,22 @@ impl Value {
             _ => Err("unsupported TIMESTAMP cast".into()),
         }
     }
+    pub(crate) fn cast_child(self, source: &Type, target: &Type, trying: bool) -> Result<Self> {
+        if let Type::Union(schema) = target {
+            let result = super::Union::convert(self, source, schema.clone());
+            return if trying {
+                Ok(result.unwrap_or(Self::Null))
+            } else {
+                result
+            };
+        }
+        if trying {
+            self.try_cast(target.clone())
+        } else {
+            self.cast(target.clone())
+        }
+    }
+
     pub(crate) fn try_cast(self, t: Type) -> Result<Self> {
         if let Type::Struct(schema) = &t
             && let Self::Struct(v) = self
@@ -377,8 +393,9 @@ impl Value {
             && let Self::List(list) = self
         {
             let child = t.child()?;
+            let source = list.ty.child()?;
             return super::List::convert(t, Arc::unwrap_or_clone(list).values, |v| {
-                v.try_cast(child.clone())
+                v.cast_child(&source, &child, true)
             });
         }
         match self.cast(t) {
@@ -429,7 +446,11 @@ impl Value {
             let Self::List(l) = self else {
                 return Err("expected list".into());
             };
-            return super::List::build(t, Arc::unwrap_or_clone(l).values);
+            let source = l.ty.child()?;
+            let child = t.child()?;
+            return super::List::convert(t, Arc::unwrap_or_clone(l).values, |v| {
+                v.cast_child(&source, &child, false)
+            });
         }
         if t == Type::Timestamp {
             return self.as_timestamp().map(Self::Timestamp);

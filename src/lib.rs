@@ -1126,12 +1126,8 @@ impl Expr {
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::UnionCast(x, source, schema, trying) => {
-                let result = Union::convert(x.eval(row)?, source, schema.clone());
-                if *trying {
-                    Ok(result.unwrap_or(Value::Null))
-                } else {
-                    result
-                }
+                x.eval(row)?
+                    .cast_child(source, &Type::Union(schema.clone()), *trying)
             }
             Self::Cast(x, t, true) => x.eval(row)?.try_cast(t.clone()),
             Self::Cast(x, t, false) => x.eval(row)?.cast(t.clone()),

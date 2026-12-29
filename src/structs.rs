@@ -117,11 +117,8 @@ impl Struct {
             let v = index.map_or(Value::Null, |j| {
                 std::mem::replace(&mut self.values[j], Value::Null)
             });
-            values.push(if trying {
-                v.try_cast(t.clone())?
-            } else {
-                v.cast(t.clone())?
-            })
+            let source = index.map_or(&Type::Null, |j| &self.schema.fields[j].1);
+            values.push(v.cast_child(source, t, trying)?);
         }
         Ok(Value::Struct(Arc::new(Self { schema, values })))
     }

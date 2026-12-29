@@ -119,3 +119,17 @@ fn reject_invalid_declarations_ambiguous_casts_and_unknown_fields() {
         [["true"]]
     );
 }
+
+#[test]
+fn nested_casts_keep_null_member_types() {
+    assert_eq!(
+        rows(
+            &mut Session::default(),
+            "select
+        union_tag((({x:null::int})::struct(x union(i int,s varchar))).x),
+        union_tag(([null::int]::union(i int,s varchar)[])[1]),
+        union_tag((try_cast([null::varchar] as union(i int,s varchar)[]))[1])"
+        ),
+        [["i", "i", "s"]]
+    );
+}
