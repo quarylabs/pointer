@@ -1,6 +1,25 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn untyped_nulls_bind_to_bigint() {
+    let mut db = Session::default();
+    db.execute_one(
+        "create table bits as select null << null a, null >> null b,
+                    null & null c, null | null d, xor(null,null) e, ~null f",
+    )
+    .unwrap();
+    db.execute_one(
+        "insert into bits values (2147483648,2147483648,2147483648,
+                    2147483648,2147483648,2147483648)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from bits").unwrap().rows,
+        [vec![Null; 6], vec![BigInt(2147483648); 6]]
+    );
+}
+
+#[test]
 fn signed_columns_and_nulls() {
     let mut db = Session::default();
     db.execute(

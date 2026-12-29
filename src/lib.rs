@@ -568,6 +568,7 @@ impl Expr {
                     Type::Bool
                 }
                 _ => match (l.ty(columns), r.ty(columns)) {
+                    (Type::Null, Type::Null) if value::is_bitwise(op) => Type::BigInt,
                     (Type::Float, Type::Float) => Type::Float,
                     _ if *op == Token::Div => Type::Double,
                     (a, b) if a.integer() && b.integer() => a.common(b),
