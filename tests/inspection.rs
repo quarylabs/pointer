@@ -6,36 +6,6 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
-fn duckdb_columns_uses_visible_declarations_and_one_based_positions() {
-    let mut db = Session::default();
-    let mut other = db.connect();
-    let sql = "select c.column_name, c.column_index, c.data_type from duckdb_columns() c
-               where c.table_name = 'Odd.Name' order by column_index";
-    let empty = db.execute_one(sql).unwrap();
-    assert_eq!(empty.names, ["column_name", "column_index", "data_type"]);
-    assert!(empty.rows.is_empty());
-    db.execute(
-        r#"create table "Odd.Name" ("ItemId" integer, f real, d double);
-           create table duckdb_columns (i int);
-           begin; alter table "Odd.Name" drop column f"#,
-    )
-    .unwrap();
-    assert_eq!(
-        db.execute_one(sql).unwrap().rows,
-        [
-            vec![text("ItemId"), Value::Int(1), text("INTEGER")],
-            vec![text("d"), Value::Int(2), text("DOUBLE")],
-        ]
-    );
-    let committed = other.execute_one(sql).unwrap().rows;
-    assert_eq!(committed[1], [text("f"), Value::Int(2), text("FLOAT")]);
-    db.execute_one("rollback").unwrap();
-    assert_eq!(db.execute_one(sql).unwrap().rows, committed);
-    assert!(db.execute_one("select i from duckdb_columns").is_ok());
-    assert!(db.execute_one("select * from duckdb_columns(1)").is_err());
-}
-
-#[test]
 fn restart_preserves_committed_spelling_and_default_expressions() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
@@ -273,4 +243,52 @@ fn describes_range_defaults_without_folding_them() {
     let rows = db.execute_one("describe t").unwrap().rows;
     assert_eq!(rows[0][4], text("(2 BETWEEN 1 AND 3)"));
     assert_eq!(rows[1][4], text("(NOT (4 BETWEEN 1 AND (2 + 1)))"));
+}
+
+#[test]
+fn duckdb_columns_uses_visible_declarations_and_one_based_positions() {
+    let mut db = Session::default();
+    let mut other = db.connect();
+    let sql = "select c.column_name, c.column_index, c.data_type from duckdb_columns() c
+               where c.table_name = 'Odd.Name' order by column_index";
+    let empty = db.execute_one(sql).unwrap();
+    assert_eq!(empty.names, ["column_name", "column_index", "data_type"]);
+    assert!(empty.rows.is_empty());
+    db.execute(
+        r#"create table "Odd.Name" ("ItemId" integer, f real, d double);
+           create table duckdb_columns (i int);
+           begin; alter table "Odd.Name" drop column f"#,
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one(sql).unwrap().rows,
+        [
+            vec![text("ItemId"), Value::Int(1), text("INTEGER")],
+            vec![text("d"), Value::Int(2), text("DOUBLE")],
+        ]
+    );
+    let committed = other.execute_one(sql).unwrap().rows;
+    assert_eq!(committed[1], [text("f"), Value::Int(2), text("FLOAT")]);
+    db.execute_one("rollback").unwrap();
+    assert_eq!(db.execute_one(sql).unwrap().rows, committed);
+    assert!(db.execute_one("select i from duckdb_columns").is_ok());
+    assert!(db.execute_one("select * from duckdb_columns(1)").is_err());
+}
+
+#[test]
+fn duckdb_columns_reports_types_of_empty_query_results() {
+    let mut db = Session::default();
+    db.execute_one("create table metadata as select column_index as Pos, data_type as Ty from duckdb_columns() where false").unwrap();
+    let out = db
+        .execute_one(
+            "select column_name, data_type from duckdb_columns() where table_name = 'metadata'",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![text("Pos"), text("INTEGER")],
+            vec![text("Ty"), text("VARCHAR")],
+        ]
+    );
 }
