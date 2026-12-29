@@ -17,6 +17,19 @@ pub(super) enum Function {
 }
 
 impl Function {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Valid => "json_valid",
+            Self::Extract => "json_extract",
+            Self::String => "json_extract_string",
+            Self::Exists => "json_exists",
+            Self::Type => "json_type",
+            Self::Length => "json_array_length",
+            Self::Value => "json_value",
+            Self::Compact => "json",
+        }
+    }
+
     pub fn parse(parser: &mut Parser) -> Option<Self> {
         let [Token::Word(word), Token::LParen, ..] = parser.tokens.as_slice() else {
             return None;
@@ -61,6 +74,18 @@ impl Function {
         Ok(Expr::Json(self, Box::new(input), path))
     }
 
+    pub fn check_path(self, ty: Type) -> Result<()> {
+        match ty {
+            Type::Null | Type::Mixed | Type::Text => Ok(()),
+            Type::Int | Type::BigInt
+                if matches!(self, Self::Extract | Self::String | Self::Value) =>
+            {
+                Ok(())
+            }
+            _ => Err(format!("unsupported path type for {}", self.name())),
+        }
+    }
+
     pub fn ty(self) -> Type {
         match self {
             Self::Valid | Self::Exists => Type::Bool,
@@ -87,7 +112,10 @@ impl Function {
         }
         let root = parsed?;
         let node = match path {
-            Some(p) => root.lookup(&p)?,
+            Some(p) => {
+                self.check_path(p.ty())?;
+                root.lookup(&p)?
+            }
             None => Some(&root),
         };
         if self == Self::Exists {

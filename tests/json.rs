@@ -61,7 +61,7 @@ fn valid_checks_whole_documents_and_unicode() {
 fn distinguish_missing_json_null_and_sql_null() {
     assert_eq!(
         row(
-            "select j->0, j->>0, j->1, json_exists(j,0), json_exists(j,1), json_type(j,0),json_type(j,1),json_value(j,0),json_extract(j,NULL) from (select json '[null]' as j) t"
+            "select j->0, j->>0, j->1, json_exists(j,'$[0]'), json_exists(j,'$[1]'), json_type(j,'$[0]'),json_type(j,'$[1]'),json_value(j,0),json_extract(j,NULL) from (select json '[null]' as j) t"
         ),
         [
             Json("null".into()),
@@ -74,6 +74,36 @@ fn distinguish_missing_json_null_and_sql_null() {
             Null,
             Null
         ]
+    );
+}
+
+#[test]
+fn integer_paths_are_for_extraction_only() {
+    assert_eq!(
+        row("select json_extract('[1]',(-1)::bigint)"),
+        [Json("1".into())]
+    );
+    for fun in ["json_exists", "json_type", "json_array_length"] {
+        let sql = format!("select {fun}('[1]',0)");
+        assert!(Session::default().execute_one(&sql).is_err());
+    }
+}
+
+#[test]
+fn json_defaults_survive_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(i int,j json default json_extract('[2]',0)); insert into t(i) values (1)",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    let info = db.execute_one("describe t").unwrap();
+    assert_eq!(info.rows[1][1], Text("JSON".into()));
+    assert_eq!(info.rows[1][4], Text("json_extract('[2]', 0)".into()));
+    db.execute_one("insert into t(i) values (2)").unwrap();
+    assert_eq!(
+        db.execute_one("select j from t").unwrap().rows,
+        vec![vec![Json("2".into())]; 2]
     );
 }
 
