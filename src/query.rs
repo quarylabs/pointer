@@ -1448,6 +1448,9 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
+        if matches!(&relation, Relation::Range(spec, _) if !spec.ordinality) {
+            columns.truncate(1);
+        }
         Ok(Source {
             relation,
             alias,
