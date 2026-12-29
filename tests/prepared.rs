@@ -1503,3 +1503,36 @@ fn casts_around_predicates_open_before_inner_arithmetic() {
         );
     }
 }
+
+#[test]
+fn plain_insert_display_omits_only_the_target_alias() {
+    for (suffix, alias) in [("", ""), (" ON CONFLICT DO NOTHING", r#" AS "a""b""#)] {
+        let mut db = Session::default();
+        db.execute_one(r#"create table "t x" ("i v" integer primary key)"#)
+            .unwrap();
+        let target = if alias.is_empty() {
+            r#""t x""#
+        } else {
+            r#""a""b""#
+        };
+        db.execute_one(&format!(r#"prepare p as insert into "t x" as "a""b" ("i v") values (?){suffix} returning {target}."i v" as "AS a", 'AS a'"#)).unwrap();
+        let expected = format!(
+            r#"INSERT INTO "t x"{alias} ("i v") (VALUES ($1)){suffix} RETURNING {target}."i v" AS "AS a", 'AS a'"#
+        );
+        for view in [
+            "duckdb_prepared_statements()",
+            "pg_catalog.pg_prepared_statements",
+        ] {
+            assert_eq!(
+                db.execute_one(&format!("select statement from {view}"))
+                    .unwrap()
+                    .rows,
+                [[Text(expected.clone())]]
+            );
+        }
+        assert_eq!(
+            db.execute_one("execute p(7)").unwrap().rows,
+            [[Int(7), Text("AS a".into())]]
+        );
+    }
+}

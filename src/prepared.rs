@@ -15,6 +15,7 @@ pub(super) struct Parameters {
     display_starts: Vec<(usize, &'static str)>,
     binary_ends: Vec<usize>,
     cast_types: Vec<(usize, Type)>,
+    pub(super) omitted_alias: std::ops::Range<usize>,
     pub(super) insert_source: Option<(usize, usize)>,
     pub(super) returning_lookup_start: usize,
     pub(super) returning_parameter: bool,
@@ -642,6 +643,9 @@ fn render(tokens: &[Token], mut params: Parameters) -> String {
     let mut space = false;
     for (i, token) in tokens.iter().enumerate() {
         let remaining = tokens.len() - i;
+        if params.omitted_alias.contains(&(remaining - 1)) {
+            continue;
+        }
         let display = words.next_if(|(end, _)| *end == remaining - 1);
         if space
             && !display.is_some_and(|(_, text)| text.starts_with(')'))

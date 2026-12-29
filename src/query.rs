@@ -1278,7 +1278,9 @@ impl Parser {
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
+            let before_alias = self.tokens.len();
             let alias = self.keyword("as").then(|| self.ident()).transpose()?;
+            let after_alias = self.tokens.len();
             let columns = if self.eat(Token::LParen) {
                 let mut list = vec![self.ident()?];
                 while self.eat(Token::Comma) {
@@ -1297,6 +1299,12 @@ impl Parser {
             }
             let conflict = self.conflict_clause()?;
             // Only ON CONFLICT introduces the target alias into DuckDB's binder.
+            if alias.is_some()
+                && conflict.is_none()
+                && let Some(params) = &mut self.parameters
+            {
+                params.omitted_alias = after_alias..before_alias;
+            }
             let alias = alias.filter(|_| conflict.is_some());
             if self.at_keyword(0, "returning")
                 && let Some(params) = &mut self.parameters
