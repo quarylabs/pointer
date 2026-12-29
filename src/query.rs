@@ -1654,13 +1654,7 @@ impl Catalog {
                     .get(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
                 let slots = target.insert_slots(columns)?;
-                let mapped = slots.as_ref().map(|slots| {
-                    slots
-                        .iter()
-                        .map(|&i| target.table.types[i])
-                        .collect::<Vec<_>>()
-                });
-                let destination = mapped.as_deref().unwrap_or(&target.table.types);
+                let destination = (&target.table, slots.as_deref());
                 let data = self.query_for_destination(q, Some(destination), None)?.data;
                 let table = self
                     .tables
@@ -1703,7 +1697,7 @@ impl Catalog {
     fn query_for_destination(
         &self,
         mut q: Query,
-        destination: Option<&[Type]>,
+        destination: Option<(&Table, Option<&[usize]>)>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
         for input in std::mem::take(&mut q.inputs) {
@@ -1867,12 +1861,16 @@ impl Catalog {
         // Direct INSERT VALUES sorts and pages destination values, not the literals.
         if has_values
             && !union
-            && let Some(destination) = destination
+            && let Some((target, slots)) = destination
         {
-            if destination.len() != types.len() {
+            if slots.map_or(target.types.len(), <[usize]>::len) != types.len() {
                 return Err("wrong insert width".into());
             }
-            types.copy_from_slice(destination);
+            for (i, ty) in types.iter_mut().enumerate() {
+                let slot = slots.map_or(i, |slots| slots[i]);
+                *ty = target.types[slot];
+                branches[0][i].clone_from(&target.data.names[slot]);
+            }
             if limit == Some(0) {
                 result.rows.clear();
             } else {

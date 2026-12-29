@@ -210,3 +210,17 @@ fn returning_excludes_ignored_inserts_and_projects_only_updated_targets() {
         [vec![Int(11)]]
     );
 }
+
+#[test]
+fn direct_values_binds_order_names_in_insert_column_order() {
+    let mut db = Session::default();
+    db.execute("create table t(col0 int, b varchar)").unwrap();
+    for (key, expected) in [
+        ("col0", vec![Int(1), Text("2".into())]),
+        ("b", vec![Int(3), Text("10".into())]),
+    ] {
+        let sql =
+            format!("insert into t(b,col0) values (2,1),(10,3) order by {key} limit 1 returning *");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [expected]);
+    }
+}
