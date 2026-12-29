@@ -1524,6 +1524,7 @@ fn coerce_input_rows(
             return Err("incompatible IN input types".into());
         }
         if membership
+            || ty == Type::Blob
             || ty.integer()
             || (ty == Type::Double && unsigned_columns.is_some_and(|columns| columns.contains(&i)))
         {
@@ -1836,7 +1837,7 @@ impl Catalog {
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(mut rows) => {
-                    let standalone = !inserting && !union && !q.membership;
+                    let bind_values = !inserting && !q.membership;
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
                     let mut types = vec![Type::Null; width];
@@ -1850,7 +1851,7 @@ impl Catalog {
                         }
                         for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
                             expr.bind(&[], &[])?;
-                            if standalone
+                            if bind_values
                                 && *ty == Type::Blob
                                 && matches!(expr, Expr::Literal(Value::Text(_)))
                             {
@@ -1867,12 +1868,12 @@ impl Catalog {
                                     .combine(super::InferredType::of(expr, &[]))
                                     .resolve()
                             };
-                            if standalone && *ty == Type::MixedWithBlob {
+                            if bind_values && *ty == Type::MixedWithBlob {
                                 return Err("incompatible VALUES input types".into());
                             }
                         }
                     }
-                    if !self.schema_only && (!standalone || limit != Some(0)) {
+                    if !self.schema_only && (!bind_values || union || limit != Some(0)) {
                         for row in rows {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
@@ -1943,7 +1944,9 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = if q.membership {
+                    *ty = if *ty == Type::Blob || other == Type::Blob {
+                        Type::Blob
+                    } else if q.membership {
                         membership::union_type(*ty, other)
                     } else {
                         ty.common(other)

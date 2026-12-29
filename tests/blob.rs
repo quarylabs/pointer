@@ -262,3 +262,28 @@ fn grouping_and_order_use_unsigned_bytes() {
         ]
     );
 }
+
+#[test]
+fn union_coerces_binary_values_before_sorting_and_concatenation() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(r"values (blob 'b'), ('\x61') union all values (blob 'c') order by 1")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![Blob(Box::new([97]))],
+            vec![Blob(Box::new([98]))],
+            vec![Blob(Box::new([99]))]
+        ]
+    );
+    let rows = db.execute_one(r"select typeof(b||b), b||b from (select blob 'a' union all select '\x62'::varchar) t(b) order by 2").unwrap().rows;
+    assert_eq!(
+        rows,
+        [
+            vec![Text("BLOB".into()), Blob(Box::new([97, 97]))],
+            vec![Text("BLOB".into()), Blob(Box::new([98, 98]))]
+        ]
+    );
+}
