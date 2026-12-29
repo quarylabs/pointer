@@ -270,3 +270,18 @@ fn between_uses_one_domain_for_both_bounds() {
         ["false", "true", "true", "false"]
     );
 }
+
+#[test]
+fn membership_uses_labels_for_other_domains() {
+    let mut db = Session::default();
+    db.execute_one("create type e as enum ('z','a')").unwrap();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select 'z'::e in ('missing'), 'z'::e in ['missing'],
+        'z'::e in (select 'missing'::varchar), 'z'::e in ('z'::enum('a','z')),
+        'z'::e in (select 'z'::enum('a','z'))"
+        ),
+        ["false", "false", "false", "true", "true"]
+    );
+}
