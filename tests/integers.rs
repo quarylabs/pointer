@@ -433,3 +433,22 @@ fn nested_sums_move_one_constant_at_a_time() {
         "integer overflow"
     );
 }
+
+#[test]
+fn constant_conditional_bounds_distinguish_null_and_row_inputs() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select 2147483647+1=coalesce(0,1), 2147483647+1=if(true,0,1),
+                      2147483647+1=nullif(0,0)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(false), Bool(false), Null]]
+    );
+    assert_eq!(
+        db.execute_one("select 2147483647+1=coalesce(x,1) from (values (0)) t(x)")
+            .unwrap_err(),
+        "integer overflow"
+    );
+}

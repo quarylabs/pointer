@@ -336,7 +336,7 @@ enum Expr {
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
-            Self::Case(case) => case.depends_only_on(slot),
+            Self::Case(case) => case.all(|x| x.depends_only_on(slot)),
             Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Concat(args) | Self::Like(_, args) => {
                 args.iter().all(|arg| arg.depends_only_on(slot))
@@ -440,11 +440,17 @@ impl Expr {
         }
         Ok(())
     }
-    fn is_constant_arithmetic(&self) -> bool {
+    fn is_constant_scalar(&self) -> bool {
         match self {
             Self::Literal(_) => true,
-            Self::Cast(x, ..) | Self::Neg(x) | Self::Abs(x) => x.is_constant_arithmetic(),
-            Self::Binary(l, _, r) => l.is_constant_arithmetic() && r.is_constant_arithmetic(),
+            Self::Case(case) => case.all(Self::is_constant_scalar),
+            Self::Coalesce(args, _) => args.iter().all(Self::is_constant_scalar),
+            Self::Cast(x, ..) | Self::Neg(x) | Self::Abs(x) | Self::Not(x) | Self::IsNull(x, _) => {
+                x.is_constant_scalar()
+            }
+            Self::Binary(l, _, r) | Self::NullIf(l, r) | Self::And(l, r) | Self::Or(l, r) => {
+                l.is_constant_scalar() && r.is_constant_scalar()
+            }
             _ => false,
         }
     }
@@ -455,7 +461,7 @@ impl Expr {
         let Self::Binary(_, Token::Plus, _) = self else {
             return None;
         };
-        if !self.is_constant_arithmetic() || !other.is_constant_arithmetic() {
+        if !self.is_constant_scalar() || !other.is_constant_scalar() {
             return None;
         }
         let ty = self.ty(&[]);

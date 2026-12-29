@@ -87,7 +87,7 @@ impl Parser {
         }
         let group = if kind == Kind::Extract && args.len() - usize::from(has_flags) == 3 {
             let arg = &args[2];
-            if !arg.is_constant_arithmetic() {
+            if !constant_group(arg) {
                 return Err("Group index must be a constant integer".into());
             }
             match arg.eval(&[])? {
@@ -109,6 +109,15 @@ impl Parser {
             compiled: None,
         };
         Ok(Some(Expr::Regex(Box::new(call))))
+    }
+}
+
+fn constant_group(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => constant_group(x),
+        Expr::Binary(l, _, r) => constant_group(l) && constant_group(r),
+        _ => false,
     }
 }
 
