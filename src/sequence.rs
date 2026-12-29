@@ -67,7 +67,19 @@ pub(super) struct Call {
 
 impl Call {
     pub(super) fn default_sql(&self, args: &[Expr]) -> Result<String> {
-        let mut values = vec![Expr::Literal(Value::Text(self.name.clone())).default_sql()?];
+        let name = if self
+            .name
+            .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && self
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            self.name.clone()
+        } else {
+            format!("\"{}\"", self.name.replace('"', "\"\""))
+        };
+        let mut values = vec![Expr::Literal(Value::Text(name)).default_sql()?];
         for arg in args {
             values.push(arg.default_sql()?);
         }

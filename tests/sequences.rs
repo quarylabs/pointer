@@ -302,3 +302,15 @@ fn qualify_rejects_volatile_aliases_without_advancing() {
     );
     scalar(&mut s, "select nextval('s')", 1);
 }
+
+#[test]
+fn quoted_default_can_be_reused() {
+    let mut s = Session::default();
+    s.execute(r#"create sequence "a.b"; create table t(id bigint default nextval('"a.b"'))"#)
+        .unwrap();
+    let description = s.execute_one("describe t").unwrap();
+    let pointer::Value::Text(sql) = &description.rows[0][4] else {
+        panic!("missing default")
+    };
+    scalar(&mut s, &format!("select {sql}"), 1);
+}
