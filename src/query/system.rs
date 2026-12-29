@@ -1,4 +1,5 @@
 mod keywords;
+mod metrics;
 
 use super::{Catalog, Output, Result, Table, Type, Value};
 use crate::Row;
@@ -9,23 +10,26 @@ pub(super) struct SystemTable {
     rows: fn(&Catalog) -> Result<Vec<Row>>,
 }
 
-pub(super) const TABLES: &[SystemTable] = &[SystemTable {
-    name: "duckdb_keywords",
-    columns: &[
-        ("keyword_name", Type::Text),
-        ("keyword_category", Type::Text),
-    ],
-    rows: |_| {
-        Ok(keywords::CATEGORIES
-            .iter()
-            .flat_map(|&(category, words)| {
-                words
-                    .split_ascii_whitespace()
-                    .map(move |word| vec![Value::Text(word.into()), Value::Text(category.into())])
-            })
-            .collect())
+pub(super) const TABLES: &[SystemTable] = &[
+    SystemTable {
+        name: "duckdb_keywords",
+        columns: &[
+            ("keyword_name", Type::Text),
+            ("keyword_category", Type::Text),
+        ],
+        rows: |_| {
+            Ok(keywords::CATEGORIES
+                .iter()
+                .flat_map(|&(category, words)| {
+                    words.split_ascii_whitespace().map(move |word| {
+                        vec![Value::Text(word.into()), Value::Text(category.into())]
+                    })
+                })
+                .collect())
+        },
     },
-}];
+    metrics::TABLE,
+];
 
 impl SystemTable {
     pub(super) fn scan(&self, catalog: &Catalog) -> Result<Table> {

@@ -51,6 +51,11 @@ categories as VARCHAR columns `keyword_name` and `keyword_category`. A keyword
 can appear in multiple categories. This describes the upstream grammar, not
 which statements Pointer implements.
 
+`duckdb_available_metrics()` lists the pinned DuckDB profiling definitions
+(`metric_name`, `metric_type`, `description`, `unit`, all VARCHAR), including
+per-optimizer timings. Unitless metrics use an empty string. This is metadata
+only; Pointer does not collect profiling measurements.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
