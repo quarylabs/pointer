@@ -235,4 +235,17 @@ fn uuid_equality_accepts_bytes_but_ordering_requires_explicit_casts() {
             .rows,
         [vec![Bool(false)]]
     );
+    db.execute("insert into t values (null, 'short', null)")
+        .unwrap();
+    let uuid = "uuid '30313233343536373839616263646566'";
+    assert_eq!(
+        db.execute_one(&format!("select b={uuid}, {uuid}=b from t order by 1"))
+            .unwrap()
+            .rows,
+        [vec![Bool(false); 2], vec![Bool(true); 2]]
+    );
+    assert!(
+        db.execute_one(&format!("select blob 'short'={uuid}"))
+            .is_err()
+    );
 }

@@ -518,9 +518,17 @@ impl Expr {
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
                 let equality = matches!(op, Token::Eq | Token::Neq);
                 match (l.ty(columns), r.ty(columns)) {
-                    // DuckDB can compare a constant UUID directly to raw bytes.
+                    // DuckDB folds constants left to right. A constant UUID can
+                    // become bytes unless a constant BLOB was visited first.
                     (Type::Uuid, Type::Blob) if equality && l.depends_only_on(usize::MAX) => {
                         l.cast_to(Type::Blob)
+                    }
+                    (Type::Blob, Type::Uuid)
+                        if equality
+                            && !l.depends_only_on(usize::MAX)
+                            && r.depends_only_on(usize::MAX) =>
+                    {
+                        r.cast_to(Type::Blob)
                     }
                     (Type::Uuid, _) => r.bind_comparison_operand(columns, Type::Uuid, equality)?,
                     (_, Type::Uuid) => l.bind_comparison_operand(columns, Type::Uuid, equality)?,
