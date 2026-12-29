@@ -1270,6 +1270,9 @@ impl Parser {
                 None
             };
             let query = self.query(0)?;
+            if let Some(params) = &mut self.parameters {
+                params.source_reads_threads = self.current_threads.is_some();
+            }
             let conflict = self.conflict_clause()?;
             // Only ON CONFLICT introduces the target alias into DuckDB's binder.
             let alias = alias.filter(|_| conflict.is_some());

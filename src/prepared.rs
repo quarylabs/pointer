@@ -10,6 +10,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
+    pub(super) source_reads_threads: bool,
     pub(super) returning_lookup_start: usize,
     pub(super) returning_parameter: bool,
     highest_position: usize,
@@ -164,7 +165,7 @@ impl Parser {
                     let constants = if params.slots.is_empty()
                         && lookups.is_empty()
                         && conflict.is_none()
-                        && threads.is_none()
+                        && !params.source_reads_threads
                     {
                         source.into_plain_values()
                     } else {

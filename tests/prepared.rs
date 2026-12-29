@@ -227,7 +227,13 @@ fn constant_values_cast_before_replacement_but_do_not_write_rows() {
                 prepare p as insert into t(i) values (?) returning i + 100",
     )
     .unwrap();
-    for values in ["('bad')", "('bad'::int)", "('bad'::int+1)", "(1), ('bad')"] {
+    for values in [
+        "('bad')",
+        "('bad'::int)",
+        "('bad'::int+1)",
+        "(1), ('bad')",
+        "('bad') returning current_setting('threads')",
+    ] {
         let sql = format!("prepare p as insert into t(i) values {values}");
         assert!(db.execute_one(&sql).is_err(), "{sql}");
     }
@@ -254,6 +260,10 @@ fn deferred_insert_casts_fail_only_at_execute() {
         ("select 'bad'::int", "execute p"),
         ("values ('bad'::int),($1)", "execute p(1)"),
         ("values ('bad') on conflict do nothing", "execute p"),
+        (
+            "values (current_setting('threads') + 'bad'::int)",
+            "execute p",
+        ),
         ("values (?) returning 'bad'::int", "execute p(1)"),
     ] {
         db.execute_one(&format!("prepare p as insert into t {source}"))
