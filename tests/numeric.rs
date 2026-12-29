@@ -197,3 +197,30 @@ fn describe_retains_numeric_defaults_and_typeof_handles_lists() {
         [vec![Text("VARCHAR[]".into()), Text("\"NULL\"".into())]]
     );
 }
+
+#[test]
+fn typeof_in_qualify_only_needs_the_alias_type() {
+    let out = Session::default()
+        .execute_one(
+            "select factorial(-1) as bad from range(1)
+         qualify typeof(bad)='HUGEINT' and row_number() over ()>1",
+        )
+        .unwrap();
+    assert!(out.rows.is_empty());
+}
+
+#[test]
+fn described_numeric_defaults_preserve_variable_width() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable n=(-1)::tinyint;
+                create table d(x int default bit_count($n), y varchar default typeof($n))",
+    )
+    .unwrap();
+    let rows = db.execute_one("describe d").unwrap().rows;
+    let (Text(bits), Text(ty)) = (&rows[0][4], &rows[1][4]) else {
+        panic!()
+    };
+    let out = db.execute_one(&format!("select {bits}, {ty}")).unwrap();
+    assert_eq!(out.rows, [vec![TinyInt(8), Text("TINYINT".into())]]);
+}
