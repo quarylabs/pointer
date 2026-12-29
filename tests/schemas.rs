@@ -456,3 +456,18 @@ fn attached_catalog_shadows_nested_tables_without_local_fallback() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn reserved_catalog_roots_do_not_fall_back_to_nested_schemas() {
+    for root in ["temp", "system"] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create schema {root}; create schema memory.{root}.jobs"
+        ))
+        .unwrap();
+        assert!(
+            db.execute_one(&format!("create table {root}.jobs.t(i int)"))
+                .is_err()
+        );
+    }
+}

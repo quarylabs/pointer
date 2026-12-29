@@ -250,7 +250,9 @@ impl Session {
                 // A catalog shadows a nested schema even when the target is missing.
                 // Never redirect unsupported catalog-qualified writes to a local table.
                 for root in roots {
-                    if self.lookup_catalog(&root).is_some() {
+                    if matches!(root.as_str(), "temp" | "system")
+                        || self.lookup_catalog(&root).is_some()
+                    {
                         self.abort();
                         return Err(format!(
                             "catalog-qualified table names are unsupported: {root}"
