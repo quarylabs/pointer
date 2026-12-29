@@ -182,7 +182,7 @@ fn large_integer_join_matches_before_filtering() {
         db.execute_one(
             "select a.i, b.j
              from (select i, case when i=0 then null else i%1000 end as k from range(1002) t(i)) a
-             join (select j, case when j=0 then null else j%1000 end as k from range(1002) t(j)) b
+             join (select j, case when j=0 then null else j%1000 end as k from range(1003) t(j)) b
              using(k) where k=1 or k is null"
         )
         .unwrap()

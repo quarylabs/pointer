@@ -718,9 +718,21 @@ fn integer_join(
     r: usize,
 ) -> Result<Vec<super::Row>> {
     let mut index = HashMap::<i128, Vec<&super::Row>>::new();
-    for row in right {
-        if let Some(key) = row[r].integer() {
-            index.entry(key).or_default().push(row);
+    // Bound the number of buckets by the smaller input, even for disjoint keys.
+    if left.len() < right.len() {
+        for key in left.iter().filter_map(|row| row[l].integer()) {
+            index.entry(key).or_default();
+        }
+        for row in right {
+            if let Some(bucket) = row[r].integer().and_then(|key| index.get_mut(&key)) {
+                bucket.push(row);
+            }
+        }
+    } else {
+        for row in right {
+            if let Some(key) = row[r].integer() {
+                index.entry(key).or_default().push(row);
+            }
         }
     }
     let matches = |row: &super::Row| {
