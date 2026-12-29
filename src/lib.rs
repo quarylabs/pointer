@@ -50,6 +50,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    outer_reductions: Option<query::OuterReductions>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -100,8 +101,10 @@ impl Parser {
         if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if let Some(slot) = self.qualify_window()? {
+        let left = if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
+        } else if let Some(reduction) = self.outer_reduction()? {
+            reduction
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
         } else if self.function("exists") {
@@ -195,6 +198,10 @@ impl Parser {
                 t => return Err(format!("unsupported expression {t:?}")),
             }
         };
+        self.expr_tail(left, min, depth)
+    }
+
+    fn expr_tail(&mut self, mut left: Expr, min: u8, depth: u8) -> Result<Expr> {
         let mut chain = 0;
         loop {
             if self.eat(Token::DoubleColon) {

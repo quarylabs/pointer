@@ -172,7 +172,7 @@ impl Parser {
         true
     }
 
-    fn nested_input(&mut self, depth: u8) -> Result<Query> {
+    pub(super) fn nested_input(&mut self, depth: u8) -> Result<Query> {
         self.outer_depth += depth + 1;
         let windows = self.qualify_windows.take();
         let query = self.query(self.query_depth + 1)?;
@@ -194,6 +194,10 @@ impl Parser {
             });
             return Ok(Expr::Exists(cell));
         }
+        Ok(self.scalar_query(query))
+    }
+
+    pub(super) fn scalar_query(&mut self, query: Query) -> Expr {
         let cell = Scalar::default();
         let target = Target::Scalar(cell.clone());
         self.inputs.push(Input {
@@ -202,7 +206,7 @@ impl Parser {
             projected: false,
             unused: false,
         });
-        Ok(Expr::Scalar(cell))
+        Expr::Scalar(cell)
     }
 
     fn comparison_input(&mut self, depth: u8, op: Token) -> Result<Candidates> {
@@ -753,7 +757,7 @@ fn extend_scope(scope: &mut Vec<crate::Binding>, outer: &[crate::Binding], width
     }
 }
 
-fn ungroup(mut query: Query) -> Query {
+pub(super) fn ungroup(mut query: Query) -> Query {
     use super::Term;
     while query.inputs.is_empty()
         && query.order.is_empty()

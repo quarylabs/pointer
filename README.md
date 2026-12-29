@@ -69,10 +69,16 @@ over the same single-column subqueries, including correlated SELECTs.
 ANY returns true on the first true comparison and ALL returns false on the
 first false one. Otherwise a NULL comparison yields NULL. Empty inputs give
 false for ANY and true for ALL.
+A single global aggregate can be the probe, for example
+`SELECT sum(i) > ANY(SELECT i FROM t WHERE i > min(o.i)) FROM t o`.
+The inner WHERE can use MIN, MAX, SUM or COUNT of a qualified outer column.
+A scalar probe can also combine one local global aggregate with one such
+outer aggregate using +, -, * or /, in that order. Grouped probes and
+mixed projections are unsupported.
 Parenthesized SELECT, FROM and VALUES expressions require one column. Zero rows
 produce a typed NULL, one returns its value, and more than one raises an error
 after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.
-Scalar subqueries are uncorrelated. EXISTS skips unused SELECT expressions but retains
+Apart from that aggregate probe form, scalar subqueries are uncorrelated. EXISTS skips unused SELECT expressions but retains
 predicates, sort keys, DISTINCT and UNION ALL projections. Simple constant
 CASE and IF conditions can discard scalar results in unreachable branches
 without skipping binding or predicate checks.
