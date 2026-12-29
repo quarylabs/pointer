@@ -2064,7 +2064,7 @@ impl Catalog {
         if let Some(key) = &mut group {
             alias_item = group_alias(key, &names, &items)?;
             if alias_item.is_none() {
-                if matches!(key, Expr::Literal(_)) {
+                if matches!(key, Expr::Literal(v) if v.ty().integer()) {
                     return Err("GROUP BY positions are unsupported".into());
                 }
                 key.bind(&names, &columns)?;

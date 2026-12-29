@@ -343,6 +343,13 @@ fn computed_group_keys_use_filtered_rows_and_original_aggregate_inputs() {
         [vec![HugeInt(4)], vec![HugeInt(6)], vec![Null]]
     );
     assert_eq!(
+        db.execute_one("select count(*) from t group by 'all'")
+            .unwrap()
+            .rows,
+        [vec![BigInt(5)]]
+    );
+    assert!(db.execute_one("select count(*) from t group by 1").is_err());
+    assert_eq!(
         db.execute_one("select 42 k,sum(i) from t group by k")
             .unwrap()
             .rows,
