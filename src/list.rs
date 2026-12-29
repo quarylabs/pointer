@@ -62,6 +62,7 @@ impl fmt::Display for List {
 pub(super) enum ListFn {
     Map,
     MapFromEntries,
+    MapEntries,
     Pack,
     Extract,
     Slice { open_start: bool, open_end: bool },
@@ -94,6 +95,7 @@ impl Parser {
                     let op = match name.as_str() {
                         "map" => ListFn::Map,
                         "map_from_entries" => ListFn::MapFromEntries,
+                        "map_entries" => ListFn::MapEntries,
                         "list_value" | "list_pack" => ListFn::Pack,
                         "list_extract" | "list_element" | "array_extract" | "array_element" => {
                             ListFn::Extract
@@ -199,7 +201,7 @@ impl ListFn {
         use ListFn::*;
         let n = args.len();
         let valid = match self {
-            Map | MapFromEntries => {
+            Map | MapFromEntries | MapEntries => {
                 let types: Vec<_> = args.iter().map(|a| a.ty(columns)).collect();
                 return super::maps::bind(self, &types);
             }
@@ -324,6 +326,9 @@ impl ListFn {
         }
         if values[0] == Null {
             return Ok(Null);
+        }
+        if matches!(self, MapEntries) {
+            return super::maps::entries(ty, values.pop().unwrap());
         }
         let mut items = elements(std::mem::replace(&mut values[0], Null))?;
         let len = items.len() as i64;

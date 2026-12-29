@@ -263,7 +263,7 @@ impl Parser {
     }
 }
 impl Schema {
-    fn checked(named: bool, fields: Vec<(Option<String>, Type)>) -> Result<Type> {
+    pub(super) fn checked(named: bool, fields: Vec<(Option<String>, Type)>) -> Result<Type> {
         let mut seen = std::collections::HashSet::new();
         for (key, _) in &fields {
             if let Some(name) = key
@@ -280,7 +280,9 @@ impl Schema {
 }
 
 fn field_sql(name: &str) -> String {
-    if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+    if !name.eq_ignore_ascii_case("key")
+        && !name.eq_ignore_ascii_case("value")
+        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         name.to_owned()

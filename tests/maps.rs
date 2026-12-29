@@ -7,6 +7,61 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn map_entries_preserves_order_and_declared_types_across_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(m map(int,varchar));
+        insert into t values (map([3,1], ['z',null])), (map()), (null);",
+    )
+    .unwrap();
+    let out = db.execute_one(
+        "select map_entries(m), typeof(map_entries(m)), map_from_entries(map_entries(m)) from t"
+    ).unwrap();
+    for row in &out.rows {
+        assert_eq!(
+            row[1].to_string(),
+            r#"STRUCT("key" INTEGER, "value" VARCHAR)[]"#
+        );
+    }
+    assert_eq!(
+        out.rows[0][0].to_string(),
+        "[{'key': 3, 'value': z}, {'key': 1, 'value': NULL}]"
+    );
+    assert_eq!(out.rows[0][2].to_string(), "{3=z, 1=NULL}");
+    assert_eq!(out.rows[1][0].to_string(), "[]");
+    assert_eq!(out.rows[1][2].to_string(), "{}");
+    assert_eq!(out.rows[2][0], Value::Null);
+    assert_eq!(out.rows[2][2], Value::Null);
+}
+
+#[test]
+fn map_entries_binds_named_fields_even_without_data() {
+    assert_eq!(
+        row(
+            "select map_entries(map()), map_entries(null), typeof(map_entries(null)),
+        typeof(map_entries(map([1],[null]))), map_entries(map([[3]], [{x:1}]))[1].key,
+        map_entries(map([[3]], [{x:1}]))[1].value.x"
+        ),
+        [
+            "[]",
+            "NULL",
+            r#"STRUCT("key" "NULL", "value" "NULL")[]"#,
+            r#"STRUCT("key" INTEGER, "value" "NULL")[]"#,
+            "[3]",
+            "1"
+        ]
+    );
+    for args in ["", "map(),map()", "1", "[1]", "{x:1}"] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select map_entries({args})"))
+                .is_err(),
+            "{args}"
+        );
+    }
+}
+
+#[test]
 fn ordered_typed_storage_and_atomic_insert() {
     let mut db = Session::default();
     db.execute_one("create table t(m map(int,varchar))")
