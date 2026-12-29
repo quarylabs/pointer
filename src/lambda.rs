@@ -105,6 +105,21 @@ impl Parser {
     }
 }
 
+fn filter_matches(value: Value) -> Result<bool> {
+    match value {
+        Value::Null => Ok(false),
+        Value::Bool(b) => Ok(b),
+        Value::Text(s) => match s.to_ascii_lowercase().as_str() {
+            "true" | "t" | "yes" | "y" | "on" | "1" => Ok(true),
+            "false" | "f" | "no" | "n" | "off" | "0" => Ok(false),
+            _ => Err("expected boolean filter".into()),
+        },
+        Value::Decimal(_) => Ok(value.cast(Type::Bool)? == Value::Bool(true)),
+        Value::BigNum(_) => Err("expected boolean filter".into()),
+        _ => Ok(value.real()? != 0.0),
+    }
+}
+
 impl ListLambda {
     fn expression(
         op: Op,
@@ -248,7 +263,7 @@ impl ListLambda {
                     self.predicate.as_ref()
                 };
                 if let Some(predicate) = predicate
-                    && !predicate.matches_filter(&frame, true)?
+                    && !filter_matches(predicate.eval(&frame)?)?
                 {
                     continue;
                 }

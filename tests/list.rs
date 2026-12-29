@@ -49,6 +49,21 @@ fn comprehension_scopes_captures_and_nested_lists() {
 }
 
 #[test]
+fn filter_casts_predicates_to_boolean() {
+    assert_eq!(
+        row("select [x for x in ['t','TRUE','Y','yes','1','0','f','N','NO','false','on','off'] if x],
+             list_filter([1,2],lambda x:'true'), [x for x in [1] if 0.01]"),
+        ["[t, TRUE, Y, yes, 1, on]", "[1, 2]", "[1]"]
+    );
+    for sql in [
+        "select [x for x in [1] if '2']",
+        "select [x for x in [1] if 1::bignum]",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn filter_uses_the_same_lambda_scope_and_keeps_input_elements() {
     assert_eq!(
         row(
