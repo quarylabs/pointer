@@ -839,22 +839,27 @@ impl Table {
 impl Parser {
     fn aggregate(&mut self) -> Result<Option<Aggregate>> {
         use AggregateKind::*;
+        use extrema::RankNulls::{Last, Skip};
         let (kind, ranked) = if self.function("arg_min") {
-            (Min, true)
+            (Min, Some(Skip))
         } else if self.function("arg_max") {
-            (Max, true)
+            (Max, Some(Skip))
+        } else if self.function("arg_min_nulls_last") {
+            (Min, Some(Last))
+        } else if self.function("arg_max_nulls_last") {
+            (Max, Some(Last))
         } else if self.function("count") {
-            (Count, false)
+            (Count, None)
         } else if self.function("min") {
-            (Min, false)
+            (Min, None)
         } else if self.function("max") {
-            (Max, false)
+            (Max, None)
         } else if self.function("sum") {
-            (Sum, false)
+            (Sum, None)
         } else if self.function("list") || self.function("array_agg") {
-            (List, false)
+            (List, None)
         } else if self.function("product") {
-            (Product, false)
+            (Product, None)
         } else {
             return Ok(None);
         };
@@ -867,9 +872,9 @@ impl Parser {
         } else {
             self.expr(0, 0)?
         };
-        let key = if ranked {
+        let key = if let Some(nulls) = ranked {
             self.expect(Token::Comma)?;
-            Some(self.expr(0, 0)?)
+            Some((self.expr(0, 0)?, nulls))
         } else {
             None
         };
@@ -880,7 +885,7 @@ impl Parser {
                 kind == Max,
                 distinct,
             )))
-        } else if ranked {
+        } else if key.is_some() {
             return Err("expected count for arg_min/arg_max".into());
         } else {
             None
