@@ -206,6 +206,22 @@ fn path_keys_keep_non_quote_escapes_literal() {
 }
 
 #[test]
+fn text_list_equality_compares_missing_elements_in_place() {
+    assert_eq!(
+        row(r#"select json_type('{}',['a'])=json_type('{}',['a']),
+        json_extract_string('{"a":"1"}',['a','b']) <> json_extract_string('{"a":"1"}',['b','a']),
+        json_type(NULL,['a'])=json_type('{}',['a'])"#),
+        [Bool(true), Bool(true), Null]
+    );
+    assert_eq!(
+        row(
+            "select a from (values ('[1]'),('[]')) t(a) join (values ('[1]')) u(b) on json_type(a,['$[0]'])=json_type(b,['$[0]'])"
+        ),
+        [Text("[1]".into())]
+    );
+}
+
+#[test]
 fn cross_join_shares_projected_json_payloads() {
     let sql = format!(
         "select x from (select json_extract('[{}]', ['$']) as x) t cross join range(2)",

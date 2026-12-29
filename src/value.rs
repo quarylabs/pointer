@@ -271,6 +271,11 @@ impl Value {
         if self == Self::Null || r == Self::Null {
             return Ok(Self::Null);
         }
+        if let (Self::TextList(a), Self::TextList(b)) = (&self, &r)
+            && matches!(op, Eq | Neq)
+        {
+            return Ok(Self::Bool((a == b) == (*op == Eq)));
+        }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
             let ord = self.compare(&r)?;
             return Ok(Self::Bool(match op {
