@@ -174,7 +174,7 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
         Value::Bool(b) if ty.integer() || matches!(ty, Type::Float | Type::Double) => {
             Value::Int(i32::from(b)).cast(ty)
         }
-        Value::Text(s) if ty == Type::Bool => match s.trim().to_ascii_lowercase().as_str() {
+        Value::Text(s) if ty == Type::Bool => match s.to_ascii_lowercase().as_str() {
             "true" | "t" | "yes" | "y" | "1" => Ok(Value::Bool(true)),
             "false" | "f" | "no" | "n" | "0" => Ok(Value::Bool(false)),
             _ => Err("invalid boolean cast".into()),

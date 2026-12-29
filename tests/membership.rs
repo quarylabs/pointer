@@ -366,3 +366,13 @@ fn grouped_order_can_reference_later_branch_aliases() {
                 2 in (((select 1 as a union all select 2 as b)) union all select 3 as c order by b desc limit 2)").unwrap();
     assert_eq!(out.rows, [vec![Bool(true), Bool(true)]]);
 }
+
+#[test]
+fn boolean_membership_does_not_trim_string_literals() {
+    for sql in [
+        "select true in (values (false), (' yes '))",
+        "select true in (' yes ')",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
