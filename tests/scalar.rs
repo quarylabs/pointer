@@ -134,6 +134,37 @@ fn mixed_scalar_and_exists_inputs_are_coerced_before_sorting() {
 }
 
 #[test]
+fn skipped_create_binds_exists_without_evaluating_it() {
+    let mut db = Session::default();
+    db.execute("create table t(i int)").unwrap();
+    db.execute_one("create table if not exists t as select exists(select cast('bad' as int))")
+        .unwrap();
+    assert!(
+        db.execute_one("create table if not exists t as select exists(select missing)",)
+            .is_err()
+    );
+}
+
+#[test]
+fn parentheses_preserve_exists_correlation() {
+    let rows = Session::default()
+        .execute_one(
+            "select i, exists(((select 1 where t.i=1))), not exists((select 1 where t.i=0)),
+                    exists((select 1) limit 0)
+             from range(2) t(i) order by i",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![BigInt(0), Bool(false), Bool(false), Bool(false)],
+            vec![BigInt(1), Bool(true), Bool(true), Bool(false)],
+        ]
+    );
+}
+
+#[test]
 fn exists_filters_unknown_comparisons() {
     let mut db = Session::default();
     db.execute("create table integers(i int); insert into integers values (1),(2),(3),(null);")
@@ -260,7 +291,87 @@ fn exists_preserves_outer_duplicates_but_not_inner_multiplicity() {
         )
         .unwrap()
         .rows;
-    assert_eq!(rows, [vec![Int(1), Int(2)]]);
+    assert_eq!(rows, [vec![Int(1), BigInt(2)]]);
+}
+
+#[test]
+fn exists_keeps_window_and_source_slots_separate() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select i from range(3) t(i)
+             qualify row_number() over(order by i)>0 and exists(select 1 where t.i=1)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(1)]]);
+    let rows = db
+        .execute_one(
+            "select exists(select 1 from range(2) offset 2),
+                    exists(select 1 from range(2) t(i) qualify row_number() over(order by i)>2)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Bool(false), Bool(false)]]);
+}
+
+#[test]
+fn from_first_scalar_keeps_qualify_windows_local() {
+    let result = Session::default()
+        .execute_one(
+            "select row_number() over(order by i) as rn from range(3) t(i)
+             qualify rn = (from range(3) u(j) select j qualify row_number() over(order by j)=2)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(1)]]);
+}
+
+#[test]
+fn exists_coerces_trailing_string_literals_but_not_varchar_columns() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select exists(values (1), ('2'))")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    for sql in [
+        "select exists(values ('2'), (1))",
+        "select exists(values (1), ('bad'))",
+        "select exists(values (1), ('2'::varchar))",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn scalar_union_with_parenthesized_first_branch() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select ((select 1) union all select 2 order by 1 limit 1),
+                    ((values (1)) union all select 2 order by 1 desc limit 1),
+                    exists((select 1 where false) union all select 2),
+                    ((select 1) + 2), ((select 4))",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![Int(1), Int(2), Bool(true), Int(3), Int(4)]]
+    );
+    assert!(
+        db.execute_one("select ((select 1) union all select 2)")
+            .unwrap_err()
+            .contains("More than one row returned")
+    );
+}
+
+#[test]
+fn scalar_first_list_item_is_not_a_grouped_query() {
+    let result = Session::default()
+        .execute_one("select 2 in ((select 1), 2), 3 in (((select 1) + 2), 4)")
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
 }
 
 #[test]
@@ -303,8 +414,15 @@ fn update_scalar_lookup_shadows_bare_names_and_reads_a_snapshot() {
             vec![Int(3), Int(20)]
         ]
     );
+    db.execute_one("update t set x=((select t.x+1 from (values (1)) t(y) limit (1+0)))")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t order by x nulls first")
+            .unwrap()
+            .rows,
+        [vec![Null], vec![Int(11)], vec![Int(21)]]
+    );
     for sql in [
-        "update t set x=(select t.x from (values (1)) t(y))",
         "update t set x=(select missing) where false",
         "update t set x=(select x, k)",
     ] {

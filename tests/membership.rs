@@ -50,7 +50,15 @@ fn comparisons_share_a_type_across_all_operands() {
             Bool(true)
         ]]
     );
-    assert!(db.execute_one("select 1 in (1, 'bad')").is_err());
+    assert_eq!(
+        db.execute_one("select 1 in (1, 'bad')").unwrap().rows,
+        [vec![Bool(true)]]
+    );
+    assert!(db.execute_one("select 1 in ('bad', 1)").is_err());
+    assert!(
+        db.execute_one("select i in (1, 'bad') from (values (1)) t(i)")
+            .is_err()
+    );
 }
 
 #[test]
@@ -68,7 +76,8 @@ fn membership_binds_both_sides_in_joins_and_groups() {
     for sql in [
         "select i in (j) from (values (1,2)) t(i,j) group by i",
         "select i in (1, missing) from range(0) t(i)",
-        "select 1 in ()",
+        "select 1 in (values (null::float), (false), (1))",
+        "select 1 in (values (true), (null::double), (2))",
         "select 1 not in (1,,2)",
         "select 1 in (select 1, 2 where false)",
         "select i in (select t.i) from range(2) t(i)",
@@ -177,8 +186,8 @@ fn typed_nulls_participate_in_values_comparison_types() {
     let out = Session::default()
         .execute_one(
             "select '1.4' in (values (true), (1), (null::double)),
-                '1.4' not in (values (null::float), (false), (1)),
-                1 in (values (true), (null::double), (2))",
+                '1.4' not in (values (false), (1), (null::float)),
+                1 in (values (true), (2), (null::double))",
         )
         .unwrap();
     assert_eq!(out.rows, [vec![Null, Null, Bool(true)]]);
@@ -208,7 +217,7 @@ fn union_branches_share_a_membership_type() {
 
 #[test]
 fn mixed_membership_keeps_float_precision() {
-    let out = Session::default().execute_one("select '0.1' in (values (true), (2), (0.1::float)), '0.1' not in (values (0.1::float), (2), (false))").unwrap();
+    let out = Session::default().execute_one("select '0.1' in (values (true), (2), (0.1::float)), '0.1' not in (values (2), (false), (0.1::float))").unwrap();
     assert_eq!(out.rows, [vec![Bool(true), Bool(false)]]);
 }
 
@@ -222,4 +231,130 @@ fn mixed_inputs_are_coerced_before_sorting_and_projection() {
         )
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(true), Bool(true), Bool(false)]]);
+}
+
+#[test]
+fn empty_tuples_and_wide_integer_keys() {
+    let out = Session::default()
+        .execute_one(
+            "select 1 in (), 1 not in (), 9007199254740993 in (select 9007199254740992),
+          9007199254740993 in (values (9007199254740993::hugeint)),
+          1::bigint in (values (true), (2::bigint))",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Bool(false),
+            Bool(true),
+            Bool(false),
+            Bool(true),
+            Bool(true)
+        ]]
+    );
+}
+
+#[test]
+fn qualify_scopes_are_independent_across_membership() {
+    let out = Session::default()
+        .execute_one(
+            "select row_number() over(order by i) as rn from range(3) t(i)
+         qualify rn in (select j from range(3) u(j) qualify row_number() over(order by j)=2)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1)]]);
+}
+
+#[test]
+fn union_text_columns_are_resolved_before_membership_projection() {
+    let out = Session::default()
+        .execute_one(
+            "select 1 in (select i from (select 1 as i, 'x' as v union all select 2, 3) t),
+                '3' in (select 'x' union all select 3),
+                'true' in (select 'x' union all select true)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true); 3]]);
+}
+
+#[test]
+fn from_first_membership_queries() {
+    let out = Session::default()
+        .execute_one(
+            "select 1 in (from range(3)), 1 not in (from range(3) t(i) select i where i > 1)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(true)]]);
+}
+
+#[test]
+fn null_in_empty_tuple_differs_from_empty_list() {
+    let out = Session::default()
+        .execute_one("select null in (), null not in (), null in [], null not in []")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Null, Null, Bool(false), Bool(true)]]);
+}
+
+#[test]
+fn values_string_literals_adopt_an_established_input_type() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select 2 in (values (1), ('2')), 2 in (values (null), (1), ('2.4')),
+                2 in (values (1), ('2.5'), (2.5::double)),
+                '2' in (values (1), ('02') union all select '3'),
+                true in (values (false), ('yes'))",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Bool(true),
+            Bool(true),
+            Bool(false),
+            Bool(true),
+            Bool(true)
+        ]]
+    );
+    for sql in [
+        "select 2 in (values ('2'), (1))",
+        "select 2 in (values (1), ('2'::varchar))",
+        "select 1 in (values (1), ('bad'))",
+        "select 1 in (values (1), ('bad') limit 1)",
+        "select 'x' in (values (1), ('bad') union all select 'x')",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn grouped_membership_queries_keep_branch_and_outer_limits_separate() {
+    let out = Session::default()
+        .execute_one(
+            "select 2 in ((select 1) union all select 2),
+            2 not in ((select 1) union all (select 2) order by 1 limit 1),
+            2 in (((values (1), (2) order by 1 desc limit 1)) union all select 3),
+            1 in ((select 1 where false)), null in ((select 1 limit 0)),
+            2 in ((1), (2)), 2 in (((1 + 1))), 2 not in ((3), (null))",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Bool(true),
+            Bool(true),
+            Bool(true),
+            Bool(false),
+            Bool(false),
+            Bool(true),
+            Bool(true),
+            Null
+        ]]
+    );
+}
+
+#[test]
+fn grouped_queries_obey_depth_limit() {
+    let sql = format!("select 1 in ({}select 1{})", "(".repeat(26), ")".repeat(26));
+    assert!(Session::default().execute_one(&sql).is_err());
 }
