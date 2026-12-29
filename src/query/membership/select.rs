@@ -47,7 +47,9 @@ impl Scan {
                 select.fold(catalog.schema_only)
             }
             _ => Ok(Self::Fixed(Arc::new(
-                catalog.scan(source, &mut None)?.into_owned(),
+                catalog
+                    .scan(source, &mut None, super::Destination::Read)?
+                    .into_owned(),
             ))),
         }
     }
@@ -92,8 +94,13 @@ impl Select {
     }
 
     fn prepare(catalog: &Catalog, mut q: Query, unused: bool) -> Result<Self> {
+        if !catalog.schema_only && q.guaranteed_empty() {
+            let mut scope = catalog.clone();
+            scope.schema_only = true;
+            return Self::prepare(&scope, q, unused);
+        }
         for mut input in q.inputs {
-            input.unused |= unused && input.projected;
+            input.unused |= unused && input.projected.is_some();
             input.materialize(catalog)?;
         }
         let Some(Term::Select {
@@ -117,17 +124,18 @@ impl Select {
                 .collect::<Result<_>>()?;
             chains.push(Chain { first, joins });
         }
+        let limit = q
+            .limit
+            .map(|n| n.count(usize::MAX, catalog.schema_only))
+            .transpose()?
+            .unwrap_or(usize::MAX);
         Ok(Self {
             sources: chains,
             filter,
             items: Arc::new(items),
             projection: vec![],
             schema: Input::default(),
-            limit: q
-                .limit
-                .map(|n| n.count(usize::MAX, catalog.schema_only))
-                .transpose()?
-                .unwrap_or(usize::MAX),
+            limit: if catalog.schema_only { 0 } else { limit },
             alias: None,
             aliases: vec![],
             width: 0,
@@ -232,12 +240,18 @@ impl Select {
                     .joins
                     .iter()
                     .all(|(_, scan, _)| scan.slots_match(allowed))
-        }) && self.filter.iter().all(|x| x.slots_match(&local))
-            && self.projection.iter().all(|expr| expr.slots_match(&local))
+        }) && self.filter.iter().all(|x| x.slots_match(Some(&local)))
+            && self
+                .projection
+                .iter()
+                .all(|expr| expr.slots_match(Some(&local)))
     }
 
     pub(super) fn eval(&self, outer: &[Value]) -> Result<Input<'static>> {
         let mut input: Option<Input> = None;
+        if self.limit == 0 {
+            return Ok(self.schema.clone());
+        }
         for chain in &self.sources {
             let mut left = chain.first.eval(outer)?;
             for (kind, right, condition) in &chain.joins {
@@ -302,7 +316,7 @@ impl ColumnData {
             }
         } else {
             let table = if unused {
-                catalog.query_for_destination(q, super::Destination::Exists, None)?
+                catalog.query_for_destination(q, super::Destination::exists(), None)?
             } else {
                 catalog.query(q)?
             };

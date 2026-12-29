@@ -512,3 +512,40 @@ fn unused_membership_still_checks_inner_predicates() {
             .is_err()
     );
 }
+
+#[test]
+fn empty_correlated_membership_binds_without_running_dead_inputs() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select i in (select t.i from (select 'bad'::int) d where false),
+                i not in (select x from (select t.i as x where 'bad'::int=1 limit 0) d)
+         from (values (1),(null)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Bool(false), Bool(true)], vec![Bool(false), Bool(true)]]
+    );
+    for (rhs, message) in [
+        (
+            "select t.i where false limit -1",
+            "expected nonnegative row count",
+        ),
+        (
+            "select t.i from range(1::double) limit 0",
+            "expected integer range bound",
+        ),
+        (
+            "select x from (select t.missing as x limit 0) d",
+            "unknown column missing",
+        ),
+        (
+            "select t.i, 1 where false",
+            "IN query must return one column",
+        ),
+    ] {
+        let sql = format!("select i in ({rhs}) from range(1) t(i)");
+        assert_eq!(db.execute_one(&sql).unwrap_err(), message, "{sql}");
+    }
+}
