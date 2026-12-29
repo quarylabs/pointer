@@ -138,3 +138,101 @@ fn values_membership_adopts_uuid_for_trailing_string_literal() {
             .is_err()
     );
 }
+
+#[test]
+fn values_infer_uuid_only_for_later_string_literals() {
+    let mut db = Session::default();
+    db.execute_one(
+        "create table uu as select x from
+        (values (null::uuid), ('30313233343536373839616263646566')) t(x)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select typeof(x), x::blob from uu order by 2")
+            .unwrap()
+            .rows,
+        [
+            vec![Text("UUID".into()), Blob(Box::new(*b"0123456789abcdef"))],
+            vec![Text("UUID".into()), Null]
+        ]
+    );
+    for sql in [
+        "values ('30313233343536373839616263646566'), (null::uuid)",
+        "values (null::uuid), ('30313233343536373839616263646566'::varchar)",
+        "values (null::uuid), (blob '0123456789abcdef')",
+        "values (blob '0123456789abcdef'), (null::uuid)",
+        "values (null::uuid), ('bad')",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn uuid_union_coerces_bytes_and_text_before_projection() {
+    let mut db = Session::default();
+    let uuid = "uuid '30313233343536373839616263646566'";
+    for other in [
+        "blob '0123456789abcdef'",
+        "'30313233343536373839616263646566'::varchar",
+    ] {
+        for (a, b) in [(uuid, other), (other, uuid)] {
+            let rows = db
+                .execute_one(&format!(
+                    "select typeof(x), x from (select {a} as x union all select {b}) t"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows,
+                vec![
+                    vec![
+                        Text("UUID".into()),
+                        Uuid(u128::from_be_bytes(*b"0123456789abcdef"))
+                    ];
+                    2
+                ]
+            );
+        }
+    }
+    assert!(
+        db.execute_one(&format!("select {uuid} union all select blob 'short'"))
+            .is_err()
+    );
+}
+
+#[test]
+fn uuid_equality_accepts_bytes_but_ordering_requires_explicit_casts() {
+    let mut db = Session::default();
+    db.execute("create table t(u uuid,b blob,s varchar);
+        insert into t values ('30313233343536373839616263646566', '0123456789abcdef', '30313233343536373839616263646566')").unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select u=b, b=u, u=s, u in (b), b in (u),
+        u between '00000000000000000000000000000000' and 'ffffffffffffffffffffffffffffffff',
+        u::blob=b, u=b::uuid from t"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true); 8]]
+    );
+    for predicate in [
+        "u<b",
+        "b>=u",
+        "s<u",
+        "u between s and u",
+        "u=blob 'short'",
+        "u in (select b from t)",
+    ] {
+        assert!(
+            db.execute_one(&format!("select {predicate} from t"))
+                .is_err(),
+            "{predicate}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("select uuid '30313233343536373839616263646566'=blob 'short'")
+            .unwrap()
+            .rows,
+        [vec![Bool(false)]]
+    );
+}

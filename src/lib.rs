@@ -367,13 +367,28 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    fn bind_blob_operand(&mut self, columns: &[Type], equality: bool) -> Result<()> {
-        if self.ty(columns) == Type::Text {
+    fn cast_to(&mut self, ty: Type) {
+        let operand = std::mem::replace(self, Self::Literal(Value::Null));
+        *self = Self::Cast(Box::new(operand), ty);
+    }
+
+    fn bind_comparison_operand(
+        &mut self,
+        columns: &[Type],
+        target: Type,
+        equality: bool,
+    ) -> Result<()> {
+        let source = self.ty(columns);
+        if source == Type::Text {
             if !equality && !matches!(self, Self::Literal(Value::Text(_))) {
-                return Err("BLOB ordering requires an explicit VARCHAR cast to BLOB".into());
+                return Err("ordering requires an explicit VARCHAR cast".into());
             }
-            let text = std::mem::replace(self, Self::Literal(Value::Null));
-            *self = Self::Cast(Box::new(text), Type::Blob);
+            self.cast_to(target);
+        } else if target == Type::Uuid && source == Type::Blob {
+            if !equality {
+                return Err("ordering UUID and BLOB requires an explicit cast".into());
+            }
+            self.cast_to(target);
         }
         Ok(())
     }
@@ -480,13 +495,16 @@ impl Expr {
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
-                if args.iter().any(|x| x.ty(columns) == Type::Blob) {
+                if let Some(target) = [Type::Uuid, Type::Blob]
+                    .into_iter()
+                    .find(|t| args.iter().any(|x| x.ty(columns) == *t))
+                {
                     // BETWEEN resolves the input and lower bound before the upper bound.
                     if args[0].ty(columns).common(args[1].ty(columns)) == Type::Text {
                         return Err("incompatible BETWEEN types".into());
                     }
                     for x in args.iter_mut() {
-                        x.bind_blob_operand(columns, false)?;
+                        x.bind_comparison_operand(columns, target, false)?;
                     }
                 }
             }
@@ -499,10 +517,16 @@ impl Expr {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
                 let equality = matches!(op, Token::Eq | Token::Neq);
-                if l.ty(columns) == Type::Blob {
-                    r.bind_blob_operand(columns, equality)?;
-                } else if r.ty(columns) == Type::Blob {
-                    l.bind_blob_operand(columns, equality)?;
+                match (l.ty(columns), r.ty(columns)) {
+                    // DuckDB can compare a constant UUID directly to raw bytes.
+                    (Type::Uuid, Type::Blob) if equality && l.depends_only_on(usize::MAX) => {
+                        l.cast_to(Type::Blob)
+                    }
+                    (Type::Uuid, _) => r.bind_comparison_operand(columns, Type::Uuid, equality)?,
+                    (_, Type::Uuid) => l.bind_comparison_operand(columns, Type::Uuid, equality)?,
+                    (Type::Blob, _) => r.bind_comparison_operand(columns, Type::Blob, equality)?,
+                    (_, Type::Blob) => l.bind_comparison_operand(columns, Type::Blob, equality)?,
+                    _ => {}
                 }
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {

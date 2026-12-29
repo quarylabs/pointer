@@ -1466,7 +1466,7 @@ fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) 
         if membership && ty.is_mixed() {
             return Err("incompatible IN input types".into());
         }
-        if membership || matches!(ty, Type::BigInt | Type::HugeInt | Type::Blob) {
+        if membership || matches!(ty, Type::BigInt | Type::HugeInt | Type::Blob | Type::Uuid) {
             for row in rows.iter_mut() {
                 if row[i].ty() != ty {
                     row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
@@ -1782,19 +1782,23 @@ impl Catalog {
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
                             expr.bind(&[], &[])?;
+                            let next = expr.ty(&[]);
                             if infer_values
-                                && *ty == Type::Blob
+                                && matches!(*ty, Type::Blob | Type::Uuid)
                                 && matches!(expr, Expr::Literal(Value::Text(_)))
                             {
-                                let literal = std::mem::replace(expr, Expr::Literal(Value::Null));
-                                *expr = Expr::Cast(Box::new(literal), Type::Blob);
+                                expr.cast_to(*ty);
+                                continue;
                             }
+                            let has_uuid = *ty == Type::Uuid || next == Type::Uuid;
                             *ty = if q.membership {
                                 membership::values_type(*ty, expr)
                             } else {
-                                ty.common(expr.ty(&[]))
+                                ty.common(next)
                             };
-                            if infer_values && *ty == Type::MixedWithBlob {
+                            if infer_values
+                                && (*ty == Type::MixedWithBlob || (has_uuid && ty.is_mixed()))
+                            {
                                 return Err("incompatible VALUES input types".into());
                             }
                         }
@@ -1850,7 +1854,9 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = if *ty == Type::Blob || other == Type::Blob {
+                    *ty = if *ty == Type::Uuid || other == Type::Uuid {
+                        Type::Uuid
+                    } else if *ty == Type::Blob || other == Type::Blob {
                         Type::Blob
                     } else if q.membership {
                         membership::union_type(*ty, other)

@@ -275,7 +275,10 @@ impl Predicate {
             Candidates::Expressions(xs) => {
                 for x in xs {
                     bind(x)?;
-                    ty = comparison_with(ty, x.ty(columns), input_type)?;
+                    ty = match (ty, x.ty(columns)) {
+                        (Type::Blob, Type::Uuid) | (Type::Uuid, Type::Blob) => Type::Uuid,
+                        (left, right) => comparison_with(left, right, input_type)?,
+                    };
                 }
             }
         }
