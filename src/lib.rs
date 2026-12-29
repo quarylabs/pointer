@@ -342,14 +342,18 @@ impl Expr {
         }
     }
 
-    fn bind_division_operand(&mut self, other: &Self, columns: &[Type]) {
-        // Fixed-point literals can bind to FLOAT; exponent literals and DOUBLE casts cannot.
-        if let Self::Neg(inner) = self {
-            inner.bind_division_operand(other, columns);
-        } else if let Self::DecimalLiteral(n) = self
-            && other.ty(columns) == Type::Float
-        {
-            *self = Self::Cast(Box::new(Self::Literal(Value::Real(*n))), Type::Float);
+    fn is_decimal_literal(&self) -> bool {
+        match self {
+            Self::DecimalLiteral(_) => true,
+            Self::Neg(inner) => inner.is_decimal_literal(),
+            _ => false,
+        }
+    }
+
+    fn bind_float_division_operand(&mut self, ty: Type) {
+        if ty.integer() || self.is_decimal_literal() {
+            let inner = std::mem::replace(self, Self::Literal(Value::Null));
+            *self = Self::Cast(Box::new(inner), Type::Float);
         }
     }
 
@@ -441,11 +445,14 @@ impl Expr {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
-            Self::Binary(l, Token::Div, r) => {
+            Self::Binary(l, Token::Div | Token::DuckIntDiv, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
-                l.bind_division_operand(r, columns);
-                r.bind_division_operand(l, columns);
+                match (l.ty(columns), r.ty(columns)) {
+                    (Type::Float, ty) => r.bind_float_division_operand(ty),
+                    (ty, Type::Float) => l.bind_float_division_operand(ty),
+                    _ => {}
+                }
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;

@@ -779,6 +779,43 @@ fn float_division_distinguishes_decimal_literals_from_double() {
 }
 
 #[test]
+fn mixed_float_division_rounds_before_both_operators() {
+    let mut db = Session::default();
+    db.execute("create table t(i int, f float); insert into t values (16777217, 2)")
+        .unwrap();
+    let out = db
+        .execute_one("select i/f, i//f, i::float/i, i::float//i, i/2::double, i//2::double from t")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Float(8388608.),
+            Float(8388608.),
+            Float(1.),
+            Float(1.),
+            Real(8388608.5),
+            Real(8388608.5)
+        ]]
+    );
+    let out = db
+        .execute_one(
+            "select 9007199791611905::bigint/1::float, 9007199791611905::hugeint//1::float,
+                2e38::float//0.1, 2e38::float//0.1::double",
+        )
+        .unwrap();
+    let rounded = 9007199791611905_i64 as f32;
+    assert_eq!(
+        out.rows,
+        [vec![
+            Float(rounded),
+            Float(rounded),
+            Float(f32::INFINITY),
+            Real(f64::from(2e38_f32) / 0.1)
+        ]]
+    );
+}
+
+#[test]
 fn float_division_keeps_its_type_through_materialization() {
     let mut db = Session::default();
     db.execute(

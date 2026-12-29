@@ -155,6 +155,12 @@ impl Value {
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
+        // Rounding BIGINT or HUGEINT through f64 can change the nearest f32.
+        if t == Type::Float
+            && let Some(n) = self.integer()
+        {
+            return Ok(Self::Float(n as f32));
+        }
         if t.integer() {
             if let Some(n) = self.integer() {
                 return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
