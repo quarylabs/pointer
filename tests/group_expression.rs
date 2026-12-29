@@ -91,15 +91,24 @@ fn matching_variable_keys_use_names_not_values() {
 }
 
 #[test]
-fn grouped_sorts_keep_bare_keyword_aliases() {
+fn grouped_sorts_distinguish_cast_from_quoted_aliases() {
+    let mut db = Session::default();
+    db.execute("create table t(i integer); insert into t values (1),(2)")
+        .unwrap();
+    for order in ["cast", "CAST desc", "cast nulls first"] {
+        let sql = format!("select i as cast from t group by i order by {order}");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
     assert_eq!(
-        Session::default()
-            .execute_one(
-                "select i as cast from (values (1),(2)) t(i) group by i order by cast desc"
-            )
+        db.execute_one(r#"select i as cast from t group by i order by "cast" desc"#)
             .unwrap()
             .rows,
         [vec![Int(2)], vec![Int(1)]]
+    );
+    assert_eq!(
+        db.execute_one("select cast(i as bigint) from t group by cast(i as bigint) order by cast(t.i as bigint) desc")
+            .unwrap().rows,
+        [vec![BigInt(2)], vec![BigInt(1)]]
     );
 }
 
