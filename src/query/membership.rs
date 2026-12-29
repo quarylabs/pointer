@@ -94,7 +94,15 @@ pub(super) fn values_type(left: Type, right: Type) -> Type {
     }
 }
 
-pub(super) fn input_type(left: Type, right: Type) -> Type {
+pub(super) fn union_type(left: Type, right: Type) -> Type {
+    use Type::*;
+    match (left, right) {
+        (Text, t) | (t, Text) if !matches!(t, Mixed | TextList) => Text,
+        _ => input_type(left, right),
+    }
+}
+
+fn input_type(left: Type, right: Type) -> Type {
     use Type::*;
     match (left, right) {
         (Bool, t) | (t, Bool) if t.integer() || matches!(t, Float | Double) => t,
@@ -118,7 +126,9 @@ fn comparison_type(left: Type, right: Type) -> Result<Type> {
 
 pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
     match value {
-        Value::Bool(b) if ty != Type::Bool => Value::Int(i32::from(b)).cast(ty),
+        Value::Bool(b) if ty.integer() || matches!(ty, Type::Float | Type::Double) => {
+            Value::Int(i32::from(b)).cast(ty)
+        }
         Value::Text(s) if ty == Type::Bool => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "t" | "yes" | "y" | "1" => Ok(Value::Bool(true)),
             "false" | "f" | "no" | "n" | "0" => Ok(Value::Bool(false)),

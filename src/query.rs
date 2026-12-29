@@ -1664,7 +1664,7 @@ impl Catalog {
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
                     *ty = if q.membership {
-                        membership::input_type(*ty, other)
+                        membership::union_type(*ty, other)
                     } else {
                         ty.common(other)
                     };
@@ -1685,7 +1685,8 @@ impl Catalog {
                     return Err("incompatible IN input types".into());
                 }
                 if matches!(ty, Type::BigInt | Type::HugeInt)
-                    || q.membership && matches!(ty, Type::Int | Type::Float | Type::Double)
+                    || q.membership
+                        && matches!(ty, Type::Int | Type::Float | Type::Double | Type::Text)
                 {
                     for row in &mut result.rows {
                         if row[i].ty() != ty {

@@ -264,3 +264,15 @@ fn qualify_scopes_are_independent_across_membership() {
         .unwrap();
     assert_eq!(out.rows, [vec![Int(1)]]);
 }
+
+#[test]
+fn union_text_columns_are_resolved_before_membership_projection() {
+    let out = Session::default()
+        .execute_one(
+            "select 1 in (select i from (select 1 as i, 'x' as v union all select 2, 3) t),
+                '3' in (select 'x' union all select 3),
+                'true' in (select 'x' union all select true)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true); 3]]);
+}
