@@ -12,6 +12,21 @@ fn strings<const N: usize>(values: [&str; N]) -> Vec<Value> {
 }
 
 #[test]
+fn restart_preserves_unicode_defaults() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute_one(
+        "create table t(id int, s varchar default reverse(substring_grapheme('é🦆x',1,2)))",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute_one("insert into t(id) values (1)").unwrap();
+    assert_eq!(
+        db.execute_one("select s from t").unwrap().rows,
+        [strings(["🦆é"])]
+    );
+}
+
+#[test]
 fn malformed_text_calls_reject_the_whole_batch_before_writes() {
     let mut db = Session::default();
     db.execute_one("create table t(i int)").unwrap();

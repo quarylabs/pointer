@@ -133,13 +133,29 @@ impl Parser {
                 args.push(self.expr(0, depth)?);
             } else {
                 while self.eat(Token::Comma) {
-                    args.push(self.expr(0, depth)?);
+                    let arg = self.expr(0, depth)?;
+                    args.push(match (function, arg) {
+                        (TextFn::Repeat, literal @ Expr::Literal(Value::Text(_))) => {
+                            Expr::Cast(Box::new(literal), Type::BigInt, false)
+                        }
+                        (_, arg) => arg,
+                    });
                 }
             }
             self.expect(Token::RParen)?;
         }
         self.invalid_text_arity |= function.check_arity(args.len()).is_err();
         Ok(Expr::TextCall(function, args))
+    }
+}
+
+impl Expr {
+    pub(super) fn can_fold_text_null(&self) -> bool {
+        matches!(self, Self::TextCall(function, args) if function.ty() != Type::BigInt && args.iter().any(|arg| match arg {
+            Self::Literal(Value::Null) => true,
+            Self::Cast(inner, ..) => matches!(**inner, Self::Literal(Value::Null)),
+            _ => false,
+        }))
     }
 }
 
@@ -235,7 +251,7 @@ impl TextFn {
 
     pub fn check_type(self, i: usize, ty: Type) -> Result<()> {
         let valid = match (self, i) {
-            (Self::Repeat, 1) => ty.integer(),
+            (Self::Repeat, 1) => ty.integer() && ty != Type::HugeInt,
             (Self::Chr, 0) | (Self::LPad | Self::RPad, 1) => matches!(
                 ty,
                 Type::TinyInt | Type::SmallInt | Type::Int | Type::UTinyInt | Type::USmallInt
@@ -259,6 +275,19 @@ impl TextFn {
 
     pub fn eval(self, args: &[Expr], row: &[Value]) -> Result<Value> {
         use Value::{BigInt, Bool, Null, Text};
+        if matches!(self, Self::Length | Self::BitLength) {
+            let value = match &args[0] {
+                Expr::Slot(i) => &row[*i],
+                Expr::Literal(v) => v,
+                arg => &arg.eval(row)?,
+            };
+            return match value {
+                Null => Ok(Null),
+                Text(s) if matches!(self, Self::Length) => Ok(BigInt(s.chars().count() as i64)),
+                Text(s) => Ok(BigInt(s.len() as i64 * 8)),
+                _ => Err(format!("invalid arguments to {self:?}").into()),
+            };
+        }
         let mut values = [Null, Null, Null];
         for (i, arg) in args.iter().enumerate() {
             values[i] = arg.eval(row)?;

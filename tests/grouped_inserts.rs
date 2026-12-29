@@ -91,6 +91,24 @@ fn concat_skips_nulls_and_binds_arguments() {
 }
 
 #[test]
+fn concat_default_keeps_expression_and_evaluates_on_insert() {
+    let mut db = Session::default();
+    db.execute(
+        "create table labels(id int, v varchar default concat('a', null, 2));
+         insert into labels(id) values (1);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("describe labels").unwrap().rows[1][4],
+        Text("concat('a', NULL, 2)".into())
+    );
+    assert_eq!(
+        db.execute_one("select v from labels").unwrap().rows,
+        [vec![Text("a2".into())]]
+    );
+}
+
+#[test]
 fn distinct_compares_numeric_keys_at_the_bound_width() {
     let mut db = Session::default();
     assert_eq!(db.execute_one(
@@ -158,5 +176,25 @@ fn maximum_keeps_the_bound_double_width_for_downstream_arithmetic() {
             "select x // 2 from (select max(v) as x from (values (0,1.5),(0,5)) t(k,v) {group})"
         );
         assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Real(2.5)]]);
+    }
+}
+
+#[test]
+fn integer_predicates_and_concat_preserve_width_nulls_and_errors() {
+    let mut db = Session::default();
+    db.execute("create table t(i bigint); insert into t values (-7),(null),(9);")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select concat('x', (i+1)//2, i%0) from t where i%3 <> 0")
+            .unwrap()
+            .rows,
+        [vec![Text("x-3".into())]]
+    );
+    for sql in [
+        "select concat(i//0) from t",
+        "select i from t where i+9223372036854775807 > 0",
+        "select concat(2147483647+1) from t",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
