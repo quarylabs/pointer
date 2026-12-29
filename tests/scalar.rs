@@ -1672,3 +1672,72 @@ fn correlated_average_resets_per_row_and_limits_the_result() {
         ]
     );
 }
+
+#[test]
+fn derived_union_sum_binds_every_arm_per_row() {
+    let mut db = Session::default();
+    for arms in [
+        "select o.i union all select 1 union all select 2",
+        "select 1 union all select o.i union all select 2",
+        "select 1 union all select 2 union all select o.i",
+    ] {
+        let result = db
+            .execute_one(&format!(
+                "select (select sum(x) from ({arms}) u(x))
+             from (values (null), (1), (2), (3)) o(i)"
+            ))
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            [
+                vec![HugeInt(3)],
+                vec![HugeInt(4)],
+                vec![HugeInt(5)],
+                vec![HugeInt(6)]
+            ]
+        );
+    }
+}
+
+#[test]
+fn derived_union_uses_arm_scopes_and_limits_the_sum_not_the_inputs() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select
+            (select sum(u.x) from (select i from (values (7),(8)) l(i)
+              union all select o.i union all select i) u(x) limit 1),
+            (select sum(x) from (select o.i as x union all select o.i where false) u),
+            (select sum(x) from (select o.i union all select 3) u(x) limit 0),
+            (select sum(x) from (select i from (values (4),(5)) l(i) where i > o.i
+              union all select o.i where false) u(x)),
+            (select sum(x) from (select o.i from (values (8)) o(i) union all select o.i) u(x)),
+            (select sum(x) from (select o.i union all select 0.5::double) u(x))
+         from (values (1),(6),(null)) o(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![
+                HugeInt(17),
+                HugeInt(1),
+                Null,
+                HugeInt(9),
+                HugeInt(9),
+                Real(1.5)
+            ],
+            vec![HugeInt(27), HugeInt(6), Null, Null, HugeInt(14), Real(6.5)],
+            vec![HugeInt(15), Null, Null, Null, HugeInt(8), Real(0.5)],
+        ]
+    );
+    assert!(
+        db.execute_one(
+            "select (select sum(x) from (select o.i union all select missing) u(x) limit 0)
+         from (values (1)) o(i) where false"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unknown column missing")
+    );
+}

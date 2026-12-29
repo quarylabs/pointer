@@ -70,6 +70,9 @@ LIMIT and scalar cardinality apply per target row. For example,
 Scalar MIN, MAX and non-DISTINCT AVG can reference outer columns in their WHERE clause.
 The argument may combine columns from multiple inner sources. Each outer row
 gets the aggregate of matching non-NULL values, or NULL if none match.
+A scalar non-DISTINCT SUM over a single-column derived UNION ALL can reference
+outer columns in each simple SELECT arm's projection and WHERE. Each arm
+binds its local columns first. LIMIT applies to the resulting aggregate row.
 EXISTS skips unused SELECT expressions but retains
 predicates, sort keys, DISTINCT and UNION ALL projections. Simple constant
 CASE and IF conditions can discard scalar results in unreachable branches
@@ -78,7 +81,7 @@ EXISTS and NOT EXISTS also support outer columns in the WHERE and projection
 of a simple SELECT, including nested EXISTS. Inner columns shadow bare names;
 qualified names fall back to the outer row if the inner alias lacks that column.
 These probes scan a statement snapshot
-until the first true predicate, without evaluating the projection. No correlation
+until the first true predicate, without evaluating the projection. No other correlation
 inside FROM, inner JOIN conditions, grouped, other aggregate, ordered, DISTINCT, QUALIFY, OFFSET or set queries.
 CONCAT accepts one or more arguments and skips NULLs, returning an empty string if all are NULL.
 Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
