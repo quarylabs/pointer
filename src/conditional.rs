@@ -121,7 +121,7 @@ pub(super) fn result_type<'a>(
     // Preserve declared types unless a strict text call must fold to NULL to bind.
     let infer = |fold_nulls: bool| {
         args.clone()
-            .filter(|x| !fold_nulls || !x.is_null_text_call())
+            .filter(|x| !fold_nulls || !x.can_fold_text_null())
             .map(|x| super::InferredType::of(x, columns))
             .reduce(super::InferredType::combine)
             .unwrap_or(super::InferredType::Typed(Type::Null))

@@ -3,8 +3,8 @@ use super::{Expr, Result, Type, Value};
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 impl Expr {
-    pub(super) fn is_null_text_call(&self) -> bool {
-        matches!(self, Self::TextCall(_, args) if args.iter().any(|arg| match arg {
+    pub(super) fn can_fold_text_null(&self) -> bool {
+        matches!(self, Self::TextCall(function, args) if function.ty() != Type::BigInt && args.iter().any(|arg| match arg {
             Self::Literal(Value::Null) => true,
             Self::Cast(inner, _) => matches!(**inner, Self::Literal(Value::Null)),
             _ => false,
