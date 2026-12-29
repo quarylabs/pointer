@@ -43,8 +43,13 @@ impl Input {
             && sources.is_empty()
             && let [Item::Expression(expr, _)] = items.as_slice()
             && matches!(expr, Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_))
-            && expr.literal_expression()
         {
+            if !expr.literal_expression() {
+                // Nested scalar types aren't available until materialization.
+                self.unused |=
+                    !q.inputs.is_empty() && matches!(prior, [Expr::Literal(Value::Int(_))]);
+                return;
+            }
             // An implicit widening cast also keeps the scalar projection live.
             // A lone integer literal can instead adopt the scalar's width.
             let ty = expr.ty(&[]);

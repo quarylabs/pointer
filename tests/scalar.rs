@@ -552,3 +552,22 @@ fn skipped_pagination_binds_without_raising_conversion_errors() {
         [[Null]]
     );
 }
+
+#[test]
+fn nested_coalesce_arithmetic_preserves_cardinality_when_widened() {
+    let mut db = Session::default();
+    let scalar = "(select (select 1 from range(2))+1)";
+    assert_eq!(
+        db.execute_one(&format!("select coalesce(1,{scalar})"))
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+    for prior in ["1::bigint", "null"] {
+        assert!(
+            db.execute_one(&format!("select coalesce({prior},{scalar})"))
+                .unwrap_err()
+                .contains("More than one row")
+        );
+    }
+}
