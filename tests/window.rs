@@ -198,18 +198,13 @@ fn prepared_qualify_rebinds_parameters_before_limited_table_sort() {
          prepare q as select i, rank() over (order by i) as r from t qualify r = ?",
     )
     .unwrap();
+    use pointer::Value::{BigInt, Int};
     for (sql, expected) in [
-        ("execute p(2)", vec![3]),
-        ("execute p(1)", vec![4]),
-        ("execute q(3)", vec![2, 3]),
+        ("execute p(2)", vec![BigInt(3)]),
+        ("execute p(1)", vec![BigInt(4)]),
+        ("execute q(3)", vec![BigInt(2), Int(3)]),
     ] {
-        assert_eq!(
-            db.execute_one(sql).unwrap().rows,
-            [expected
-                .into_iter()
-                .map(pointer::Value::Int)
-                .collect::<Vec<_>>()]
-        );
+        assert_eq!(db.execute_one(sql).unwrap().rows, [expected]);
     }
 }
 
@@ -251,6 +246,25 @@ fn qualify_disjunction_binds_regex_alias_after_hidden_rank() {
          qualify row_number() over (order by s) = 1 or regexp_matches(label, '^c')
          order by label",
         &["a", "c"],
+    );
+}
+
+#[test]
+fn qualify_like_binds_source_after_hidden_rank() {
+    check(
+        "select cast(s as int) as n from (values ('1'), ('bad'), ('3')) t(s)
+         qualify (row_number() over () = 1 and n > 0) or s like '3'",
+        &["1", "3"],
+    );
+}
+
+#[test]
+fn qualify_ilike_binds_aliases_in_all_operands() {
+    check(
+        "select s as label, 'a!_%' as pat, '!' as esc
+         from (values ('A_b'), ('abc'), (null)) t(s)
+         qualify row_number() over () > 0 and label ilike alias.pat escape esc",
+        &["A_b,a!_%,!"],
     );
 }
 

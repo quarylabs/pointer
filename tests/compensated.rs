@@ -36,10 +36,10 @@ fn cancellation_and_counts_are_independent_per_group_and_projection() {
     assert_eq!(
         out.rows,
         [
-            vec![Int(0), Null, Null, Null, Int(0)],
-            vec![Int(1), Real(1.0), Real(1.0 / 3.0), Int(-1), Int(3)],
-            vec![Int(2), Real(2.0), Real(0.5), Int(-2), Int(4)],
-            vec![Int(3), Null, Null, Null, Int(0)],
+            vec![Int(0), Null, Null, Null, BigInt(0)],
+            vec![Int(1), Real(1.0), Real(1.0 / 3.0), Int(-1), BigInt(3)],
+            vec![Int(2), Real(2.0), Real(0.5), Int(-2), BigInt(4)],
+            vec![Int(3), Null, Null, Null, BigInt(0)],
         ]
     );
 }
@@ -102,7 +102,21 @@ fn distinct_on_another_aggregate_does_not_filter_compensated_inputs() {
             "SELECT sum(DISTINCT x), fsum(x), favg(x) FROM (VALUES (2), (2), (5), (NULL)) t(x)",
         )
         .unwrap();
-    assert_eq!(out.rows, [vec![Int(7), Real(9.0), Real(3.0)]]);
+    assert_eq!(out.rows, [vec![HugeInt(7), Real(9.0), Real(3.0)]]);
+}
+
+#[test]
+fn wide_inputs_and_casts_work_alongside_ordinary_reductions() {
+    let out = Session::default()
+        .execute_one(
+            "SELECT fsum(i::HUGEINT)::BIGINT, favg(i), avg(i), count(i), sum(distinct i)
+             FROM range(4) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![BigInt(6), Real(1.5), Real(1.5), BigInt(4), HugeInt(6)]]
+    );
 }
 
 #[test]
