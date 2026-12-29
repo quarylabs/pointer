@@ -168,6 +168,20 @@ fn mixed_unsigned_derived_columns_use_double_before_arithmetic() {
 }
 
 #[test]
+fn membership_compares_adjacent_unsigned_values_exactly() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select 340282366920938463463374607431768211455::uhugeint in
+             (values (340282366920938463463374607431768211454::uhugeint))"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(false)]]
+    );
+}
+
+#[test]
 fn unsigned_literals_and_distinct_sums_keep_their_bound_types() {
     let mut db = Session::default();
     assert_eq!(

@@ -14,7 +14,7 @@ mod transaction;
 use text::TextFn;
 mod value;
 mod variables;
-use query::StoredTable;
+use query::{StoredTable, membership};
 use sqlparser::{
     dialect::DuckDbDialect,
     tokenizer::{Token, Tokenizer},
@@ -58,6 +58,9 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    inputs: Vec<membership::Input>,
+    query_depth: u8,
+    outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
@@ -110,7 +113,10 @@ impl Parser {
         }
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
-        if depth > 64 {
+        self.parse_expr(min, depth, false)
+    }
+    fn parse_expr(&mut self, min: u8, depth: u8, stop_at_in: bool) -> Result<Expr> {
+        if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
         let mut left = if let Some(slot) = self.qualify_window()? {
@@ -184,7 +190,7 @@ impl Parser {
             self.expect(Token::RParen)?;
             Expr::Numeric(function, args, Type::Null)
         } else if self.function("position") {
-            let needle = self.expr(0, depth + 1)?;
+            let needle = self.parse_expr(0, depth + 1, true)?;
             self.require("in")?;
             let haystack = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -294,6 +300,13 @@ impl Parser {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
+            } else if stop_at_in && self.at_keyword(0, "in") {
+                break;
+            } else if min <= 4
+                && (self.at_keyword(0, "in")
+                    || self.at_keyword(0, "not") && self.at_keyword(1, "in"))
+            {
+                left = self.membership(left, depth)?;
             } else if min <= 4
                 && let Some(op) = self.like_operator()?
             {
@@ -428,6 +441,7 @@ enum Expr {
     TextCall(TextFn, Vec<Expr>),
     Cast(Box<Expr>, Type, bool),
     Binary(Box<Expr>, Token, Box<Expr>),
+    In(Box<membership::Predicate>),
     Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
@@ -487,6 +501,7 @@ impl Expr {
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
                 x.depends_only_on(slot)
             }
+            Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
@@ -505,6 +520,10 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::In(p) => p.bind(
+                |x| x.bind_scope(names, aliases, offset, input_width, columns),
+                columns,
+            )?,
             Self::Case(case) => case.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -705,7 +724,7 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::Like(..) => Type::Bool,
+            Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
@@ -782,6 +801,9 @@ impl Expr {
     }
 
     fn matches_filter(&self, row: &[Value], allow_numeric: bool) -> Result<bool> {
+        if let Self::In(p) = self {
+            return Ok(p.eval(row, true)? == Value::Bool(true));
+        }
         if let Some((slot, key)) = self.integer_equality()
             && let Value::Int(value) = row[slot]
         {
@@ -871,6 +893,7 @@ impl Expr {
             }
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}").into()),
+            Self::In(p) => p.eval(row, false),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Variable(slot) | Self::Parameter(slot) => {
@@ -977,6 +1000,9 @@ impl Session {
                 continue;
             }
             let stmt = parser.command()?;
+            if !parser.inputs.is_empty() {
+                return Err("IN subqueries require a query or mutation".into());
+            }
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }

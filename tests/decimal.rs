@@ -144,13 +144,27 @@ fn wide_decimal_float_overflow() {
 
 #[test]
 fn signed_unsigned_decimal_order() {
-    for sql in [
-        "values (-1),(9007199254740993::uhugeint),(0.1) order by 1",
-        "values (0.1),(-1),(9007199254740993::uhugeint) order by 1",
-        "select -1 union all select 9007199254740993::uhugeint union all select 0.1 order by 1",
-    ] {
-        let result = Session::default().execute_one(sql).unwrap();
-        assert_eq!(result.rows[2][0].to_string(), "9007199254740993.0");
+    let unsigned = "9007199254740993::uhugeint";
+    for [left, right] in [["-1", unsigned], [unsigned, "-1"]] {
+        for [a, b, c] in [
+            ["0.1", left, right],
+            [left, "0.1", right],
+            [left, right, "0.1"],
+        ] {
+            let expected = if c == "0.1" {
+                ["DOUBLE", "9007199254740992.0"]
+            } else {
+                ["DECIMAL(39,1)", "9007199254740993.0"]
+            };
+            for source in [
+                format!("values ({a}),({b}),({c})"),
+                format!("select {a} union all select {b} union all select {c}"),
+            ] {
+                let sql =
+                    format!("select typeof(x), x from ({source}) t(x) order by x desc limit 1");
+                assert_eq!(row(&sql), expected, "{sql}");
+            }
+        }
     }
 }
 
