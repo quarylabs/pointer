@@ -290,6 +290,13 @@ impl SortKey {
     }
 }
 impl<C> SortKey<C> {
+    fn comparison_type(&self, ty: Type) -> Result<Type> {
+        match self.collation {
+            Some(c) => c.apply(ty),
+            None => Ok(ty),
+        }
+    }
+
     fn compare_as(&self, a: &Value, b: &Value, ty: Type) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
@@ -1398,10 +1405,7 @@ fn order_by<'a>(
             {
                 value.compare(sample.get_or_insert(value))?;
             }
-            let ty = match key.collation {
-                Some(c) => c.apply(types[slot])?,
-                None => types[slot],
-            };
+            let ty = key.comparison_type(types[slot])?;
             keys.push((slot, key, ty));
         }
     }
@@ -1517,12 +1521,13 @@ impl Catalog {
                 if table.types[slots[i]] == Type::TextList {
                     return None;
                 }
-                keys.push((slots[i], key));
+                let ty = key.comparison_type(table.types[slots[i]]).ok()?;
+                keys.push((slots[i], key, ty));
             }
         }
         let page = page_indices(rows.len(), offset, limit, |&a, &b| {
-            for &(i, key) in &keys {
-                let ord = key.compare_as(&rows[a][i], &rows[b][i], table.types[i]);
+            for &(i, key, ty) in &keys {
+                let ord = key.compare_as(&rows[a][i], &rows[b][i], ty);
                 if !ord.is_eq() {
                     return ord;
                 }

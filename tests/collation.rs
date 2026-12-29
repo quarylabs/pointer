@@ -197,3 +197,18 @@ fn collated_keys_work_with_conditionals_using_and_arg_extremes() {
         [["5"]]
     );
 }
+
+#[test]
+fn projected_page_honors_explicit_sort_collation() {
+    let mut db = Session::default();
+    db.execute("CREATE TABLE t(s VARCHAR, i INT); INSERT INTO t VALUES ('Z', 1), ('a', 2)")
+        .unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT s FROM t ORDER BY s COLLATE nocase LIMIT 1"),
+        [["a"]]
+    );
+    assert!(
+        db.execute_one("SELECT i FROM t ORDER BY i COLLATE nocase LIMIT 1")
+            .is_err()
+    );
+}
