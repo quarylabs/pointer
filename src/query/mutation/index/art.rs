@@ -103,7 +103,13 @@ impl Children {
 }
 
 impl Art {
-    pub(super) fn insert(&mut self, mut key: &[u8], id: u64) {
+    pub(super) fn insert(
+        &mut self,
+        mut key: &[u8],
+        id: u64,
+    ) -> Result<(), std::collections::TryReserveError> {
+        // One split and one leaf at most, including the initial root.
+        self.nodes.try_reserve(2)?;
         if self.nodes.is_empty() {
             self.nodes.push(Node::default());
         }
@@ -126,8 +132,9 @@ impl Art {
                 self.nodes[at].children.insert(edge, next);
             }
             let Some((&edge, rest)) = key[shared..].split_first() else {
+                self.nodes[at].ids.try_reserve(1)?;
                 self.nodes[at].ids.push(id);
-                return;
+                return Ok(());
             };
             if let Some(next) = self.nodes[at].children.get(edge) {
                 at = next;
@@ -140,7 +147,7 @@ impl Art {
                     ..Node::default()
                 });
                 self.nodes[at].children.insert(edge, next);
-                return;
+                return Ok(());
             }
         }
     }
@@ -166,7 +173,7 @@ mod tests {
     fn split_prefixes_and_promote_all_fanouts() {
         let mut tree = Art::default();
         for b in 0..=255u8 {
-            tree.insert(&[b, 0, 1, 2], u64::from(b));
+            tree.insert(&[b, 0, 1, 2], u64::from(b)).unwrap();
             match b {
                 3 => assert!(matches!(tree.nodes[0].children, Children::Four(_))),
                 15 => assert!(matches!(tree.nodes[0].children, Children::Sixteen(_))),
@@ -176,10 +183,10 @@ mod tests {
             }
         }
         for b in 0..=255u8 {
-            tree.insert(&[b, 0, 1, 3], 256);
+            tree.insert(&[b, 0, 1, 3], 256).unwrap();
             assert_eq!(tree.get(&[b, 0, 1]), None);
-            tree.insert(&[b, 0], 257);
-            tree.insert(&[b, 0, 1, 2], 258);
+            tree.insert(&[b, 0], 257).unwrap();
+            tree.insert(&[b, 0, 1, 2], 258).unwrap();
             assert_eq!(tree.get(&[b, 0]), Some([257].as_slice()));
             assert_eq!(
                 tree.get(&[b, 0, 1, 2]),
