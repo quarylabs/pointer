@@ -603,3 +603,22 @@ fn later_coalesce_arguments_can_widen_scalar_projections() {
         assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]]);
     }
 }
+
+#[test]
+fn coalesce_skips_wrapped_scalar_arithmetic_unless_widened() {
+    let mut db = Session::default();
+    for expr in [
+        "(select 2147483647+1)+1",
+        "abs((select 2147483647+1))",
+        "1+(select 1 from range(2))",
+    ] {
+        let sql = format!("select coalesce(1,{expr})");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]], "{sql}");
+        for sql in [
+            format!("select coalesce(1::bigint,{expr})"),
+            format!("select coalesce(null,{expr})"),
+        ] {
+            assert!(db.execute_one(&sql).is_err(), "{sql}");
+        }
+    }
+}

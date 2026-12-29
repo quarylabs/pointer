@@ -21,7 +21,11 @@ pub(crate) struct Input {
     pub(crate) unused: bool,
 }
 
-impl Query {
+struct ProjectionScope<'a> {
+    inputs: &'a [Input],
+}
+
+impl ProjectionScope<'_> {
     // Only infer types that are independent of source columns before binding.
     fn projection_type(&self, expr: &Expr) -> Option<Type> {
         use super::{Item, Term};
@@ -45,7 +49,10 @@ impl Query {
                 let [Item::Expression(value, _)] = items.as_slice() else {
                     return None;
                 };
-                nested.query.projection_type(value)
+                ProjectionScope {
+                    inputs: &nested.query.inputs,
+                }
+                .projection_type(value)
             }
             _ => None,
         }
@@ -53,43 +60,43 @@ impl Query {
 }
 
 impl Input {
-    // DuckDB can inline arithmetic from a single dummy row into COALESCE.
-    // Cast projections and relational inputs still execute independently.
-    pub(crate) fn prune_coalesce_projection(&mut self, prior: &[Expr], later: &[Expr]) {
+    fn inline_arithmetic(&self) -> bool {
         use super::{Item, Term};
         let q = &self.query;
-        if matches!(self.target, Target::Scalar(_))
+        matches!(self.target, Target::Scalar(_))
             && q.order.is_empty()
             && q.offset.is_none()
-            && let [
-                Term::Select {
-                    distinct: false,
-                    sources,
-                    items,
-                    filter: None,
-                    group: None,
-                    qualify: None,
-                },
-            ] = q.terms.as_slice()
-            && sources.is_empty()
-            && let [Item::Expression(expr, _)] = items.as_slice()
-            && matches!(expr, Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_))
-            && let Some(ty) = q.projection_type(expr)
-        {
-            // An implicit widening cast also keeps the scalar projection live.
-            // A lone integer literal can instead adopt the scalar's width.
-            let inline = match prior {
-                [Expr::Literal(v)] if ty.integer() && v.integer().is_some() => {
-                    v.clone().cast(ty).is_ok()
-                }
-                _ => prior
-                    .iter()
-                    .all(|x| x.literal_expression() && ty.common(x.ty(&[])) == ty),
-            };
-            self.unused |= inline
-                && later
-                    .iter()
-                    .all(|arg| arg.literal_expression() && ty.common(arg.ty(&[])) == ty);
+            && matches!(q.terms.as_slice(), [Term::Select {
+                distinct: false, sources, items, filter: None, group: None, qualify: None,
+            }] if sources.is_empty() && matches!(items.as_slice(),
+                [Item::Expression(Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_), _)]))
+    }
+
+    pub(crate) fn prune_coalesce(inputs: &mut [Self], args: &[Expr], index: usize) {
+        let arg = &args[index];
+        // Arithmetic can be skipped in the argument itself, or in a scalar
+        // projection inlined from a single dummy row.
+        match arg {
+            Expr::Scalar(_) if inputs.len() == 1 && inputs[0].inline_arithmetic() => (),
+            Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_) => (),
+            _ => return,
+        }
+        let Some(ty) = (ProjectionScope { inputs }).projection_type(arg) else {
+            return;
+        };
+        // Widening keeps the argument live. A lone leading integer literal
+        // can instead adopt its width.
+        let fits = |x: &Expr| x.literal_expression() && ty.common(x.ty(&[])) == ty;
+        let inline = match &args[..index] {
+            [Expr::Literal(v)] if ty.integer() && v.integer().is_some() => {
+                v.clone().cast(ty).is_ok()
+            }
+            prior => prior.iter().all(fits),
+        };
+        if inline && args[index + 1..].iter().all(fits) {
+            for input in inputs {
+                input.unused = true;
+            }
         }
     }
 
