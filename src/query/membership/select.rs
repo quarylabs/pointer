@@ -30,6 +30,7 @@ pub(super) struct Select {
     aliases: Vec<String>,
     width: usize,
     derived: bool,
+    unused: bool,
 }
 
 impl Scan {
@@ -39,7 +40,7 @@ impl Scan {
         }
         match source.relation {
             Relation::Derived(q) if Select::supported(&q) => {
-                let mut select = Select::prepare(catalog, q)?;
+                let mut select = Select::prepare(catalog, q, false)?;
                 select.derived = true;
                 select.alias = source.alias;
                 select.aliases = source.columns;
@@ -90,8 +91,9 @@ impl Select {
             if items.iter().all(|i| matches!(i, Item::Expression(..) | Item::Star | Item::QualifiedStar(_))))
     }
 
-    fn prepare(catalog: &Catalog, mut q: Query) -> Result<Self> {
-        for input in q.inputs {
+    fn prepare(catalog: &Catalog, mut q: Query, unused: bool) -> Result<Self> {
+        for mut input in q.inputs {
+            input.unused |= unused && input.projected;
             input.materialize(catalog)?;
         }
         let Some(Term::Select {
@@ -130,6 +132,7 @@ impl Select {
             aliases: vec![],
             width: 0,
             derived: false,
+            unused,
         })
     }
 
@@ -261,6 +264,9 @@ impl Select {
             {
                 continue;
             }
+            if self.unused {
+                continue;
+            }
             let values = self
                 .projection
                 .iter()
@@ -284,10 +290,10 @@ pub(super) enum ColumnData {
     Deferred(Box<Select>),
 }
 impl ColumnData {
-    pub(super) fn new(catalog: &Catalog, q: Query) -> Result<Self> {
+    pub(super) fn new(catalog: &Catalog, q: Query, unused: bool) -> Result<Self> {
         let q = super::ungroup(q);
         let (columns, rows) = if Select::supported(&q) {
-            match Select::prepare(catalog, q)?.fold(catalog.schema_only)? {
+            match Select::prepare(catalog, q, unused)?.fold(catalog.schema_only)? {
                 Scan::Derived(select) => return Ok(Self::Deferred(select)),
                 Scan::Fixed(input) => {
                     let input = Arc::unwrap_or_clone(input);
@@ -295,7 +301,11 @@ impl ColumnData {
                 }
             }
         } else {
-            let table = catalog.query(q)?;
+            let table = if unused {
+                catalog.query_for_destination(q, super::Destination::Exists, None)?
+            } else {
+                catalog.query(q)?
+            };
             (table.types, table.data.rows)
         };
         Ok(Self::Values(

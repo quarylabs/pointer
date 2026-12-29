@@ -499,3 +499,16 @@ fn grouping_parentheses_preserve_correlated_membership_scope() {
         .unwrap();
     assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
 }
+
+#[test]
+fn unused_membership_still_checks_inner_predicates() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one("select exists(select 1 in (select cast('bad' as int)))")
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true)]]);
+    assert!(
+        db.execute_one("select exists(select 1 in (select 1 where cast('bad' as int)=1))")
+            .is_err()
+    );
+}

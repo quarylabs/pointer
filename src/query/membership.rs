@@ -1,5 +1,7 @@
 mod select;
-use super::{Catalog, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value};
+use super::{
+    Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
+};
 use select::{ColumnData, Select};
 use std::sync::{Arc, OnceLock};
 
@@ -17,6 +19,8 @@ enum Target {
 pub(crate) struct Input {
     query: Query,
     target: Target,
+    pub(super) projected: bool,
+    pub(crate) unused: bool,
 }
 
 impl Input {
@@ -26,11 +30,15 @@ impl Input {
                 .set(Prepared::new(catalog, self.query)?)
                 .map_err(|_| "repeated EXISTS input".into()),
             Target::Scalar(cell) => {
-                let table = catalog.query(self.query)?;
+                let table = if self.unused {
+                    catalog.query_for_destination(self.query, Destination::Exists, None)?
+                } else {
+                    catalog.query(self.query)?
+                };
                 let [ty] = table.types.as_slice() else {
                     return Err("scalar subquery must return one column".into());
                 };
-                if table.data.rows.len() > 1 {
+                if !self.unused && table.data.rows.len() > 1 {
                     return Err(
                         "More than one row returned by a subquery used as an expression".into(),
                     );
@@ -50,7 +58,7 @@ impl Input {
                     .map_err(|_| "repeated scalar input".into())
             }
             Target::Membership(column) => column
-                .set(ColumnData::new(catalog, self.query)?)
+                .set(ColumnData::new(catalog, self.query, self.unused)?)
                 .map_err(|_| "repeated IN input".into()),
         }
     }
@@ -130,12 +138,19 @@ impl Parser {
             self.inputs.push(Input {
                 query,
                 target: Target::Exists(cell.clone()),
+                projected: false,
+                unused: false,
             });
             return Ok(Expr::Exists(cell));
         }
         let cell = Scalar::default();
         let target = Target::Scalar(cell.clone());
-        self.inputs.push(Input { query, target });
+        self.inputs.push(Input {
+            query,
+            target,
+            projected: false,
+            unused: false,
+        });
         Ok(Expr::Scalar(cell))
     }
 
@@ -152,6 +167,8 @@ impl Parser {
             self.inputs.push(Input {
                 query,
                 target: Target::Membership(column.clone()),
+                projected: false,
+                unused: false,
             });
             Candidates::Query(column)
         } else {
@@ -442,13 +459,12 @@ impl Prepared {
     fn new(catalog: &Catalog, mut query: Query) -> Result<Self> {
         use super::{Item, Term};
         query = ungroup(query);
-        // Keep the full executor for shapes where grouping or set operations
-        // can change cardinality, or ORDER BY needs output-name resolution.
         if !Select::supported(&query) {
-            let table = catalog.query(query)?;
+            let table = catalog.query_for_destination(query, Destination::Exists, None)?;
             return Ok(Self::Constant(!table.data.rows.is_empty()));
         }
-        for input in query.inputs {
+        for mut input in query.inputs {
+            input.unused |= input.projected;
             input.materialize(catalog)?;
         }
         let Some(Term::Select {
@@ -552,16 +568,10 @@ impl Probe {
         }
     }
 
-    // Preserve eager projection errors for uncorrelated inputs.
     fn materialize(&self, rows: &[crate::Row]) -> Result<bool> {
         let mut found = false;
         for row in rows {
-            if self.matches(row)? {
-                for expr in &self.projection {
-                    expr.eval(row)?;
-                }
-                found = true;
-            }
+            found |= self.matches(row)?;
         }
         Ok(found && !self.limit_zero)
     }

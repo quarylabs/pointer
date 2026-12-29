@@ -184,6 +184,18 @@ pub(super) enum Statement {
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Destination {
+    Read,
+    Insert,
+    Exists,
+}
+
+enum Projection<'a> {
+    All { prior_rows: usize },
+    Exists(&'a [SortKey]),
+}
+
 #[derive(Default)]
 pub(super) struct Query {
     inputs: Vec<membership::Input>,
@@ -1105,6 +1117,7 @@ impl Parser {
                 if distinct && self.keyword("on") {
                     return Err("DISTINCT ON is not supported".into());
                 }
+                let projection_start = self.inputs.len();
                 let mut items = vec![];
                 loop {
                     if implicit_star {
@@ -1132,6 +1145,7 @@ impl Parser {
                         break;
                     }
                 }
+                let projection_end = self.inputs.len();
                 let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
                 let sources = match (leading.is_empty(), sources.is_empty()) {
@@ -1145,13 +1159,19 @@ impl Parser {
                 } else {
                     None
                 };
+                let qualify = self.qualify()?;
+                if !distinct && qualify.is_none() {
+                    for input in &mut self.inputs[projection_start..projection_end] {
+                        input.projected = true;
+                    }
+                }
                 terms.push(Term::Select {
                     distinct,
                     items,
                     sources,
                     filter,
                     group,
-                    qualify: self.qualify()?,
+                    qualify,
                 });
             }
             if !self.keyword("union") {
@@ -1678,7 +1698,9 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let data = self.query_for_destination(q, true, None)?.data;
+                let data = self
+                    .query_for_destination(q, Destination::Insert, None)?
+                    .data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1714,16 +1736,23 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, false, None)
+        self.query_for_destination(q, Destination::Read, None)
     }
 
     fn query_for_destination(
         &self,
         mut q: Query,
-        inserting: bool,
+        destination: Destination,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
-        for input in std::mem::take(&mut q.inputs) {
+        for mut input in std::mem::take(&mut q.inputs) {
+            if destination == Destination::Exists
+                && q.order.is_empty()
+                && q.terms.len() == 1
+                && input.projected
+            {
+                input.unused = true;
+            }
             input.materialize(self)?;
         }
         let limit = q
@@ -1788,7 +1817,13 @@ impl Catalog {
                 data,
             } = match term {
                 Term::Grouped(query) => {
-                    self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
+                    let inner =
+                        if !union && q.order.is_empty() && destination == Destination::Exists {
+                            Destination::Exists
+                        } else {
+                            Destination::Read
+                        };
+                    self.query_for_destination(*query, inner, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
@@ -1832,9 +1867,16 @@ impl Catalog {
                     group,
                     qualify,
                 } => {
-                    // For DISTINCT the UNION size is only known after deduplication.
-                    let prior = if distinct { 0 } else { result.rows.len() };
-                    let mut table = self.select(items, sources, filter, group, qualify, prior)?;
+                    let projection = if destination == Destination::Exists && !distinct && !union {
+                        Projection::Exists(&q.order)
+                    } else {
+                        // DISTINCT only determines its contribution after deduplication.
+                        Projection::All {
+                            prior_rows: if distinct { 0 } else { result.rows.len() },
+                        }
+                    };
+                    let mut table =
+                        self.select(items, sources, filter, group, qualify, projection)?;
                     if distinct {
                         has_distinct = true;
                         let mut seen = HashSet::new();
@@ -1910,7 +1952,7 @@ impl Catalog {
             data: result,
         };
         // Resolve UNION types before rounding DISTINCT results for reads.
-        if has_distinct && !inserting {
+        if has_distinct && destination != Destination::Insert {
             table.promote_wide_doubles()?;
         }
         Ok(table)
@@ -2024,7 +2066,7 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        prior_rows: usize,
+        projection: Projection,
     ) -> Result<Table> {
         let mut types = vec![];
         validate_star_sources(&items, &sources)?;
@@ -2133,13 +2175,31 @@ impl Catalog {
                 }
             }
         }
+        // QUALIFY still evaluates referenced aliases itself. Only the final
+        // projection can omit values, and ORDER BY must keep its keys.
+        let (prior_rows, required) = match projection {
+            Projection::All { prior_rows } => (prior_rows, None),
+            Projection::Exists(order) => {
+                let mut keep = vec![false; exprs.len()];
+                for key in order {
+                    for slot in key.resolve(std::slice::from_ref(&out.names))? {
+                        keep[slot] = true;
+                    }
+                }
+                (0, Some(keep))
+            }
+        };
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
                 .try_reserve_exact(exprs.len())
                 .map_err(|_| "not enough memory for projection")?;
-            for expr in &exprs {
-                values.push(expr.eval(row)?);
+            for (i, expr) in exprs.iter().enumerate() {
+                values.push(if required.as_ref().is_some_and(|keep| !keep[i]) {
+                    Value::Null
+                } else {
+                    expr.eval(row)?
+                });
             }
             Ok(values)
         };
@@ -2173,6 +2233,19 @@ impl Catalog {
         }
         if self.schema_only {
             return Ok(Table { types, data: out });
+        }
+        if let Some(keep) = &required {
+            // Preserve the global aggregate row even with no live arguments.
+            let global = group.is_none() && !aggregates.is_empty();
+            aggregates.retain(|(slot, _, _)| keep[*slot]);
+            if global && aggregates.is_empty() {
+                for row in rows.iter() {
+                    if let Some(x) = &filter {
+                        x.matches_filter(row, true)?;
+                    }
+                }
+                return Ok(Table { types, data: out });
+            }
         }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
