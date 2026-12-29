@@ -65,12 +65,15 @@ and optional ESCAPE. Patterns match the entire value: `_` consumes one
 Unicode scalar, `%` any sequence. ESCAPE takes one byte or an empty string
 to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
-FULL, SEMI and ANTI JOIN with ON or USING (key, ...). Nested loops test candidate pairs before
-outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
+FULL, SEMI and ANTI JOIN with ON or USING (key, ...). Nested loops test up to
+one million pairs before outer join NULL padding and WHERE filtering.
+Above that threshold, INNER JOIN on a single equality between integer columns
+uses a hash lookup instead. The one-million-row limit applies to matches
+before WHERE filtering. SEMI and ANTI return only left
 columns. USING matches all listed keys by equality and emits each key once
 in its left position for * and bare references (right value for RIGHT,
 coalesced for FULL). Qualified columns and table.* retain both inputs.
-No lateral references, hash joins or filter pushdown.
+No lateral references or filter pushdown.
 
 String filters support NOT, regexp_matches (search) and regexp_full_match.
 regexp_extract returns one capture (default 0, constant index 0–9);

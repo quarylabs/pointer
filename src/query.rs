@@ -633,6 +633,21 @@ impl Input<'_> {
             self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
+            if kind == Join::Inner
+                && let [Expr::Binary(a, Token::Eq, b)] = predicates.as_slice()
+                && let (Expr::Slot(a), Expr::Slot(b)) = (&**a, &**b)
+            {
+                let (l, r) = (*a.min(b), *a.max(b));
+                if l < left_width
+                    && r >= left_width
+                    && self.columns[l].integer()
+                    && self.columns[r].integer()
+                {
+                    self.rows =
+                        Cow::Owned(integer_join(&self.rows, l, &right.rows, r - left_width)?);
+                    return Ok(());
+                }
+            }
             return Err("cross product limit".into());
         }
         let mut rows = vec![];
@@ -694,6 +709,44 @@ impl Input<'_> {
         self.rows = Cow::Owned(rows);
         Ok(())
     }
+}
+
+fn integer_join(
+    left: &[super::Row],
+    l: usize,
+    right: &[super::Row],
+    r: usize,
+) -> Result<Vec<super::Row>> {
+    let mut index = HashMap::<i128, Vec<&super::Row>>::new();
+    for row in right {
+        if let Some(key) = row[r].integer() {
+            index.entry(key).or_default().push(row);
+        }
+    }
+    let matches = |row: &super::Row| {
+        row[l]
+            .integer()
+            .and_then(|key| index.get(&key))
+            .map_or(&[][..], Vec::as_slice)
+    };
+    // Check duplicate fanout before allocating any joined rows.
+    let mut count = 0;
+    for row in left {
+        count += matches(row).len();
+        if count > MAX_PRODUCT_ROWS {
+            return Err("join result limit".into());
+        }
+    }
+    let mut rows = Vec::with_capacity(count);
+    for a in left {
+        for b in matches(a) {
+            let mut row = Vec::with_capacity(a.len() + b.len());
+            row.extend_from_slice(a);
+            row.extend_from_slice(b);
+            rows.push(row);
+        }
+    }
+    Ok(rows)
 }
 
 struct Source {

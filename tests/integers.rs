@@ -165,6 +165,56 @@ fn mixed_integer_keys_group_and_sort_without_rounding() {
 }
 
 #[test]
+fn large_integer_join_matches_before_filtering() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select count(*), sum(a.k)
+             from (select i%1000 as k from range(3000) t(i)) a
+             join (select j::int as k, j=7 as keep from range(1000) t(j)) b
+             on b.k=a.k where b.keep"
+        )
+        .unwrap()
+        .rows,
+        [vec![BigInt(3), HugeInt(21)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select a.i, b.j
+             from (select i, case when i=0 then null else i%1000 end as k from range(1002) t(i)) a
+             join (select j, case when j=0 then null else j%1000 end as k from range(1002) t(j)) b
+             using(k) where k=1 or k is null"
+        )
+        .unwrap()
+        .rows,
+        [
+            vec![BigInt(1), BigInt(1)],
+            vec![BigInt(1), BigInt(1001)],
+            vec![BigInt(1001), BigInt(1)],
+            vec![BigInt(1001), BigInt(1001)],
+        ]
+    );
+}
+
+#[test]
+fn large_integer_join_bounds_duplicate_fanout_and_rejects_same_side_keys() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select count(*) from (select 1 as k from range(1001)) a
+             join (select 1 as k from range(1000)) b using(k) where k=2"
+        )
+        .unwrap_err(),
+        "join result limit"
+    );
+    assert_eq!(
+        db.execute_one("select count(*) from range(1001) a(i) join range(1000) b(j) on i=i")
+            .unwrap_err(),
+        "cross product limit"
+    );
+}
+
+#[test]
 fn range_distance_and_step_do_not_overflow_bigint() {
     let mut db = Session::default();
     assert_eq!(
