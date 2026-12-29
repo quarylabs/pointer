@@ -158,20 +158,19 @@ pub(super) struct Sealed {
 }
 
 impl Sealed {
-    pub(super) fn read(&self, index: usize, row: &mut crate::Row) -> Result<()> {
+    pub(super) fn has_computed_tail(&self) -> bool {
+        !self.computed.is_empty()
+    }
+
+    pub(super) fn value(&self, index: usize, slot: usize) -> Result<Value> {
         if index < self.prefix {
-            for c in &self.columns {
-                row.push(c.get(index)?);
-            }
-        } else {
-            for c in &self.projections {
-                let Value::BigInt(n) = self.computed[c.vector].get(index - self.prefix)? else {
-                    unreachable!()
-                };
-                row.push(c.render(n)?);
-            }
+            return self.columns[slot].get(index);
         }
-        Ok(())
+        let c = &self.projections[slot];
+        let Value::BigInt(n) = self.computed[c.vector].get(index - self.prefix)? else {
+            unreachable!()
+        };
+        c.render(n)
     }
 }
 
@@ -394,4 +393,38 @@ mod tests {
             [vec![Int(1), Int(4)], vec![Int(3), Int(2)]]
         );
     }
+}
+
+#[test]
+fn sealed_source_still_feeds_shared_formatted_inserts() {
+    let mut db = crate::Session::default();
+    db.execute(
+        "create table src as select i from range(20000) r(i);
+                create table dst(i bigint,label varchar);
+                insert into dst values(-1,'seed'); checkpoint",
+    )
+    .unwrap();
+    let prefix = "x".repeat(16384);
+    db.execute_one(&format!(
+        "insert into dst select i+10, concat('{prefix}',i+10) from src"
+    ))
+    .unwrap();
+    assert!(matches!(
+        &db.committed.lock().unwrap().tables["dst"]
+            .batch
+            .as_ref()
+            .unwrap()
+            .body,
+        Body::Computed { .. }
+    ));
+    db.execute_one("checkpoint").unwrap();
+    assert_eq!(
+        db.execute_one("select * from dst limit 1 offset 20000")
+            .unwrap()
+            .rows,
+        [vec![
+            Value::BigInt(20009),
+            Value::Text(format!("{prefix}20009"))
+        ]]
+    );
 }

@@ -98,17 +98,24 @@ impl Catalog {
         let (Some(source), Some(dest)) = (self.tables.get(name), self.tables.get(target)) else {
             return Ok(None);
         };
-        let rows = &source.table.data.rows;
+        let sealed = match source.batch.as_deref().map(|b| &b.body) {
+            Some(Body::Computed { .. }) => return Ok(None),
+            Some(Body::Sealed(s)) => Some(s),
+            None => None,
+        };
+        let len = source.len();
         if self.schema_only
             || !q.order.is_empty()
             || q.limit.is_some()
             || q.offset.is_some()
             || !from.joins.is_empty()
             || !from.first.columns.is_empty()
-            || source.batch.is_some()
-            || rows.is_empty()
-            || rows.len() > MAX_PRODUCT_ROWS
-            || dest.batch.is_some()
+            || len == 0
+            || len > MAX_PRODUCT_ROWS
+            || dest
+                .batch
+                .as_ref()
+                .is_some_and(|b| !matches!(&b.body,Body::Sealed(s) if !s.has_computed_tail()))
             || !dest.constraints.is_empty()
             || !dest.dense()
             || !dest.table.types.contains(&Type::Text)
@@ -145,11 +152,15 @@ impl Catalog {
                 index
             } else {
                 let mut numbers = Vec::new();
-                numbers.try_reserve_exact(rows.len()).map_err(|_| MEMORY)?;
-                for row in rows {
+                numbers.try_reserve_exact(len).map_err(|_| MEMORY)?;
+                for i in 0..len {
+                    let value = match sealed {
+                        Some(s) => s.value(i, slot)?,
+                        None => source.table.data.rows[i][slot].clone(),
+                    };
                     // Discard the whole batch on NULL or overflow. The normal path
                     // preserves CONCAT's NULL handling and the first SQL error.
-                    let Value::BigInt(n) = row[slot] else {
+                    let Value::BigInt(n) = value else {
                         return Ok(None);
                     };
                     let Some(n) = n.checked_add(delta) else {
@@ -164,7 +175,6 @@ impl Catalog {
             };
             columns.push(Column { prefix, vector });
         }
-        let len = rows.len();
         let result = Output {
             names: vec!["Count".into()],
             rows: vec![vec![Value::BigInt(len as i64)]],
@@ -174,6 +184,7 @@ impl Catalog {
             len,
         });
         let dest = Arc::get_mut(self.tables.get_mut(target).unwrap()).unwrap();
+        dest.expand(0)?;
         dest.install_batch(batch);
         Ok(Some(result))
     }
@@ -223,7 +234,11 @@ impl StoredTable {
                             row.push(column.render(vectors[column.vector][i])?);
                         }
                     }
-                    Body::Sealed(sealed) => sealed.read(i, &mut row)?,
+                    Body::Sealed(sealed) => {
+                        for slot in 0..self.table.types.len() {
+                            row.push(sealed.value(i, slot)?);
+                        }
+                    }
                 }
             }
             data.rows.push(row);
