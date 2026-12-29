@@ -44,7 +44,10 @@ impl Parser {
         if !list {
             self.expect(Token::LParen)?;
         }
-        let candidates = if !list && (self.at_keyword(0, "select") || self.at_keyword(0, "values"))
+        let candidates = if !list
+            && (self.at_keyword(0, "select")
+                || self.at_keyword(0, "from")
+                || self.at_keyword(0, "values"))
         {
             self.outer_depth += depth + 1;
             let windows = self.qualify_windows.take();

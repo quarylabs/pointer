@@ -276,3 +276,13 @@ fn union_text_columns_are_resolved_before_membership_projection() {
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(true); 3]]);
 }
+
+#[test]
+fn from_first_membership_queries() {
+    let out = Session::default()
+        .execute_one(
+            "select 1 in (from range(3)), 1 not in (from range(3) t(i) select i where i > 1)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(true)]]);
+}
