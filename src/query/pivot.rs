@@ -187,8 +187,19 @@ impl Catalog {
         let Input {
             names,
             columns,
-            rows,
+            mut rows,
         } = self.scan(source, &mut None)?;
+        // Derived inputs can retain integer values in DOUBLE columns. Normalize
+        // before rendering keys, projecting groups or updating extrema.
+        if let Cow::Owned(input) = &mut rows {
+            for (i, ty) in columns.iter().enumerate() {
+                if *ty == Type::Double {
+                    for row in &mut *input {
+                        row[i] = row[i].clone().cast(Type::Double)?;
+                    }
+                }
+            }
+        }
         let mut used = vec![false; names.len()];
         let mut bind = |expr: &mut Expr| -> Result<bool> {
             let mut references_column = false;

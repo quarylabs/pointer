@@ -147,3 +147,19 @@ fn tuple_text_preserves_field_boundaries() {
     );
     assert_eq!(out.rows, [vec![BigInt(1); 4]]);
 }
+
+#[test]
+fn derived_double_keys_and_extrema_are_widened() {
+    let mut db = Session::default();
+    for suffix in ["", " in (1.0)"] {
+        let out = db
+            .execute_one(&format!("pivot (values (1),(1.0)) t(x) on x{suffix}"))
+            .unwrap();
+        assert_eq!(out.names, ["1.0"]);
+        assert_eq!(out.rows, [vec![BigInt(2)]]);
+    }
+    let out = db
+        .execute_one("pivot (values (1,1),(2.0,2.0)) t(x,y) using min(y) group by x order by x")
+        .unwrap();
+    assert_eq!(out.rows[0], vec![Real(1.), Real(1.)]);
+}
