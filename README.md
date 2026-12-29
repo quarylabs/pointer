@@ -53,6 +53,12 @@ Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.
+IN and NOT IN accept parenthesized scalar expressions, bracketed list literals
+and uncorrelated single-column SELECT or VALUES queries. A match wins over a NULL
+in the candidates. Otherwise a NULL makes the result unknown, except that
+bracketed lists ignore NULL elements and an empty list or subquery never matches,
+even for a NULL probe. Subqueries are materialized once per enclosing query
+or UPDATE/DELETE. Correlated and multi-column membership are unsupported.
 CONCAT accepts one or more arguments and skips NULLs, returning an empty string if all are NULL.
 Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
 and optional ESCAPE. Patterns match the entire value: `_` consumes one
