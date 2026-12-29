@@ -1,0 +1,140 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn uuid_text_and_binary_round_trips() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select uuid '{-00112233--445566778899AABBCCDDEEFF-}' as u;
+                create table encoded(s varchar, b blob);
+                insert into encoded select u, u::blob from t",
+    )
+    .unwrap();
+    let n = 0x00112233_4455_6677_8899_aabbccddeeff_u128;
+    assert_eq!(
+        db.execute_one("select s,b,s::uuid,cast(b as uuid) from encoded")
+            .unwrap()
+            .rows,
+        [vec![
+            Text("00112233-4455-6677-8899-aabbccddeeff".into()),
+            Blob(Box::new(n.to_be_bytes())),
+            Uuid(n),
+            Uuid(n)
+        ]]
+    );
+    assert_eq!(
+        db.execute_one("select typeof(u),typeof(null::uuid),null::uuid::blob from t")
+            .unwrap()
+            .rows,
+        [vec![Text("UUID".into()), Text("UUID".into()), Null]]
+    );
+}
+
+#[test]
+fn malformed_conversions_fail_without_partial_inserts() {
+    let mut db = Session::default();
+    db.execute("create table t(u uuid)").unwrap();
+    for s in [
+        "",
+        "0000000000000000000000000000000",
+        "000000000000000000000000000000000",
+        "0000000000000000000000000000000g",
+        "{00000000000000000000000000000000",
+        "00000000000000000000000000000000}",
+        " 00000000000000000000000000000000",
+        "é",
+    ] {
+        assert!(db.execute_one(&format!("select uuid '{s}'")).is_err());
+        assert_eq!(
+            db.execute_one(&format!("select try_cast('{s}' as uuid)"))
+                .unwrap()
+                .rows,
+            [vec![Null]]
+        );
+    }
+    for sql in [
+        "insert into t values ('00000000000000000000000000000000'),('bad')",
+        "select try_cast('bad'::uuid as varchar)",
+        "select 0::hugeint::uuid",
+        "select uuid '00000000000000000000000000000000'::hugeint",
+        "select '123456789012345'::blob::uuid",
+        "select '12345678901234567'::blob::uuid",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
+}
+
+#[test]
+fn typed_keys_and_unsigned_order_survive_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(u uuid unique);
+        insert into t values ('FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF'), (NULL),
+          ('80000000000000000000000000000000'), ('00000000000000000000000000000000'),
+          ('7fffffffffffffffffffffffffffffff')",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    assert!(
+        db.execute_one("insert into t values ('ffffffff-ffff-ffff-ffff-ffffffffffff')")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select u from t order by u").unwrap().rows,
+        [
+            vec![Uuid(0)],
+            vec![Uuid((1 << 127) - 1)],
+            vec![Uuid(1 << 127)],
+            vec![Uuid(u128::MAX)],
+            vec![Null]
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select min(u),max(u),count(distinct u) from t")
+            .unwrap()
+            .rows,
+        [vec![Uuid(0), Uuid(u128::MAX), BigInt(4)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select u from t where '7fffffffffffffffffffffffffffffff' < u
+        and u <> '{FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF}'"
+        )
+        .unwrap()
+        .rows,
+        [vec![Uuid(1 << 127)]]
+    );
+    assert!(db.execute_one("select u from t where u = 'bad'").is_err());
+}
+
+#[test]
+fn uuid_variable_default_is_reusable_sql() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable x = uuid '00112233445566778899aabbccddeeff';
+        create table original(u uuid default getvariable('x'))",
+    )
+    .unwrap();
+    let info = db.execute_one("describe original").unwrap();
+    let Text(default) = &info.rows[0][4] else {
+        panic!("missing default")
+    };
+    db.execute_one(&format!("create table copied(u uuid default {default})"))
+        .unwrap();
+    assert_eq!(
+        db.execute_one(&format!("select {default}")).unwrap().rows,
+        [vec![Uuid(0x00112233_4455_6677_8899_aabbccddeeff)]]
+    );
+}
+
+#[test]
+fn values_membership_adopts_uuid_for_trailing_string_literal() {
+    let mut db = Session::default();
+    let sql = "select uuid '00112233445566778899aabbccddeeff' in
+        (values (uuid '00000000000000000000000000000000'), ('00112233445566778899AABBCCDDEEFF'))";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Bool(true)]]);
+    assert!(
+        db.execute_one(&sql.replace("00112233445566778899AABBCCDDEEFF", "bad"))
+            .is_err()
+    );
+}

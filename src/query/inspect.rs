@@ -140,6 +140,7 @@ impl Type {
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Blob => "BLOB",
+            Self::Uuid => "UUID",
             Self::Text => "VARCHAR",
             Self::TextList => "VARCHAR[]",
             Self::Null => r#""NULL""#,
@@ -171,6 +172,7 @@ impl Expr {
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(v @ Value::Blob(_)) => format!("BLOB '{v}'"),
+            Self::Literal(v @ Value::Uuid(_)) => format!("UUID '{v}'"),
             Self::Literal(v) => v.to_string(),
             Self::Like(op, args) => {
                 let input = args[0].default_sql()?;
@@ -201,6 +203,7 @@ impl Expr {
             Self::OctetLength(x) => format!("octet_length({})", x.default_sql()?),
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
+            Self::TryCast(x, ty) => format!("TRY_CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
             Self::Or(l, r) => format!("({} OR {})", l.default_sql()?, r.default_sql()?),

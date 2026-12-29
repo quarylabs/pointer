@@ -28,6 +28,7 @@ enum GroupKey {
     Bool(bool),
     Text(Box<str>),
     Blob(Box<[u8]>),
+    Uuid([u8; 16]),
     TextList(Box<[Option<String>]>),
     Number(u64),
     Integer([u8; 16]),
@@ -41,6 +42,7 @@ impl GroupKey {
     fn typed(value: &Value, ty: Type) -> Self {
         let n = match value {
             Value::Null => return Self::Null,
+            Value::Uuid(n) => return Self::Uuid(n.to_be_bytes()),
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::Blob(b) => return Self::Blob(b.clone()),

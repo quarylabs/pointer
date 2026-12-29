@@ -13,6 +13,7 @@ pub(crate) enum Type {
     Double,
     Text,
     Blob,
+    Uuid,
     TextList,
 }
 impl Type {
@@ -56,6 +57,7 @@ impl Type {
             "double" => Ok(Self::Double),
             "varchar" | "text" | "string" => Ok(Self::Text),
             "blob" | "bytea" => Ok(Self::Blob),
+            "uuid" => Ok(Self::Uuid),
             _ => Err(format!("unsupported type {s}")),
         }
     }
@@ -71,6 +73,7 @@ pub enum Value {
     Real(f64),
     Text(String),
     Blob(Box<[u8]>),
+    Uuid(u128),
     TextList(Vec<Option<String>>),
 }
 impl fmt::Display for Value {
@@ -84,6 +87,15 @@ impl fmt::Display for Value {
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
+            Self::Uuid(n) => write!(
+                f,
+                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                n >> 96,
+                (n >> 80) as u16,
+                (n >> 64) as u16,
+                (n >> 48) as u16,
+                n & 0xffff_ffff_ffff
+            ),
             Self::Blob(bytes) => {
                 for &b in bytes {
                     if (32..127).contains(&b) && !matches!(b, b'\\' | b'\'' | b'"') {
@@ -118,6 +130,26 @@ impl fmt::Display for Value {
         }
     }
 }
+fn parse_uuid(input: &str) -> Result<u128> {
+    let digits = match input.strip_prefix('{') {
+        Some(inner) => inner.strip_suffix('}').ok_or("invalid UUID")?,
+        None => input,
+    };
+    let mut n = 0_u128;
+    let mut count = 0;
+    for byte in digits.bytes().filter(|&b| b != b'-') {
+        if count == 32 {
+            return Err("invalid UUID".into());
+        }
+        let digit = char::from(byte).to_digit(16).ok_or("invalid UUID")?;
+        n = (n << 4) | u128::from(digit);
+        count += 1;
+    }
+    (count == 32)
+        .then_some(n)
+        .ok_or_else(|| "invalid UUID".into())
+}
+
 impl Value {
     pub(crate) fn ty(&self) -> Type {
         match self {
@@ -130,6 +162,7 @@ impl Value {
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
             Self::Blob(_) => Type::Blob,
+            Self::Uuid(_) => Type::Uuid,
             Self::TextList(_) => Type::TextList,
         }
     }
@@ -177,8 +210,21 @@ impl Value {
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
+        if t == Type::Uuid {
+            return match self {
+                Self::Text(s) => parse_uuid(&s).map(Self::Uuid),
+                Self::Blob(bytes) => Ok(Self::Uuid(u128::from_be_bytes(
+                    bytes
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| "UUID requires a 16-byte BLOB")?,
+                ))),
+                _ => Err("expected string or BLOB for UUID cast".into()),
+            };
+        }
         if t == Type::Blob {
             return match self {
+                Self::Uuid(n) => Ok(Self::Blob(Box::new(n.to_be_bytes()))),
                 Self::Text(s) => Ok(Self::Blob(super::blob::parse(&s)?)),
                 _ => Err("expected string for BLOB cast".into()),
             };
@@ -231,6 +277,14 @@ impl Value {
             }
         }
     }
+    // Predicate coercion must not change the ordering of mixed sort keys.
+    pub(crate) fn compare_sql(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::Uuid(a), Self::Text(b)) => Ok(a.cmp(&parse_uuid(b)?)),
+            (Self::Text(a), Self::Uuid(b)) => Ok(parse_uuid(a)?.cmp(b)),
+            _ => self.compare(other),
+        }
+    }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
         if let (Some(a), Some(b)) = (self.integer(), other.integer()) {
             return Ok(a.cmp(&b));
@@ -238,6 +292,7 @@ impl Value {
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Blob(a), Self::Blob(b)) => Ok(a.cmp(b)),
+            (Self::Uuid(a), Self::Uuid(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
                 let (a, b) = (self.real()?, other.real()?);
@@ -259,7 +314,7 @@ impl Value {
             });
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = self.compare(&r)?;
+            let ord = self.compare_sql(&r)?;
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),
