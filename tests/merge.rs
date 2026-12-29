@@ -158,3 +158,25 @@ fn repeated_matches_count_pairs_but_conflicting_rewrites_fail() {
     count(&mut db, &format!("{prefix} when matched then delete"), 2);
     assert!(db.execute_one("from d").unwrap().rows.is_empty());
 }
+
+#[test]
+fn omitted_defaults_are_cast_before_key_validation() {
+    let mut db = Session::default();
+    db.execute(
+        "create table p(i varchar primary key default 1, v int);
+        insert into p values ('1',1)",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one(
+            "merge into p using (values (2)) s(v) on false
+        when not matched then insert(v) values(v)"
+        )
+        .unwrap_err()
+        .contains("primary key")
+    );
+    assert_eq!(
+        db.execute_one("from p").unwrap().rows,
+        [vec![Text("1".into()), Int(1)]]
+    );
+}

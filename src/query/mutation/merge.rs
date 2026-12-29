@@ -352,6 +352,7 @@ impl Catalog {
                 changes.stage(table, &clauses, Side::SourceOnly, None, src)?;
             }
         }
+        super::Table::cast_rows(&table.table.types, &mut changes.inserts)?;
         let mut output = Projection::bind(table, &plan.alias, vec![])?;
         output.set_count(changes.count)?;
         if changes.count != 0 {
