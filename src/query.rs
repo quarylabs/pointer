@@ -186,11 +186,21 @@ pub(super) enum Statement {
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
+// Outer queries can request declared labels without enabling COLUMNS
+// expansion or changing how duplicate derived columns bind.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum NameMode {
+    #[default]
+    Folded,
+    Declared,
+    Selector,
+}
+
 #[derive(Default)]
 pub(super) struct Query {
     inputs: Vec<membership::Input>,
     membership: bool,
-    preserve_names: bool,
+    name_mode: NameMode,
     terms: Vec<Term>,
     order: Vec<SortKey>,
     limit: Option<RowCount>,
@@ -341,7 +351,7 @@ pub(super) enum Term {
 }
 struct Projection {
     items: Vec<Item>,
-    preserve_names: bool,
+    name_mode: NameMode,
 }
 
 pub(super) enum Item {
@@ -1072,7 +1082,7 @@ impl Parser {
         }
         let previous_depth = std::mem::replace(&mut self.query_depth, depth);
         let outer_projection = self.projection_columns.take();
-        let mut preserve_names = false;
+        let mut name_mode = NameMode::Folded;
         let start = self.inputs.len();
         let mut terms = vec![];
         loop {
@@ -1121,7 +1131,9 @@ impl Parser {
                         break;
                     }
                 }
-                preserve_names |= self.projection_columns.take() == Some(true);
+                if self.projection_columns.take() == Some(true) {
+                    name_mode = NameMode::Selector;
+                }
                 let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
                 let sources = match (leading.is_empty(), sources.is_empty()) {
@@ -1181,7 +1193,7 @@ impl Parser {
         self.query_depth = previous_depth;
         self.projection_columns = outer_projection;
         Ok(Query {
-            preserve_names,
+            name_mode,
             inputs: self.inputs.split_off(start),
             membership: self.outer_depth > 0,
             terms,
@@ -1518,7 +1530,8 @@ impl Catalog {
         if !from.joins.is_empty() || !from.first.columns.is_empty() {
             return None;
         }
-        let table = &self.tables.get(name)?.table;
+        let stored = self.tables.get(name)?;
+        let table = &stored.table;
         let rows = &table.data.rows;
         if rows.len() > MAX_PRODUCT_ROWS {
             return None;
@@ -1539,7 +1552,11 @@ impl Catalog {
             if matches.next().is_some() || table.types[slot] == Type::Mixed {
                 return None;
             }
-            names.push(column.clone());
+            names.push(if q.name_mode == NameMode::Declared {
+                stored.column_names[slot].clone()
+            } else {
+                column.clone()
+            });
             slots.push(slot);
         }
         let mut keys = vec![];
@@ -1592,7 +1609,10 @@ impl Catalog {
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
-            Statement::Read(q) => return Ok(self.query(q)?.data),
+            Statement::Read(mut q) => {
+                q.name_mode = q.name_mode.max(NameMode::Declared);
+                return Ok(self.query(q)?.data);
+            }
             Statement::CreateAs(display_name, q, if_missing) => {
                 let mut result = Output {
                     names: vec!["Count".into()],
@@ -1609,7 +1629,7 @@ impl Catalog {
                     }
                     return Err(format!("table {name} already exists"));
                 }
-                let aliases = (!q.preserve_names).then(|| q.declared_aliases(self));
+                let aliases = (q.name_mode == NameMode::Folded).then(|| q.declared_aliases(self));
                 let mut table = self.query(q)?;
                 if aliases.is_none() {
                     columns::unique_names(&mut table.data.names);
@@ -1731,7 +1751,7 @@ impl Catalog {
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
         if !self.schema_only
-            && !q.preserve_names
+            && q.name_mode != NameMode::Selector
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
             && let Some(page) = self.projected_page(&q, offset, n)
@@ -1743,7 +1763,7 @@ impl Catalog {
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
         if !self.schema_only
-            && !q.preserve_names
+            && q.name_mode != NameMode::Selector
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
             && let Some(name) = q.direct_scan()
@@ -1763,7 +1783,11 @@ impl Catalog {
             return Ok(Table {
                 types: table.types.clone(),
                 data: Output {
-                    names: table.data.names.clone(),
+                    names: if q.name_mode == NameMode::Declared {
+                        stored.column_names.clone()
+                    } else {
+                        table.data.names.clone()
+                    },
                     rows: top_n(rows.iter(), k, |a, b| compare(a, b))
                         .into_iter()
                         .skip(offset)
@@ -1784,7 +1808,10 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
-                Term::Grouped(query) => {
+                Term::Grouped(mut query) => {
+                    if q.name_mode == NameMode::Declared {
+                        query.name_mode = query.name_mode.max(NameMode::Declared);
+                    }
                     self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables => self.show_tables(),
@@ -1833,7 +1860,7 @@ impl Catalog {
                     let prior = if distinct { 0 } else { result.rows.len() };
                     let projection = Projection {
                         items,
-                        preserve_names: q.preserve_names,
+                        name_mode: q.name_mode,
                     };
                     let mut table =
                         self.select(projection, sources, filter, group, qualify, prior)?;
@@ -1921,9 +1948,10 @@ impl Catalog {
         &self,
         mut source: Source,
         filter: &mut Option<Expr>,
-        preserve_names: bool,
+        name_mode: NameMode,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
+        let preserve_names = name_mode != NameMode::Folded;
         if !preserve_names {
             for name in &mut source.columns {
                 name.make_ascii_lowercase();
@@ -1947,8 +1975,8 @@ impl Catalog {
             }
             Relation::Derived(mut q) => {
                 // Regex selectors see the derived schema, not folded lookup keys.
-                q.preserve_names |= preserve_names;
-                let disambiguate = q.preserve_names;
+                q.name_mode = q.name_mode.max(name_mode);
+                let disambiguate = q.name_mode == NameMode::Selector;
                 let mut table = self.query(q)?;
                 if disambiguate {
                     if source.columns.len() > table.data.names.len() {
@@ -2031,16 +2059,12 @@ impl Catalog {
             rows,
         })
     }
-    fn scan_sources(&self, sources: Vec<FromItem>, preserve_names: bool) -> Result<Input<'_>> {
+    fn scan_sources(&self, sources: Vec<FromItem>, name_mode: NameMode) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None, preserve_names)?;
+            let mut chain = self.scan(source.first, &mut None, name_mode)?;
             for (kind, right, condition) in source.joins {
-                chain.join(
-                    kind,
-                    self.scan(right, &mut None, preserve_names)?,
-                    condition,
-                )?;
+                chain.join(kind, self.scan(right, &mut None, name_mode)?, condition)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, Condition::Cross)?;
@@ -2058,7 +2082,7 @@ impl Catalog {
         &self,
         Projection {
             mut items,
-            preserve_names,
+            name_mode,
         }: Projection,
         mut sources: Vec<FromItem>,
         mut filter: Option<Expr>,
@@ -2089,7 +2113,7 @@ impl Catalog {
             if let Item::QualifiedStar(table) = item {
                 check_qualifier(table)?;
             }
-            if !preserve_names {
+            if name_mode != NameMode::Selector {
                 continue;
             }
             item.visit_projection(|expr| {
@@ -2109,19 +2133,20 @@ impl Catalog {
             columns,
             rows,
         } = if sources.len() == 1 && sources[0].joins.is_empty() {
-            self.scan(sources.pop().unwrap().first, &mut filter, preserve_names)?
+            self.scan(sources.pop().unwrap().first, &mut filter, name_mode)?
         } else {
-            let input = self.scan_sources(sources, preserve_names)?;
+            let input = self.scan_sources(sources, name_mode)?;
             if let Some(x) = &mut filter {
                 x.bind(&input.names, &input.columns)?;
             }
             input
         };
-        let items = if preserve_names {
+        let items = if name_mode == NameMode::Selector {
             columns::expand(items, &names)?
         } else {
             items
         };
+        let preserve_names = name_mode != NameMode::Folded;
         let output_alias = |a: String| {
             if preserve_names {
                 a

@@ -1071,3 +1071,57 @@ fn integer_scan_filters_keep_aliases_duplicates_nulls_and_join_scope() {
         [vec![Int(2)], vec![Int(4)]]
     );
 }
+
+#[test]
+fn ordinary_headers_use_declared_spelling_without_changing_lookup() {
+    let mut db = Session::default();
+    db.execute("create table t(Jan integer, \"FeB\" integer); insert into t values (2,1),(1,2)")
+        .unwrap();
+    for (sql, headers) in [
+        ("select 1 as JAN", &["JAN"][..]),
+        ("select *,jan as JAN from t", &["Jan", "FeB", "JAN"]),
+        (
+            "select t.*,t.JAN as jAN from t where JAN=2",
+            &["Jan", "FeB", "jAN"],
+        ),
+        ("select jan, t.jAN from t where false", &["Jan", "Jan"]),
+        ("select max(JAN) as MaxJan from t", &["MaxJan"]),
+        ("select * from t s(Mar)", &["Mar", "FeB"]),
+        ("select jAn from (select 1 as Jan)", &["Jan"]),
+        ("select * from (values (1)) s(Jan)", &["Jan"]),
+        (
+            "select 1 as OneVal union all select 2 as TwoVal order by twoval",
+            &["OneVal"],
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().names, headers, "{sql}");
+    }
+    let out = db
+        .execute_one("select FEB as JAN, jan as FeB from t order by jan")
+        .unwrap();
+    assert_eq!(out.names, ["JAN", "FeB"]);
+    assert_eq!(out.rows, [vec![Int(1), Int(2)], vec![Int(2), Int(1)]]);
+    assert!(db.execute_one("select jan from t, t b").is_err());
+    assert!(
+        db.execute_one("create table u as select jan, jan as JAN from t")
+            .is_err()
+    );
+}
+
+#[test]
+fn bounded_scans_keep_the_same_headers_as_full_projections() {
+    let mut db = Session::default();
+    db.execute("create table t(Jan integer); insert into t values (2),(1)")
+        .unwrap();
+    for (projection, key) in [("*", "jan"), ("JAN", "jan"), ("*, jan as JAN", "1")] {
+        let sql = format!("select {projection} from t order by {key}");
+        let full = db.execute_one(&sql).unwrap();
+        let page = db.execute_one(&format!("{sql} limit 1 offset 1")).unwrap();
+        assert_eq!(page.names, full.names);
+        assert_eq!(page.names[0], "Jan");
+        assert_eq!(page.rows, full.rows[1..]);
+        if projection.contains(',') {
+            assert_eq!(page.names, ["Jan", "JAN"]);
+        }
+    }
+}
