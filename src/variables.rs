@@ -114,8 +114,8 @@ impl Parser {
 
 impl Session {
     pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
-        for lookup in lookups {
-            let value = match lookup.name.eval(&[])? {
+        for mut lookup in lookups {
+            let value = match lookup.name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
                     None if lookup.required => {
@@ -147,8 +147,8 @@ impl Session {
             Action::Reset(name) => {
                 self.variables.remove(&name);
             }
-            Action::Set(name, expr) => {
-                let value = expr.eval(&[])?;
+            Action::Set(name, mut expr) => {
+                let value = expr.eval_constant()?;
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {

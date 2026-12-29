@@ -55,6 +55,25 @@ impl GroupKey {
     }
 }
 
+// Ordered integer keys need only the previous non-NULL key and a NULL flag.
+// Check order before mutating so unsorted inputs can still use the hash set.
+fn group_ordered_integers(rows: &mut Vec<super::Row>, slot: usize) -> bool {
+    if !rows
+        .iter()
+        .filter_map(|row| row[slot].integer())
+        .is_sorted()
+    {
+        return false;
+    }
+    let mut last = None;
+    let mut seen_null = false;
+    rows.retain(|row| match row[slot].integer() {
+        Some(key) => last.replace(key) != Some(key),
+        None => !std::mem::replace(&mut seen_null, true),
+    });
+    true
+}
+
 const MAX_PRODUCT_ROWS: usize = 1_000_000;
 
 #[derive(Clone, Default)]
@@ -102,10 +121,10 @@ impl RowCount {
         match self {
             Self::Literal(n) => Ok(n),
             Self::Expression(mut expr) if schema_only => {
-                expr.bind(&[])?;
+                expr.bind(&[], &[])?;
                 Ok(null_value)
             }
-            Self::Expression(expr) => match expr.eval(&[])?.cast(Type::Int)? {
+            Self::Expression(mut expr) => match expr.eval_constant()?.cast(Type::Int)? {
                 Value::Int(n) if n >= 0 => Ok(n as usize),
                 Value::Null => Ok(null_value),
                 _ => Err("expected nonnegative row count".into()),
@@ -338,14 +357,14 @@ impl Input {
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
+        self.columns.extend(right.columns);
         if let Some(expr) = &mut on {
-            expr.bind(&self.names)?;
+            expr.bind(&self.names, &self.columns)?;
         }
         let existence = matches!(kind, Join::Semi | Join::Anti);
         if existence {
             self.names.truncate(left_width);
-        } else {
-            self.columns.extend(right.columns);
+            self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
@@ -357,7 +376,7 @@ impl Input {
             for (i, r) in right.rows.iter().enumerate() {
                 left.extend_from_slice(r);
                 let hit = match &on {
-                    Some(expr) => expr.matches_filter(&left)?,
+                    Some(expr) => expr.matches_filter(&left, false)?,
                     None => true,
                 };
                 if hit && !existence {
@@ -436,7 +455,8 @@ impl RangeKind {
 fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
-    for arg in args {
+    for mut arg in args {
+        arg.bind(&[], &[])?;
         match arg.eval(&[])? {
             Value::Int(n) => bounds.push(i128::from(n)),
             Value::BigInt(n) => bounds.push(i128::from(n)),
@@ -1399,11 +1419,10 @@ impl Catalog {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        if self.schema_only {
-                            for expr in &mut row {
-                                expr.bind(&[])?;
-                            }
-                        } else {
+                        for expr in &mut row {
+                            expr.bind(&[], &[])?;
+                        }
+                        if !self.schema_only {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
@@ -1521,7 +1540,7 @@ impl Catalog {
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
-                    arg.bind(&[])?;
+                    arg.bind(&[], &[])?;
                 }
                 Cow::Owned(Table::range(kind, vec![]))
             }
@@ -1546,7 +1565,7 @@ impl Catalog {
             })
             .collect();
         if let Some(predicate) = filter {
-            predicate.bind(&names)?;
+            predicate.bind(&names, &table.types)?;
         }
         if self.schema_only {
             return Ok(Input {
@@ -1622,12 +1641,12 @@ impl Catalog {
         } else {
             let input = self.scan_sources(sources)?;
             if let Some(x) = &mut filter {
-                x.bind(&input.names)?;
+                x.bind(&input.names, &input.columns)?;
             }
             input
         };
         let group = if let Some(mut key) = group {
-            key.bind(&names)?;
+            key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
                 return Err("expected GROUP BY column".into());
             };
@@ -1653,7 +1672,7 @@ impl Catalog {
             match item {
                 Item::Window(mut window, alias) => {
                     for key in &mut window.keys {
-                        key.column.bind(&names)?;
+                        key.column.bind(&names, &columns)?;
                     }
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
@@ -1667,7 +1686,7 @@ impl Catalog {
                             .map(|a| a.to_ascii_lowercase())
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
-                    agg.arg.bind(&names)?;
+                    agg.arg.bind(&names, &columns)?;
                     types.push(agg.result_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
                         Value::BigInt(0)
@@ -1700,7 +1719,7 @@ impl Catalog {
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
-                    x.bind(&names)?;
+                    x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -1721,7 +1740,7 @@ impl Catalog {
             if windows.is_empty() && q.windows.is_empty() {
                 return Err("QUALIFY requires a window function".into());
             }
-            q.bind(&names, &mut aliases)?;
+            q.bind(&names, &mut aliases, &columns, &types)?;
             for (i, window) in q.windows.drain(..).enumerate() {
                 windows.push((exprs.len() + i, window));
             }
@@ -1755,7 +1774,7 @@ impl Catalog {
             let mut selected = Vec::new();
             for row in rows.iter() {
                 if let Some(x) = &filter
-                    && !x.matches_filter(row)?
+                    && !x.matches_filter(row, true)?
                 {
                     continue;
                 }
@@ -1791,7 +1810,9 @@ impl Catalog {
             && group.is_none_or(|slot| columns[slot] != Type::Double)
         {
             out.rows = rows;
-            if let Some(slot) = group {
+            if let Some(slot) = group
+                && !(columns[slot].integer() && group_ordered_integers(&mut out.rows, slot))
+            {
                 let mut seen = HashSet::new();
                 // Avoid holding both old and new key tables at peak worker memory.
                 seen.try_reserve(out.rows.len())
@@ -1806,7 +1827,7 @@ impl Catalog {
             self.threads.for_rows(&mut out.rows, |_, chunk| {
                 for row in chunk {
                     if let Some(x) = &filter
-                        && !x.matches_filter(row)?
+                        && !x.matches_filter(row, true)?
                     {
                         // A projection always has at least one column.
                         *row = Vec::new();
@@ -1824,7 +1845,7 @@ impl Catalog {
         let mut groups = HashMap::new();
         for mut row in rows {
             if let Some(x) = &filter
-                && !x.matches_filter(&row)?
+                && !x.matches_filter(&row, true)?
             {
                 continue;
             }

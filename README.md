@@ -32,6 +32,13 @@ remaining rows. Both accept nonnegative integers, alone or in either order.
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
 
+Searched and simple CASE support nested results, optional ELSE (default NULL)
+and first-match evaluation. Simple CASE accepts lists and comparisons such as
+`CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are
+also supported. Conditional branches bind before evaluation; only the selected
+result is evaluated. Numeric results widen to a common type. WHERE and WHEN
+accept numeric predicates (zero is false); JOIN ON requires booleans.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
@@ -297,7 +304,11 @@ See LICENSE.duckdb for upstream attribution.
 | Through session variables | 86/6173 | 3/905 | 89/7078 |
 | Private temporary loads and restarts | 113/6173 | 6/905 | 119/7078 |
 | Wide integers and aggregates on current pilot | 131/6173 | 11/905 | 142/7078 |
+| Conditional expressions | 138/6173 | 10/905 | 148/7078 |
 
+The paired run for conditional expressions measured 131 regular and 10 slow
+passes on main, matching its CI results. Seven regular files gained passes;
+no files regressed. Slow counts can vary under the worker limits.
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and
 case_insensitive_caps) check only statement success, not query results.

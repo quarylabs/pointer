@@ -28,14 +28,15 @@ impl Predicate {
         names: &[(Option<String>, String)],
         aliases: &mut [super::SelectAlias],
         offset: usize,
+        columns: &[crate::Type],
     ) -> Result<()> {
         match self {
             Self::And(l, r) | Self::Or(l, r) => {
-                l.bind(names, aliases, offset)?;
-                r.bind(names, aliases, offset)
+                l.bind(names, aliases, offset, columns)?;
+                r.bind(names, aliases, offset, columns)
             }
             Self::Leaf(expr, slots) => {
-                expr.bind_scope(names, aliases, offset)?;
+                expr.bind_scope(names, aliases, offset, columns)?;
                 for alias in aliases {
                     if std::mem::take(&mut alias.used) {
                         slots.push(alias.slot);
@@ -88,13 +89,19 @@ impl Qualify {
         &mut self,
         names: &[(Option<String>, String)],
         aliases: &mut [super::SelectAlias],
+        columns: &[crate::Type],
+        types: &[crate::Type],
     ) -> Result<()> {
         for window in &mut self.windows {
             for key in &mut window.keys {
-                key.column.bind(names)?;
+                key.column.bind(names, columns)?;
             }
         }
-        self.predicate.bind(names, aliases, self.windows.len())
+        let mut scope = vec![crate::Type::Int; self.windows.len()];
+        scope.extend_from_slice(columns);
+        scope.extend_from_slice(types);
+        self.predicate
+            .bind(names, aliases, self.windows.len(), &scope)
     }
 
     pub(super) fn filter(
@@ -120,7 +127,7 @@ impl Qualify {
                         scope[offset + slot] = exprs[slot].eval(row)?;
                     }
                 }
-                predicate.matches_filter(&scope)
+                predicate.matches_filter(&scope, false)
             })? {
                 continue;
             }
