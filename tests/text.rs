@@ -100,6 +100,28 @@ fn searches_count_characters_not_bytes() {
 }
 
 #[test]
+fn replace_preserves_non_overlapping_matches_and_nulls() {
+    let result = Session::default()
+        .execute_one(
+            "select replace(s, p, r), replace(upper(s), upper(p), lower(r))
+             from (values ('🦆xy','🦆',''), ('abab','ab',''), ('aaa','aa','B'),
+                          ('ab','abc',''), ('abc','',null), (null,'a','b')) t(s,p,r)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Text("xy".into()), Text("XY".into())],
+            vec![Text(String::new()), Text(String::new())],
+            vec![Text("Ba".into()), Text("bA".into())],
+            vec![Text("ab".into()), Text("AB".into())],
+            vec![Null, Null],
+            vec![Null, Null],
+        ]
+    );
+}
+
+#[test]
 fn strict_text_calls_propagate_null_unlike_concat() {
     let result = Session::default()
         .execute_one(
