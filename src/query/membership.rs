@@ -85,9 +85,11 @@ impl Parser {
         }
         let candidates = if !list && self.starts_query(0) {
             self.outer_depth += depth + 1;
+            let aggregates = self.having_aggregates.take();
             let windows = self.qualify_windows.take();
             let query = self.query(self.query_depth + 1)?;
             self.qualify_windows = windows;
+            self.having_aggregates = aggregates;
             self.outer_depth -= depth + 1;
             self.expect(Token::RParen)?;
             let column = Column::default();

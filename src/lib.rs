@@ -55,6 +55,7 @@ struct Parser {
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: Vec<variables::Lookup>,
+    having_aggregates: Option<Vec<query::Aggregate>>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
@@ -102,6 +103,8 @@ impl Parser {
         }
         let mut left = if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
+        } else if let Some(slot) = self.having_aggregate(depth)? {
+            Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
         } else if self.eat(Token::LParen) {
@@ -138,10 +141,12 @@ impl Parser {
             self.expect(Token::RParen)?;
             Expr::Concat(args)
         } else if self.function("getvariable") {
-            // Resolve names before rows exist, never against QUALIFY window slots.
+            // Resolve names before rows exist, never against aggregate or window slots.
+            let aggregates = self.having_aggregates.take();
             let windows = self.qualify_windows.take();
             let name = self.expr(0, depth + 1)?;
             self.qualify_windows = windows;
+            self.having_aggregates = aggregates;
             self.expect(Token::RParen)?;
             self.lookup(name, false)
         } else if let Some(expr) = self.like_function(depth)? {

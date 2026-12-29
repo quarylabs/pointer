@@ -318,6 +318,12 @@ impl<C> SortKey<C> {
         }
     }
 }
+pub(super) struct GroupBy {
+    key: Expr,
+    having: Option<Expr>,
+    hidden: usize,
+}
+
 pub(super) enum Term {
     Grouped(Box<Query>),
     ShowTables,
@@ -328,7 +334,7 @@ pub(super) enum Term {
         items: Vec<Item>,
         sources: Vec<FromItem>,
         filter: Option<Expr>,
-        group: Option<Expr>,
+        group: Option<Box<GroupBy>>,
         qualify: Option<Box<Qualify>>,
     },
 }
@@ -338,6 +344,38 @@ pub(super) enum Item {
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
+}
+
+fn having_bindings(
+    names: &[super::Binding],
+    group_slot: Option<usize>,
+    width: usize,
+) -> Vec<super::Binding> {
+    let mut grouped = vec![];
+    let mut visible_names = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    for binding in names {
+        if binding.visible.is_some() && !visible_names.insert(&binding.name) {
+            ambiguous.insert(&binding.name);
+        }
+    }
+    for binding in names {
+        // Preserve ambiguity errors even if just one input is grouped.
+        let visible = binding.visible.is_some()
+            && (binding.visible == group_slot || ambiguous.contains(&binding.name));
+        if Some(binding.slot) == group_slot || visible {
+            grouped.push(super::Binding {
+                table: binding
+                    .table
+                    .clone()
+                    .filter(|_| Some(binding.slot) == group_slot),
+                name: binding.name.clone(),
+                slot: width,
+                visible: visible.then_some(width),
+            });
+        }
+    }
+    grouped
 }
 
 fn group_alias(key: &Expr, names: &[super::Binding], items: &[Item]) -> Result<Option<usize>> {
@@ -842,6 +880,22 @@ impl Table {
 }
 
 impl Parser {
+    pub(super) fn having_aggregate(&mut self, depth: u8) -> Result<Option<usize>> {
+        // Suspend capture inside aggregate arguments and count their nesting.
+        let Some(mut aggregates) = self.having_aggregates.take() else {
+            return Ok(None);
+        };
+        self.outer_depth += depth + 1;
+        let aggregate = self.aggregate()?;
+        self.outer_depth -= depth + 1;
+        let slot = aggregate.map(|agg| {
+            aggregates.push(agg);
+            aggregates.len() - 1
+        });
+        self.having_aggregates = Some(aggregates);
+        Ok(slot)
+    }
+
     fn aggregate(&mut self) -> Result<Option<Aggregate>> {
         use AggregateKind::*;
         let kind = if self.function("count") {
@@ -1140,7 +1194,20 @@ impl Parser {
                 };
                 let group = if self.keyword("group") {
                     self.require("by")?;
-                    Some(self.expr(0, 0)?)
+                    let key = self.expr(0, 0)?;
+                    let mut group = GroupBy {
+                        key,
+                        having: None,
+                        hidden: 0,
+                    };
+                    if self.keyword("having") {
+                        self.having_aggregates = Some(vec![]);
+                        group.having = Some(self.expr(0, 0)?);
+                        let aggregates = self.having_aggregates.take().unwrap();
+                        group.hidden = aggregates.len();
+                        items.extend(aggregates.into_iter().map(|agg| Item::Aggregate(agg, None)));
+                    }
+                    Some(Box::new(group))
                 } else {
                     None
                 };
@@ -2021,7 +2088,7 @@ impl Catalog {
         items: Vec<Item>,
         mut sources: Vec<FromItem>,
         mut filter: Option<Expr>,
-        group: Option<Expr>,
+        group: Option<Box<GroupBy>>,
         mut qualify: Option<Box<Qualify>>,
         prior_rows: usize,
     ) -> Result<Table> {
@@ -2058,7 +2125,10 @@ impl Catalog {
             }
             input
         };
-        let mut group = group;
+        let (mut group, mut having, hidden_aggregates) = match group {
+            Some(group) => (Some(group.key), group.having, group.hidden),
+            None => (None, None, 0),
+        };
         let mut group_output = None;
         let mut alias_item = None;
         if let Some(key) = &mut group {
@@ -2075,11 +2145,21 @@ impl Catalog {
         let mut aggregates = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
+        let mut deferred = vec![];
         for (i, item) in items.into_iter().enumerate() {
             if alias_item == Some(i) {
                 group_output = Some(exprs.len());
             }
-            if qualify.is_some()
+            if having.is_some()
+                && let Item::Expression(_, Some(name)) | Item::Aggregate(_, Some(name)) = &item
+            {
+                aliases.retain(|a: &SelectAlias| !a.name.eq_ignore_ascii_case(name));
+                aliases.push(SelectAlias {
+                    slot: exprs.len(),
+                    name: name.to_ascii_lowercase(),
+                    used: false,
+                });
+            } else if qualify.is_some()
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
             {
                 aliases.push(SelectAlias {
@@ -2183,6 +2263,33 @@ impl Catalog {
             Some(Expr::Slot(slot)) => Some(*slot),
             _ => None,
         };
+        let width = exprs.len() - hidden_aggregates;
+        if let Some(predicate) = &mut having {
+            // Predicate scope: hidden aggregates, SELECT outputs, then the
+            // grouped input (even when it isn't projected). Only that input
+            // can take precedence over a SELECT alias.
+            let grouped = having_bindings(&names, group_slot, width);
+            let mut scope = types.clone();
+            scope.rotate_right(hidden_aggregates);
+            if let Some(slot) = group_slot {
+                scope.push(columns[slot]);
+                exprs.push(Expr::Slot(slot));
+            }
+            predicate.bind_scope(&grouped, &mut aliases, hidden_aggregates, 0, &scope)?;
+            out.names.truncate(width);
+            // Do not evaluate unrelated SELECT expressions on rejected groups.
+            for (i, expr) in exprs[..width].iter_mut().enumerate() {
+                if matches!(expr, Expr::Slot(_) | Expr::Literal(_))
+                    || aliases.iter().any(|a| a.used && a.slot == i)
+                {
+                    continue;
+                }
+                if !expr.depends_only_on(group_slot.unwrap_or(columns.len())) {
+                    return Err("ungrouped column in projection".into());
+                }
+                deferred.push((i, std::mem::replace(expr, Expr::Literal(Value::Null))));
+            }
+        }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
@@ -2225,6 +2332,7 @@ impl Catalog {
             }
         }
         if self.schema_only {
+            types.truncate(width);
             return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.
@@ -2263,6 +2371,7 @@ impl Catalog {
         }
         // Identity projections can reuse the scan, unless grouping must widen the key.
         if filter.is_none()
+            && having.is_none()
             && exprs.len() == columns.len()
             && exprs
                 .iter()
@@ -2390,6 +2499,29 @@ impl Catalog {
                     row[i] = row[i].clone().cast(Type::Double)?;
                 }
             }
+        }
+        if let Some(predicate) = having {
+            types.truncate(width);
+            let mut input = vec![Value::Null; columns.len()];
+            let mut kept = 0;
+            for i in 0..out.rows.len() {
+                let row = &mut out.rows[i];
+                let projected = &mut row[..width + hidden_aggregates];
+                projected.rotate_right(hidden_aggregates);
+                if predicate.matches_filter(row, true)? {
+                    row[..width + hidden_aggregates].rotate_left(hidden_aggregates);
+                    if let Some(slot) = group_slot {
+                        input[slot] = row.pop().unwrap();
+                    }
+                    row.truncate(width);
+                    for (slot, expr) in &deferred {
+                        row[*slot] = expr.eval(&input)?;
+                    }
+                    out.rows.swap(i, kept);
+                    kept += 1;
+                }
+            }
+            out.rows.truncate(kept);
         }
         Ok(Table { types, data: out })
     }
