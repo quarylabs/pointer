@@ -36,10 +36,10 @@ fn explicit_indexes_report_declared_names_and_current_slots() {
     db.execute(
         r#"create table "My Table"(x int, "select" int, k int primary key);
         create index "A""B" on "My Table"("select");
-        create index if not exists "a""b" on "My Table"(x);
-        alter table "My Table" drop x"#,
+        create index if not exists "a""b" on "My Table"(x)"#,
     )
     .unwrap();
+    assert!(db.execute_one(r#"alter table "My Table" drop x"#).is_err());
     let result = db
         .execute_one(
             "select i.database_name, schema_name, index_name, table_name,
@@ -120,22 +120,26 @@ fn restart_preserves_each_shared_index_definition() {
 }
 
 #[test]
-fn case_only_column_rename_refreshes_every_shared_name() {
+fn rejected_case_only_rename_preserves_each_shared_name() {
     let mut db = Session::default();
     db.execute(
         "create table t(keycol int); create index a on t(keycol);
-        create index b on t(KEYCOL); alter table t rename column keycol to KeyCol",
+        create index b on t(KEYCOL)",
     )
     .unwrap();
+    assert!(
+        db.execute_one("alter table t rename column keycol to KeyCol")
+            .is_err()
+    );
     let rows = db
         .execute_one("select expressions, sql from duckdb_indexes() order by sql")
         .unwrap()
         .rows;
     assert_eq!(
         rows,
-        ["a", "b"].map(|name| vec![
-            Value::Text("[KeyCol]".into()),
-            Value::Text(format!("CREATE INDEX {name} ON t(KeyCol);")),
+        [("a", "keycol"), ("b", "KEYCOL")].map(|(name, column)| vec![
+            Value::Text(format!("[{column}]")),
+            Value::Text(format!("CREATE INDEX {name} ON t({column});")),
         ])
     );
 }
@@ -177,15 +181,15 @@ fn shared_keys_have_independent_snapshot_identities() {
     assert_eq!(indexes(&mut a), both);
     a.execute("begin; drop index alpha; commit").unwrap();
     assert_eq!(indexes(&mut b), both[1..]);
-    a.execute("begin; alter table t rename column k to n; alter table t rename to u")
-        .unwrap();
+    a.execute("begin").unwrap();
+    assert!(a.execute_one("alter table t rename to u").is_err());
+    a.execute("rollback").unwrap();
     assert_eq!(
         a.execute_one("select sql from duckdb_indexes()")
             .unwrap()
             .rows,
-        [vec![Value::Text("CREATE INDEX Beta ON u(n);".into())]]
+        [vec![Value::Text("CREATE INDEX Beta ON t(K);".into())]]
     );
-    a.execute("rollback").unwrap();
     a.execute("drop index beta; create index Beta on t(k)")
         .unwrap();
     assert_ne!(indexes(&mut b)[0][1], both[1][1]);

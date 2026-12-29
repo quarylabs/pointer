@@ -55,8 +55,11 @@ SELECT, UPDATE and DELETE. SELECT can also probe the leftmost equality in
 an AND filter, then recheck the whole predicate. Other predicates scan. Duplicate keys retain row order, NULLs are omitted
 and signed zeros share one key. Inserts extend the index; deletes, key updates
 and concurrent write merges rebuild postings from live rows. Index DDL follows
-table snapshots. Use `DROP INDEX [IF EXISTS] name` before dropping an indexed
-column or changing its type. Unique, expression and composite indexes are not
+table snapshots. In-place updates of a column block index creation until the
+transaction ends; inserts, deletes and indexed-key updates can commit across
+index creation. Use `DROP INDEX [IF EXISTS] name` to remove all dependent indexes
+before renaming a table or column, dropping a column, changing its type or
+adding a primary key. Unique, expression and composite indexes are not
 supported.
 
 `SELECT * FROM duckdb_indexes()` lists one row per explicit index in the

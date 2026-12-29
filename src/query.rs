@@ -6,7 +6,7 @@ mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::{PendingAppend, StoredTable};
+pub(super) use mutation::{PendingAppend, PendingUpdates, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
