@@ -423,6 +423,7 @@ impl Expr {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
                 } else if let Some(parent) = qualifier
+                    && !(parent == "alias" && aliases.iter().any(|a| a.name == *name))
                     && let Some((_, i)) = Binding::lookup(names, &None, parent)?
                     && matches!(columns[offset + i], Type::Struct | Type::Map)
                 {

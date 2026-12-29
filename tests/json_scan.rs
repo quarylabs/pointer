@@ -169,3 +169,10 @@ fn malformed_duplicate_and_excessive_inputs_fail_closed() {
             .contains("expansion limit")
     );
 }
+
+#[test]
+fn qualify_alias_precedes_nested_fields() {
+    let mut session = fixture(r#"{"alias":{"keep":false}}"#);
+    let result=session.execute_one("select true as keep, row_number() over () as r from read_json('data/json/input.json') qualify alias.keep").unwrap();
+    assert_eq!(result.rows.len(), 1);
+}
