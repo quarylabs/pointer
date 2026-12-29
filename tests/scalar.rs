@@ -452,3 +452,18 @@ fn empty_subqueries_still_validate_pagination() {
         );
     }
 }
+
+#[test]
+fn empty_subqueries_still_validate_range_types() {
+    let mut db = Session::default();
+    for sql in [
+        "select exists(select 1 from range(1::double) where false)",
+        "select (select 1 from generate_series(1, true) limit 0)",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap_err(),
+            "expected integer range bound",
+            "{sql}"
+        );
+    }
+}
