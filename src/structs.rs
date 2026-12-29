@@ -299,6 +299,7 @@ impl StructFn {
                 .map(|fields| fields.join(", "))
         };
         match self {
+            Self::Stats | Self::FailedStats(_) => Err("STATS requires a SELECT projection".into()),
             Self::Pack(true, keys) => Ok(format!("struct_pack({})", named_fields(keys, args)?)),
             Self::Modify { replace, .. } => {
                 let [base, Expr::StructCall(Self::Pack(true, keys), changes, _)] = args else {
@@ -332,7 +333,21 @@ impl StructFn {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(format!("{name}({})", parts.join(", ")))
             }
-            _ => Err("unbound struct default".into()),
+            Self::Extract | Self::ExtractAt | Self::Subscript => {
+                let [base, key] = args else {
+                    return Err("expected struct and field".into());
+                };
+                let (base, key) = (base.default_sql()?, key.default_sql()?);
+                if matches!(self, Self::Subscript) {
+                    return Ok(format!("({base})[{key}]"));
+                }
+                let name = if matches!(self, Self::ExtractAt) {
+                    "struct_extract_at"
+                } else {
+                    "struct_extract"
+                };
+                Ok(format!("{name}({base}, {key})"))
+            }
         }
     }
 
