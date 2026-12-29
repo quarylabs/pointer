@@ -1,4 +1,109 @@
 use super::{Aggregate, Expr, Parser, Result, Token, Type, Value};
+use num_bigint::BigInt;
+use num_traits::Signed;
+
+fn median<T: Clone>(
+    values: &mut [T],
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+    midpoint: impl Fn(&T, &T) -> T,
+) -> T {
+    let n = values.len();
+    let (lower, upper, _) = values.select_nth_unstable_by(n / 2, &compare);
+    if n.is_multiple_of(2) {
+        midpoint(lower.iter().max_by(|a, b| compare(a, b)).unwrap(), upper)
+    } else {
+        upper.clone()
+    }
+}
+
+pub(crate) enum Mad {
+    Decimal {
+        width: u32,
+        scale: u32,
+        groups: Vec<Vec<BigInt>>,
+    },
+    Float(Vec<Vec<f32>>),
+    Double(Vec<Vec<f64>>),
+}
+
+impl Mad {
+    fn push(&mut self, group: usize, value: Value) -> Result<()> {
+        fn append<T>(groups: &mut Vec<Vec<T>>, group: usize, value: T) {
+            if group >= groups.len() {
+                groups.resize_with(group + 1, Vec::new);
+            }
+            groups[group].push(value);
+        }
+        match self {
+            Self::Decimal { scale, groups, .. } => append(groups, group, value.scaled(*scale)?),
+            Self::Float(groups) => append(groups, group, value.real()? as f32),
+            Self::Double(groups) => append(groups, group, value.real()?),
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(&mut self, group: usize) -> Option<Value> {
+        fn deviation<T: Clone>(
+            groups: &mut [Vec<T>],
+            group: usize,
+            compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+            midpoint: impl Fn(&T, &T) -> T,
+            distance: impl Fn(&T, &T) -> T,
+        ) -> Option<T> {
+            let values = groups.get_mut(group).filter(|v| !v.is_empty())?;
+            let center = median(values, &compare, &midpoint);
+            for x in &mut *values {
+                *x = distance(x, &center);
+            }
+            Some(median(values, compare, midpoint))
+        }
+
+        match self {
+            Self::Decimal {
+                width,
+                scale,
+                groups,
+            } => {
+                // Wide decimals truncate the offset, not the interpolated value.
+                // Opposite extrema can have a distance larger than HUGEINT.
+                let coefficient = deviation(
+                    groups,
+                    group,
+                    BigInt::cmp,
+                    |lo, hi| {
+                        if *width > 18 {
+                            lo + (hi - lo) / 2
+                        } else {
+                            (lo + hi) / 2
+                        }
+                    },
+                    |x, center| (x - center).abs(),
+                )?;
+                Some(Value::Decimal(Box::new(crate::Decimal {
+                    coefficient,
+                    width: *width,
+                    scale: *scale,
+                })))
+            }
+            Self::Float(groups) => deviation(
+                groups,
+                group,
+                f32::total_cmp,
+                |lo, hi| (f64::from(*lo) + (f64::from(*hi) - f64::from(*lo)) * 0.5) as f32,
+                |x, center| (x - center).abs(),
+            )
+            .map(Value::Float),
+            Self::Double(groups) => deviation(
+                groups,
+                group,
+                f64::total_cmp,
+                |lo, hi| lo * 0.5 + hi * 0.5,
+                |x, center| (x - center).abs(),
+            )
+            .map(Value::Real),
+        }
+    }
+}
 
 pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
     let magnitude = sum.unsigned_abs();
@@ -15,6 +120,7 @@ pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
 }
 
 pub(crate) enum Reduction {
+    Mad(Mad),
     Avg {
         counts: Vec<usize>,
         sum_type: Type,
@@ -143,6 +249,8 @@ impl Parser {
                 counts: vec![],
                 sum_type: Type::Double,
             }
+        } else if self.function("mad") {
+            Reduction::Mad(Mad::Double(vec![]))
         } else if self.function("first") || self.function("arbitrary") {
             return self.positional(Endpoint::First);
         } else if self.function("last") {
@@ -204,6 +312,23 @@ impl Parser {
 impl Reduction {
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
+            Self::Mad(mad) => match input {
+                Type::Decimal(width, scale) => {
+                    *mad = Mad::Decimal {
+                        width,
+                        scale,
+                        groups: vec![],
+                    };
+                    Ok(input)
+                }
+                Type::Float => {
+                    *mad = Mad::Float(vec![]);
+                    Ok(input)
+                }
+                Type::Double | Type::BigNum | Type::Null => Ok(Type::Double),
+                ty if ty.integer() => Ok(Type::Double),
+                _ => Err("expected numeric argument".into()),
+            },
             Self::Avg { sum_type, .. } => {
                 *sum_type = match input {
                     Type::Decimal(..) => input,
@@ -251,6 +376,7 @@ impl Reduction {
                 }
             }
             _ if value == Value::Null => (),
+            Self::Mad(mad) => mad.push(group, value)?,
             Self::Avg { counts, sum_type } => {
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);

@@ -2509,7 +2509,13 @@ impl Catalog {
             Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
-        for (i, agg, _) in aggregates {
+        for (i, mut agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::Mad(mad)) = &mut agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    row[i] = mad.finish(group).unwrap_or(Value::Null);
+                }
+                continue;
+            }
             if matches!(agg.kind, AggregateKind::Sum) && matches!(types[i], Type::Decimal(..)) {
                 for row in &out.rows {
                     if let Value::Decimal(d) = &row[i]

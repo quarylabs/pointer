@@ -259,3 +259,27 @@ fn direct_insert_sorts_exact_keys_before_destination_cast() {
         ["DOUBLE", "9007199254740992.0"]
     );
 }
+
+#[test]
+fn mad_preserves_extreme_coefficients_and_interpolates_at_input_scale() {
+    let max = "99999999999999999999999999999999999999";
+    assert_eq!(
+        row(&format!(
+            "select mad(x) from (values ({max}::decimal(38,0)),(-{max}::decimal(38,0))) t(x)"
+        )),
+        [max]
+    );
+    assert_eq!(
+        row(&format!(
+            "select mad(x) from (values ({max}::decimal(38,0)),(-{max}::decimal(38,0)),(-{max}::decimal(38,0))) t(x)"
+        )),
+        ["0"]
+    );
+    assert_eq!(
+        row(
+            "select mad(i::decimal(18,0)), mad(i::decimal(38,0)), mad(i::decimal(39,0))
+         from (values (-10),(-4),(-1),(1)) t(i)"
+        ),
+        ["2", "3", "3"]
+    );
+}
