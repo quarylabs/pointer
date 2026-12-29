@@ -220,6 +220,50 @@ fn invalid_insert_targets_preserve_the_original_returning_binding() {
 }
 
 #[test]
+fn constant_values_cast_before_replacement_but_do_not_write_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(j varchar, i int);
+                prepare p as insert into t(i) values (?) returning i + 100",
+    )
+    .unwrap();
+    for values in ["('bad')", "('bad'::int)", "('bad'::int+1)", "(1), ('bad')"] {
+        let sql = format!("prepare p as insert into t(i) values {values}");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
+    assert_eq!(db.execute_one("execute p(3)").unwrap().rows, [[Int(103)]]);
+    db.execute(
+        "prepare p as insert into t(i) values
+                (case when true then 1 else 'bad'::int end), (coalesce(2,'bad'::int))",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Null, Int(3)]]);
+    db.execute_one("execute p").unwrap();
+    assert_eq!(
+        db.execute_one("select i from t order by i").unwrap().rows,
+        [[Int(1)], [Int(2)], [Int(3)]]
+    );
+}
+
+#[test]
+fn deferred_insert_casts_fail_only_at_execute() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int primary key)").unwrap();
+    for (source, execute) in [
+        ("select 'bad'::int", "execute p"),
+        ("values ('bad'::int),($1)", "execute p(1)"),
+        ("values ('bad') on conflict do nothing", "execute p"),
+        ("values (?) returning 'bad'::int", "execute p(1)"),
+    ] {
+        db.execute_one(&format!("prepare p as insert into t {source}"))
+            .unwrap();
+        assert!(db.execute_one(execute).is_err(), "{source}");
+        assert!(db.execute_one("from t").unwrap().rows.is_empty());
+    }
+}
+
+#[test]
 fn prepared_width_errors_do_not_discard_prior_statements() {
     let mut db = Session::default();
     db.execute_one("create table t(i int)").unwrap();

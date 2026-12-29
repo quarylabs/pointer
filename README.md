@@ -183,8 +183,10 @@ SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:
 `EXECUTE p(x := 42)`. Do not mix named and positional parameters.
 PREPARE validates syntax and stores tokens, not a cached query plan.
 For INSERT it checks the target table, explicit column names, conflict keys
-and known widths (VALUES and resolved non-star SELECT lists). It also
-binds RETURNING against the current target schema;
+and known widths (VALUES and resolved non-star SELECT lists). Plain constant
+VALUES rows are checked for conversion errors without writing rows. SELECT,
+parameterized sources and ON CONFLICT defer conversion to EXECUTE.
+PREPARE also binds RETURNING against the current target schema;
 parameters are not allowed in that projection. Qualify columns with the
 table name, or with the target alias when using ON CONFLICT with an alias.
 For plain INSERTs with a known source signature (including literal and

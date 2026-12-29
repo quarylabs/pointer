@@ -221,6 +221,18 @@ impl Expr {
 }
 
 impl Query {
+    pub(super) fn into_plain_values(mut self) -> Option<Vec<Vec<Expr>>> {
+        if self.terms.len() == 1
+            && self.order.is_empty()
+            && self.limit.is_none()
+            && self.offset.is_none()
+            && let Term::Values(rows) = self.terms.pop()?
+        {
+            return Some(rows);
+        }
+        None
+    }
+
     // VALUES has a fixed arity even with untyped parameters. DuckDB defers
     // unresolved SELECT projections until the arguments are available.
     pub(super) fn insert_width(&self, known_signature: bool) -> Result<Option<usize>> {
@@ -240,8 +252,8 @@ impl Query {
                     ..
                 },
             ] => {
-                // Repeated typed parameters can prevent caching RETURNING
-                // without preventing a scalar SELECT from binding its width.
+                // A boolean context can resolve a scalar projection even
+                // when the source has no concrete parameter signature.
                 let scalar = sources.is_empty()
                     && filter
                         .as_ref()

@@ -23,6 +23,7 @@ pub(super) struct InsertBinding {
     has_parameter: bool,
     columns: Option<Vec<String>>,
     width: Result<Option<usize>>,
+    constants: Option<Vec<Vec<Expr>>>,
     conflict: Option<Box<ConflictClause>>,
     source_types: Option<Vec<(String, usize, Option<Type>)>>,
     threads: Option<Arc<OnceLock<i32>>>,
@@ -153,18 +154,30 @@ impl Parser {
                     } else {
                         None
                     };
+                    // Only projection lookups bind here. Keep source lookups
+                    // and parameter-dependent VALUES for EXECUTE.
+                    let returning_lookups = if items.is_empty() {
+                        vec![]
+                    } else {
+                        lookups.split_off(params.returning_lookup_start)
+                    };
+                    let constants = if params.slots.is_empty()
+                        && lookups.is_empty()
+                        && conflict.is_none()
+                        && threads.is_none()
+                    {
+                        source.into_plain_values()
+                    } else {
+                        None
+                    };
                     Some(Box::new(InsertBinding {
                         columns,
                         width,
+                        constants,
                         conflict,
                         source_types,
                         threads,
-                        // Source and conflict lookups can still depend on EXECUTE arguments.
-                        lookups: if items.is_empty() {
-                            vec![]
-                        } else {
-                            lookups.split_off(params.returning_lookup_start)
-                        },
+                        lookups: returning_lookups,
                         table,
                         alias,
                         items,
@@ -233,6 +246,15 @@ impl Session {
             let slots = table.insert_slots(insert.columns.as_deref(), insert.width?)?;
             if let Some(clause) = insert.conflict {
                 table.conflict_target(&clause)?;
+            }
+            if let Some(rows) = insert.constants {
+                for row in rows {
+                    for (index, mut expr) in row.into_iter().enumerate() {
+                        let slot = slots.as_ref().map_or(index, |slots| slots[index]);
+                        let ty = table.column_type(slot).ok_or("wrong insert width")?;
+                        expr.eval_constant()?.cast(ty)?;
+                    }
+                }
             }
             if insert.items.is_empty() {
                 return Ok(None);
