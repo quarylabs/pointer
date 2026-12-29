@@ -1,6 +1,41 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn wide_keys_survive_series_constraints_and_distinct_aggregates() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i hugeint primary key);
+         insert into t select * from generate_series(9007199254740992,9007199254740993)",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("insert into t values (9007199254740993)")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select count(distinct i), sum(distinct i), sum(distinct i > 0) from t")
+            .unwrap()
+            .rows,
+        [vec![BigInt(2), HugeInt(18014398509481985), HugeInt(1)]]
+    );
+}
+
+#[test]
+fn minimum_remainder_matches_pinned_duckdb() {
+    // test/sql/function/numeric/test_mod_min_negative_one.test
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select (-9223372036854775808)::bigint % (-1)::bigint,
+            (-170141183460469231731687303715884105728)::hugeint % (-1)::hugeint"
+        )
+        .unwrap()
+        .rows,
+        [vec![BigInt(0), HugeInt(0)]]
+    );
+}
+
+#[test]
 fn signed_literals_casts_and_arithmetic_are_exact() {
     let mut db = Session::default();
     let out = db
@@ -8,7 +43,7 @@ fn signed_literals_casts_and_arithmetic_are_exact() {
             "select -2147483648, 2147483648, -9223372036854775808, 9223372036854775808,
                 -170141183460469231731687303715884105728,
                 '9007199254740993'::bigint + 1, 1::hugeint + 9223372036854775807,
-                9223372036854775807 // 2, -9223372036854775808 % -1,
+                9223372036854775807 // 2,
                 abs(-2147483649), 9007199254740993 > 9007199254740992",
         )
         .unwrap();
@@ -23,7 +58,6 @@ fn signed_literals_casts_and_arithmetic_are_exact() {
             BigInt(9007199254740994),
             HugeInt(1 << 63),
             BigInt(i64::MAX / 2),
-            BigInt(0),
             BigInt(2147483649),
             Bool(true)
         ]]
@@ -145,5 +179,85 @@ fn range_distance_and_step_do_not_overflow_bigint() {
         db.execute_one("select * from range(-9223372036854775808,9223372036854775807)")
             .unwrap_err(),
         "range limit"
+    );
+}
+
+#[test]
+fn mixed_columns_preserve_integer_writes_and_compare_at_one_width() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x bigint);
+                insert into t values (9007199254740993), (1.5), (9223372036854775807)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [
+            vec![BigInt(9007199254740993)],
+            vec![BigInt(2)],
+            vec![BigInt(i64::MAX)]
+        ]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select k,count(*) from
+        (select x+1::bigint as k from (values (1),(1.0)) t(x)) q group by k"
+        )
+        .unwrap()
+        .rows,
+        [vec![Real(2.), BigInt(2)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select x+9007199254740992 as k,i from
+        (values (1,1),(0,2),(0.0,3)) t(x,i) order by k"
+        )
+        .unwrap()
+        .rows,
+        [
+            vec![BigInt(9007199254740993), Int(1)],
+            vec![BigInt(9007199254740992), Int(2)],
+            vec![Real(9007199254740992.), Int(3)]
+        ]
+    );
+}
+
+#[test]
+fn decimal_text_rounds_without_binary_floating_point() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select '9007199254740993.0'::bigint, '90071992547409935e-1'::hugeint,
+          '-.5'::int, '1.23e+5'::bigint, '-170141183460469231731687303715884105728.4'::hugeint,
+          '9223372036854775807.4'::bigint, '1e-9999'::int"
+        )
+        .unwrap()
+        .rows,
+        [vec![
+            BigInt(9007199254740993),
+            HugeInt(9007199254740994),
+            Int(-1),
+            BigInt(123000),
+            HugeInt(i128::MIN),
+            BigInt(i64::MAX),
+            Int(0)
+        ]]
+    );
+    for s in ["1e9999", "-.", "1.2.3", "1.e", "9223372036854775807.5"] {
+        assert!(db.execute_one(&format!("select '{s}'::bigint")).is_err());
+    }
+}
+
+#[test]
+fn derived_double_filters_use_the_group_key_width() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select x,count(*) from (values (9007199254740993),(9007199254740992.0),
+         (9007199254740993::hugeint)) t(x) where x=9007199254740992 group by x"
+        )
+        .unwrap()
+        .rows,
+        [vec![Real(9007199254740992.), BigInt(3)]]
     );
 }
