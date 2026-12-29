@@ -226,3 +226,37 @@ fn mixed_inserts_keep_exact_keys_and_sum_across_128_bits() {
     );
     assert_eq!(result.rows[0][1], BigInt(3));
 }
+
+#[test]
+fn incompatible_bignum_columns_fail_before_window_or_distinct() {
+    let mut db = Session::default();
+    for query in [
+        "select rank() over(order by x) from (values (1),(repeat('9',400)::bignum),(2::double),(null::varchar)) t(x)",
+        "select distinct x from (values (1),(1::bignum),(null::varchar)) t(x)",
+        "select count(distinct x) from (values (1),(1::bignum),(null::varchar)) t(x)",
+    ] {
+        assert!(db.execute_one(query).is_err(), "{query}");
+    }
+}
+
+#[test]
+fn between_uses_bound_double_precision_for_bignum_limits() {
+    let result = Session::default().execute_one(
+        "select x * 9007199254740993 between 9007199254740992::bignum and 9007199254740992::bignum
+         from (values (1),(null::double)) t(x)",
+    ).unwrap();
+    assert_eq!(result.rows, [vec![Bool(true)], vec![Null]]);
+}
+
+#[test]
+fn mixed_text_inserts_use_the_bignum_destination() {
+    let mut db = Session::default();
+    db.execute("create table t(x bignum); insert into t values (1::bignum),('2')")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select x::int from t order by x")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)]]
+    );
+}
