@@ -263,7 +263,7 @@ Missing or unsupported inputs are not verified SQL errors.
 
 The Rust Parquet decoder materializes all row groups, without pushdown.
 Flat required or optional columns can contain booleans, floats, doubles,
-integers fitting the pilot's INT (signed up to INT64, unsigned 8/16-bit),
+signed INT64 as BIGINT, signed 8/16/32-bit and unsigned 8/16-bit as INT,
 UTF-8 strings or binary blobs. Optional INT32 columns annotated UNKNOWN
 must contain only nulls. Uncompressed, Snappy, gzip and Zstandard pages
 are supported, including delta-encoded UTF-8 strings. Text values are

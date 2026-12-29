@@ -225,6 +225,10 @@ mod tests {
     }
 
     fn sample(ids: &[i64]) -> Vec<u8> {
+        sample_with_label(ids, b"a\0b")
+    }
+
+    fn sample_with_label(ids: &[i64], last_label: &[u8]) -> Vec<u8> {
         use parquet::{
             data_type::{ByteArray, ByteArrayType, Int64Type},
             file::writer::SerializedFileWriter,
@@ -235,7 +239,7 @@ mod tests {
         ).unwrap();
         let mut file =
             SerializedFileWriter::new(Vec::new(), Arc::new(schema), Default::default()).unwrap();
-        for &id in ids {
+        for (i, &id) in ids.iter().enumerate() {
             let mut group = file.next_row_group().unwrap();
             let mut col = group.next_column().unwrap().unwrap();
             col.typed::<Int64Type>()
@@ -243,8 +247,13 @@ mod tests {
                 .unwrap();
             col.close().unwrap();
             let mut col = group.next_column().unwrap().unwrap();
+            let label = if i + 1 == ids.len() {
+                last_label
+            } else {
+                b"a\0b"
+            };
             col.typed::<ByteArrayType>()
-                .write_batch(&[ByteArray::from("a\0b")], Some(&[0, 1]), None)
+                .write_batch(&[ByteArray::from(label)], Some(&[0, 1]), None)
                 .unwrap();
             col.close().unwrap();
             let mut col = group.next_column().unwrap().unwrap();
@@ -442,10 +451,29 @@ select count(label) from parquet_scan('data/parquet-testing/x.parquet') where id
     }
 
     #[test]
+    fn parquet_signed_int64_preserves_both_bounds_and_small_values() {
+        let mut db = Session::with_fixture_readers(
+            None,
+            Some(Arc::new(|_| Ok(sample(&[i64::MIN, 1, i64::MAX - 1])))),
+        );
+        db.execute_one("create table bounds as select id from 'x.parquet'")
+            .unwrap();
+        let schema = db.execute_one("describe bounds").unwrap();
+        assert_eq!(schema.rows[0][1], pointer::Value::Text("BIGINT".into()));
+        let out = db.execute_one("from bounds").unwrap();
+        assert_eq!(
+            out.rows,
+            [i64::MIN, i64::MIN + 1, 1, 2, i64::MAX - 1, i64::MAX]
+                .map(|id| vec![pointer::Value::BigInt(id)])
+        );
+        assert_eq!(db.parquet_scans(), Some(1));
+    }
+
+    #[test]
     fn skipped_parquet_ctas_binds_schema_without_completing_a_scan() {
         let mut db = Session::with_fixture_readers(
             None,
-            Some(Arc::new(|_| Ok(sample(&[i64::from(i32::MAX)])))),
+            Some(Arc::new(|_| Ok(sample_with_label(&[1], &[255])))),
         );
         db.execute_one("create table t(i int)").unwrap();
         let skipped = "create table if not exists t as select";
@@ -464,7 +492,7 @@ select count(label) from parquet_scan('data/parquet-testing/x.parquet') where id
         for data in [
             Err("integer overflow".to_string()),
             Ok(b"PAR1badPAR1".to_vec()),
-            Ok(sample(&[1, i64::from(i32::MAX)])),
+            Ok(sample_with_label(&[1, 3], &[255])),
         ] {
             let db = Session::with_fixture_readers(None, Some(Arc::new(move |_| data.clone())));
             let sql = "select id from read_parquet('x.parquet') limit 1";

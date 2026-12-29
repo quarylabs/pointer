@@ -100,11 +100,7 @@ pub(super) fn read(catalog: &Catalog, path: &str) -> Result<Table> {
                     }
                     Ok(Value::Int(v))
                 })?,
-                Int64ColumnReader(r) => decode(r, optional, out, |v| {
-                    Ok(Value::Int(
-                        i32::try_from(v).map_err(|_| "Parquet integer out of range")?,
-                    ))
-                })?,
+                Int64ColumnReader(r) => decode(r, optional, out, |v| Ok(Value::BigInt(v)))?,
                 ByteArrayColumnReader(r) => decode(r, optional, out, |v| {
                     binary(v.data(), &types[j], &mut budget)
                 })?,
@@ -156,8 +152,10 @@ fn column_type(col: &ColumnDescriptor) -> Result<Type> {
     }
     Ok(match (col.physical_type(), col.converted_type()) {
         (P::BOOLEAN, C::NONE) => Type::Bool,
-        (P::INT32, C::NONE | C::INT_32 | C::INT_16 | C::INT_8 | C::UINT_8 | C::UINT_16)
-        | (P::INT64, C::NONE | C::INT_64) => Type::Int,
+        (P::INT32, C::NONE | C::INT_32 | C::INT_16 | C::INT_8 | C::UINT_8 | C::UINT_16) => {
+            Type::Int
+        }
+        (P::INT64, C::NONE | C::INT_64) => Type::BigInt,
         (P::FLOAT, C::NONE) => Type::Float,
         (P::DOUBLE, C::NONE) => Type::Double,
         (P::BYTE_ARRAY, C::UTF8 | C::ENUM) => Type::Text,
