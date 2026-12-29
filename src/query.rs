@@ -203,8 +203,33 @@ enum RowCount {
 }
 
 impl RowCount {
-    fn may_advance_sequence(&self) -> bool {
+    fn is_dynamic(&self) -> bool {
         matches!(self, Self::Expression(count) if count.0.has_sequence() || !count.1.is_empty())
+    }
+
+    fn fold(
+        slot: &mut Option<Self>,
+        null_value: usize,
+        catalog: &Catalog,
+    ) -> Result<Option<usize>> {
+        if !catalog.schema_only && slot.as_ref().is_some_and(Self::is_dynamic) {
+            return Ok(None);
+        }
+        if let Some(count) = slot {
+            count.materialize_inputs(catalog)?;
+        }
+        slot.take()
+            .map(|n| n.count(null_value, catalog))
+            .transpose()
+    }
+
+    fn materialize_inputs(&mut self, catalog: &Catalog) -> Result<()> {
+        if let Self::Expression(count) = self {
+            for input in count.1.drain(..) {
+                input.materialize(catalog)?;
+            }
+        }
+        Ok(())
     }
 
     fn count(self, null_value: usize, catalog: &Catalog) -> Result<usize> {
@@ -212,10 +237,7 @@ impl RowCount {
             Self::Literal(n) => return Ok(n),
             Self::Expression(expression) => expression,
         };
-        let (mut expr, inputs) = *expression;
-        for input in inputs {
-            input.materialize(catalog)?;
-        }
+        let (mut expr, _) = *expression;
         if catalog.schema_only {
             expr.bind(&[], &[])?;
             return Ok(null_value);
@@ -1751,10 +1773,8 @@ impl Catalog {
         // Bind before a row count (including its subqueries) can change
         // sequence state, or a derived source can run before QUALIFY fails.
         if !self.schema_only
-            && (q.limit.as_ref().is_some_and(RowCount::may_advance_sequence)
-                || q.offset
-                    .as_ref()
-                    .is_some_and(RowCount::may_advance_sequence)
+            && (q.limit.as_ref().is_some_and(RowCount::is_dynamic)
+                || q.offset.as_ref().is_some_and(RowCount::is_dynamic)
                 || q.terms.iter().any(|term| {
                     matches!(term,
                         Term::Select { items, qualify: Some(_), .. } if items.iter().any(|item|
@@ -1766,32 +1786,35 @@ impl Catalog {
             scope.schema_only = true;
             scope.query_for_destination(q.clone(), defaults, None)?;
         }
-        let limit = q
-            .limit
-            .take()
-            .map(|n| n.count(usize::MAX, self))
-            .transpose()?;
-        let offset = q.offset.take().map_or(Ok(0), |n| n.count(0, self))?;
+        // Only a foldable zero can discard the input plan. Runtime counts
+        // apply to the rows produced by it, even when they turn out to be zero.
+        let mut limit = RowCount::fold(&mut q.limit, usize::MAX, self)?;
+        let mut offset = RowCount::fold(&mut q.offset, 0, self)?.unwrap_or(0);
         if limit == Some(0) && !self.schema_only {
             let mut scope = self.clone();
             scope.schema_only = true;
             return scope.query_for_destination(q, defaults, outer_aliases);
         }
+        for count in q.limit.iter_mut().chain(&mut q.offset) {
+            count.materialize_inputs(self)?;
+        }
         for input in std::mem::take(&mut q.inputs) {
             input.materialize(self)?;
         }
         if !self.schema_only
+            && q.offset.is_none()
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
             && let Some(page) = self.projected_page(&q, offset, n)
         {
             return Ok(page);
         }
-        // A bounded sort must keep the skipped prefix, unless LIMIT is zero.
-        let prefix = limit.map(|n| if n == 0 { 0 } else { n.saturating_add(offset) });
+        // A bounded sort must keep the skipped prefix.
+        let prefix = limit.map(|n| n.saturating_add(offset));
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
         if !self.schema_only
+            && q.offset.is_none()
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
             && let Some(name) = q.direct_scan()
@@ -1936,7 +1959,16 @@ impl Catalog {
         if union || (has_values && !q.membership) {
             coerce_input_rows(&types, &mut result.rows, q.membership)?;
         }
+        if !result.rows.is_empty() {
+            if let Some(count) = q.limit {
+                limit = Some(count.count(usize::MAX, self)?);
+            }
+            if let Some(count) = q.offset {
+                offset = count.count(0, self)?;
+            }
+        }
         if !q.order.is_empty() {
+            let prefix = limit.map(|n| n.saturating_add(offset));
             let compare = order_by(&q.order, &branches, &result.rows, &types)?;
             match prefix {
                 _ if offset >= result.rows.len() => {}

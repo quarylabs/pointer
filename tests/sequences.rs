@@ -365,17 +365,22 @@ fn qualify_schema_check_does_not_consume_in_subquery() {
 }
 
 #[test]
-fn zero_limit_binds_in_subqueries_without_advancing() {
+fn foldable_zero_limit_binds_in_subqueries_without_advancing() {
     let mut s = Session::default();
     s.execute("CREATE SEQUENCE s").unwrap();
-    for limit in ["0", "if(1 in (select 1), 0, 1)"] {
+    for limit in ["0", "1-1", "0 offset nextval('s')"] {
         let sql = format!("select 1 in (select nextval('s')) limit {limit}");
         assert!(s.execute_one(&sql).unwrap().rows.is_empty());
     }
-    assert!(
-        s.execute_one("select 1 in (select missing) limit 0")
-            .is_err()
-    );
+    for sql in [
+        "select 1 in (select missing) limit 0",
+        "select 1 in (select nextval('s'), 2) limit 0",
+        "select nextval('s') limit 0 offset missing",
+        "select nextval('s') limit 0 offset -1",
+        "select nextval('s') limit if(1 in (select missing), 0, 1)",
+    ] {
+        assert!(s.execute_one(sql).is_err(), "{sql}");
+    }
     scalar(&mut s, "select nextval('s')", 1);
 }
 
@@ -390,4 +395,23 @@ fn bind_before_resetting_sequence_in_row_count() {
         scalar(&mut s, "select currval('s')", 1);
     }
     scalar(&mut s, "select nextval('s')", 2);
+}
+
+#[test]
+fn runtime_zero_limit_executes_its_input() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let limit = "if(1 in (select 1), 0, 1)";
+    let sql = format!("select 1 in (select nextval('s')) limit {limit}");
+    assert!(s.execute_one(&sql).unwrap().rows.is_empty());
+    scalar(&mut s, "select nextval('s')", 2);
+    let sql = format!("select nextval('s') limit {limit}");
+    assert!(s.execute_one(&sql).unwrap().rows.is_empty());
+    scalar(&mut s, "select currval('s')", 3);
+    scalar(
+        &mut s,
+        "select nextval('s') limit if(nextval('s')=4,0,1)",
+        4,
+    );
+    scalar(&mut s, "select currval('s')", 5);
 }
