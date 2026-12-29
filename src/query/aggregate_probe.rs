@@ -173,6 +173,7 @@ impl Probe {
         sources: Vec<FromItem>,
         filter: Option<Expr>,
         alias: Option<String>,
+        unused: bool,
     ) -> Result<Table> {
         let (items, cells): (Vec<_>, Vec<_>) = self
             .reductions
@@ -185,9 +186,13 @@ impl Probe {
             filter,
             None,
             None,
-            Projection::All {
-                prior_rows: 0,
-                order: &mut [],
+            if unused {
+                Projection::Exists(&[])
+            } else {
+                Projection::All {
+                    prior_rows: 0,
+                    order: &mut [],
+                }
             },
         )?;
         let mut values = table.data.rows.into_iter().flatten();
@@ -200,7 +205,11 @@ impl Probe {
         data.names
             .push(alias.map_or_else(|| "expr0".into(), |name| name.to_ascii_lowercase()));
         if !catalog.schema_only {
-            data.rows.push(vec![self.comparison.eval(&[])?]);
+            data.rows.push(vec![if unused {
+                Value::Null
+            } else {
+                self.comparison.eval(&[])?
+            }]);
         }
         Ok(Table {
             types: vec![self.comparison.ty(&[])],

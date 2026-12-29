@@ -2100,7 +2100,13 @@ impl Catalog {
             let Some(Item::AggregateProbe(probe, alias)) = items.into_iter().next() else {
                 unreachable!()
             };
-            return probe.evaluate(self, sources, filter, alias);
+            return probe.evaluate(
+                self,
+                sources,
+                filter,
+                alias,
+                matches!(projection, Projection::Exists([])),
+            );
         }
         let Input {
             names,

@@ -225,3 +225,24 @@ fn aggregate_probes_do_not_lift_local_or_unbound_columns() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn exists_binds_but_skips_unused_aggregate_probes() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select exists(select sum(cast('x' as integer)) > any(select 1) from (values (1)) t(i))"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true)]]
+    );
+    assert!(
+        db.execute_one("select exists(select sum(missing) > any(select 1))")
+            .is_err()
+    );
+    assert!(
+        db.execute_one("select exists(select sum(1) > any(select 1) where cast('x' as integer)>0)")
+            .is_err()
+    );
+}
