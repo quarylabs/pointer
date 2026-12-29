@@ -1,6 +1,47 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn only_direct_insert_values_orders_by_destination_type() {
+    let mut db = Session::default();
+    db.execute("create table t(i varchar)").unwrap();
+    for (source, expected) in [
+        ("values (2),(10)", "10"),
+        ("select * from (values (2),(10)) v", "2"),
+        ("values (2) union all values (10)", "2"),
+    ] {
+        let sql = format!("insert into t {source} order by 1 limit 1 returning *");
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [vec![Text(expected.into())]]
+        );
+    }
+    assert_eq!(
+        db.execute_one("values (2),(10) order by 1 limit 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2)]]
+    );
+}
+
+#[test]
+fn ordered_values_casts_all_candidates_in_insert_column_order() {
+    let mut db = Session::default();
+    db.execute("create table t(i varchar, j int, k int default 7)")
+        .unwrap();
+    let out = db
+        .execute_one("insert into t(j,i) values ('10',2),('2',10) order by 1 limit 1 returning *")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Text("10".into()), Int(2), Int(7)]]);
+    assert!(
+        db.execute_one("insert into t(j) values ('2'),('z') order by 1 limit 1")
+            .is_err()
+    );
+    db.execute_one("insert into t(j) values ('z') order by 1 limit 0")
+        .unwrap();
+    assert_eq!(db.execute_one("select * from t").unwrap().rows, out.rows);
+}
+
+#[test]
 fn insert_projects_stored_values_and_select_reads_pre_insert_rows() {
     let mut db = Session::default();
     db.execute("create table t(a int, b int default 7, c varchar)")
@@ -167,5 +208,36 @@ fn returning_excludes_ignored_inserts_and_projects_only_updated_targets() {
     assert_eq!(
         db.execute_one("select v from t where id=2").unwrap().rows,
         [vec![Int(11)]]
+    );
+}
+
+#[test]
+fn direct_values_binds_order_names_in_insert_column_order() {
+    let mut db = Session::default();
+    db.execute("create table t(col0 int, b varchar)").unwrap();
+    for (key, expected) in [
+        ("col0", vec![Int(1), Text("2".into())]),
+        ("b", vec![Int(3), Text("10".into())]),
+    ] {
+        let sql =
+            format!("insert into t(b,col0) values (2,1),(10,3) order by {key} limit 1 returning *");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [expected]);
+    }
+}
+
+#[test]
+fn boolean_values_sort_after_numeric_conversion() {
+    let mut db = Session::default();
+    db.execute("create table t(b boolean)").unwrap();
+    let out = db
+        .execute_one("insert into t values (false),(2) order by 1 limit 1 returning *")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(false)]]);
+    let out = db
+        .execute_one("insert into t values (-2),(0),(0.1) order by 1 returning *")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Bool(false)], vec![Bool(true)], vec![Bool(true)]]
     );
 }

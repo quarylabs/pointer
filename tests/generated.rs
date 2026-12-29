@@ -187,3 +187,22 @@ fn rename_drop_and_restart_preserve_dependencies() {
             .is_err()
     );
 }
+
+#[test]
+fn direct_values_sort_by_physical_destination_types_before_generating() {
+    let mut db = Session::default();
+    db.execute_one("create table t(x int, g boolean as (x), y int)")
+        .unwrap();
+    for (sql, expected) in [
+        (
+            "insert into t values (2,'10'), (0,'2') order by y limit 1 returning *",
+            vec![Int(0), Bool(false), Int(2)],
+        ),
+        (
+            "insert into t(y,x) values ('2',0), ('10',2) order by y desc limit 1 returning *",
+            vec![Int(2), Bool(true), Int(10)],
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [expected]);
+    }
+}

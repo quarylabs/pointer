@@ -363,38 +363,38 @@ impl StoredTable {
         !self.table.data.rows.is_empty() && self.constraints.is_empty() && self.generated.is_empty()
     }
 
+    pub(super) fn insert_slots(&self, columns: Option<Vec<String>>) -> Result<Option<Vec<usize>>> {
+        let Some(columns) = columns else {
+            return Ok((!self.generated.is_empty()).then(|| {
+                (0..self.table.types.len())
+                    .filter(|&i| !self.generated.contains(i))
+                    .collect()
+            }));
+        };
+        let mut slots = vec![];
+        for column in columns {
+            let slot = self.slot(&column)?;
+            if self.generated.contains(slot) {
+                return Err(format!(
+                    "Binder Error: Cannot insert into a generated column {column}"
+                ));
+            }
+            if slots.contains(&slot) {
+                return Err(format!("duplicate column {column}"));
+            }
+            slots.push(slot);
+        }
+        Ok(Some(slots))
+    }
+
     pub(super) fn prepare_insert(
         &self,
         name: &str,
-        columns: Option<Vec<String>>,
+        slots: Option<Vec<usize>>,
         mut data: Output,
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
     ) -> Result<PreparedInsert> {
-        let slots = if let Some(columns) = columns {
-            let mut slots = vec![];
-            for column in columns {
-                let slot = self.slot(&column)?;
-                if self.generated.contains(slot) {
-                    return Err(format!(
-                        "Binder Error: Cannot insert into a generated column {column}"
-                    ));
-                }
-                if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}"));
-                }
-                slots.push(slot);
-            }
-            Some(slots)
-        } else if !self.generated.is_empty() {
-            Some(
-                (0..self.table.types.len())
-                    .filter(|&i| !self.generated.contains(i))
-                    .collect(),
-            )
-        } else {
-            None
-        };
         if let Some(slots) = slots {
             if slots.len() != data.names.len() {
                 return Err("wrong insert width".into());

@@ -1670,7 +1670,13 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let data = self.query_for_destination(q, true, None)?.data;
+                let target = self
+                    .tables
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                let destination = (&target.table, slots.as_deref());
+                let data = self.query_for_destination(q, Some(destination), None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1681,7 +1687,7 @@ impl Catalog {
                     output,
                 } = table.prepare_insert(
                     alias.as_deref().unwrap_or(&name),
-                    columns,
+                    slots,
                     data,
                     conflict,
                     returning,
@@ -1706,13 +1712,13 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, false, None)
+        self.query_for_destination(q, None, None)
     }
 
     fn query_for_destination(
         &self,
         mut q: Query,
-        inserting: bool,
+        destination: Option<(&Table, Option<&[usize]>)>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
         for input in std::mem::take(&mut q.inputs) {
@@ -1780,9 +1786,11 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
-                Term::Grouped(query) => {
-                    self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
-                }
+                Term::Grouped(query) => self.query_for_destination(
+                    *query,
+                    if union { None } else { destination },
+                    Some(&mut grouped_aliases),
+                )?,
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
@@ -1872,7 +1880,25 @@ impl Catalog {
         }
         // Parentheses preserve branch aliases for an enclosing ORDER BY.
         branches.extend(grouped_aliases);
-        if union || (has_values && !q.membership) {
+        // Direct INSERT VALUES sorts and pages destination values, not the literals.
+        if has_values
+            && !union
+            && let Some((target, slots)) = destination
+        {
+            if slots.map_or(target.types.len(), <[usize]>::len) != types.len() {
+                return Err("wrong insert width".into());
+            }
+            for (i, ty) in types.iter_mut().enumerate() {
+                let slot = slots.map_or(i, |slots| slots[i]);
+                *ty = target.types[slot];
+                branches[0][i].clone_from(&target.data.names[slot]);
+            }
+            if limit == Some(0) {
+                result.rows.clear();
+            } else {
+                Table::cast_rows(&types, &mut result.rows)?;
+            }
+        } else if union || (has_values && !q.membership) {
             coerce_input_rows(&types, &mut result.rows, q.membership)?;
         }
         if !q.order.is_empty() {
@@ -1903,7 +1929,7 @@ impl Catalog {
             data: result,
         };
         // Resolve UNION types before rounding DISTINCT results for reads.
-        if has_distinct && !inserting {
+        if has_distinct && destination.is_none() {
             table.promote_wide_doubles()?;
         }
         Ok(table)
