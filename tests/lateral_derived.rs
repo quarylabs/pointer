@@ -192,3 +192,12 @@ fn local_lateral_joins_defer_the_comma_product() {
         &["0", "1"],
     );
 }
+
+#[test]
+fn qualify_prefers_an_outer_table_named_alias() {
+    check(
+        r#"select x from (values(2)) "alias"(rn), (values(4)) b(x)
+           cross join lateral (select row_number() over () as rn qualify alias.rn=1) s"#,
+        &[],
+    );
+}

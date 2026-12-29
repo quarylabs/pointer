@@ -106,11 +106,13 @@ impl Qualify {
             {
                 let mut binding =
                     crate::Binding::new(Some("alias".into()), alias.to_ascii_lowercase(), 0);
-                if prefix
-                    .iter()
-                    .any(|b| b.name == binding.name && b.visible.is_some())
-                {
-                    binding.visible = None;
+                for outer in prefix.iter().filter(|b| b.name == binding.name) {
+                    if outer.visible.is_some() {
+                        binding.visible = None;
+                    }
+                    if outer.table.as_deref() == Some("alias") {
+                        binding.table = None;
+                    }
                 }
                 scope.push(binding);
             }
