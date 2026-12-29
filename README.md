@@ -149,8 +149,9 @@ Adding or subtracting INTEGER days checks the finite range; subtracting dates
 returns BIGINT days. MAKE_DATE, LAST_DAY, ISFINITE, ISINF, EXTRACT and
 constant-unit DATE_PART support calendar queries, including ISO weeks.
 DATE_DIFF counts year, quarter and month boundaries, whole weeks, or fixed
-units from days through microseconds. A text cast can include a local clock
-(HH:MM[:SS[.fraction]]); TIMESTAMP, time zones and INTERVAL aren't supported.
+units from days through microseconds. DATE casts validate an optional clock
+(e.g. 1:00:00 or 12:00:00Z) and retain the written day. TIMESTAMP, numeric
+offsets, named time zones and INTERVAL aren't supported.
 
 In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,

@@ -145,20 +145,28 @@ impl Date {
 // even at 24:00:00. Do not treat unsupported zones as conversion faults.
 fn validate_time(time: &str) -> Result<()> {
     let (time, zone) = time.split_at(time.find(['+', '-', 'Z']).unwrap_or(time.len()));
-    let field = |s: &str| {
-        if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
+    let time = if zone == "Z" {
+        time.strip_suffix(' ').unwrap_or(time)
+    } else {
+        time
+    };
+    let field = |s: &str, width: usize| {
+        if s.is_empty() || s.len() > width || !s.bytes().all(|b| b.is_ascii_digit()) {
             return Err(FORMAT);
         }
         s.parse::<u8>().map_err(|_| FORMAT)
     };
     let (hour, rest) = time.split_once(':').ok_or(FORMAT)?;
     let (minute, second) = rest.split_once(':').unwrap_or((rest, "00"));
+    // DuckDB allows a trailing colon, but not an empty interior field.
+    let minute = if rest.is_empty() { "0" } else { minute };
+    let second = if second.is_empty() { "0" } else { second };
     let (second, fraction) = match second.split_once('.') {
-        Some((s, f)) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => (s, f),
+        Some((s, f)) if f.bytes().all(|b| b.is_ascii_digit()) => (s, f),
         Some(_) => return Err(FORMAT),
         None => (second, ""),
     };
-    let (h, m, s) = (field(hour)?, field(minute)?, field(second)?);
+    let (h, m, s) = (field(hour, 10)?, field(minute, 2)?, field(second, 2)?);
     if h > 24
         || m >= 60
         || s >= 60
@@ -166,15 +174,14 @@ fn validate_time(time: &str) -> Result<()> {
     {
         return Err(FORMAT);
     }
-    if !zone.is_empty() {
+    if !zone.is_empty() && zone != "Z" {
         let offset = zone.strip_prefix(['+', '-']).unwrap_or("");
         let digits = offset.replace(':', "");
-        if zone == "Z"
-            || (matches!(digits.len(), 2 | 4 | 6)
-                && digits.bytes().all(|b| b.is_ascii_digit())
-                && offset
-                    .split(':')
-                    .all(|part| part.len() == 2 || !offset.contains(':')))
+        if matches!(digits.len(), 2 | 4 | 6)
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && offset
+                .split(':')
+                .all(|part| part.len() == 2 || !offset.contains(':'))
         {
             return Err("unsupported DATE time zone".into());
         }
