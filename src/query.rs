@@ -147,9 +147,6 @@ impl SortKey {
     }
 }
 impl<C> SortKey<C> {
-    fn compare(&self, a: &Value, b: &Value) -> std::cmp::Ordering {
-        self.compare_as(a, b, a.ty().common(b.ty()))
-    }
     fn compare_as(&self, a: &Value, b: &Value, ty: Type) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
@@ -1194,7 +1191,7 @@ impl Catalog {
         }
         let page = page_indices(rows.len(), offset, limit, |&a, &b| {
             for &(i, key) in &keys {
-                let ord = key.compare(&rows[a][i], &rows[b][i]);
+                let ord = key.compare_as(&rows[a][i], &rows[b][i], table.types[i]);
                 if !ord.is_eq() {
                     return ord;
                 }
@@ -1779,7 +1776,7 @@ impl Catalog {
                 }
             }
             for (slot, window) in windows {
-                window.apply(&selected, &mut out.rows, slot)?;
+                window.apply(&selected, &mut out.rows, slot, &columns)?;
             }
             if let Some(q) = qualify {
                 q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;

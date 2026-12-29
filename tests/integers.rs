@@ -273,3 +273,9 @@ fn distinct_uses_the_inferred_double_width() {
     );
     assert_eq!(db.execute_one("select count(distinct x+9007199254740992), sum(distinct x+9007199254740992) from (values (1),(0.0)) t(x)").unwrap().rows, [vec![BigInt(1),Real(9007199254740992.)]]);
 }
+
+#[test]
+fn ranking_uses_the_inferred_double_width() {
+    let mut db = Session::default();
+    assert_eq!(db.execute_one("select rank() over(order by x+9007199254740992),row_number() over(partition by x+9007199254740992) from (values (1),(0),(0.0)) t(x)").unwrap().rows, [vec![Int(1),Int(1)],vec![Int(1),Int(2)],vec![Int(1),Int(3)]]);
+}
