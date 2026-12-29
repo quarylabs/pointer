@@ -259,3 +259,13 @@ fn lateral_from_promotes_wide_double_results_before_comparison() {
         &["2"],
     );
 }
+
+#[test]
+fn lateral_projection_can_follow_independent_outer_join() {
+    check(
+        "select x,k,l from range(1) a(i), lateral
+        (select i as x,k,l from (values(2)) b(k) full join (values(3)) c(l) on k=l) t
+        order by all nulls last",
+        &["0,2,NULL", "0,NULL,3"],
+    );
+}

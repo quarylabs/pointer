@@ -2206,52 +2206,61 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut outer = 0;
-            let mut chain = if (source.first.lateral_range()
-                || matches!(source.first.relation, Relation::Lateral(_)))
-                && let Some(mut left) = input.take()
-            {
-                outer = left.names.len();
-                self.join_source(&mut left, 0, Join::Cross, source.first, Condition::Cross)?;
-                left
-            } else {
-                self.scan(source.first, &mut None)?
-            };
-            for (kind, right, condition) in source.joins {
-                // Check both local sides before bringing the comma prefix into scope.
-                // Independent chains can still filter before the product.
-                if input.is_some()
-                    && let Condition::On(expr) = &condition
-                    && !matches!(right.relation, Relation::Lateral(_))
-                    && !right.lateral_range()
-                {
-                    let right = self.scan(right, &mut None)?;
-                    let mut local = chain.names.clone();
-                    local.extend_from_slice(&right.names);
-                    if !expr.depends_only_on(None, &local) {
-                        outer = chain.prepend(input.take().unwrap())?;
-                    }
-                    chain.join(outer, kind, right, condition, None)?;
-                    continue;
-                }
-                if let Some(left) =
-                    input.take_if(|left| right.needs_prefix(&left.names, &chain.names, &condition))
-                {
-                    outer = chain.prepend(left)?;
-                }
-                self.join_source(&mut chain, outer, kind, right, condition)?;
-            }
-            if let Some(left) = &mut input {
-                left.join(0, Join::Cross, chain, Condition::Cross, None)?;
-            } else {
-                input = Some(chain);
-            }
+            input = Some(self.scan_chain(input, source)?);
         }
         Ok(input.unwrap_or_else(|| Input {
             names: vec![],
             columns: vec![],
             rows: Cow::Owned(vec![vec![]]),
         }))
+    }
+
+    fn scan_chain<'a>(
+        &'a self,
+        mut input: Option<Input<'a>>,
+        source: FromItem,
+    ) -> Result<Input<'a>> {
+        let mut outer = 0;
+        let mut chain = if (source.first.lateral_range()
+            || matches!(source.first.relation, Relation::Lateral(_)))
+            && let Some(mut left) = input.take()
+        {
+            outer = left.names.len();
+            self.join_source(&mut left, 0, Join::Cross, source.first, Condition::Cross)?;
+            left
+        } else {
+            self.scan(source.first, &mut None)?
+        };
+        for (kind, right, condition) in source.joins {
+            // Check both local sides before bringing the comma prefix into scope.
+            // Independent chains can still filter before the product.
+            if input.is_some()
+                && let Condition::On(expr) = &condition
+                && !matches!(right.relation, Relation::Lateral(_))
+                && !right.lateral_range()
+            {
+                let right = self.scan(right, &mut None)?;
+                let mut local = chain.names.clone();
+                local.extend_from_slice(&right.names);
+                if !expr.depends_only_on(None, &local) {
+                    outer = chain.prepend(input.take().unwrap())?;
+                }
+                chain.join(outer, kind, right, condition, None)?;
+                continue;
+            }
+            if let Some(left) =
+                input.take_if(|left| right.needs_prefix(&left.names, &chain.names, &condition))
+            {
+                outer = chain.prepend(left)?;
+            }
+            self.join_source(&mut chain, outer, kind, right, condition)?;
+        }
+        if let Some(mut left) = input {
+            left.join(0, Join::Cross, chain, Condition::Cross, None)?;
+            Ok(left)
+        } else {
+            Ok(chain)
+        }
     }
     fn select(
         &self,

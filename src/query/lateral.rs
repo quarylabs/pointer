@@ -270,16 +270,7 @@ impl Projection {
         input.columns.push(Type::Int);
         let prefix = input.names.len();
 
-        catalog.join_source(
-            &mut input,
-            prefix,
-            Join::Cross,
-            chain.first,
-            super::Condition::Cross,
-        )?;
-        for (kind, source, condition) in chain.joins {
-            catalog.join_source(&mut input, prefix, kind, source, condition)?;
-        }
+        let input = catalog.scan_chain(Some(input), chain)?;
         let scope = input.join_names(prefix);
         if let Some(predicate) = &mut filter {
             predicate.bind(&scope, &input.columns)?;
