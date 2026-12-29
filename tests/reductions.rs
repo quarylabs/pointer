@@ -1,4 +1,81 @@
 use pointer::{Session, Value::*};
+use std::f64::consts::SQRT_2;
+
+#[test]
+fn geometric_mean_skips_nulls_and_keeps_independent_group_counts() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select k, geomean(x), avg(x)
+             from (values (1,null),(2,1),(3,4),(2,2),(2,null),(3,16),(3,8),(4,null)) t(k,x)
+             group by k order by k",
+        )
+        .unwrap();
+    assert_eq!(result.rows[0], [Int(1), Null, Null]);
+    assert_eq!(result.rows[3], [Int(4), Null, Null]);
+    for (row, key, expected, avg) in [
+        (&result.rows[1], 2, SQRT_2, 1.5),
+        (&result.rows[2], 3, 8.0, 28.0 / 3.0),
+    ] {
+        let [Int(k), Real(mean), Real(a)] = row.as_slice() else {
+            panic!("{row:?}");
+        };
+        assert_eq!((*k, *a), (key, avg));
+        assert!((mean - expected).abs() < 1e-13);
+    }
+    assert_eq!(
+        db.execute_one("select geomean(i), geomean(null) from range(0) t(i)")
+            .unwrap()
+            .rows,
+        [vec![Null, Null]]
+    );
+}
+
+#[test]
+fn geometric_mean_uses_log_space_and_double_precision() {
+    let mut db = Session::default();
+    for (sql, expected) in [
+        (
+            "select geomean(i) from generate_series(1000,2000) t(i)",
+            1471.459313166229,
+        ),
+        (
+            "select geomean(x) from (values (1e300),(1e300)) t(x)",
+            9.999999999999763e299,
+        ),
+        (
+            "select geometric_mean(x) from (values (1e300),(1e-300)) t(x)",
+            1.0,
+        ),
+        (
+            "select geomean(x::float) from (values (null),(1),(2)) t(x)",
+            SQRT_2,
+        ),
+        (
+            "select geomean(x::hugeint) from (values (1),(2)) t(x)",
+            SQRT_2,
+        ),
+    ] {
+        let Real(value) = db.execute_one(sql).unwrap().rows[0][0] else {
+            panic!("{sql}");
+        };
+        assert!((value / expected - 1.0).abs() < 1e-12, "{sql}: {value}");
+    }
+}
+
+#[test]
+fn geometric_mean_preserves_log_domain_results() {
+    let mut db = Session::default();
+    let result = db.execute_one(
+        "select geomean(0), geomean(-1), geomean('inf'::double), geomean('NaN'::double), geomean(null)"
+    ).unwrap();
+    assert!(matches!(result.rows[0].as_slice(),
+        [Real(0.0), Real(negative), Real(f64::INFINITY), Real(nan), Null]
+        if negative.is_nan() && nan.is_nan()));
+    for sql in ["select geomean(true)", "select geomean('4'::varchar)"] {
+        assert!(db.execute_one(sql).is_err());
+    }
+}
 
 #[test]
 fn interleaved_groups_keep_separate_state_after_filtering() {
