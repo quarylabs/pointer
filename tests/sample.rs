@@ -163,3 +163,15 @@ fn sample_seed_precedes_projection_streams() {
         [2, 8, 3, 6, 4].map(BigInt)
     );
 }
+
+#[test]
+fn seeds_retain_all_63_bits_on_every_target() {
+    assert_eq!(
+        rows("from range(10) using sample 5 (reservoir,4294967296)"),
+        [9, 1, 7, 2, 4].map(|i| vec![BigInt(i)])
+    );
+    assert_eq!(
+        rows("from range(10) using sample reservoir(5) repeatable(4294967297)"),
+        [8, 5, 2, 4, 6].map(|i| vec![BigInt(i)])
+    );
+}

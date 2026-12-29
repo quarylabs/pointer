@@ -17,6 +17,16 @@ enum Size {
 }
 
 impl Parser {
+    fn sample_seed(&mut self) -> Result<u64> {
+        if let Some(Token::Number(n, false)) = self.tokens.next()
+            && let Ok(seed) = n.parse::<u64>()
+            && seed <= i64::MAX as u64
+        {
+            return Ok(seed);
+        }
+        Err("expected nonnegative signed 64-bit sample seed".into())
+    }
+
     pub(super) fn sample(&mut self) -> Result<Option<Sample>> {
         if !self.keyword("using") {
             return Ok(None);
@@ -52,13 +62,13 @@ impl Parser {
             self.expect(Token::RParen)?;
             if self.keyword("repeatable") {
                 self.expect(Token::LParen)?;
-                seed = Some(self.nonnegative_integer()? as u64);
+                seed = Some(self.sample_seed()?);
                 self.expect(Token::RParen)?;
             }
         } else if self.eat(Token::LParen) {
             self.require("reservoir")?;
             if self.eat(Token::Comma) {
-                seed = Some(self.nonnegative_integer()? as u64);
+                seed = Some(self.sample_seed()?);
             }
             self.expect(Token::RParen)?;
         } else if percentage {
