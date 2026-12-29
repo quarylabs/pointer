@@ -212,6 +212,17 @@ impl Predicate {
         ))
     }
 
+    pub(super) fn plan_constant(&self) -> bool {
+        self.probe.plan_constant()
+            && match &self.candidates {
+                Candidates::Query(_) => false,
+                Candidates::Bound(_) => true,
+                Candidates::Expressions(xs) | Candidates::List(xs, _) => {
+                    xs.iter().all(Expr::plan_constant)
+                }
+            }
+    }
+
     pub(crate) fn depends_only_on(&self, slot: usize) -> bool {
         self.probe.depends_only_on(slot)
             && match &self.candidates {

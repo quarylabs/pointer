@@ -35,9 +35,12 @@ const UNSUPPORTED: &str = "unsupported EXPLAIN operator";
 impl Expr {
     // Opt in only known pure scalar operations. In particular, binding a range
     // or a LIMIT normally evaluates its arguments, including volatile calls.
-    fn plan_constant(&self) -> bool {
+    pub(super) fn plan_constant(&self) -> bool {
         use Expr::*;
         match self {
+            Case(case) => case.all_expressions(Self::plan_constant),
+            Regex(call) => call.args.iter().all(Self::plan_constant),
+            In(p) => p.plan_constant(),
             Literal(_) | Parameter(_) | Variable(_) | Threads(_) => true,
             Neg(x) | Abs(x) | Cast(x, _) | Not(x) | IsNull(x, _) => x.plan_constant(),
             Coalesce(args, _) | Concat(args) | Like(_, args) => {

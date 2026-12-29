@@ -10,6 +10,7 @@ fn explain_binds_integer_scans_without_generating_rows() {
     let mut db = Session::default();
     db.execute_one("set variable stop = 1000000").unwrap();
     for (query, estimate) in [
+        ("from range(case when true then 3 else 5 end)", "~3 rows"),
         ("from range(-1)", "~0 rows"),
         ("from generate_series(0)", "~1 row"),
         ("from range(1, 5, 2)", "~2 rows"),
