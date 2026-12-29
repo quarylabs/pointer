@@ -1,4 +1,6 @@
+mod reduction;
 use super::{Expr, Parser, Result, Token, Type, Value};
+use reduction::Reduction;
 use std::{cmp::Ordering, fmt, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -68,8 +70,9 @@ impl fmt::Display for List {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum ListFn {
+    Reduce(Reduction, Box<str>),
     Pack,
     Extract,
     Slice { open_start: bool, open_end: bool },
@@ -87,6 +90,7 @@ pub(super) enum ListFn {
 impl Parser {
     pub(super) fn list_expr(&mut self, depth: u8) -> Result<Option<Expr>> {
         let mut push_front = false;
+
         let (op, end) = if self.eat(Token::LBracket) {
             (ListFn::Pack, Token::RBracket)
         } else if let [Token::Word(w), token, ..] = self.tokens.as_slice()
@@ -124,7 +128,19 @@ impl Parser {
                         "list_concat" | "array_concat" | "array_cat" => ListFn::Concat,
                         "list_reverse" | "array_reverse" => ListFn::Reverse,
                         "flatten" => ListFn::Flatten,
-                        _ => return Ok(None),
+                        "list_aggr" | "list_aggregate" | "array_aggr" | "array_aggregate" => {
+                            self.tokens.next();
+                            self.tokens.next();
+                            let args = self.list_arguments(depth, Token::RParen)?;
+                            let op = ListFn::Reduce(Reduction::named(&args)?, name.into());
+                            return Ok(Some(Expr::ListCall(op, args, Type::Null)));
+                        }
+                        _ => {
+                            let Some(op) = Reduction::wrapper(&name) else {
+                                return Ok(None);
+                            };
+                            ListFn::Reduce(op, name.into())
+                        }
                     };
                     (op, Token::RParen)
                 }
@@ -136,6 +152,17 @@ impl Parser {
         } else {
             return Ok(None);
         };
+        let mut args = self.list_arguments(depth, end)?;
+        if matches!(op, ListFn::Reduce(..)) && args.len() != 1 {
+            return Err("list reduction requires one argument".into());
+        }
+        if push_front {
+            args.reverse();
+        }
+        Ok(Some(Expr::ListCall(op, args, Type::Null)))
+    }
+
+    fn list_arguments(&mut self, depth: u8, end: Token) -> Result<Vec<Expr>> {
         let mut args = vec![];
         if !self.eat(end.clone()) {
             loop {
@@ -146,10 +173,7 @@ impl Parser {
             }
             self.expect(end)?;
         }
-        if push_front {
-            args.reverse();
-        }
-        Ok(Some(Expr::ListCall(op, args, Type::Null)))
+        Ok(args)
     }
 
     pub(super) fn subscript(&mut self, left: Expr, depth: u8) -> Result<Expr> {
@@ -196,8 +220,11 @@ impl Expr {
 }
 
 impl ListFn {
-    pub(super) fn bind(self, args: &mut [Expr], columns: &[Type]) -> Result<Type> {
+    pub(super) fn bind(&self, args: &mut [Expr], columns: &[Type]) -> Result<Type> {
         use ListFn::*;
+        if let Reduce(op, _) = self {
+            return op.bind(args, columns);
+        }
         let n = args.len();
         let valid = match self {
             Pack => true,
@@ -288,7 +315,7 @@ impl ListFn {
         }
     }
 
-    pub(super) fn eval(self, args: &[Expr], ty: Type, row: &[Value]) -> Result<Value> {
+    pub(super) fn eval(&self, args: &[Expr], ty: Type, row: &[Value]) -> Result<Value> {
         use ListFn::*;
         use Value::{BigInt, Bool, Null};
         let mut values = args
@@ -296,6 +323,7 @@ impl ListFn {
             .map(|a| a.eval(row))
             .collect::<Result<Vec<_>>>()?;
         match self {
+            Reduce(op, _) => return op.eval(&values, ty),
             Pack => return List::build(ty, values),
             Concat | Pipe => {
                 if ty == Type::Null || (matches!(self, Pipe) && values.contains(&Null)) {
@@ -383,12 +411,12 @@ impl ListFn {
                 if step == 0 {
                     return Err("slice step cannot be zero".into());
                 }
-                let start = if open_start && step < 0 {
+                let start = if *open_start && step < 0 {
                     len
                 } else {
                     index(&values[1], len)?
                 };
-                let end = if open_end && step < 0 {
+                let end = if *open_end && step < 0 {
                     1
                 } else {
                     index(&values[2], len)?

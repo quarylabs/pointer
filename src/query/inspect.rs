@@ -172,6 +172,7 @@ impl Expr {
                     .map(Self::default_sql)
                     .collect::<Result<Vec<_>>>()?;
                 let name = match function {
+                    Reduce(_, name) => name.as_ref(),
                     Pack => "list_value",
                     Extract => "list_extract",
                     Slice {

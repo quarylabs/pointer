@@ -519,11 +519,8 @@ impl Aggregate {
             List(_) => Ok(input.list()),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
-            Sum if let Type::Decimal(w, s) = input => Type::decimal_sum(w, s),
-            Sum if input == Type::BigNum => Ok(Type::BigNum),
-            Sum if input == Type::UHugeInt => Ok(Type::UHugeInt),
-            Sum if input.integer() || matches!(input, Type::Bool | Type::Null) => Ok(Type::HugeInt),
-            Sum | Product
+            Sum => sum_type(input),
+            Product
                 if input.integer()
                     || matches!(
                         input,
@@ -568,63 +565,13 @@ impl Aggregate {
                 };
                 *n = n.checked_add(1).ok_or("integer overflow")?;
             }
-            Sum if matches!(result_type, Type::Decimal(..)) => match state {
-                Value::Null => *state = value.cast(result_type)?,
-                Value::Decimal(total) => total.coefficient += value.scaled(total.scale)?,
-                _ => unreachable!(),
-            },
-            Sum if result_type == Type::BigNum => {
-                let Value::BigNum(n) = value else {
-                    return Err("expected BIGNUM in SUM".into());
-                };
-                match state {
-                    Value::Null => *state = Value::BigNum(n),
-                    Value::BigNum(total) => **total += *n,
-                    _ => unreachable!(),
-                }
-            }
-            Sum if result_type == Type::UHugeInt => {
-                let n = value.unsigned().ok_or("expected unsigned integer in SUM")?;
-                let total = match state {
-                    Value::Null => n,
-                    Value::UHugeInt(total) => total.checked_add(n).ok_or_else(|| {
-                        super::Error::Overflow("Overflow in UHUGEINT addition".into())
-                    })?,
-                    _ => unreachable!(),
-                };
-                *state = Value::UHugeInt(total);
-            }
-            Sum if result_type == Type::HugeInt => {
-                let n = match value {
-                    Value::Bool(b) => i128::from(b),
-                    _ => value.integer().ok_or("expected integer in SUM")?,
-                };
-                let total = match state {
-                    Value::Null => n,
-                    Value::HugeInt(total) => total.checked_add(n).ok_or_else(|| {
-                        // DuckDB can multiply a constant by the row count instead.
-                        let detail = if matches!(self.arg, Expr::Slot(_)) {
-                            "Overflow in HUGEINT addition"
-                        } else {
-                            "Overflow"
-                        };
-                        super::Error::Overflow(detail.into())
-                    })?,
-                    _ => unreachable!(),
-                };
-                *state = Value::HugeInt(total);
-            }
-            Sum | Product => {
+            Sum => add_sum(state, value, result_type, matches!(self.arg, Expr::Slot(_)))?,
+            Product => {
                 let value = value.cast(result_type)?;
                 *state = if *state == Value::Null {
                     value
                 } else {
-                    let op = if matches!(self.kind, Sum) {
-                        Token::Plus
-                    } else {
-                        Token::Mul
-                    };
-                    state.binary(&op, &value)?
+                    state.binary(&Token::Mul, &value)?
                 };
             }
             Min | Max => {
@@ -640,6 +587,93 @@ impl Aggregate {
         }
         Ok(())
     }
+}
+
+pub(super) fn sum_type(input: Type) -> Result<Type> {
+    Ok(match input {
+        Type::Float | Type::Double => Type::Double,
+        Type::Bool | Type::Null => Type::HugeInt,
+        Type::UHugeInt => Type::UHugeInt,
+        Type::Decimal(w, s) => Type::decimal_sum(w, s)?,
+        Type::BigNum => Type::BigNum,
+        ty if ty.integer() => Type::HugeInt,
+        _ => return Err("expected number in SUM".into()),
+    })
+}
+
+pub(super) fn add_sum(
+    state: &mut Value,
+    value: Value,
+    result_type: Type,
+    direct: bool,
+) -> Result<()> {
+    match result_type {
+        Type::Decimal(..) => match state {
+            Value::Null => *state = value.cast(result_type)?,
+            Value::Decimal(total) => total.coefficient += value.scaled(total.scale)?,
+            _ => unreachable!(),
+        },
+        Type::BigNum => {
+            let Value::BigNum(n) = value else {
+                return Err("expected BIGNUM in SUM".into());
+            };
+            match state {
+                Value::Null => *state = Value::BigNum(n),
+                Value::BigNum(total) => **total += *n,
+                _ => unreachable!(),
+            }
+        }
+        Type::UHugeInt => {
+            let n = value.unsigned().ok_or("expected unsigned integer in SUM")?;
+            let total = match state {
+                Value::Null => n,
+                Value::UHugeInt(total) => total.checked_add(n).ok_or_else(|| {
+                    super::Error::Overflow("Overflow in UHUGEINT addition".into())
+                })?,
+                _ => unreachable!(),
+            };
+            *state = Value::UHugeInt(total);
+        }
+        Type::HugeInt => {
+            let n = match value {
+                Value::Bool(b) => i128::from(b),
+                _ => value.integer().ok_or("expected integer in SUM")?,
+            };
+            let total = match state {
+                Value::Null => n,
+                Value::HugeInt(total) => total.checked_add(n).ok_or_else(|| {
+                    // DuckDB can multiply a constant by the row count instead.
+                    let detail = if direct {
+                        "Overflow in HUGEINT addition"
+                    } else {
+                        "Overflow"
+                    };
+                    super::Error::Overflow(detail.into())
+                })?,
+                _ => unreachable!(),
+            };
+            *state = Value::HugeInt(total);
+        }
+        Type::Double => {
+            let value = value.cast(result_type)?;
+            *state = if *state == Value::Null {
+                value
+            } else {
+                state.binary(&Token::Plus, &value)?
+            };
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+pub(super) fn check_sum(value: &Value) -> Result<()> {
+    if let Value::Decimal(d) = value
+        && d.coefficient.magnitude().to_str_radix(10).len() > d.width as usize
+    {
+        return Err(super::Error::Overflow("Overflow in SUM of DECIMAL".into()));
+    }
+    Ok(())
 }
 
 pub(super) struct FromItem {
@@ -2492,11 +2526,7 @@ impl Catalog {
         for (i, agg, _) in aggregates {
             if matches!(agg.kind, AggregateKind::Sum) && matches!(types[i], Type::Decimal(..)) {
                 for row in &out.rows {
-                    if let Value::Decimal(d) = &row[i]
-                        && d.coefficient.magnitude().to_str_radix(10).len() > d.width as usize
-                    {
-                        return Err(super::Error::Overflow("Overflow in SUM of DECIMAL".into()));
-                    }
+                    check_sum(&row[i])?;
                 }
             }
             if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
