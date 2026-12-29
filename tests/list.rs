@@ -385,18 +385,6 @@ fn string_aggregate_uses_sql_cast() {
 }
 
 #[test]
-fn windows_reject_incompatible_lists_after_an_empty_key() {
-    for clause in ["order by", "partition by"] {
-        let sql =
-            format!("select row_number() over ({clause} x) from (values ([]),([1]),(['a'])) a(x)");
-        assert_eq!(
-            Session::default().execute_one(&sql).unwrap_err(),
-            "incompatible list sort types"
-        );
-    }
-}
-
-#[test]
 fn reduction_defaults_survive_restart() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute_one("create table t(i int, n hugeint default list_sum([1, null, 2]), s varchar default list_aggregate(['a','b'], 'string_agg', '|'))").unwrap();
@@ -412,4 +400,34 @@ fn reduction_defaults_survive_restart() {
         db.execute_one("select n,s from t").unwrap().rows,
         [vec![Value::HugeInt(3), Value::Text("a|b".into())]]
     );
+}
+
+#[test]
+fn windows_reject_incompatible_lists_after_an_empty_key() {
+    for clause in ["order by", "partition by"] {
+        let sql =
+            format!("select row_number() over ({clause} x) from (values ([]),([1]),(['a'])) a(x)");
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap_err(),
+            "incompatible list sort types"
+        );
+    }
+}
+
+#[test]
+fn nonfinite_variable_defaults_round_trip_as_sql() {
+    for ty in ["float", "double"] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "set variable v = ['NaN'::{ty}, 'Infinity'::{ty}, '-Infinity'::{ty}];
+            set variable n = 'NaN'::{ty};
+            create table t(x {ty}[] default getvariable('v'), y {ty} default getvariable('n'))"
+        ))
+        .unwrap();
+        let schema = db.execute_one("describe t").unwrap().rows;
+        let list = &schema[0][4];
+        let scalar = &schema[1][4];
+        let result = row(&format!("select {list}, {scalar}, typeof({scalar})"));
+        assert_eq!(result, ["[NaN, inf, -inf]", "NaN", &ty.to_uppercase()]);
+    }
 }

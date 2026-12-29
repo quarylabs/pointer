@@ -1387,27 +1387,6 @@ fn page_indices(
     page.to_vec()
 }
 
-fn validate_sort_keys<'a>(ty: Type, values: impl Iterator<Item = &'a Value>) -> Result<()> {
-    let mut sample = None;
-    for value in values.filter(|v| **v != Value::Null) {
-        // An empty first list compares equal to itself without checking child types.
-        if matches!(value, Value::List(_)) && ty == Type::Mixed {
-            return Err("incompatible list sort types".into());
-        }
-        if matches!(value, Value::BigNum(_) | Value::Decimal(_)) {
-            match ty {
-                Type::Mixed => return Err("incompatible numeric sort types".into()),
-                Type::Double => {
-                    value.real()?;
-                }
-                _ => {}
-            }
-        }
-        value.compare(sample.get_or_insert(value))?;
-    }
-    Ok(())
-}
-
 fn order_by<'a>(
     order: &'a [SortKey],
     branches: &[Vec<String>],
@@ -1429,7 +1408,27 @@ fn order_by<'a>(
                 }
                 slot = untyped[0].len() - 1;
             }
-            validate_sort_keys(ty, untyped.iter().map(|row| &row[slot]))?;
+            // VALUES and UNION ALL may mix incomparable types.
+            let mut sample = None;
+            for value in untyped
+                .iter()
+                .map(|row| &row[slot])
+                .filter(|v| **v != Value::Null)
+            {
+                if matches!(value, Value::List(_)) && ty == Type::Mixed {
+                    return Err("incompatible list sort types".into());
+                }
+                if matches!(value, Value::BigNum(_) | Value::Decimal(_)) {
+                    match ty {
+                        Type::Mixed => return Err("incompatible numeric sort types".into()),
+                        Type::Double => {
+                            value.real()?;
+                        }
+                        _ => {}
+                    }
+                }
+                value.compare(sample.get_or_insert(value))?;
+            }
             keys.push((slot, key, ty));
         }
     }
