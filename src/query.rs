@@ -192,6 +192,7 @@ pub(super) enum Statement {
         Vec<Type>,
         Vec<Option<Expr>>,
         Vec<constraint::Definition>,
+        Vec<Vec<Token>>,
     ),
     CreateAs(String, Query, bool),
     Insert(
@@ -1012,6 +1013,7 @@ impl Parser {
             let mut types = vec![];
             let mut defaults = vec![];
             let mut constraints = vec![];
+            let mut checks = vec![];
             loop {
                 if let Some(key) = self.table_key()? {
                     constraints.push(key);
@@ -1021,9 +1023,11 @@ impl Parser {
                         return Err(format!("duplicate column {col}").into());
                     }
                     types.push(self.ty()?);
-                    defaults.push(
-                        self.column_constraints(&col.to_ascii_lowercase(), &mut constraints)?,
-                    );
+                    defaults.push(self.column_constraints(
+                        &col.to_ascii_lowercase(),
+                        &mut constraints,
+                        &mut checks,
+                    )?);
                     names.push(col);
                 }
                 if !self.eat(Token::Comma) {
@@ -1031,7 +1035,14 @@ impl Parser {
                 }
             }
             self.expect(Token::RParen)?;
-            Ok(Statement::Create(name, names, types, defaults, constraints))
+            Ok(Statement::Create(
+                name,
+                names,
+                types,
+                defaults,
+                constraints,
+                checks,
+            ))
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
@@ -1678,7 +1689,7 @@ impl Catalog {
                 );
                 return Ok(result);
             }
-            Statement::Create(display_name, names, types, defaults, constraints) => {
+            Statement::Create(display_name, names, types, defaults, constraints, checks) => {
                 let name = display_name.to_ascii_lowercase();
                 if self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists").into());
@@ -1698,6 +1709,16 @@ impl Catalog {
                 let mut stored = StoredTable::new(display_name, table, defaults);
                 for def in constraints {
                     stored.add_constraint(def)?;
+                }
+                if !checks.is_empty() {
+                    stored.checks = Some(Arc::new(
+                        constraint::CheckSource {
+                            table: name.clone(),
+                            columns: stored.table.data.names.clone(),
+                            expressions: checks,
+                        }
+                        .bind(&stored.table.types)?,
+                    ));
                 }
                 self.tables.insert(name, Arc::new(stored));
             }

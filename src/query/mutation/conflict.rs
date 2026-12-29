@@ -158,6 +158,11 @@ impl StoredTable {
                 updates.insert(i, updated);
             }
         }
+        if let Some(checks) = &self.checks {
+            for row in updates.values().chain(&inserts) {
+                checks.validate(row)?;
+            }
+        }
         // Validate all keys (including non-target keys) before publishing any writes.
         let result = stored
             .iter()

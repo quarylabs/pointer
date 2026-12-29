@@ -65,10 +65,28 @@ impl Parser {
         &mut self,
         name: &str,
         defs: &mut Vec<Definition>,
+        checks: &mut Vec<Vec<Token>>,
     ) -> Result<Option<Expr>> {
         let mut default = None;
         loop {
             let named = self.constraint_name()?;
+            if self.keyword("check") {
+                self.expect(Token::LParen)?;
+                let mut depth = 0;
+                let mut tokens = vec![];
+                loop {
+                    let token = self.tokens.next().ok_or("unterminated CHECK")?;
+                    match token {
+                        Token::LParen => depth += 1,
+                        Token::RParen if depth == 0 => break,
+                        Token::RParen => depth -= 1,
+                        _ => {}
+                    }
+                    tokens.push(token);
+                }
+                checks.push(tokens);
+                continue;
+            }
             let kind = if let Some(kind) = self.key_kind()? {
                 kind
             } else if self.keyword("not") {
@@ -89,6 +107,72 @@ impl Parser {
                 columns: vec![name.to_owned()],
             });
         }
+    }
+}
+
+// Preserve the original binding scope across renames and snapshot reloads.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct CheckSource {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub expressions: Vec<Vec<Token>>,
+}
+
+pub(super) struct Checks {
+    pub source: CheckSource,
+    predicates: Vec<Expr>,
+}
+
+impl CheckSource {
+    pub(super) fn bind(self, types: &[crate::Type]) -> Result<Checks> {
+        let bindings: Vec<_> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| crate::Binding::new(Some(self.table.clone()), name.clone(), i))
+            .collect();
+        let mut predicates = vec![];
+        for tokens in &self.expressions {
+            let mut parser = Parser {
+                tokens: tokens.clone().into_iter(),
+                ..Default::default()
+            };
+            let mut expr = parser.expr(0, 0)?;
+            if parser.peek() != &Token::EOF
+                || !parser.lookups.is_empty()
+                || parser.current_threads.is_some()
+            {
+                return Err("expected a row-local CHECK expression".into());
+            }
+            expr.bind(&bindings, types)?;
+            predicates.push(expr);
+        }
+        Ok(Checks {
+            source: self,
+            predicates,
+        })
+    }
+}
+
+impl Checks {
+    pub(super) fn validate(&self, row: &[Value]) -> Result<()> {
+        for expr in &self.predicates {
+            let failure =
+                |err: crate::Error| format!("Constraint Error: CHECK constraint failed ({err})");
+            let passes = match expr.eval(row).map_err(failure)? {
+                Value::Null => true,
+                Value::Bool(b) => b,
+                Value::Text(s) => matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "true" | "t" | "yes" | "y" | "on" | "1"
+                ),
+                value => value.real().map_err(failure)? != 0.0,
+            };
+            if !passes {
+                return Err("Constraint Error: CHECK constraint failed".into());
+            }
+        }
+        Ok(())
     }
 }
 
