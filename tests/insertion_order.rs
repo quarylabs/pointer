@@ -24,6 +24,20 @@ fn settings_resolve_variables_and_named_parameters_in_a_batch() {
 }
 
 #[test]
+fn scalar_assignments_keep_nested_union_order() {
+    let mut db = Session::default();
+    db.execute(
+        "set preserve_insertion_order=false;
+         set variable a=(select 3 as i union all values (1), (2) limit 1)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select getvariable('a')").unwrap().rows,
+        [[Value::Int(3)]]
+    );
+}
+
+#[test]
 fn nested_unions_keep_aggregate_inputs_stable() {
     let mut db = Session::default();
     db.execute_one("set preserve_insertion_order=false")

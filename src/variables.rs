@@ -112,7 +112,7 @@ impl Parser {
                 || self.keyword_at(1, "from"))
         {
             self.tokens.next();
-            let query = self.query(0)?;
+            let query = self.query(1)?;
             self.expect(Token::RParen)?;
             return Ok(Action::SetQuery(name, query));
         }
