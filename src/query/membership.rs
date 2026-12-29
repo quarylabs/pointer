@@ -757,7 +757,7 @@ fn extend_scope(scope: &mut Vec<crate::Binding>, outer: &[crate::Binding], width
     }
 }
 
-fn ungroup(mut query: Query) -> Query {
+pub(super) fn ungroup(mut query: Query) -> Query {
     use super::Term;
     while query.inputs.is_empty()
         && query.order.is_empty()

@@ -72,7 +72,7 @@ impl Parser {
 
     pub(super) fn scalar_item(&mut self) -> Result<Item> {
         self.expect(Token::LParen)?;
-        let mut query = self.nested_input(0)?;
+        let mut query = membership::ungroup(self.nested_input(0)?);
         // Only a global aggregate guarantees one scalar row. Keep its local
         // reduction in the subquery and evaluate the outer one in its own scope.
         if self.starts_quantified()
@@ -127,6 +127,17 @@ impl Parser {
             }),
             self.alias()?,
         ))
+    }
+
+    // A grouped query increases parser depth but does not introduce a scope.
+    pub(super) fn grouped_query(&mut self, depth: u8) -> Result<super::Query> {
+        let Some(scope) = self.outer_reductions.as_mut().filter(|s| s.depth == depth) else {
+            return self.query(depth + 1);
+        };
+        scope.depth += 1;
+        let query = self.query(depth + 1)?;
+        self.outer_reductions.as_mut().unwrap().depth -= 1;
+        Ok(query)
     }
 
     pub(super) fn select_filter(&mut self, sources: &[FromItem]) -> Result<Option<Expr>> {

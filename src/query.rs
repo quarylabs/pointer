@@ -1110,7 +1110,7 @@ impl Parser {
         let mut terms = vec![];
         loop {
             if self.outer_depth > 0 && self.eat(Token::LParen) {
-                terms.push(Term::Grouped(Box::new(self.query(depth + 1)?)));
+                terms.push(Term::Grouped(Box::new(self.grouped_query(depth)?)));
                 self.expect(Token::RParen)?;
             } else if self.keyword("values") {
                 terms.push(self.values()?)

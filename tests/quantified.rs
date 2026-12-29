@@ -246,3 +246,15 @@ fn exists_binds_but_skips_unused_aggregate_probes() {
             .is_err()
     );
 }
+
+#[test]
+fn parentheses_do_not_change_outer_aggregate_scope() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select sum(i)>any((select 3 where 3>min(o.i))) from (values (1)) o(i)")
+            .unwrap()
+            .rows,
+        [vec![Bool(false)]]
+    );
+    assert_eq!(db.execute_one("select ((select sum(j)+sum(o.i) from (values (4)) t(j))) > all(((select 3 where 3>min(o.i)))) from (values (1)) o(i)").unwrap().rows, [vec![Bool(true)]]);
+}
