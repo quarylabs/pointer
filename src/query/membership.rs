@@ -122,17 +122,29 @@ impl Input {
     }
 
     fn inline_projection(&self) -> Option<&Expr> {
-        use super::{Item, Term};
+        use super::{Item, RowCount, Term};
+        let constant_count = |count: &RowCount, null_value: usize| match count {
+            RowCount::Literal(n) => Some(*n),
+            RowCount::Expression(x) if x.literal_expression() => {
+                match x.eval(&[]).ok()?.cast(Type::Int).ok()? {
+                    Value::Int(n) => usize::try_from(n).ok(),
+                    Value::Null => Some(null_value),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let q = &self.query;
         if self.is_scalar()
             && q.order.is_empty()
-            && q.offset.is_none()
             && match &q.limit {
-                None | Some(super::RowCount::Literal(1)) => true,
-                Some(super::RowCount::Expression(x)) if x.literal_expression() => {
-                    x.eval(&[]).is_ok_and(|v| v.integer() == Some(1))
+                None => q.offset.is_none(),
+                Some(limit) => {
+                    constant_count(limit, usize::MAX) == Some(1)
+                        && q.offset
+                            .as_ref()
+                            .is_none_or(|offset| constant_count(offset, 0) == Some(0))
                 }
-                _ => false,
             }
             && let [
                 Term::Select {

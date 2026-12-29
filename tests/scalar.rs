@@ -857,3 +857,43 @@ fn coalesce_fallbacks_bind_to_their_own_select() {
         "integer overflow"
     );
 }
+
+#[test]
+fn single_row_scalar_with_explicit_zero_offset_can_fold() {
+    let mut db = Session::default();
+    for offset in ["0", "1-1", "null"] {
+        let sql =
+            format!("select (select 'bad'::int) where (select false limit 1 offset {offset})");
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+        assert!(
+            db.execute_one(&sql.replace("'bad'::int", "missing"))
+                .is_err()
+        );
+    }
+    for page in [
+        "offset 0",
+        "limit 2 offset 0",
+        "limit 1 offset 1",
+        "limit 1 offset -1",
+        "limit 1 offset missing",
+    ] {
+        let sql = format!("select (select 'bad'::int) where (select false {page})");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn first_rank_keeps_constant_siblings_live() {
+    let mut db = Session::default();
+    let sql = "select 7::bigint,row_number() over(order by i) r from (select (select 'bad'::int) i) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(7), Int(1)]]);
+    for live in [
+        sql.replace("7::bigint", "i::int"),
+        sql.replace("7::bigint", "missing"),
+        sql.replace("7::bigint", "2147483647+1"),
+        sql.replace("r=1", "r=2"),
+        sql.replace("by i", "by missing"),
+    ] {
+        assert!(db.execute_one(&live).is_err(), "{live}");
+    }
+}

@@ -92,7 +92,7 @@ impl Qualify {
         use super::{Item, Relation, Term};
         let mut outputs = items
             .iter()
-            .filter(|item| !matches!(item, Item::Expression(Expr::Literal(_), _)));
+            .filter(|item| !matches!(item, Item::Expression(x, _) if x.literal_expression()));
         let Some(Item::Window(window, Some(alias))) = outputs.next() else {
             return false;
         };
