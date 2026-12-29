@@ -154,3 +154,15 @@ fn qualify_evaluates_aliases_inside_try_after_hidden_ranks() {
         .is_err()
     );
 }
+
+#[test]
+fn try_keeps_in_probes_and_candidates_inside_its_scope() {
+    let rows = Session::default()
+        .execute_one(
+            "select try((100 // b) in (1,3,7,11,13)), try(1 not in (100 // b, 3))
+         from (values (0::bigint), (100::bigint)) t(b)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Null, Null], vec![Bool(true), Bool(false)]]);
+}
