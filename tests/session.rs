@@ -1,6 +1,25 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn zero_limit_still_validates_source_bounds() {
+    let mut db = Session::default();
+    for sql in [
+        "select * from range('bad') limit 0",
+        "select * from generate_series(false) limit 0",
+        "select * from (select 1 limit -1) t limit 0",
+        "select * from (select 1 offset -1) t limit 0",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert!(
+        db.execute_one("select * from range(1000000000) limit 0")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
 fn null_order_is_session_local_and_resolved_when_each_statement_runs() {
     let mut db = Session::default();
     let query = "values (1),(null) order by all desc limit 1";

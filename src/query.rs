@@ -224,7 +224,7 @@ impl RowCount {
     fn count(self, null_value: usize, schema_only: bool) -> Result<usize> {
         match self {
             Self::Literal(n) => Ok(n),
-            Self::Expression(mut expr) if schema_only => {
+            Self::Expression(mut expr) if schema_only && !matches!(*expr, Expr::Literal(_)) => {
                 expr.bind(&[], &[])?;
                 Ok(null_value)
             }
@@ -2011,6 +2011,10 @@ impl Catalog {
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
+                    let ty = arg.ty(&[]);
+                    if ty != Type::Null && !ty.integer() {
+                        return Err("expected integer range bound".into());
+                    }
                 }
                 Cow::Owned(Table::range(kind, vec![]))
             }
