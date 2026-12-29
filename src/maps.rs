@@ -57,6 +57,10 @@ pub(super) fn bind(op: ListFn, types: &[Type]) -> Result<Type> {
         }
     };
     match (op, types) {
+        (ListFn::MapKeys | ListFn::MapValues, [Type::Null]) => Ok(Type::Null.list()),
+        (ListFn::MapKeys, [Type::Map(pair)]) => Ok(pair.0.clone().list()),
+        (ListFn::MapValues, [Type::Map(pair)]) => Ok(pair.1.clone().list()),
+        (ListFn::MapKeys | ListFn::MapValues, _) => Err("expected one map argument".into()),
         (ListFn::Map, []) => Type::map(Type::Null, Type::Null),
         (ListFn::Map, [keys, values]) => Type::map(child(keys)?, child(values)?),
         (ListFn::MapFromEntries, [entries]) => match child(entries)? {
