@@ -713,6 +713,7 @@ impl Catalog {
             if self.tables.remove(&name).is_none() && !if_exists {
                 return Err(missing());
             }
+            self.updates.drop_table(&name);
             return Ok(Output::default());
         }
         if let Mutation::RenameTable(display_name) = change {
@@ -724,6 +725,7 @@ impl Catalog {
             let stored = Arc::make_mut(&mut table);
             stored.display_name = display_name;
             stored.schema = Arc::new(());
+            self.updates.rename_table(&name, &new);
             self.tables.insert(new, table);
             return Ok(Output::default());
         }

@@ -428,3 +428,25 @@ fn sealed_source_still_feeds_shared_formatted_inserts() {
         ]]
     );
 }
+
+#[test]
+fn renamed_committed_rows_still_pin_readers() {
+    let mut db = crate::Session::default();
+    db.execute("create table t(i int); insert into t values (1); checkpoint")
+        .unwrap();
+    let mut reader = db.connect();
+    reader.execute("begin; select * from t").unwrap();
+    db.execute("begin; alter table t rename to s; update s set i=2; commit")
+        .unwrap();
+    assert!(db.execute_one("checkpoint").is_err());
+    assert_eq!(
+        reader.execute_one("select * from t").unwrap().rows,
+        [vec![Value::Int(1)]]
+    );
+    reader.execute_one("rollback").unwrap();
+    db.execute_one("checkpoint").unwrap();
+    assert_eq!(
+        db.execute_one("select * from s").unwrap().rows,
+        [vec![Value::Int(2)]]
+    );
+}

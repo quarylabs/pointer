@@ -72,6 +72,16 @@ impl CheckpointUpdates {
         }
     }
 
+    pub(super) fn drop_table(&mut self, name: &str) {
+        self.committed_ids.remove(name);
+    }
+
+    pub(super) fn rename_table(&mut self, name: &str, new: &str) {
+        if let Some(end) = self.committed_ids.remove(name) {
+            self.committed_ids.insert(new.into(), end);
+        }
+    }
+
     pub(super) fn committed_end(&self, name: &str) -> u64 {
         if self.blocker.is_some() {
             self.committed_ids.get(name).copied().unwrap_or(0)
