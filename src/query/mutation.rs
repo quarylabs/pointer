@@ -1,7 +1,9 @@
 mod conflict;
+mod merge;
 use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
 pub(crate) use conflict::ConflictClause;
+pub(crate) use merge::Merge;
 
 use std::sync::{Arc, OnceLock};
 
