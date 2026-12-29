@@ -128,3 +128,22 @@ fn invalid_and_excessively_wide_pivots() {
         assert!(db.execute_one(query).is_err(), "{query}");
     }
 }
+
+#[test]
+fn tuple_text_preserves_field_boundaries() {
+    let out = Session::default()
+        .execute_one(
+            "pivot (values ('a, b','c'),('a','b, c'),('NULL',null),(NULL,'NULL')) t(a,b) on (a,b)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.names,
+        [
+            "('null', null)",
+            "('a, b', c)",
+            "(null, 'null')",
+            "(a, 'b, c')"
+        ]
+    );
+    assert_eq!(out.rows, [vec![BigInt(1); 4]]);
+}

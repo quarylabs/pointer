@@ -128,6 +128,18 @@ impl Parser {
     }
 }
 
+fn tuple_field(value: Value) -> String {
+    if let Value::Text(s) = &value
+        && (s.is_empty()
+            || s.eq_ignore_ascii_case("null")
+            || s.trim() != s
+            || s.contains(['"', '\'', '(', ')', ',', ':', '=', '[', '\\', ']', '{', '}']))
+    {
+        return format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
+    }
+    value.to_string()
+}
+
 impl Axis {
     fn key(&self, row: &[Value]) -> Result<Option<String>> {
         if let [part] = self.parts.as_slice() {
@@ -137,7 +149,7 @@ impl Axis {
         let values = self
             .parts
             .iter()
-            .map(|x| x.eval(row).map(|v| v.to_string()))
+            .map(|x| x.eval(row).map(tuple_field))
             .collect::<Result<Vec<_>>>()?;
         Ok(Some(format!("({})", values.join(", "))))
     }
