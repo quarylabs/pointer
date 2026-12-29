@@ -218,3 +218,25 @@ fn create_as_suffixes_case_collisions_before_storing_columns() {
     let out = db.execute_one("select x,x_1 from t").unwrap();
     assert_eq!(out.rows, [vec![Value::Int(1), Value::Int(2)]]);
 }
+
+#[test]
+fn stored_aliases_are_disambiguated_before_matching() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select 1 a,2 b").unwrap();
+    let out = db
+        .execute_one("select columns(*) from t s(Jan,jan)")
+        .unwrap();
+    assert_eq!(out.names, ["Jan", "jan_1"]);
+    assert_eq!(out.rows, [vec![Value::Int(1), Value::Int(2)]]);
+    let out = db
+        .execute_one("select columns('^jan_1$') from t s(Jan,jan)")
+        .unwrap();
+    assert_eq!(out.names, ["jan_1"]);
+    assert_eq!(out.rows, [vec![Value::Int(2)]]);
+    let out = db.execute_one("select columns(*) from t s(B)").unwrap();
+    assert_eq!(out.names, ["B", "b_1"]);
+    assert_eq!(
+        db.execute_one("select columns(*) from t").unwrap().names,
+        ["a", "b"]
+    );
+}
