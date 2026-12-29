@@ -50,7 +50,15 @@ fn comparisons_share_a_type_across_all_operands() {
             Bool(true)
         ]]
     );
-    assert!(db.execute_one("select 1 in (1, 'bad')").is_err());
+    assert_eq!(
+        db.execute_one("select 1 in (1, 'bad')").unwrap().rows,
+        [vec![Bool(true)]]
+    );
+    assert!(db.execute_one("select 1 in ('bad', 1)").is_err());
+    assert!(
+        db.execute_one("select i in (1, 'bad') from (values (1)) t(i)")
+            .is_err()
+    );
 }
 
 #[test]
@@ -68,7 +76,8 @@ fn membership_binds_both_sides_in_joins_and_groups() {
     for sql in [
         "select i in (j) from (values (1,2)) t(i,j) group by i",
         "select i in (1, missing) from range(0) t(i)",
-        "select 1 in ()",
+        "select 1 in (values (null::float), (false), (1))",
+        "select 1 in (values (true), (null::double), (2))",
         "select 1 not in (1,,2)",
         "select 1 in (select 1, 2 where false)",
         "select i in (select t.i) from range(2) t(i)",
@@ -177,8 +186,8 @@ fn typed_nulls_participate_in_values_comparison_types() {
     let out = Session::default()
         .execute_one(
             "select '1.4' in (values (true), (1), (null::double)),
-                '1.4' not in (values (null::float), (false), (1)),
-                1 in (values (true), (null::double), (2))",
+                '1.4' not in (values (false), (1), (null::float)),
+                1 in (values (true), (2), (null::double))",
         )
         .unwrap();
     assert_eq!(out.rows, [vec![Null, Null, Bool(true)]]);
@@ -208,7 +217,7 @@ fn union_branches_share_a_membership_type() {
 
 #[test]
 fn mixed_membership_keeps_float_precision() {
-    let out = Session::default().execute_one("select '0.1' in (values (true), (2), (0.1::float)), '0.1' not in (values (0.1::float), (2), (false))").unwrap();
+    let out = Session::default().execute_one("select '0.1' in (values (true), (2), (0.1::float)), '0.1' not in (values (2), (false), (0.1::float))").unwrap();
     assert_eq!(out.rows, [vec![Bool(true), Bool(false)]]);
 }
 
@@ -222,4 +231,36 @@ fn mixed_inputs_are_coerced_before_sorting_and_projection() {
         )
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(true), Bool(true), Bool(false)]]);
+}
+
+#[test]
+fn empty_tuples_and_wide_integer_keys() {
+    let out = Session::default()
+        .execute_one(
+            "select 1 in (), 1 not in (), 9007199254740993 in (select 9007199254740992),
+          9007199254740993 in (values (9007199254740993::hugeint)),
+          1::bigint in (values (true), (2::bigint))",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Bool(false),
+            Bool(true),
+            Bool(false),
+            Bool(true),
+            Bool(true)
+        ]]
+    );
+}
+
+#[test]
+fn qualify_scopes_are_independent_across_membership() {
+    let out = Session::default()
+        .execute_one(
+            "select row_number() over(order by i) as rn from range(3) t(i)
+         qualify rn in (select j from range(3) u(j) qualify row_number() over(order by j)=2)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1)]]);
 }

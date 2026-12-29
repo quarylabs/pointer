@@ -94,13 +94,7 @@ impl Threads {
     }
 
     pub(super) fn set(&self, value: Option<Expr>) -> Result<()> {
-        let n = match value
-            .map(|mut x| {
-                x.bind(&[], &[])?;
-                x.eval(&[])
-            })
-            .transpose()?
-        {
+        let n = match value.map(|mut x| x.eval_constant()).transpose()? {
             None => self.default,
             Some(Value::Int(n)) => n,
             Some(Value::Text(s)) => s
