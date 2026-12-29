@@ -691,13 +691,13 @@ impl Catalog {
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
-        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
-            // Edit validation rolls back row changes. Restore the storage layout too.
-            if batch.is_some() {
-                stored.table.data.rows.truncate(base_len);
-                stored.batch = batch;
-            }
-        })
+        let result = Self::mutate_rows(stored, name, change, source);
+        // A rejected or unmatched edit leaves the original period intact.
+        if batch.is_some() && !matches!(result, Ok((_, true))) {
+            stored.table.data.rows.truncate(base_len);
+            stored.batch = batch;
+        }
+        result.map(|(output, _changed)| output)
     }
 
     fn mutate_rows(
@@ -705,7 +705,7 @@ impl Catalog {
         name: String,
         change: Mutation,
         source: Option<super::Input<'_>>,
-    ) -> Result<Output> {
+    ) -> Result<(Output, bool)> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
@@ -717,8 +717,9 @@ impl Catalog {
                         projection.push(&stored.table.data.rows[i])?;
                     }
                 }
+                let changed = !indices.is_empty();
                 stored.delete(indices);
-                return Ok(projection.result);
+                return Ok((projection.result, changed));
             }
             Mutation::Update {
                 assignments,
@@ -764,7 +765,7 @@ impl Catalog {
                 };
                 projection.set_count(matched)?;
                 if indices.is_empty() {
-                    return Ok(projection.result);
+                    return Ok((projection.result, false));
                 }
                 stored.versions();
                 let rows = &mut stored.table.data.rows;
@@ -798,7 +799,7 @@ impl Catalog {
                 for index in indices {
                     stored.versions.get_mut().unwrap()[index].1 += 1;
                 }
-                return Ok(projection.result);
+                return Ok((projection.result, true));
             }
             Mutation::RenameTable(_) | Mutation::DropTable { .. } => unreachable!(),
             Mutation::RenameColumn(old, display_name) => {
@@ -820,7 +821,7 @@ impl Catalog {
                 let column = display_name.to_ascii_lowercase();
                 if stored.table.data.names.contains(&column) {
                     if if_missing {
-                        return Ok(Output::default());
+                        return Ok((Output::default(), false));
                     }
                     return Err(format!("duplicate column {column}"));
                 }
@@ -886,6 +887,6 @@ impl Catalog {
             }
         }
         stored.schema = Arc::new(());
-        Ok(Output::default())
+        Ok((Output::default(), true))
     }
 }

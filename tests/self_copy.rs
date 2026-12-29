@@ -225,3 +225,23 @@ fn concurrent_doublings_keep_the_common_period() {
         [vec![BigInt(3 * 524288)]]
     );
 }
+
+#[test]
+fn unmatched_edits_preserve_repeated_counts() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (1)")
+        .unwrap();
+    for _ in 0..20 {
+        db.execute_one("insert into t select * from t").unwrap();
+    }
+    for sql in [
+        "delete from t where i=2",
+        "update t set i=2 where i=3 returning i",
+    ] {
+        db.execute_one(sql).unwrap();
+        assert_eq!(
+            db.execute_one("select count(*) from t").unwrap().rows,
+            [vec![BigInt(1048576)]]
+        );
+    }
+}
