@@ -137,3 +137,21 @@ fn variable_names_cannot_hide_volatile_defaults() {
         [vec![Real(0.747204143391125)]]
     );
 }
+
+#[test]
+fn case_streams_follow_when_then_else_order() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "select setseed(0.42);
+        select case when random()>0.5 and i=0 then random() else random() end from range(2) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        batch[1].rows,
+        [
+            vec![Real(0.44176862017860546)],
+            vec![Real(0.18256470778688086)]
+        ]
+    );
+}
