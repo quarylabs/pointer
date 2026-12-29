@@ -127,3 +127,21 @@ fn membership_masks_bind_subqueries_once() {
         [vec![BigInt(1_000_000), HugeInt(500_000_499_999)]]
     );
 }
+
+#[test]
+fn metadata_edits_keep_the_range_snapshot() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select * from range(1000001) r(i);
+                create table saved as select * from t;
+                alter table t rename column i to n;
+                alter table t alter column n set default 42",
+    )
+    .unwrap();
+    for sql in ["select sum(n) from t", "select sum(i) from saved"] {
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            [vec![HugeInt(500_000_500_000)]]
+        );
+    }
+}
