@@ -328,7 +328,21 @@ impl StructFn {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(format!("{name}({})", parts.join(", ")))
             }
-            _ => Err("unbound struct default".into()),
+            Self::Extract | Self::ExtractAt | Self::Subscript => {
+                let [base, key] = args else {
+                    return Err("expected struct and field".into());
+                };
+                let (base, key) = (base.default_sql()?, key.default_sql()?);
+                if matches!(self, Self::Subscript) {
+                    return Ok(format!("({base})[{key}]"));
+                }
+                let name = if matches!(self, Self::ExtractAt) {
+                    "struct_extract_at"
+                } else {
+                    "struct_extract"
+                };
+                Ok(format!("{name}({base}, {key})"))
+            }
         }
     }
 

@@ -105,6 +105,7 @@ impl Type {
             (Self::List(a), Self::List(b)) => (*a).clone().common((*b).clone()).list(),
             (Self::List(..), _) | (_, Self::List(..)) => Self::Mixed,
             (a, b) if a.temporal() && b.temporal() => Self::Timestamp,
+            (Self::BigNum, Self::Decimal(..)) | (Self::Decimal(..), Self::BigNum) => Self::Double,
             (a @ Self::Decimal(..), b) | (a, b @ Self::Decimal(..)) => a.decimal_result(b, None),
             (Self::BigNum, t) | (t, Self::BigNum) if t.integer() => Self::BigNum,
             (Self::BigNum, Self::Float | Self::Double)

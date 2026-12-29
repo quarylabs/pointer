@@ -93,10 +93,13 @@ impl StoredTable {
         if let Some(update) = clause.update {
             let mut bindings = self.bindings(name);
             let width = bindings.len();
-            bindings.extend(self.bindings("excluded"));
+            bindings.extend(self.bindings("excluded").into_iter().map(|mut b| {
+                b.visible = None;
+                b.offset(width)
+            }));
             let mut columns = self.table.types.clone();
             columns.extend_from_within(..);
-            let bind = |expr: &mut Expr| expr.bind_visible(&bindings, &mut [], 0, width, &columns);
+            let bind = |expr: &mut Expr| expr.bind(&bindings, &columns);
             for (col, expr) in update.assignments {
                 let slot = self.slot(&col)?;
                 if assignments.iter().any(|(i, _)| *i == slot) {
