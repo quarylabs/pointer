@@ -218,6 +218,16 @@ fn empty_csv_can_use_a_declared_schema() {
 }
 
 #[test]
+fn delimiter_detection_distinguishes_literal_and_opening_quotes() {
+    for (input, expected) in [("  \"x|1\ny|2", "  \"x"), (" \"x\"\";z\"|1\ny|2", "x\";z")] {
+        let out = csv(input)
+            .execute_one("from read_csv('test', header=false)")
+            .unwrap();
+        assert_eq!(out.rows[0], vec![Text(expected.into()), Int(1)]);
+    }
+}
+
+#[test]
 fn only_one_space_can_precede_an_opening_quote() {
     let out = csv("1, \"x\"\n2,  \"x\"\n")
         .execute_one("from read_csv('test', columns={'i':'int','s':'varchar'}, auto_detect=false)")
