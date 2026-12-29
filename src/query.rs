@@ -1714,6 +1714,7 @@ impl Catalog {
                     .ok_or_else(|| format!("unknown table {name}"))?;
                 let mutation::PreparedInsert {
                     rows,
+                    replaced,
                     updates,
                     output,
                 } = table.prepare_insert(
@@ -1723,6 +1724,9 @@ impl Catalog {
                     conflict,
                     returning,
                 )?;
+                if !replaced.is_empty() {
+                    Arc::make_mut(table).delete(replaced);
+                }
                 if !updates.is_empty() {
                     Arc::make_mut(table).apply_upsert_updates(updates);
                 }

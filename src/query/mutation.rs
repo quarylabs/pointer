@@ -57,6 +57,7 @@ impl Parser {
 
 pub(super) struct PreparedInsert {
     pub rows: Vec<crate::Row>,
+    pub replaced: Vec<usize>,
     pub updates: std::collections::BTreeMap<usize, crate::Row>,
     pub output: Output,
 }
@@ -334,7 +335,7 @@ impl StoredTable {
         Ok(())
     }
 
-    fn delete(&mut self, indices: Vec<usize>) {
+    pub(super) fn delete(&mut self, indices: Vec<usize>) {
         if indices.is_empty() {
             return;
         }
@@ -432,6 +433,7 @@ impl StoredTable {
         projection.set_count(data.rows.len())?;
         Ok(PreparedInsert {
             rows: data.rows,
+            replaced: vec![],
             updates: Default::default(),
             output: projection.result,
         })
@@ -498,6 +500,12 @@ impl StoredTable {
             row.to_mut().push(self.rowid(index)?);
         }
         Ok(row)
+    }
+
+    fn rewrites_key(&self, assignments: &[(usize, Expr)]) -> bool {
+        self.constraints
+            .iter()
+            .any(|key| assignments.iter().any(|(slot, _)| key.indexes(*slot)))
     }
 
     fn stage_from(
@@ -820,6 +828,7 @@ impl Catalog {
                 if indices.is_empty() {
                     return Ok(projection.result);
                 }
+                let rewrite = stored.rewrites_key(&updates);
                 stored.versions();
                 let rows = &mut stored.table.data.rows;
                 // Swap back on failure before changing any row revisions.
@@ -851,11 +860,7 @@ impl Catalog {
                 }
                 // DuckDB rewrites every matched row for an indexed assignment,
                 // even SET key = key. Publish only after all fallible checks.
-                if stored
-                    .constraints
-                    .iter()
-                    .any(|key| updates.iter().any(|(slot, _)| key.indexes(*slot)))
-                {
+                if rewrite {
                     let replacements = indices
                         .iter()
                         .map(|&i| std::mem::take(&mut rows[i]))

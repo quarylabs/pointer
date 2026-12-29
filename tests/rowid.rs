@@ -387,3 +387,21 @@ fn key_rewrites_are_private_until_commit_and_rollback_consumes_no_ids() {
         [vec![BigInt(1), Int(2)], vec![BigInt(2), Int(4)]]
     );
 }
+
+#[test]
+fn indexed_upserts_replace_in_input_order_before_new_inserts() {
+    let mut db = Session::default();
+    db.execute("create table t(k int primary key,v int);insert into t values(1,1),(2,2);
+        insert into t values (3,9),(2,4),(1,5) on conflict(k) do update set k=excluded.k, v=excluded.v;
+        insert into t values(1,42) on conflict(k) do update set v=excluded.v").unwrap();
+    assert_eq!(
+        db.execute_one("select rowid,* from t order by rowid")
+            .unwrap()
+            .rows,
+        [
+            vec![BigInt(2), Int(2), Int(4)],
+            vec![BigInt(3), Int(1), Int(42)],
+            vec![BigInt(4), Int(3), Int(9)]
+        ]
+    );
+}
