@@ -208,3 +208,19 @@ fn typeof_in_qualify_only_needs_the_alias_type() {
         .unwrap();
     assert!(out.rows.is_empty());
 }
+
+#[test]
+fn described_numeric_defaults_preserve_variable_width() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable n=(-1)::tinyint;
+                create table d(x int default bit_count($n), y varchar default typeof($n))",
+    )
+    .unwrap();
+    let rows = db.execute_one("describe d").unwrap().rows;
+    let (Text(bits), Text(ty)) = (&rows[0][4], &rows[1][4]) else {
+        panic!()
+    };
+    let out = db.execute_one(&format!("select {bits}, {ty}")).unwrap();
+    assert_eq!(out.rows, [vec![TinyInt(8), Text("TINYINT".into())]]);
+}
