@@ -5,13 +5,32 @@ pub(crate) use conflict::ConflictClause;
 
 use std::sync::{Arc, OnceLock};
 
+// Catalog snapshots and direct CTAS copies can share the materialized data.
+// Even an in-place edit must detach it before changing rows or column bindings.
+#[derive(Clone)]
+pub(super) struct SharedTable(Arc<Table>);
+
+impl std::ops::Deref for SharedTable {
+    type Target = Table;
+
+    fn deref(&self) -> &Table {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedTable {
+    fn deref_mut(&mut self) -> &mut Table {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct StoredTable {
     schema: Arc<()>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
-    pub(super) table: Table,
+    pub(super) table: SharedTable,
     pub(super) defaults: Vec<Value>,
     pub(super) constraints: Vec<Constraint>,
     pub(super) display_name: String,
@@ -224,6 +243,33 @@ impl StoredTable {
         for name in &mut table.data.names {
             name.make_ascii_lowercase();
         }
+        Self::from_data(
+            display_name,
+            column_names,
+            SharedTable(Arc::new(table)),
+            defaults,
+            default_sql,
+        )
+    }
+
+    pub(super) fn copy_as(&self, display_name: String) -> Self {
+        let width = self.table.types.len();
+        Self::from_data(
+            display_name,
+            self.column_names.clone(),
+            self.table.clone(),
+            vec![Value::Null; width],
+            vec![None; width],
+        )
+    }
+
+    fn from_data(
+        display_name: String,
+        column_names: Vec<String>,
+        table: SharedTable,
+        defaults: Vec<Value>,
+        default_sql: Vec<Option<String>>,
+    ) -> Self {
         let next_id = table.data.rows.len() as u64;
         Self {
             display_name,
@@ -832,5 +878,45 @@ impl Catalog {
         }
         stored.schema = Arc::new(());
         Ok(Output::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Session;
+
+    #[test]
+    fn direct_ctas_shares_only_data_until_a_write() {
+        let mut db = Session::default();
+        db.execute(
+            "create table src(i int primary key, v varchar default 'source');
+             insert into src values (1,'a'), (2,'b');
+             delete from src where i=1;
+             create table dst as select * from src",
+        )
+        .unwrap();
+        {
+            let catalog = db.committed.lock().unwrap();
+            let src = &catalog.tables["src"];
+            let dst = &catalog.tables["dst"];
+            assert!(Arc::ptr_eq(&src.table.0, &dst.table.0));
+            assert!(!Arc::ptr_eq(&src.schema, &dst.schema));
+            assert_eq!(dst.versions(), [(0, 0)]);
+        }
+        db.execute(
+            "update src set v='changed';
+             insert into dst(i) values (2);
+             alter table dst rename column v to label",
+        )
+        .unwrap();
+        assert_eq!(
+            db.execute_one("select v from src").unwrap().rows,
+            [vec![Value::Text("changed".into())]]
+        );
+        assert_eq!(
+            db.execute_one("select label from dst").unwrap().rows,
+            [vec![Value::Text("b".into())], vec![Value::Null]]
+        );
     }
 }

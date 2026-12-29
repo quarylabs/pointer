@@ -1415,35 +1415,11 @@ impl Catalog {
                     }
                     return Err(format!("table {name} already exists"));
                 }
-                let aliases = q.declared_aliases(self);
-                let mut table = self.query(q)?;
-                let mut seen = HashSet::new();
-                for col in &table.data.names {
-                    if !seen.insert(col) {
-                        return Err(format!("duplicate column {col}"));
-                    }
-                }
-                for ty in &mut table.types {
-                    match ty {
-                        Type::Null => *ty = Type::Int,
-                        Type::Mixed => return Err("unsupported mixed column types".into()),
-                        _ => {}
-                    }
-                }
-                for name in &mut table.data.names {
-                    if let Some(alias) = aliases.get(name) {
-                        name.clone_from(alias);
-                    }
-                }
-                Table::cast_rows(&table.types, &mut table.data.rows)?;
-                let count = i64::try_from(table.data.rows.len())
+                let stored = self.create_as(display_name, q)?;
+                let count = i64::try_from(stored.table.data.rows.len())
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
-                let defaults = vec![(Value::Null, None); table.types.len()];
-                self.tables.insert(
-                    name,
-                    Arc::new(StoredTable::new(display_name, table, defaults)),
-                );
+                self.tables.insert(name, Arc::new(stored));
                 return Ok(result);
             }
             Statement::Create(display_name, names, types, defaults, constraints) => {
@@ -1506,6 +1482,43 @@ impl Catalog {
         }
         Ok(Output::default())
     }
+    fn create_as(&self, display_name: String, q: Query) -> Result<StoredTable> {
+        if q.order.is_empty()
+            && q.limit.is_none()
+            && q.offset.is_none()
+            && let Some(name) = q.direct_scan()
+            && let Some(source) = self.tables.get(name)
+        {
+            if source.table.data.rows.len() > MAX_PRODUCT_ROWS {
+                return Err("cross product limit".into());
+            }
+            return Ok(source.copy_as(display_name));
+        }
+        let aliases = q.declared_aliases(self);
+        let mut table = self.query(q)?;
+        let mut seen = HashSet::new();
+        for col in &table.data.names {
+            if !seen.insert(col) {
+                return Err(format!("duplicate column {col}"));
+            }
+        }
+        for ty in &mut table.types {
+            match ty {
+                Type::Null => *ty = Type::Int,
+                Type::Mixed => return Err("unsupported mixed column types".into()),
+                _ => {}
+            }
+        }
+        for name in &mut table.data.names {
+            if let Some(alias) = aliases.get(name) {
+                name.clone_from(alias);
+            }
+        }
+        Table::cast_rows(&table.types, &mut table.data.rows)?;
+        let defaults = vec![(Value::Null, None); table.types.len()];
+        Ok(StoredTable::new(display_name, table, defaults))
+    }
+
     pub(super) fn query(&self, q: Query) -> Result<Table> {
         self.query_for_destination(q, false)
     }
@@ -1691,7 +1704,7 @@ impl Catalog {
     }
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
-        let table = match source.relation {
+        let table: Cow<'_, Table> = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
                 &self
                     .tables
