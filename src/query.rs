@@ -2012,6 +2012,19 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names, &columns)?;
+                    if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
+                        if let Some(predicate) = &mut position.filter {
+                            predicate.bind(&names, &columns)?;
+                        }
+                        for key in &mut position.keys {
+                            let (expr, ty) = &mut key.column;
+                            expr.bind(&names, &columns)?;
+                            *ty = expr.ty(&columns);
+                            if *ty == Type::Mixed {
+                                return Err("invalid aggregate order key type".into());
+                            }
+                        }
+                    }
                     if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
                     {
                         key.bind(&names, &columns)?;

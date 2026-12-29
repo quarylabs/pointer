@@ -86,12 +86,18 @@ with no non-NULL inputs COUNT returns zero and the others return NULL.
 
 Grouped and ungrouped queries also support numeric AVG (DOUBLE),
 BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
-These return NULL on empty input. FIRST and LAST include NULLs in encounter
-order; ANY_VALUE takes the first non-NULL value. ARG_MIN and ARG_MAX ignore
+These return NULL on empty input. FIRST and LAST include NULLs; ANY_VALUE
+takes the first non-NULL value. These three accept independent input orderings
+and filters, e.g. `first(v ORDER BY k DESC NULLS LAST, id) FILTER (WHERE active)`.
+Values and keys are evaluated even on rows excluded by the aggregate
+filter, so invalid casts still raise errors. Without ORDER BY they use
+encounter order. With ORDER BY all three keep the first row on equal keys;
+add a unique final key to break ties. ARG_MIN and ARG_MAX ignore
 rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
 values and accepts a literal separator (default comma, NULL yields NULL);
-output is limited to 64 MiB per aggregate across groups. No aggregate-local
-ORDER BY, FILTER or DISTINCT for these additional functions.
+output is limited to 64 MiB per aggregate across groups. Only FIRST, LAST
+and ANY_VALUE accept aggregate-local ORDER BY and FILTER. None of these
+additional functions accept DISTINCT.
 
 Range and generate_series values and counts use BIGINT. Integer and boolean
 sums use checked HUGEINT. Floating sums and all products use DOUBLE.
