@@ -257,3 +257,20 @@ fn stored_aliases_are_disambiguated_before_matching() {
         ["a", "b"]
     );
 }
+
+#[test]
+fn table_copy_preserves_the_suffixed_columns_spelling() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select 1 a,2 Jan")
+        .unwrap();
+    for projection in ["*", "jan,jan_1"] {
+        db.execute_one(&format!(
+            "create table u as select {projection} from t s(jan)"
+        ))
+        .unwrap();
+        let out = db.execute_one("select columns('^J') from u").unwrap();
+        assert_eq!(out.names, ["Jan_1"]);
+        assert_eq!(out.rows, [vec![Value::Int(2)]]);
+        db.execute_one("drop table u").unwrap();
+    }
+}

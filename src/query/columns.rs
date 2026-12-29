@@ -94,6 +94,15 @@ fn visit(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> Result<()>) -> Result
     Ok(())
 }
 
+pub(super) fn stored_names(mut aliases: Vec<String>, declared: &[String]) -> Vec<String> {
+    let count = aliases.len();
+    aliases.extend(declared.iter().skip(count).cloned());
+    if count != 0 {
+        unique_names(&mut aliases);
+    }
+    aliases
+}
+
 pub(super) fn unique_names(names: &mut [String]) {
     let mut seen = HashMap::new();
     for name in names {

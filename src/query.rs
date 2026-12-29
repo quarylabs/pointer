@@ -1935,17 +1935,13 @@ impl Catalog {
                     .tables
                     .get(&n)
                     .ok_or_else(|| format!("unknown table {n}"))?;
-                let aliases = source.columns.len();
-                if preserve_names || aliases != 0 {
+                if preserve_names || !source.columns.is_empty() {
                     let names = if preserve_names {
                         &stored.column_names
                     } else {
                         &stored.table.data.names
                     };
-                    source.columns.extend(names.iter().skip(aliases).cloned());
-                    if aliases != 0 {
-                        columns::unique_names(&mut source.columns);
-                    }
+                    source.columns = columns::stored_names(source.columns, names);
                 }
                 Cow::Borrowed(&stored.table)
             }
