@@ -169,3 +169,59 @@ fn correlated_projection_and_ordered_filters() {
         [vec![Bool(false)]]
     );
 }
+
+#[test]
+fn aggregate_probes_reduce_each_scope_before_comparing() {
+    let mut db = Session::default();
+    db.execute("create table t(i integer); insert into t values (1),(2),(3),(null);")
+        .unwrap();
+    for (probe, expected) in [
+        ("min(i)", false),
+        ("sum(i)", true),
+        ("(select sum(i)+sum(o.i) from t)", true),
+    ] {
+        let sql =
+            format!("select {probe} > any(select i from t where i > min(o.i)) as answer from t o");
+        let out = db.execute_one(&sql).unwrap();
+        assert_eq!(out.names, ["answer"]);
+        assert_eq!(out.rows, [vec![Bool(expected)]]);
+    }
+
+    // The local sum is 3, the filtered outer sum is 5, and the outer minimum is 2.
+    let sql = "select (select sum(i)+sum(o.i) from t where i<3)
+               = any(select i+5 from t where i>min(o.i)) from t o where i>1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Bool(true)]]);
+}
+
+#[test]
+fn aggregate_probes_preserve_unknown_and_empty_quantifiers() {
+    let mut db = Session::default();
+    db.execute("create table t(i integer); insert into t values (1),(null);")
+        .unwrap();
+    for (quantifier, expected) in [("any", false), ("all", true)] {
+        let sql = format!(
+            "select sum(i) = {quantifier}(select i from t where i>min(o.i)) from t o where false"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Bool(expected)]]);
+        let sql = format!(
+            "select max(i) = {quantifier}(select i from t where i>min(o.i) or i is null) from t o"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Null]]);
+    }
+}
+
+#[test]
+fn aggregate_probes_do_not_lift_local_or_unbound_columns() {
+    let mut db = Session::default();
+    db.execute("create table t(i integer)").unwrap();
+    for sql in [
+        "select sum(i)>any(select i from t o where i>min(o.i)) from t o",
+        "select sum(i)>any(select i from t where i>min(i)) from t o",
+        "select sum(i)>any(select i from t where i>min(missing.i)) from t o",
+        "select sum(i)>any(select i from t where i>o.i) from t o",
+        "select (select sum(i)+sum(o.i) from t o)>any(select i from t) from t o",
+        "select sum(i)>any(select i from t where i>min(o.i)) from t o group by i",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}

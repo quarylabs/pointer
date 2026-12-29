@@ -1,3 +1,5 @@
+mod aggregate_probe;
+pub(super) use aggregate_probe::OuterReductions;
 mod constraint;
 mod inspect;
 pub(super) mod membership;
@@ -354,6 +356,8 @@ pub(super) enum Item {
     Star,
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
+    AggregatePair(Box<(Aggregate, Token, Aggregate)>),
+    AggregateProbe(Box<aggregate_probe::Probe>, Option<String>),
     QualifiedStar(String),
 }
 enum AggregateKind {
@@ -1140,7 +1144,9 @@ impl Parser {
                         self.expect(Token::Mul)?;
                         items.push(Item::QualifiedStar(table))
                     } else if let Some(agg) = self.aggregate()? {
-                        items.push(Item::Aggregate(agg, self.alias()?))
+                        items.push(self.aggregate_item(agg)?)
+                    } else if self.peek() == &Token::LParen && self.starts_query(1) {
+                        items.push(self.scalar_item()?)
                     } else if let Some(window) = self.ranking_window()? {
                         items.push(Item::Window(window, self.alias()?))
                     } else {
@@ -1152,12 +1158,12 @@ impl Parser {
                 }
                 let projection_end = self.inputs.len();
                 let sources = self.parse_from_clause(depth)?;
-                let filter = self.filter()?;
                 let sources = match (leading.is_empty(), sources.is_empty()) {
                     (true, _) => sources,
                     (false, true) => leading,
                     (false, false) => return Err("duplicate FROM clause".into()),
                 };
+                let filter = self.select_filter(&sources)?;
                 let group = if self.keyword("group") {
                     self.require("by")?;
                     Some(self.expr(0, 0)?)
@@ -2087,6 +2093,15 @@ impl Catalog {
     ) -> Result<Table> {
         let mut types = vec![];
         validate_star_sources(&items, &sources)?;
+        if matches!(items.as_slice(), [Item::AggregateProbe(..)])
+            && group.is_none()
+            && qualify.is_none()
+        {
+            let Some(Item::AggregateProbe(probe, alias)) = items.into_iter().next() else {
+                unreachable!()
+            };
+            return probe.evaluate(self, sources, filter, alias);
+        }
         let Input {
             names,
             columns,
@@ -2134,6 +2149,9 @@ impl Catalog {
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
                     types.push(Type::Int);
+                }
+                Item::AggregatePair(_) | Item::AggregateProbe(..) => {
+                    return Err("expected a single global aggregate comparison".into());
                 }
                 Item::Aggregate(mut agg, alias) => {
                     out.names.push(
