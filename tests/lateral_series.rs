@@ -111,3 +111,64 @@ fn lateral_remains_a_table_name_outside_series_calls() {
     let out = db.execute_one("from lateral, lateral range(n)").unwrap();
     assert_eq!(out.rows, [vec![Int(1), BigInt(0)]]);
 }
+
+#[test]
+fn ordinality_restarts_per_input_before_sorting() {
+    let out = Session::default()
+        .execute_one(
+            "select id, s.* from (values (1,5),(2,null),(3,1),(4,5)) t(id,n),
+             range(n,0,-2) with ordinality as s(r,o) order by id,r",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["id", "r", "o"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), BigInt(1), BigInt(3)],
+            vec![Int(1), BigInt(3), BigInt(2)],
+            vec![Int(1), BigInt(5), BigInt(1)],
+            vec![Int(3), BigInt(1), BigInt(1)],
+            vec![Int(4), BigInt(1), BigInt(3)],
+            vec![Int(4), BigInt(3), BigInt(2)],
+            vec![Int(4), BigInt(5), BigInt(1)],
+        ]
+    );
+}
+
+#[test]
+fn ordinality_precedes_join_filter_and_null_padding() {
+    let out = Session::default()
+        .execute_one(
+            "select * from (values (0),(1),(2),(null)) t(n)
+             left join lateral generate_series(1,n) with ordinality s(g)
+             on s.ordinality = 2 order by n",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["n", "g", "ordinality"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(0), Null, Null],
+            vec![Int(1), Null, Null],
+            vec![Int(2), BigInt(2), BigInt(2)],
+            vec![Null, Null, Null],
+        ]
+    );
+}
+
+#[test]
+fn standalone_ordinality_uses_global_offsets_and_keeps_empty_schema() {
+    let mut db = Session::default();
+    db.execute_one("set threads=2").unwrap();
+    let out = db
+        .execute_one("from range(32768) with ordinality where range=16384")
+        .unwrap();
+    assert_eq!(out.names, ["range", "ordinality"]);
+    assert_eq!(out.rows, [vec![BigInt(16384), BigInt(16385)]]);
+    let empty = db
+        .execute_one("from generate_series(null) with ordinality")
+        .unwrap();
+    assert_eq!(empty.names, ["generate_series", "ordinality"]);
+    assert!(empty.rows.is_empty());
+    assert!(db.execute_one("from range(1) with").is_err());
+}

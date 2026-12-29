@@ -592,7 +592,7 @@ impl Input<'_> {
         kind: Join,
         mut right: Input<'_>,
         condition: Condition,
-        lateral: Option<(RangeKind, Vec<Expr>)>,
+        lateral: Option<(RangeSpec, Vec<Expr>)>,
     ) -> Result<()> {
         let left_width = self.columns.len();
         let right_width = right.columns.len();
@@ -648,13 +648,13 @@ impl Input<'_> {
             let mut matched = false;
             let series = lateral
                 .as_ref()
-                .map(|(kind, args)| range_bounds(*kind, args, &left))
+                .map(|(spec, args)| range_bounds(*spec, args, &left))
                 .transpose()?;
             let count = series.as_ref().map_or(right.rows.len(), |s| s.len);
             remaining = remaining.checked_sub(count).ok_or("cross product limit")?;
             for i in 0..count {
                 if let Some(series) = &series {
-                    left.push(series.value(i));
+                    series.append(&mut left, i);
                 } else {
                     left.extend_from_slice(&right.rows[i]);
                 }
@@ -728,7 +728,7 @@ impl Source {
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
-            Relation::Range(kind, _) => Some(kind.name()),
+            Relation::Range(spec, _) => Some(spec.kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
         })
@@ -738,7 +738,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
-    Range(RangeKind, Vec<Expr>),
+    Range(RangeSpec, Vec<Expr>),
 }
 
 #[derive(Clone, Copy)]
@@ -756,20 +756,26 @@ impl RangeKind {
     }
 }
 
-fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+#[derive(Clone, Copy)]
+struct RangeSpec {
+    kind: RangeKind,
+    ordinality: bool,
+}
+
+fn range(spec: RangeSpec, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
     let mut args = args;
     for arg in &mut args {
         arg.bind(&[], &[])?;
     }
-    let series = range_bounds(kind, &args, &[])?;
+    let series = range_bounds(spec, &args, &[])?;
     let mut rows = vec![vec![]; series.len];
     threads.for_rows(&mut rows, |offset, chunk| {
         for (i, row) in chunk.iter_mut().enumerate() {
-            *row = vec![series.value(offset + i)];
+            series.append(row, offset + i);
         }
         Ok(())
     })?;
-    Ok(Table::range(kind, rows))
+    Ok(Table::range(spec, rows))
 }
 
 #[derive(Default)]
@@ -777,15 +783,22 @@ struct Series {
     start: i128,
     step: i128,
     len: usize,
+    ordinality: bool,
 }
 
 impl Series {
-    fn value(&self, index: usize) -> Value {
-        Value::BigInt((self.start + index as i128 * self.step) as i64)
+    fn append(&self, row: &mut super::Row, index: usize) {
+        row.reserve_exact(if self.ordinality { 2 } else { 1 });
+        row.push(Value::BigInt(
+            (self.start + index as i128 * self.step) as i64,
+        ));
+        if self.ordinality {
+            row.push(Value::BigInt(index as i64 + 1));
+        }
     }
 }
 
-fn range_bounds(kind: RangeKind, args: &[Expr], row: &[Value]) -> Result<Series> {
+fn range_bounds(spec: RangeSpec, args: &[Expr], row: &[Value]) -> Result<Series> {
     let mut bounds = vec![];
     let mut empty = false;
     for arg in args {
@@ -810,7 +823,7 @@ fn range_bounds(kind: RangeKind, args: &[Expr], row: &[Value]) -> Result<Series>
     }
     // Compute in the widened bound type so even the full signed span fits.
     let distance = (end - start) * step.signum();
-    let len = match kind {
+    let len = match spec.kind {
         RangeKind::Range => (distance.max(0) + step.abs() - 1) / step.abs(),
         RangeKind::GenerateSeries if distance < 0 => 0,
         RangeKind::GenerateSeries => distance / step.abs() + 1,
@@ -822,10 +835,30 @@ fn range_bounds(kind: RangeKind, args: &[Expr], row: &[Value]) -> Result<Series>
         start,
         step,
         len: len as usize,
+        ordinality: spec.ordinality,
     })
 }
 
 impl Table {
+    fn source_bindings(
+        &self,
+        qualifier: Option<String>,
+        aliases: &[String],
+    ) -> Result<Vec<super::Binding>> {
+        if aliases.len() > self.data.names.len() {
+            return Err("too many column aliases".into());
+        }
+        Ok(self
+            .data
+            .names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                super::Binding::new(qualifier.clone(), aliases.get(i).unwrap_or(name).clone(), i)
+            })
+            .collect())
+    }
+
     fn promote_wide_doubles(&mut self) -> Result<()> {
         for (i, &ty) in self.types.iter().enumerate() {
             if ty == Type::Double {
@@ -839,13 +872,14 @@ impl Table {
         Ok(())
     }
 
-    fn range(kind: RangeKind, rows: Vec<super::Row>) -> Self {
+    fn range(spec: RangeSpec, rows: Vec<super::Row>) -> Self {
+        let mut names = vec![spec.kind.name().into()];
+        if spec.ordinality {
+            names.push("ordinality".into());
+        }
         Self {
-            types: vec![Type::BigInt],
-            data: Output {
-                names: vec![kind.name().into()],
-                rows,
-            },
+            types: vec![Type::BigInt; names.len()],
+            data: Output { names, rows },
         }
     }
 
@@ -1359,7 +1393,11 @@ impl Parser {
                 args.push(self.expr(0, 0)?);
             }
             self.expect(Token::RParen)?;
-            Relation::Range(kind, args)
+            let ordinality = self.keyword("with");
+            if ordinality && !self.keyword("ordinality") {
+                return Err("expected ORDINALITY".into());
+            }
+            Relation::Range(RangeSpec { kind, ordinality }, args)
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -1955,33 +1993,18 @@ impl Catalog {
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
-            Relation::Range(kind, args) if self.schema_only => {
+            Relation::Range(spec, args) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
                 }
-                Cow::Owned(Table::range(kind, vec![]))
+                Cow::Owned(Table::range(spec, vec![]))
             }
-            Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
+            Relation::Range(spec, args) => Cow::Owned(range(spec, args, &self.threads)?),
         };
-        if source.columns.len() > table.data.names.len() {
-            return Err("too many column aliases".into());
-        }
+        let names = table.source_bindings(qualifier, &source.columns)?;
         if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
-        let names: Vec<_> = table
-            .data
-            .names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                super::Binding::new(
-                    qualifier.clone(),
-                    source.columns.get(i).unwrap_or(name).clone(),
-                    i,
-                )
-            })
-            .collect();
         if let Some(predicate) = filter {
             predicate.bind(&names, &table.types)?;
         }
@@ -2036,29 +2059,23 @@ impl Catalog {
             return Err("unsupported lateral join type".into());
         }
         let qualifier = source.qualifier().map(str::to_owned);
-        let Relation::Range(kind, mut args) = source.relation else {
+        let Relation::Range(spec, mut args) = source.relation else {
             unreachable!()
         };
-        if source.columns.len() > 1 {
-            return Err("too many column aliases".into());
-        }
+        let table = Table::range(spec, vec![]);
+        let names = table.source_bindings(qualifier, &source.columns)?;
         for arg in &mut args {
             arg.bind(&left.names, &left.columns)?;
             if !matches!(arg.ty(&left.columns), Type::Int | Type::BigInt | Type::Null) {
                 return Err("expected integer range bound".into());
             }
         }
-        let name = source
-            .columns
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| kind.name().into());
         let right = Input {
-            names: vec![super::Binding::new(qualifier, name, 0)],
-            columns: vec![Type::BigInt],
-            rows: Cow::Owned(vec![]),
+            names,
+            columns: table.types,
+            rows: Cow::Owned(table.data.rows),
         };
-        left.join(join, right, condition, Some((kind, args)))
+        left.join(join, right, condition, Some((spec, args)))
     }
 
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
