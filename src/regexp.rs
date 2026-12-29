@@ -108,6 +108,11 @@ fn group_needs_policy(expr: &Expr) -> Result<bool> {
     match expr {
         Expr::Literal(_) => Ok(false),
         Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => group_needs_policy(x),
+        Expr::Fmod(l, r, ..) => {
+            group_needs_policy(l)?;
+            group_needs_policy(r)?;
+            Ok(true)
+        }
         Expr::Binary(l, _, r, policy) => {
             let left = group_needs_policy(l)?;
             let right = group_needs_policy(r)?;

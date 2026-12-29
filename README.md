@@ -21,7 +21,7 @@ The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
-arithmetic, / vs //, %, abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
+arithmetic, fmod (floating remainder with the divisor’s sign), / vs //, %, abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and

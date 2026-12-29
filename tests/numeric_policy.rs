@@ -8,6 +8,40 @@ fn row(db: &mut Session, sql: &str) -> Vec<Value> {
 }
 
 #[test]
+fn floored_modulo() {
+    let mut db = Session::default();
+    assert_eq!(
+        row(
+            &mut db,
+            "select fmod(10,3), fmod(10,-3), fmod(-10,3), fmod(-10,-3), mod(-10,3), fmod(1e18,3)"
+        ),
+        [Real(1.), Real(-2.), Real(2.), Real(-1.), Int(-1), Real(1.)]
+    );
+    assert_eq!(
+        row(
+            &mut db,
+            "select fmod(16777217,3::float), fmod(9007199791611905::bigint,3::float), fmod(-3::float,2::double)"
+        ),
+        [Float(1.), Float(0.), Real(1.)]
+    );
+    assert_eq!(
+        row(
+            &mut db,
+            "select fmod(null,0), fmod(1,null), fmod(null,null)"
+        ),
+        [Null, Null, Null]
+    );
+    assert_eq!(row(&mut db, "select fmod(-4,2)")[0].to_string(), "0.0");
+    assert_eq!(
+        db.execute_one("select fmod(x,y) from (values (10,-3),(-10,3),(null,0)) t(x,y)")
+            .unwrap()
+            .rows,
+        [vec![Real(-2.)], vec![Real(2.)], vec![Null]]
+    );
+    assert!(db.execute_one("select fmod(true,2)").is_err());
+}
+
+#[test]
 fn zero_policy_matrix() {
     for ieee in [true, false] {
         for errors in [true, false] {
@@ -32,6 +66,8 @@ fn zero_policy_matrix() {
                 }
             }
             for expr in [
+                "fmod(1,0)",
+                "fmod(0::float,-0::float)",
                 "4/0",
                 "0/0",
                 "1::float%0",

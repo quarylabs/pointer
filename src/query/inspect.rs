@@ -197,6 +197,7 @@ impl Expr {
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
+            Self::Fmod(l, r, ..) => format!("fmod({}, {})", l.default_sql()?, r.default_sql()?),
             Self::Binary(l, op, r, _) => {
                 format!("({} {op} {})", l.default_sql()?, r.default_sql()?)
             }

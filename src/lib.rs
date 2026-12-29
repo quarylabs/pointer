@@ -341,6 +341,7 @@ enum Expr {
     Abs(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
+    Fmod(Box<Expr>, Box<Expr>, policy::Slot, Type),
     Binary(Box<Expr>, Token, Box<Expr>, Option<policy::Slot>),
     In(Box<membership::Predicate>),
     Between(Box<[Expr; 3]>),
@@ -369,9 +370,11 @@ impl Expr {
             }
             Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::Binary(l, _, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
-            }
+            Self::Fmod(l, r, ..)
+            | Self::Binary(l, _, r, _)
+            | Self::And(l, r)
+            | Self::Or(l, r)
+            | Self::NullIf(l, r) => l.depends_only_on(slot) && r.depends_only_on(slot),
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
@@ -437,11 +440,30 @@ impl Expr {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
-            Self::Binary(l, _, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+            Self::Fmod(l, r, ..)
+            | Self::Binary(l, _, r, _)
+            | Self::And(l, r)
+            | Self::Or(l, r)
+            | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
             }
             _ => {}
+        }
+        if let Self::Fmod(l, r, _, ty) = self {
+            let types = [l.ty(columns), r.ty(columns)];
+            for (arg, t) in [l, r].into_iter().zip(types) {
+                if matches!(t, Type::Bool | Type::TextList)
+                    || (t == Type::Text && !matches!(**arg, Self::Literal(_)))
+                {
+                    return Err("expected numeric FMOD arguments".into());
+                }
+            }
+            *ty = if types.contains(&Type::Float) && !types.contains(&Type::Double) {
+                Type::Float
+            } else {
+                Type::Double
+            };
         }
         // A DOUBLE derived column can still contain integer rows.
         if let Self::Binary(l, Token::Mod, r, _) = self {
@@ -458,7 +480,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
-            Self::Coalesce(_, ty) => *ty,
+            Self::Fmod(_, _, _, ty) | Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
@@ -646,6 +668,11 @@ impl Expr {
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Fmod(l, r, slot, ty) => l.eval(row)?.fmod(
+                r.eval(row)?,
+                *ty,
+                *slot.get().expect("statement initialized"),
+            ),
             Self::Binary(l, op, r, policy) => l.eval(row)?.binary_with_policy(
                 op,
                 r.eval(row)?,

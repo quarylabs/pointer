@@ -142,10 +142,11 @@ impl Parser {
     }
 
     pub(super) fn numeric_call(&mut self, depth: u8) -> Result<Option<Expr>> {
-        let op = if self.function("power") || self.function("pow") {
-            Token::Caret
-        } else if self.function("mod") {
+        let fmod = self.function("fmod");
+        let op = if fmod || self.function("mod") {
             Token::Mod
+        } else if self.function("power") || self.function("pow") {
+            Token::Caret
         } else if self.function("divide") {
             Token::DuckIntDiv
         } else {
@@ -155,6 +156,15 @@ impl Parser {
         self.expect(Token::Comma)?;
         let right = self.expr(0, depth + 1)?;
         self.expect(Token::RParen)?;
-        Ok(Some(self.binary(left, op, right)))
+        Ok(Some(if fmod {
+            Expr::Fmod(
+                Box::new(left),
+                Box::new(right),
+                self.policy.get_or_insert_default().clone(),
+                super::Type::Double,
+            )
+        } else {
+            self.binary(left, op, right)
+        }))
     }
 }
