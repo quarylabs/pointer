@@ -128,7 +128,32 @@ pub(super) fn result_type<'a>(
     Ok(ty)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum BranchRole {
+    Comparison,
+    Predicate,
+    Result,
+}
+
 impl Case {
+    pub(super) fn source_expressions(&self) -> impl Iterator<Item = (&Expr, BranchRole)> {
+        let test_role = if self.operand.is_some() {
+            BranchRole::Comparison
+        } else {
+            BranchRole::Predicate
+        };
+        self.operand
+            .iter()
+            .map(|expr| (expr, BranchRole::Comparison))
+            .chain(self.arms.iter().flat_map(move |arm| {
+                arm.tests
+                    .iter()
+                    .map(move |(_, test)| (test, test_role))
+                    .chain(std::iter::once((&arm.result, BranchRole::Result)))
+            }))
+            .chain(std::iter::once((&self.fallback, BranchRole::Result)))
+    }
+
     pub(super) fn default_sql(&self) -> Result<String> {
         let mut sql = String::from("CASE");
         if let Some(operand) = &self.operand {

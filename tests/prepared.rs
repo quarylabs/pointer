@@ -549,7 +549,12 @@ fn repeated_values_parameters_keep_the_changed_row_count_type() {
     db.execute(
         "create table t(i int);
         prepare a as insert into t(i) values ($1), ($1);
-        prepare b as insert into t(i) select ?",
+        prepare b as insert into t(i) select ?;
+        prepare c as insert into t(i) values ($1), ($1) returning getvariable('x');
+        create table u(b bool);
+        prepare d as insert into u select ? in (select i from t);
+        prepare e as insert into u select ? in (select i from t) returning b;
+        prepare f as insert into u values (? in (1,2)) returning b",
     )
     .unwrap();
     for source in [
@@ -564,7 +569,11 @@ fn repeated_values_parameters_keep_the_changed_row_count_type() {
             .rows,
             [
                 [Text("a".into()), types(&["BIGINT"])],
-                [Text("b".into()), Null]
+                [Text("b".into()), Null],
+                [Text("c".into()), Null],
+                [Text("d".into()), types(&["BIGINT"])],
+                [Text("e".into()), Null],
+                [Text("f".into()), types(&["BOOLEAN"])]
             ]
         );
     }
@@ -931,4 +940,197 @@ fn insert_returning_rebinds_for_unresolved_select_and_conflict() {
     .unwrap();
     assert_eq!(db.execute_one("execute s(1)").unwrap().rows, [[Int(7)]]);
     assert_eq!(db.execute_one("execute c(2)").unwrap().rows, [[Int(7)]]);
+}
+
+#[test]
+fn returning_rebinds_for_table_scans_but_not_constant_sources() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i integer); create table u(i integer); insert into u values (1);
+         prepare p as insert into t select i from u returning getvariable('x');
+         prepare q as insert into t select i from range(1) cross join (select i from u) d returning getvariable('x');
+         prepare r as insert into t select 1 from range(1) returning getvariable('x');
+         set variable x=7",
+    ).unwrap();
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(7)]]);
+    assert_eq!(db.execute_one("execute q").unwrap().rows, [[Int(7)]]);
+    assert_eq!(db.execute_one("execute r").unwrap().rows, [[Null]]);
+}
+
+#[test]
+fn nested_parameter_casts_determine_the_bound_source_type() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i integer);
+         prepare a as insert into t values (?::integer+1) returning getvariable('x');
+         prepare b as insert into t select case when true then abs(?::integer) else 0 end returning getvariable('x');
+         prepare c as insert into t values ((?+1)::integer) returning getvariable('x');
+         set variable x=7",
+    ).unwrap();
+    assert_eq!(db.execute_one("execute a(3)").unwrap().rows, [[Null]]);
+    assert_eq!(db.execute_one("execute b(3)").unwrap().rows, [[Null]]);
+    assert_eq!(db.execute_one("execute c(3)").unwrap().rows, [[Int(7)]]);
+}
+
+#[test]
+fn repeated_source_parameters_force_returning_to_rebind() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i integer);
+         prepare a as insert into t values ($1::int + $1) returning getvariable('x');
+         prepare b as insert into t values ($1::int + $1::int) returning getvariable('x');
+         prepare c as insert into t values (nullif(?::int,2)) returning getvariable('x');
+         prepare d as insert into t values (nullif(2,?::int)) returning getvariable('x');
+         set variable x=7",
+    )
+    .unwrap();
+    for sql in ["execute a(3)", "execute b(3)", "execute c(3)"] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(7)]]);
+    }
+    assert_eq!(db.execute_one("execute d(3)").unwrap().rows, [[Null]]);
+}
+
+#[test]
+fn conditional_source_parameters_bind_in_expression_order() {
+    for (source, integer, bigint) in [
+        ("case when true then $1 else $1::int end", Null, Int(7)),
+        ("case when true then $1::int else $1 end", Int(7), Int(7)),
+        (
+            "case when true then $1::int else $1::int end",
+            Int(7),
+            Int(7),
+        ),
+        ("case when true then $1 else 3 end", Null, Int(7)),
+        ("case when false then $1 else $1::bigint end", Int(7), Null),
+        ("nullif(2,$1)", Null, Int(7)),
+        ("nullif(2::bigint,$1)", Int(7), Null),
+        ("nullif($1,2)", Int(7), Int(7)),
+        ("coalesce($1,$1::int)", Null, Int(7)),
+        ("coalesce($1::int,$1)", Int(7), Int(7)),
+        ("case when true then $1 else null end", Int(7), Int(7)),
+        ("case when true then $1 else $1::int+1 end", Null, Int(7)),
+        (
+            "case when true then $1 when false then $1 else 3 end",
+            Null,
+            Int(7),
+        ),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i int);
+            prepare p as insert into t values ({source}) returning getvariable('x');
+            set variable x=7"
+        ))
+        .unwrap();
+        assert_eq!(
+            db.execute_one("execute p(3)").unwrap().rows,
+            [[integer]],
+            "{source}"
+        );
+        assert_eq!(
+            db.execute_one("execute p(3::bigint)").unwrap().rows,
+            [[bigint]],
+            "{source}"
+        );
+    }
+
+    let mut db = Session::default();
+    db.execute("create table t(i int);
+        prepare p as insert into t values (case when $1 then 1 else 2 end) returning getvariable('x');
+        set variable x=7").unwrap();
+    assert_eq!(db.execute_one("execute p(true)").unwrap().rows, [[Null]]);
+}
+
+#[test]
+fn returning_rebinds_when_a_source_parameter_is_also_in_the_filter() {
+    for (filter, expected) in [("$1 > 0", Int(7)), ("$1::int > 0", Int(7)), ("true", Null)] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i int);
+            prepare p as insert into t select case when true then $1 else 3 end
+                where {filter} returning getvariable('x');
+            set variable x=7"
+        ))
+        .unwrap();
+        assert_eq!(
+            db.execute_one("execute p(3)").unwrap().rows,
+            [[expected]],
+            "{filter}"
+        );
+    }
+}
+
+#[test]
+fn membership_binds_before_replacing_an_insert() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(b bool);
+        prepare p as insert into t values (true) returning b in (true,false)",
+    )
+    .unwrap();
+    for replacement in [
+        "values (1 in (missing, 2))",
+        "select 1 in (missing, 2) returning b",
+        "select ? in (select missing) returning b",
+        "values (1 in (select 1, 2)) returning b",
+        "select 1 in (select i from missing)",
+        "values (true) returning b in (missing, false)",
+        "values (true) returning b in (select true)",
+        "values (true) returning b in (?, false)",
+    ] {
+        assert!(
+            db.execute_one(&format!("prepare p as insert into t {replacement}"))
+                .is_err(),
+            "{replacement}"
+        );
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [[Bool(true)]]);
+    }
+}
+
+#[test]
+fn membership_source_infers_input_types_and_detects_subquery_scans() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(b bool); create table u(i int); insert into u values (1);
+        prepare a as insert into t values (? in (1,2)) returning getvariable('x');
+        prepare b as insert into t select 1 in (1,?) returning getvariable('x');
+        prepare c as insert into t select ?::int in [1,2] returning getvariable('x');
+        prepare d as insert into t values (? in (select 1)) returning getvariable('x');
+        prepare e as insert into t select ? in (select i from u) returning getvariable('x');
+        prepare f as insert into t select 1 in (select i from u) returning getvariable('x');
+        set variable x=7",
+    )
+    .unwrap();
+    for name in ["a", "b", "c", "d"] {
+        assert_eq!(
+            db.execute_one(&format!("execute {name}(1)")).unwrap().rows,
+            [[Null]],
+            "{name}"
+        );
+        assert_eq!(
+            db.execute_one(&format!("execute {name}(1::bigint)"))
+                .unwrap()
+                .rows,
+            [[Int(7)]],
+            "{name}"
+        );
+    }
+    assert_eq!(db.execute_one("execute e(1)").unwrap().rows, [[Int(7)]]);
+    assert_eq!(db.execute_one("execute f").unwrap().rows, [[Int(7)]]);
+}
+
+#[test]
+fn membership_binding_does_not_evaluate_select_or_returning() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(b bool);
+        prepare p as insert into t select 1 in ('bad',1) returning b;
+        prepare q as insert into t values (true) returning 1 in ('bad',1);
+        prepare r as insert into t select 1 in (select 'bad'::int) returning b",
+    )
+    .unwrap();
+    for stmt in ["execute p", "execute q", "execute r"] {
+        assert!(db.execute_one(stmt).is_err());
+    }
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
 }

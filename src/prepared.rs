@@ -16,6 +16,7 @@ pub(super) struct Parameters {
     pub(super) insert_source: Option<(usize, usize)>,
     pub(super) returning_lookup_start: usize,
     pub(super) returning_parameter: bool,
+    pub(super) source_membership: bool,
     highest_position: usize,
     slots: HashMap<String, Slot>,
 }
@@ -26,13 +27,22 @@ pub(super) struct InsertReturning {
     items: Vec<Returning>,
     has_parameter: bool,
     columns: Option<Vec<String>>,
-    source_types: Option<Vec<(String, usize, Option<Type>)>>,
+    source: InsertSource,
     threads: Option<Arc<OnceLock<i32>>>,
     lookups: Vec<Lookup>,
 }
 
+enum InsertSource {
+    Inferred(Option<super::query::SourceSignature>),
+    Membership {
+        query: super::query::Query,
+        slots: HashMap<String, Slot>,
+        can_reuse: bool,
+    },
+}
+
 pub(super) enum Action {
-    Prepare(String, Box<Entry>, Option<Box<InsertReturning>>),
+    Prepare(String, Entry, Option<Box<InsertReturning>>),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -155,18 +165,42 @@ impl Parser {
                     _,
                     mut lookups,
                     _,
-                ) if !items.is_empty() => {
-                    let source_types = if conflict.is_none() && params.returning_lookup_start == 0 {
-                        source.insert_parameter_types(&params.slots)
+                ) if !items.is_empty() || params.source_membership => {
+                    let can_reuse = conflict.is_none()
+                        && !source.reads_table()
+                        && params.returning_lookup_start == 0;
+                    let returning = if items.is_empty() {
+                        vec![]
                     } else {
-                        None
+                        lookups.split_off(params.returning_lookup_start)
+                    };
+                    let source = if params.source_membership {
+                        // These slots belong only to the PREPARE binder, never EXECUTE.
+                        for slot in params
+                            .slots
+                            .values()
+                            .chain(lookups.iter().map(|lookup| &lookup.value))
+                        {
+                            slot.get_or_init(|| (Type::Null, Value::Null));
+                        }
+                        InsertSource::Membership {
+                            query: source,
+                            slots: params.slots.clone(),
+                            can_reuse,
+                        }
+                    } else {
+                        InsertSource::Inferred(if can_reuse {
+                            source.insert_parameter_types(&params.slots)
+                        } else {
+                            None
+                        })
                     };
                     Some(Box::new(InsertReturning {
                         columns,
-                        source_types,
+                        source,
                         threads,
                         // Source and conflict lookups can still depend on EXECUTE arguments.
-                        lookups: lookups.split_off(params.returning_lookup_start),
+                        lookups: returning,
                         table,
                         alias,
                         items,
@@ -180,7 +214,7 @@ impl Parser {
                 _ => unreachable!("templates only contain SQL statements"),
             };
             let entry = Entry::new(template, params, result_types);
-            return Ok(Some(Action::Prepare(name, Box::new(entry), returning)));
+            return Ok(Some(Action::Prepare(name, entry, returning)));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -220,6 +254,7 @@ impl Session {
     fn bind_insert_returning(
         &mut self,
         insert: InsertReturning,
+        tokens: &[Token],
         result_types: &mut Value,
     ) -> Result<Option<Arc<BoundReturning>>> {
         if insert.has_parameter {
@@ -241,14 +276,31 @@ impl Session {
                 .tables
                 .get(&insert.table)
                 .ok_or_else(|| format!("unknown table {}", insert.table))?;
+            let signature = match insert.source {
+                InsertSource::Membership {
+                    query,
+                    slots,
+                    can_reuse,
+                } => query
+                    .bind_membership_source(catalog, &slots)?
+                    .filter(|_| insert.items.is_empty() || can_reuse),
+                InsertSource::Inferred(signature) => signature,
+            };
+            if insert.items.is_empty() {
+                if signature.is_some() {
+                    *result_types = type_list(Some(vec!["BIGINT".into()]));
+                }
+                return Ok(None);
+            }
             let projection_types = table.bind_returning(
                 insert.alias.as_deref().unwrap_or(&insert.table),
                 insert.items,
             )?;
-            if insert.source_types.is_some() {
-                *result_types = type_list(projection_types);
-            }
-            let Some(source) = insert.source_types.filter(|_| !values.is_empty()) else {
+            let Some(source) = signature.and_then(|s| s.reusable(tokens)) else {
+                return Ok(None);
+            };
+            *result_types = type_list(projection_types);
+            if values.is_empty() {
                 return Ok(None);
             };
             let mut types = HashMap::new();
@@ -277,10 +329,13 @@ impl Session {
             Action::Prepare(name, mut entry, returning) => {
                 if let Some(insert) = returning {
                     let insert = *insert;
-                    entry.template.returning =
-                        self.bind_insert_returning(insert, &mut entry.result_types)?;
+                    entry.template.returning = self.bind_insert_returning(
+                        insert,
+                        &entry.template.tokens,
+                        &mut entry.result_types,
+                    )?;
                 }
-                self.prepared.insert(name, *entry);
+                self.prepared.insert(name, entry);
             }
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);

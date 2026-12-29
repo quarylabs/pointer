@@ -1,5 +1,6 @@
 mod constraint;
 mod inspect;
+pub(super) mod membership;
 mod mutation;
 mod reduction;
 mod storage;
@@ -187,11 +188,13 @@ pub(super) enum Statement {
         Option<Box<mutation::ConflictClause>>,
         Vec<mutation::Returning>,
     ),
-    Mutate(String, Mutation),
+    Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
 #[derive(Default)]
 pub(super) struct Query {
+    inputs: Vec<membership::Input>,
+    membership: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
     limit: Option<RowCount>,
@@ -199,50 +202,260 @@ pub(super) struct Query {
 }
 
 impl Query {
-    // VALUES gets target types from INSERT. A bare SELECT parameter has no
-    // type until EXECUTE; an explicit cast supplies one in either form.
+    pub(super) fn reads_table(&self) -> bool {
+        self.inputs.iter().any(membership::Input::reads_table)
+            || self.terms.iter().any(|term| {
+                let sources = match term {
+                    Term::Grouped(query) => return query.reads_table(),
+                    Term::Select { sources, .. } => sources,
+                    _ => return false,
+                };
+                sources.iter().any(|from| {
+                    std::iter::once(&from.first)
+                        .chain(from.joins.iter().map(|(_, source, _)| source))
+                        .any(|source| match &source.relation {
+                            Relation::Derived(query) => query.reads_table(),
+                            other => matches!(other, Relation::Table(_)),
+                        })
+                })
+            })
+    }
+
+    pub(super) fn bind_membership_source(
+        mut self,
+        catalog: &Catalog,
+        slots: &HashMap<String, crate::prepared::Slot>,
+    ) -> Result<Option<SourceSignature>> {
+        let mut scope = catalog.clone();
+        scope.mode = QueryMode::BindOnly;
+        for input in std::mem::take(&mut self.inputs) {
+            input.materialize(&scope)?;
+        }
+        let signature = self.insert_parameter_types(slots);
+        scope.query(self)?;
+        Ok(signature)
+    }
+
     pub(super) fn insert_parameter_types(
         &self,
         slots: &HashMap<String, crate::prepared::Slot>,
-    ) -> Option<Vec<(String, usize, Option<Type>)>> {
+    ) -> Option<SourceSignature> {
         if slots.is_empty() {
-            return Some(vec![]);
+            return Some(SourceSignature::default());
         }
-        let names: HashMap<_, _> = slots
-            .iter()
-            .map(|(name, slot)| (Arc::as_ptr(slot), name))
-            .collect();
-        let mut types = vec![];
-        let mut record = |index, expr: &Expr, values| {
-            let (slot, ty) = match expr {
-                Expr::Parameter(slot) if values => (slot, None),
-                Expr::Cast(arg, ty) => match arg.as_ref() {
-                    Expr::Parameter(slot) => (slot, Some(*ty)),
-                    _ => return,
-                },
-                _ => return,
-            };
-            types.push((names[&Arc::as_ptr(slot)].clone(), index, ty));
-        };
+        let mut binder = SourceParameters::default();
         match self.terms.as_slice() {
             [Term::Values(rows)] => {
                 for row in rows {
                     for (i, expr) in row.iter().enumerate() {
-                        record(i, expr, true);
+                        binder.index = i;
+                        if let Expr::Parameter(slot) = expr {
+                            // A direct VALUES parameter takes its type from the target.
+                            binder.bind(slot, None);
+                        } else {
+                            binder.infer(expr)?;
+                        }
                     }
                 }
             }
             [Term::Select { items, .. }] => {
                 for (i, item) in items.iter().enumerate() {
                     if let Item::Expression(expr, _) = item {
-                        record(i, expr, false);
+                        binder.index = i;
+                        binder.infer(expr)?;
                     }
                 }
             }
             _ => return None,
         }
-        let seen: HashSet<_> = types.iter().map(|(name, _, _)| name).collect();
-        (seen.len() == slots.len()).then_some(types)
+        let types = slots
+            .iter()
+            .map(|(name, slot)| {
+                let &(index, ty) = binder.types.get(&Arc::as_ptr(slot))?;
+                Some((name.clone(), index, ty))
+            })
+            .collect::<Option<_>>()?;
+        Some(SourceSignature {
+            types,
+            rebind: binder.rebind,
+            occurrences: binder.occurrences,
+        })
+    }
+}
+
+// Known parameter types suffice for the INSERT count, but don't guarantee
+// that RETURNING can reuse values bound at PREPARE.
+#[derive(Default)]
+pub(super) struct SourceSignature {
+    types: Vec<(String, usize, Option<Type>)>,
+    rebind: bool,
+    occurrences: usize,
+}
+
+impl SourceSignature {
+    pub(super) fn reusable(self, tokens: &[Token]) -> Option<Vec<(String, usize, Option<Type>)>> {
+        // A slot can also occur outside the expressions we inferred (e.g. WHERE).
+        let total = tokens
+            .iter()
+            .filter(|t| matches!(t, Token::Placeholder(_)))
+            .count();
+        (!self.rebind && total == self.occurrences).then_some(self.types)
+    }
+}
+
+// A slot is shared by all occurrences in a template. Seeing another occurrence
+// after its input type was pinned forces DuckDB to rebind at EXECUTE.
+type SlotId = *const std::sync::OnceLock<(Type, Value)>;
+
+#[derive(Default)]
+struct SourceParameters {
+    index: usize,
+    rebind: bool,
+    occurrences: usize,
+    types: HashMap<SlotId, (usize, Option<Type>)>,
+}
+
+impl SourceParameters {
+    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<Type>) {
+        self.occurrences += 1;
+        self.rebind |= self
+            .types
+            .insert(Arc::as_ptr(slot), (self.index, ty))
+            .is_some();
+    }
+
+    fn conditional<'a>(
+        &mut self,
+        children: impl Iterator<Item = (&'a Expr, super::conditional::BranchRole)>,
+    ) -> Option<Type> {
+        use super::conditional::BranchRole;
+        // CASE and COALESCE bind children in order, then coerce bare result
+        // parameters to the common type. Explicit casts bind immediately.
+        let mut pending = Vec::new();
+        let mut common = Type::Null;
+        for (expr, role) in children {
+            if role != BranchRole::Comparison
+                && let Expr::Parameter(slot) = expr
+            {
+                self.defer(slot);
+                pending.push((slot, role));
+            } else {
+                let ty = self.infer(expr)?;
+                if role == BranchRole::Result {
+                    common = common.common(ty);
+                }
+            }
+        }
+        for (slot, role) in pending {
+            let common = if role == BranchRole::Predicate {
+                Type::Bool
+            } else {
+                common
+            };
+            self.coerce(slot, common)?;
+        }
+        Some(common)
+    }
+
+    fn defer(&mut self, slot: &crate::prepared::Slot) {
+        self.occurrences += 1;
+        self.rebind |= self.types.contains_key(&Arc::as_ptr(slot));
+    }
+
+    fn coerce(&mut self, slot: &crate::prepared::Slot, common: Type) -> Option<()> {
+        if matches!(common, Type::Mixed | Type::Null) {
+            return None;
+        }
+        let (_, ty) = self
+            .types
+            .entry(Arc::as_ptr(slot))
+            .or_insert((self.index, Some(common)));
+        self.rebind |= *ty != Some(common);
+        Some(())
+    }
+
+    fn infer(&mut self, expr: &Expr) -> Option<Type> {
+        Some(match expr {
+            Expr::Parameter(_) => return None,
+            Expr::In(predicate) => predicate.infer_parameters(self)?,
+            Expr::Cast(inner, ty) => {
+                if let Expr::Parameter(slot) = inner.as_ref() {
+                    self.bind(slot, Some(*ty));
+                } else {
+                    self.infer(inner)?;
+                }
+                *ty
+            }
+            Expr::Case(case) => self.conditional(case.source_expressions())?,
+            Expr::Coalesce(args, _) => self.conditional(
+                args.iter()
+                    .map(|expr| (expr, super::conditional::BranchRole::Result)),
+            )?,
+            Expr::Literal(value) => value.ty(),
+            Expr::Neg(x) | Expr::Abs(x) => self.infer(x)?,
+            Expr::NullIf(left, right) => {
+                // DuckDB expands the left argument twice.
+                let count = self.types.len();
+                let ty = self.infer(left)?;
+                self.rebind |= self.types.len() != count;
+                if let Expr::Parameter(slot) = right.as_ref() {
+                    if matches!(ty, Type::Null | Type::Mixed) {
+                        return None;
+                    }
+                    self.bind(slot, Some(ty));
+                } else {
+                    self.infer(right)?;
+                }
+                ty
+            }
+            Expr::Binary(left, op, right) => {
+                let (l, r) = (self.infer(left)?, self.infer(right)?);
+                match op {
+                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                        Type::Bool
+                    }
+                    _ if l == Type::Float && (r.integer() || r == Type::Float)
+                        || r == Type::Float && l.integer() =>
+                    {
+                        Type::Float
+                    }
+                    Token::Div => Type::Double,
+                    _ => l.common(r),
+                }
+            }
+            Expr::And(l, r) | Expr::Or(l, r) => {
+                self.infer(l)?;
+                self.infer(r)?;
+                Type::Bool
+            }
+            Expr::Not(x) | Expr::IsNull(x, _) => {
+                self.infer(x)?;
+                Type::Bool
+            }
+            Expr::Concat(args) | Expr::Like(_, args) => {
+                for arg in args {
+                    self.infer(arg)?;
+                }
+                if matches!(expr, Expr::Concat(_)) {
+                    Type::Text
+                } else {
+                    Type::Bool
+                }
+            }
+            Expr::Between(args) => {
+                for arg in args.iter() {
+                    self.infer(arg)?;
+                }
+                Type::Bool
+            }
+            Expr::Regex(call) => {
+                for arg in &call.args {
+                    self.infer(arg)?;
+                }
+                call.ty()
+            }
+            Expr::Slot(_) | Expr::Variable(_) | Expr::Threads(_) | Expr::Column(..) => Type::Mixed,
+        })
     }
 }
 
@@ -371,6 +584,7 @@ impl<C> SortKey<C> {
     }
 }
 pub(super) enum Term {
+    Grouped(Box<Query>),
     ShowTables,
     Describe(String),
     Values(Vec<Vec<Expr>>),
@@ -1028,6 +1242,7 @@ impl Parser {
             let before_source = self.tokens.len();
             let query = self.query(0)?;
             if let Some(params) = &mut self.parameters {
+                params.source_membership = self.has_membership;
                 params.insert_source = Some((before_source, self.tokens.len()));
             }
             let conflict = self.conflict_clause()?;
@@ -1093,16 +1308,18 @@ impl Parser {
                     filter: self.filter()?,
                     returning: self.returning()?,
                 },
+                std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
             Ok(Statement::Mutate(
                 self.ident()?,
                 Mutation::Delete(self.filter()?, self.returning()?),
+                std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("alter") {
             self.require("table")?;
-            Ok(Statement::Mutate(self.ident()?, self.alter()?))
+            Ok(Statement::Mutate(self.ident()?, self.alter()?, vec![]))
         } else if self.keyword("drop") {
             self.require("table")?;
             let if_exists = self.keyword("if");
@@ -1112,6 +1329,7 @@ impl Parser {
             Ok(Statement::Mutate(
                 self.ident()?,
                 Mutation::DropTable { if_exists },
+                vec![],
             ))
         } else {
             Ok(Statement::Read(self.query(0)?))
@@ -1130,9 +1348,14 @@ impl Parser {
                 ..Query::default()
             });
         }
+        let previous_depth = std::mem::replace(&mut self.query_depth, depth);
+        let start = self.inputs.len();
         let mut terms = vec![];
         loop {
-            if self.keyword("values") {
+            if self.outer_depth > 0 && self.eat(Token::LParen) {
+                terms.push(Term::Grouped(Box::new(self.query(depth + 1)?)));
+                self.expect(Token::RParen)?;
+            } else if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
                 let leading = self.parse_from_clause(depth)?;
@@ -1229,7 +1452,10 @@ impl Parser {
                 break;
             }
         }
+        self.query_depth = previous_depth;
         Ok(Query {
+            inputs: self.inputs.split_off(start),
+            membership: self.outer_depth > 0,
             terms,
             order,
             limit,
@@ -1383,6 +1609,7 @@ impl Parser {
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
+                membership: self.outer_depth > 0,
                 ..Query::default()
             })
         } else {
@@ -1542,6 +1769,24 @@ impl Query {
     }
 }
 
+// Ordinary queries defer floating casts to their destination. Subqueries
+// used by predicates need a common type before sorting or projecting.
+fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
+    for (i, &ty) in types.iter().enumerate() {
+        if membership && ty == Type::Mixed {
+            return Err("incompatible IN input types".into());
+        }
+        if membership || matches!(ty, Type::BigInt | Type::HugeInt) {
+            for row in rows.iter_mut() {
+                if row[i].ty() != ty {
+                    row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Catalog {
     // Page a simple column projection by row index, cloning only the winners.
     fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
@@ -1626,7 +1871,9 @@ impl Catalog {
             && let Some(mut batch) = slot.take()
         {
             match stmt {
-                Statement::Mutate(name, change) if batch.accepts(&name, &change) => {
+                Statement::Mutate(name, change, inputs)
+                    if inputs.is_empty() && batch.accepts(&name, &change) =>
+                {
                     let output = batch.stage(self, change)?;
                     **slot = Some(batch);
                     return Ok(output);
@@ -1707,9 +1954,14 @@ impl Catalog {
                 }
                 self.tables.insert(name, Arc::new(stored));
             }
-            Statement::Mutate(name, change) => return self.mutate(name, change),
+            Statement::Mutate(name, change, inputs) => {
+                for input in inputs {
+                    input.materialize(self)?;
+                }
+                return self.mutate(name, change);
+            }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let data = self.query_for_destination(q, true)?.data;
+                let data = self.query_for_destination(q, true, None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1745,10 +1997,18 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, false)
+        self.query_for_destination(q, false, None)
     }
 
-    fn query_for_destination(&self, mut q: Query, inserting: bool) -> Result<Table> {
+    fn query_for_destination(
+        &self,
+        mut q: Query,
+        inserting: bool,
+        outer_aliases: Option<&mut Vec<Vec<String>>>,
+    ) -> Result<Table> {
+        for input in std::mem::take(&mut q.inputs) {
+            input.materialize(self)?;
+        }
         let limit = q
             .limit
             .take()
@@ -1801,6 +2061,7 @@ impl Catalog {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
+        let mut grouped_aliases = vec![];
         let union = q.terms.len() > 1;
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
@@ -1809,6 +2070,9 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
+                Term::Grouped(query) => {
+                    self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
+                }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
@@ -1836,8 +2100,16 @@ impl Catalog {
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                            *ty = if q.membership {
+                                membership::values_type(*ty, &expr)
+                            } else {
+                                ty.common(expr.ty(&[]))
+                            };
                         }
+                    }
+                    // Resolve VALUES before UNION can widen the branch to VARCHAR.
+                    if q.membership {
+                        coerce_input_rows(&types, &mut data.rows, true)?;
                     }
                     Table { types, data }
                 }
@@ -1880,7 +2152,11 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
+                    *ty = if q.membership {
+                        membership::union_type(*ty, other)
+                    } else {
+                        ty.common(other)
+                    };
                 }
             }
             branches.push(data.names);
@@ -1890,18 +2166,10 @@ impl Catalog {
                 result.rows.extend(data.rows);
             }
         }
-        // Widen integer inputs before downstream arithmetic. Leave mixed
-        // floating columns intact until a consumer chooses a destination type.
-        if union || has_values {
-            for (i, &ty) in types.iter().enumerate() {
-                if matches!(ty, Type::BigInt | Type::HugeInt) {
-                    for row in &mut result.rows {
-                        if row[i].ty() != ty {
-                            row[i] = row[i].clone().cast(ty)?;
-                        }
-                    }
-                }
-            }
+        // Parentheses preserve branch aliases for an enclosing ORDER BY.
+        branches.extend(grouped_aliases);
+        if union || (has_values && !q.membership) {
+            coerce_input_rows(&types, &mut result.rows, q.membership)?;
         }
         if !q.order.is_empty() {
             let compare = order_by(&q.order, &branches, &result.rows, &types)?;
@@ -1923,6 +2191,9 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        if let Some(aliases) = outer_aliases {
+            aliases.extend(branches);
+        }
         let mut table = Table {
             types,
             data: result,
@@ -2129,6 +2400,19 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names, &columns)?;
+                    if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
+                        if let Some(predicate) = &mut position.filter {
+                            predicate.bind(&names, &columns)?;
+                        }
+                        for key in &mut position.keys {
+                            let (expr, ty) = &mut key.column;
+                            expr.bind(&names, &columns)?;
+                            *ty = expr.ty(&columns);
+                            if *ty == Type::Mixed {
+                                return Err("invalid aggregate order key type".into());
+                            }
+                        }
+                    }
                     if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
                     {
                         key.bind(&names, &columns)?;
