@@ -366,7 +366,7 @@ impl Expr {
                 for arg in args.iter_mut() {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
-                *ty = conditional::result_type(args.iter(), columns)?;
+                *ty = conditional::result_type(args.iter(), columns, false)?;
             }
             Self::Regex(call) => {
                 call.bind_pattern()?;
@@ -420,9 +420,15 @@ impl Expr {
     fn infer_type(&self, columns: &[Type], schema_only: bool) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
+            Self::Case(case) if schema_only => {
+                case.result_type(columns, true).unwrap_or(Type::Mixed)
+            }
+            Self::Coalesce(args, _) if schema_only => {
+                conditional::result_type(args.iter(), columns, true).unwrap_or(Type::Mixed)
+            }
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
-            Self::NullIf(x, _) => x.ty(columns),
+            Self::NullIf(x, _) => x.infer_type(columns, schema_only),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => {
                 slot.get().map_or(Type::Mixed, |bound| bound.0)

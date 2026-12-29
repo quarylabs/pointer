@@ -592,3 +592,29 @@ fn returning_metadata_uses_the_execution_target_alias() {
     assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(1)]]);
     assert!(db.execute_one("execute q").is_err());
 }
+
+#[test]
+fn conditional_returning_keeps_unbound_float_width_unknown() {
+    for expr in [
+        "nullif(f / ?,0)",
+        "case when true then f / ? end",
+        "coalesce(f / ?,null)",
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(f float); prepare p as insert into t values (4) returning {expr}"
+        ))
+        .unwrap();
+        assert_eq!(
+            db.execute_one("select result_types from duckdb_prepared_statements()")
+                .unwrap()
+                .rows,
+            [vec![Null]],
+            "{expr}"
+        );
+        assert_eq!(
+            db.execute_one("execute p(2::float)").unwrap().rows,
+            [vec![Float(2.)]]
+        );
+    }
+}

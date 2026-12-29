@@ -117,8 +117,11 @@ impl Parser {
 pub(super) fn result_type<'a>(
     args: impl Iterator<Item = &'a Expr>,
     columns: &[Type],
+    schema_only: bool,
 ) -> Result<Type> {
-    let ty = args.fold(Type::Null, |ty, x| ty.common(x.ty(columns)));
+    let ty = args.fold(Type::Null, |ty, x| {
+        ty.common(x.infer_type(columns, schema_only))
+    });
     if ty == Type::Mixed {
         return Err("incompatible conditional result types".into());
     }
@@ -164,11 +167,16 @@ impl Case {
             bind(&mut arm.result)?;
         }
         bind(&mut self.fallback)?;
-        self.ty = result_type(
+        self.ty = self.result_type(columns, false)?;
+        Ok(())
+    }
+
+    pub(super) fn result_type(&self, columns: &[Type], schema_only: bool) -> Result<Type> {
+        result_type(
             self.arms.iter().map(|a| &a.result).chain([&self.fallback]),
             columns,
-        )?;
-        Ok(())
+            schema_only,
+        )
     }
 
     pub(super) fn depends_only_on(&self, slot: usize) -> bool {
