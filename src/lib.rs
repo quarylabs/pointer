@@ -19,7 +19,7 @@ use sqlparser::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 use transaction::{Command, Transaction};
 use value::Type;
@@ -36,8 +36,9 @@ pub struct Output {
     pub rows: Vec<Row>,
 }
 
-#[derive(Default)]
 pub struct Session {
+    // Only live sessions own a token. Catalog snapshots observe it without counting.
+    connection: Arc<()>,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
@@ -48,6 +49,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    connections: Weak<()>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -857,7 +859,27 @@ fn and(left: Value, right: Value) -> Result<Value> {
         _ => Err("expected boolean AND operands".into()),
     }
 }
+impl Default for Session {
+    fn default() -> Self {
+        Self::from_catalog(Catalog::default())
+    }
+}
+
 impl Session {
+    fn from_catalog(mut catalog: Catalog) -> Self {
+        let connection = Arc::new(());
+        catalog.connections = Arc::downgrade(&connection);
+        Self {
+            connection,
+            temporary_owner: catalog.checkpoint.is_some(),
+            committed: Arc::new(Mutex::new(catalog)),
+            transaction: None,
+            variables: Default::default(),
+            prepared: Default::default(),
+            default_null_order: Default::default(),
+        }
+    }
+
     /// Execute a semicolon-separated batch against this in-memory catalog.
     pub fn execute(&mut self, sql: &str) -> std::result::Result<Vec<Output>, String> {
         self.commands(sql)

@@ -5,6 +5,58 @@ fn text(s: &str) -> Value {
     Value::Text(s.into())
 }
 
+fn check_connections(db: &mut Session, expected: u64) {
+    let output = db
+        .execute_one("select count from duckdb_connection_count()")
+        .unwrap();
+    assert_eq!(output.names, ["count"]);
+    assert_eq!(output.rows, [vec![Value::UBigInt(expected)]]);
+}
+
+#[test]
+fn connection_count_tracks_sessions_not_transaction_snapshots() {
+    let mut db = Session::default();
+    check_connections(&mut db, 1);
+    let mut a = db.connect();
+    a.execute_one("begin").unwrap();
+    check_connections(&mut a, 2);
+    let mut b = a.connect();
+    b.execute_one("begin").unwrap();
+    check_connections(&mut db, 3);
+    check_connections(&mut a, 3);
+    check_connections(&mut Session::default(), 1);
+    a.execute_one("commit").unwrap();
+    check_connections(&mut b, 3);
+    drop(db);
+    check_connections(&mut b, 2);
+    drop(b);
+    check_connections(&mut a, 1);
+}
+
+#[test]
+fn connection_count_follows_temporary_database_lifetimes() {
+    let old = Session::default();
+    let mut db = old.connect().load_temporary().unwrap();
+    let other = db.connect();
+    check_connections(&mut db, 2);
+    other.close().unwrap();
+    let mut reopened = db.restart().unwrap();
+    check_connections(&mut reopened, 1);
+    let _other = reopened.connect();
+    assert_eq!(
+        reopened
+            .execute_one("select c.n from duckdb_connection_count() as c(n) where n > 1")
+            .unwrap()
+            .rows,
+        [vec![Value::UBigInt(2)]]
+    );
+    assert!(
+        reopened
+            .execute_one("from duckdb_connection_count(1)")
+            .is_err()
+    );
+}
+
 #[test]
 fn described_defaults_preserve_integer_casts_before_folding() {
     let mut db = Session::default();

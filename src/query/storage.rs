@@ -251,11 +251,7 @@ impl Session {
             checkpoint: Some(Arc::new(Mutex::new(file))),
             ..Catalog::default()
         };
-        Ok(Self {
-            committed: Arc::new(Mutex::new(fresh)),
-            temporary_owner: true,
-            ..Self::default()
-        })
+        Ok(Self::from_catalog(fresh))
     }
 
     /// Disconnect, checkpoint committed data and open an independent catalog.
@@ -328,14 +324,7 @@ impl Snapshot {
             catalog.tables.insert(name, Arc::new(stored));
         }
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
-        Ok(Session {
-            temporary_owner: true,
-            variables: Default::default(),
-            prepared: Default::default(),
-            default_null_order: Default::default(),
-            committed: Arc::new(Mutex::new(catalog)),
-            transaction: None,
-        })
+        Ok(Session::from_catalog(catalog))
     }
 }
 
