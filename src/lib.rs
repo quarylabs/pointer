@@ -343,6 +343,9 @@ impl Expr {
         };
         match (self, other) {
             (Slot(a), Slot(b)) => a == b,
+            // CONCAT can distinguish signed zero even when numeric equality cannot.
+            (Literal(Value::Real(a)), Literal(Value::Real(b))) => a.to_bits() == b.to_bits(),
+            (Literal(Value::Float(a)), Literal(Value::Float(b))) => a.to_bits() == b.to_bits(),
             (Literal(a), Literal(b)) => a == b,
             (Parameter(a), Parameter(b)) | (Variable(a), Variable(b)) => Arc::ptr_eq(a, b),
             (Threads(a), Threads(b)) => Arc::ptr_eq(a, b),

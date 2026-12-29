@@ -64,6 +64,7 @@ fn binding_rejects_near_matches_even_without_rows() {
     db.execute_one("create table t(i integer,j integer)")
         .unwrap();
     for sql in [
+        "select concat(i,-0.0) from t group by concat(i,0.0)",
         "select i from t group by i*2",
         "select i*3 from t group by i*2",
         "select i+2 from t group by i*2",
