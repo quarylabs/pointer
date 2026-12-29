@@ -69,6 +69,8 @@ fn truncation_distinguishes_constant_sources_from_dynamic_units() {
         "select date_trunc(p, date 'infinity') from (values ('era')) v(p)",
         "select datetrunc(lower(p), d) from (values ('TIMEZONE', timestamp '-infinity')) v(p,d)",
         "select date_trunc(p, date 'infinity') from (select 'era') v(p)",
+        "select date_trunc(p, date 'infinity') from (select 'era' p, row_number() over () r) v",
+        "select date_trunc(p, date 'infinity') from (select min('era') p) v",
         "select date_trunc(p, date 'infinity') from (select p from (values ('era')) v(p)) t",
         "select p from (values ('era')) v(p) qualify row_number() over () = 1 and date_trunc(p,date 'infinity') = timestamp 'infinity'",
     ] {
