@@ -7,6 +7,53 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn named_extraction_preserves_null_map_types() {
+    assert_eq!(
+        row("select typeof(map_extract(null::map(text,bigint),'a')),
+             typeof(map_extract_value(null::map(text,bigint),'a')),
+             typeof(map_extract(null,'a')), typeof(map_extract_value(null,'a'))"),
+        ["BIGINT[]", "BIGINT", r#""NULL"[]"#, r#""NULL""#]
+    );
+    assert_eq!(
+        row("select map_extract(null,1), map_extract_value(null,1),
+             map_extract(null::map(int,bigint),null), map_extract(map(null,null),null)"),
+        ["NULL"; 4]
+    );
+}
+
+#[test]
+fn named_extraction_distinguishes_null_matches_from_misses() {
+    assert_eq!(
+        row(
+            "select map_extract(m,'01'), map_extract(m,2), map_extract(m,3),
+             map_extract(m,null), map_extract(map(),1),
+             map_extract_value(m,1), map_extract_value(m,2),
+             map_extract_value(m,3), map_extract_value(m,null)
+             from (select map([1,2],[42,null]) as m) t"
+        ),
+        [
+            "[42]", "[NULL]", "[]", "[]", "[]", "42", "NULL", "NULL", "NULL"
+        ]
+    );
+    assert_eq!(
+        row(
+            "select map_extract(map([[1,null]],[[42]]),[1::bigint,null]),
+             map_extract_value(map([[1,null]],[[42]]),[1::bigint,null])"
+        ),
+        ["[[42]]", "[42]"]
+    );
+    for sql in [
+        "select map_extract()",
+        "select map_extract_value(map())",
+        "select map_extract(map(),1,2)",
+        "select map_extract_value([1],1)",
+        "select map_extract(map([1],[42]),[1])",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn subscript_uses_keys_not_positions() {
     assert_eq!(
         row("select (map(['k'],[42]))['k'], map(['k'],[42])['K'],
