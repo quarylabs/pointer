@@ -134,6 +134,18 @@ fn mixed_scalar_and_exists_inputs_are_coerced_before_sorting() {
 }
 
 #[test]
+fn skipped_create_binds_exists_without_evaluating_it() {
+    let mut db = Session::default();
+    db.execute("create table t(i int)").unwrap();
+    db.execute_one("create table if not exists t as select exists(select cast('bad' as int))")
+        .unwrap();
+    assert!(
+        db.execute_one("create table if not exists t as select exists(select missing)",)
+            .is_err()
+    );
+}
+
+#[test]
 fn exists_filters_unknown_comparisons() {
     let mut db = Session::default();
     db.execute("create table integers(i int); insert into integers values (1),(2),(3),(null);")

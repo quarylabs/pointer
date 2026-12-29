@@ -463,7 +463,7 @@ impl Prepared {
         // Release a self-contained scan before materializing sibling inputs.
         // A failed local bind is retried with the enclosing scope at bind time.
         if let Ok(local) = probe.bound(&names, &columns) {
-            return Ok(Self::Constant(local.materialize()?));
+            return Ok(Self::Constant(!catalog.schema_only && local.materialize()?));
         }
         Ok(Self::Select {
             names,
