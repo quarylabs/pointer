@@ -450,12 +450,13 @@ impl Expr {
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
+            Self::Decimal(..) => Type::Double,
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
-            Self::Literal(v) | Self::Decimal(v, ..) => v.ty(),
+            Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
