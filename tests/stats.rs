@@ -121,6 +121,13 @@ fn stats_are_projection_constants_not_aggregates() {
             &mut db,
             "select stats(i+2).max,stats(i).has_null from t where i=1"
         ),
+        ["3", "false"]
+    );
+    assert_eq!(
+        row(
+            &mut db,
+            "select stats(i+2).max,stats(i).has_null from t limit 1"
+        ),
         ["7", "true"]
     );
     assert_eq!(

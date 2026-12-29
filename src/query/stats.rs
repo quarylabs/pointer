@@ -3,7 +3,7 @@ use crate::Row;
 use crate::structs::{Schema, Struct};
 use std::sync::Arc;
 
-// Fold once per projection over the input snapshot, before WHERE and LIMIT.
+// Fold once per projection over the input snapshot, after scan pushdown, before remaining filters and LIMIT.
 pub(crate) fn summarize(arg: &Expr, columns: &[Type], rows: &[Row]) -> Result<Expr> {
     if !supported(arg) {
         return Err("unsupported STATS expression".into());
@@ -15,7 +15,7 @@ pub(crate) fn summarize(arg: &Expr, columns: &[Type], rows: &[Row]) -> Result<Ex
         if let Expr::Slot(i) = arg {
             let value = &row[*i];
             if !matches!(value, Value::Null) {
-                keys.insert(GroupKey::new(value, ty.clone()));
+                keys.insert(GroupKey::typed(value, ty.clone()));
             }
             stats.add(value)?;
         } else {
