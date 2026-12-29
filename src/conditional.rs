@@ -1,6 +1,6 @@
 use super::{Expr, Parser, Result, Token, Type, Value};
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(super) struct Case {
     operand: Option<Expr>,
     arms: Vec<Arm>,
@@ -8,7 +8,7 @@ pub(super) struct Case {
     pub ty: Type,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct Arm {
     tests: Vec<(Token, Expr)>,
     result: Expr,

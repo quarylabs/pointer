@@ -313,7 +313,7 @@ impl Binding {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 enum Expr {
     Columns(Arc<query::Selector>),
     Case(Box<Case>),

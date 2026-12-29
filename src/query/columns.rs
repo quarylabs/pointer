@@ -7,33 +7,75 @@ pub(crate) enum Selector {
     Star {
         qualifier: Option<String>,
         exclude: HashSet<String>,
-        replace: HashMap<String, Expr>,
+        replace: HashMap<String, Replacement>,
     },
     Regex(String),
     Names(HashSet<String>),
 }
 
-impl Parser {
-    // Distinguish REPLACE (a + b AS a) from REPLACE (a + b) AS a.
-    fn replacement_list(&self) -> bool {
-        if self.peek() != &Token::LParen {
-            return false;
+#[derive(Clone)]
+pub(crate) struct Replacement {
+    expr: Expr,
+    syntax: Vec<Token>,
+}
+
+// Compare source syntax, never evaluated values (including signed zero,
+// parameters and materialized IN subqueries).
+impl PartialEq for Replacement {
+    fn eq(&self, other: &Self) -> bool {
+        self.syntax == other.syntax
+    }
+}
+
+fn closing_paren(tokens: &[Token]) -> Option<usize> {
+    if tokens.first() != Some(&Token::LParen) {
+        return None;
+    }
+    let mut depth = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
         }
-        let mut depth = 0;
+    }
+    None
+}
+
+impl Parser {
+    // Stop at the outer AS, not one inside a cast or subquery.
+    fn replacement_syntax(&self) -> Result<Vec<Token>> {
         let tokens = self.tokens.as_slice();
+        let mut depth = 0;
         for (i, token) in tokens.iter().enumerate() {
             match token {
                 Token::LParen => depth += 1,
-                Token::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return tokens.get(i + 1) == Some(&Token::RParen);
+                Token::RParen if depth == 0 => break,
+                Token::RParen => depth -= 1,
+                _ if depth == 0 && self.at_keyword(i, "as") => {
+                    let mut expr = &tokens[..i];
+                    while closing_paren(expr) == Some(expr.len().saturating_sub(1)) {
+                        expr = &expr[1..expr.len() - 1];
                     }
+                    let mut syntax = expr.to_vec();
+                    for token in &mut syntax {
+                        if let Token::Word(w) = token
+                            && w.quote_style.is_none()
+                        {
+                            w.value.make_ascii_lowercase();
+                        }
+                    }
+                    return Ok(syntax);
                 }
                 _ => {}
             }
         }
-        false
+        Err("expected AS in REPLACE".into())
     }
 
     pub(crate) fn columns_selector(&mut self, depth: u8) -> Result<Selector> {
@@ -80,17 +122,23 @@ impl Parser {
             }
             let mut replace = HashMap::new();
             if self.keyword("replace") {
-                let list = self.replacement_list();
+                // REPLACE (a + b AS a) and REPLACE (a + b) AS a are both valid.
+                let tokens = self.tokens.as_slice();
+                let list = closing_paren(tokens)
+                    .is_some_and(|i| tokens.get(i + 1) == Some(&Token::RParen));
                 if list {
                     self.tokens.next();
                 }
                 // Replacements are ordinary expressions, not another expansion.
                 let projection = self.projection_columns.take();
                 loop {
+                    let syntax = self.replacement_syntax()?;
                     let expr = self.expr(0, depth)?;
                     self.require("as")?;
                     let name = self.ident()?;
-                    if exclude.contains(&name) || replace.insert(name, expr).is_some() {
+                    if exclude.contains(&name)
+                        || replace.insert(name, Replacement { expr, syntax }).is_some()
+                    {
                         return Err("duplicate or excluded REPLACE column".into());
                     }
                     if !list || !self.eat(Token::Comma) || self.peek() == &Token::RParen {
@@ -338,7 +386,7 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
             if listed != include || regex.as_ref().is_some_and(|r| !r.is_match(name)) {
                 continue;
             }
-            let mut replacement = replacements.get_mut(name);
+            let mut replacement = replacements.get_mut(name).map(|r| &mut r.expr);
             // A replacement consumes its name once even across multiple sources.
             if replacement.is_some() && !found.insert(name) {
                 continue;

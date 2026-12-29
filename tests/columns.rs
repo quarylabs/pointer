@@ -253,3 +253,19 @@ fn replacements_validate_targets_and_expressions_before_evaluation() {
         assert!(db.execute_one(&sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn repeated_selectors_compare_syntax_not_runtime_values() {
+    let mut db = Session::default();
+    for (left, right) in [("0.0", "-0.0"), ("i in (select 1)", "i in (select 1+0)")] {
+        let sql = format!(
+            "select columns(* replace({left} as i)) = columns(* replace({right} as i)) from (select 1 i)"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "different COLUMNS selectors in one expression"
+        );
+    }
+    let result = db.execute_one("select columns(* replace(i in (select 0/0) as i)) and columns(* replace(i in (select 0/0) as i)) as both_false from (select 1 i)").unwrap();
+    assert_eq!(result.rows, [vec![Value::Bool(false)]]);
+}

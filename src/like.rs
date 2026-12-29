@@ -1,6 +1,6 @@
 use super::{Expr, Parser, Result, Token, Value};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 pub(super) struct Like {
     insensitive: bool,
     negated: bool,
