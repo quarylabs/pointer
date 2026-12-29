@@ -89,3 +89,16 @@ fn matching_variable_keys_use_names_not_values() {
             .is_err()
     );
 }
+
+#[test]
+fn grouped_sorts_keep_bare_keyword_aliases() {
+    assert_eq!(
+        Session::default()
+            .execute_one(
+                "select i as cast from (values (1),(2)) t(i) group by i order by cast desc"
+            )
+            .unwrap()
+            .rows,
+        [vec![Int(2)], vec![Int(1)]]
+    );
+}

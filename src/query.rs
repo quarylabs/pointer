@@ -1168,6 +1168,15 @@ impl Parser {
             loop {
                 let column = if order.is_empty() && self.keyword("all") {
                     SortColumn::All
+                } else if matches!(self.peek(), Token::Word(_))
+                    && (matches!(
+                        self.tokens.as_slice().get(1),
+                        None | Some(Token::Comma | Token::RParen | Token::SemiColon | Token::EOF)
+                    ) || ["asc", "desc", "nulls", "limit", "offset"]
+                        .iter()
+                        .any(|word| self.at_keyword(1, word)))
+                {
+                    SortColumn::Name(self.ident()?)
                 } else if matches!(terms.as_slice(), [Term::Select { group: Some(_), .. }]) {
                     match self.expr(0, 0)? {
                         Expr::Column(None, name) => SortColumn::Name(name),
