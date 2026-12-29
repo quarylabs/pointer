@@ -135,8 +135,10 @@ with the number of rows stored (zero for an empty result). With CREATE TABLE
 IF NOT EXISTS ... AS, an existing table skips execution after binding and
 returns the Count column with no rows. Plain column definitions emit no rows.
 
-SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
-table_name (also DESC or SHOW) returns column_name, column_type, null, key,
+SHOW TABLES lists the current transaction's tables in name order. The bare
+duckdb_tables view exposes those names with their original spelling through
+the table_name column only. A user table of the same name takes precedence.
+DESCRIBE table_name (also DESC or SHOW) returns column_name, column_type, null, key,
 default and extra in declaration order. Use a parenthesized inspection as a
 source, e.g. SELECT column_name FROM (DESCRIBE items). Only named tables in
 the default schema are supported, not DESCRIBE SELECT or file paths.

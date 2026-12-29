@@ -1761,7 +1761,7 @@ impl Catalog {
                 Term::Grouped(query) => {
                     self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
                 }
-                Term::ShowTables => self.show_tables(),
+                Term::ShowTables => self.table_names("name"),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
@@ -1889,13 +1889,11 @@ impl Catalog {
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
-            Relation::Table(n) => Cow::Borrowed(
-                &self
-                    .tables
-                    .get(&n)
-                    .ok_or_else(|| format!("unknown table {n}"))?
-                    .table,
-            ),
+            Relation::Table(n) => match self.tables.get(&n) {
+                Some(stored) => Cow::Borrowed(&stored.table),
+                None if n == "duckdb_tables" => Cow::Owned(self.table_names("table_name")),
+                None => return Err(format!("unknown table {n}")),
+            },
             Relation::Derived(q) => {
                 let mut table = self.query(q)?;
                 table.promote_wide_doubles()?;

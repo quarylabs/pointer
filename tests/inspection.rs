@@ -6,6 +6,58 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
+fn duckdb_tables_preserves_quotes_and_transaction_visibility() {
+    let mut db = Session::default();
+    let mut reader = db.connect();
+    let names = "select t.table_name from DuckDB_Tables t order by 1";
+    let empty = db.execute_one(names).unwrap();
+    assert_eq!(empty.names, ["table_name"]);
+    assert!(empty.rows.is_empty());
+
+    db.execute(r#"create table "'QuotedName'"(i int)"#).unwrap();
+    let count = "select count(*) from duckdb_tables where table_name = '''QuotedName'''";
+    assert_eq!(
+        db.execute_one(count).unwrap().rows,
+        [vec![Value::BigInt(1)]]
+    );
+    reader.execute_one("begin").unwrap();
+    assert_eq!(
+        reader.execute_one(names).unwrap().rows,
+        [vec![text("'QuotedName'")]]
+    );
+    db.execute(
+        r#"begin; alter table "'QuotedName'" rename to "MiX"".";
+           create table Other(i int)"#,
+    )
+    .unwrap();
+    let renamed = [vec![text("MiX\".")], vec![text("Other")]];
+    assert_eq!(db.execute_one(names).unwrap().rows, renamed);
+    db.execute_one("commit").unwrap();
+    assert_eq!(
+        reader.execute_one(names).unwrap().rows,
+        [vec![text("'QuotedName'")]]
+    );
+    reader.execute("commit; begin; drop table other").unwrap();
+    assert_eq!(
+        reader.execute_one(names).unwrap().rows,
+        [vec![text("MiX\".")]]
+    );
+    reader.execute_one("rollback").unwrap();
+    assert_eq!(reader.execute_one(names).unwrap().rows, renamed);
+}
+
+#[test]
+fn user_table_shadows_duckdb_tables() {
+    let mut db = Session::default();
+    db.execute("create table DuckDB_Tables(i int); insert into duckdb_tables values (42)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select i from duckdb_tables").unwrap().rows,
+        [vec![Value::Int(42)]]
+    );
+}
+
+#[test]
 fn restart_preserves_committed_spelling_and_default_expressions() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
