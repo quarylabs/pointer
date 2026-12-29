@@ -95,7 +95,7 @@ pub(super) fn aggregate_sets(
     filter: Option<&Expr>,
     prior: usize,
     project: impl Fn(&[Value]) -> Result<Row>,
-    mut update: impl FnMut(usize, &mut Row, &Row) -> Result<()>,
+    mut update: impl FnMut(usize, &mut Row, &Row, bool) -> Result<()>,
 ) -> Result<Vec<Row>> {
     let memory_error = |_| "not enough memory for grouping sets";
     let mut selected = vec![];
@@ -120,14 +120,14 @@ pub(super) fn aggregate_sets(
             check_union_size(prior, index + 1)?;
             out.try_reserve(1).map_err(memory_error)?;
             let mut state = project(&projected)?;
-            for row in &selected {
-                update(index, &mut state, row)?;
+            for (i, row) in selected.iter().enumerate() {
+                update(index, &mut state, row, i == 0)?;
             }
             out.push(state);
             continue;
         }
         let mut groups = HashMap::new();
-        for &row in &selected {
+        for (i, &row) in selected.iter().enumerate() {
             let mut key = Vec::new();
             key.try_reserve_exact(set.len()).map_err(memory_error)?;
             key.extend(set.iter().map(|&i| GroupKey::typed(&row[i], columns[i])));
@@ -148,7 +148,7 @@ pub(super) fn aggregate_sets(
                     *e.insert(out.len() - 1)
                 }
             };
-            update(index, &mut out[index], row)?;
+            update(index, &mut out[index], row, i == 0)?;
         }
         for &i in set {
             projected[i] = Value::Null;

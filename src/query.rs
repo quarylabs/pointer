@@ -2181,8 +2181,17 @@ impl Catalog {
             out.rows[0] = values;
             return Ok(Table { types, data: out });
         }
-        let mut update = |index: usize, state: &mut super::Row, row: &super::Row| -> Result<()> {
+        let mut update = |index: usize,
+                          state: &mut super::Row,
+                          row: &super::Row,
+                          first_in_set: bool|
+         -> Result<()> {
             for (i, agg, seen) in &mut aggregates {
+                // Completed sets no longer need their per-value hash entries.
+                // The compact bitset stays indexed by global output row.
+                if first_in_set && let Some((distinct, _)) = seen {
+                    distinct.seen.clear();
+                }
                 let mut value = agg.arg.eval(row)?;
                 if value == Value::Null && !matches!(agg.kind, AggregateKind::Reduce(_)) {
                     continue;
@@ -2239,7 +2248,7 @@ impl Catalog {
                 } else {
                     0
                 };
-                update(index, &mut out.rows[index], row)
+                update(index, &mut out.rows[index], row, false)
             };
             match rows {
                 Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,

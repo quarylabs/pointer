@@ -81,3 +81,14 @@ fn grouping_validates_all_keys_before_execution() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn hashed_distinct_inputs_are_counted_again_in_each_set() {
+    let out = Session::default()
+        .execute_one(
+            "select count(distinct i) from (values (null,1),(101,1),(101,1),(202,1)) t(i,a)
+         group by cube(a,a,a)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, vec![vec![BigInt(2)]; 8]);
+}
