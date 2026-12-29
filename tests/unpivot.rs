@@ -270,3 +270,20 @@ fn created_source_aliases_retain_spelling_for_regex() {
         );
     }
 }
+
+#[test]
+fn ordered_pages_preserve_declared_names() {
+    let mut s = Session::default();
+    s.execute_one("CREATE TABLE t AS SELECT * FROM (VALUES(2),(1)) s(Jan)")
+        .unwrap();
+    s.execute_one("CREATE TABLE page AS SELECT * FROM t ORDER BY jan LIMIT 1")
+        .unwrap();
+    for source in ["page", "(SELECT jan FROM t ORDER BY jan LIMIT 1)"] {
+        assert_eq!(
+            s.execute_one(&format!("UNPIVOT {source} ON COLUMNS('^Jan$')"))
+                .unwrap()
+                .rows,
+            [vec![Text("Jan".into()), Int(1)]]
+        );
+    }
+}

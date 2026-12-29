@@ -1578,7 +1578,13 @@ impl Query {
 
 impl Catalog {
     // Page a simple column projection by row index, cloning only the winners.
-    fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
+    fn projected_page(
+        &self,
+        q: &Query,
+        offset: usize,
+        limit: usize,
+        preserve_names: bool,
+    ) -> Option<Table> {
         let [
             Term::Select {
                 distinct: false,
@@ -1601,7 +1607,8 @@ impl Catalog {
         if !from.joins.is_empty() || !from.first.columns.is_empty() {
             return None;
         }
-        let table = &self.tables.get(name)?.table;
+        let stored = self.tables.get(name)?;
+        let table = &stored.table;
         let rows = &table.data.rows;
         if rows.len() > MAX_PRODUCT_ROWS {
             return None;
@@ -1622,7 +1629,11 @@ impl Catalog {
             if matches.next().is_some() || table.types[slot] == Type::Mixed {
                 return None;
             }
-            names.push(column.clone());
+            names.push(if preserve_names {
+                stored.column_names[slot].clone()
+            } else {
+                column.clone()
+            });
             slots.push(slot);
         }
         let mut keys = vec![];
@@ -1814,11 +1825,10 @@ impl Catalog {
             .offset
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
-        if !preserve_names
-            && !self.schema_only
+        if !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
-            && let Some(page) = self.projected_page(&q, offset, n)
+            && let Some(page) = self.projected_page(&q, offset, n, preserve_names)
         {
             return Ok(page);
         }
@@ -1826,8 +1836,7 @@ impl Catalog {
         let prefix = limit.map(|n| if n == 0 { 0 } else { n.saturating_add(offset) });
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
-        if !preserve_names
-            && !self.schema_only
+        if !self.schema_only
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
             && let Some(name) = q.direct_scan()
@@ -1847,7 +1856,11 @@ impl Catalog {
             return Ok(Table {
                 types: table.types.clone(),
                 data: Output {
-                    names: table.data.names.clone(),
+                    names: if preserve_names {
+                        stored.column_names.clone()
+                    } else {
+                        table.data.names.clone()
+                    },
                     rows: top_n(rows.iter(), k, |a, b| compare(a, b))
                         .into_iter()
                         .skip(offset)
