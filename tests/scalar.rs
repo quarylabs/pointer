@@ -340,3 +340,42 @@ fn exists_aggregate_order_ordinals() {
         );
     }
 }
+
+#[test]
+fn negation_widens_constants_but_not_scalar_inputs() {
+    let mut db = Session::default();
+    for (ty, min) in [
+        ("int", i32::MIN as i128),
+        ("bigint", i64::MIN as i128),
+        ("hugeint", i128::MIN),
+    ] {
+        let value = format!("({min})::{ty}");
+        for arg in [
+            format!("(select {value})"),
+            format!("(select a from (values ({value})) t(a))"),
+            format!("((select {value}) + 0::{ty})"),
+        ] {
+            let sql = format!("select -{arg}");
+            assert_eq!(
+                db.execute_one(&sql).unwrap_err(),
+                "integer overflow",
+                "{sql}"
+            );
+        }
+        let sql = format!("select -(select {value} where false), exists(select -(select {value}))");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Null, Bool(true)]]);
+    }
+    let out = db
+        .execute_one(
+            "select -(-2147483648)::int, -(-9223372036854775808)::bigint, -(select -2147483647)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            BigInt(2147483648),
+            HugeInt(9223372036854775808),
+            Int(i32::MAX)
+        ]]
+    );
+}
