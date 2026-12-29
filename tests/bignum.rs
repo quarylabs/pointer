@@ -226,3 +226,15 @@ fn mixed_inserts_keep_exact_keys_and_sum_across_128_bits() {
     );
     assert_eq!(result.rows[0][1], BigInt(3));
 }
+
+#[test]
+fn incompatible_bignum_columns_fail_before_window_or_distinct() {
+    let mut db = Session::default();
+    for query in [
+        "select rank() over(order by x) from (values (1),(repeat('9',400)::bignum),(2::double),(null::varchar)) t(x)",
+        "select distinct x from (values (1),(1::bignum),(null::varchar)) t(x)",
+        "select count(distinct x) from (values (1),(1::bignum),(null::varchar)) t(x)",
+    ] {
+        assert!(db.execute_one(query).is_err(), "{query}");
+    }
+}

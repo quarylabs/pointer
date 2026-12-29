@@ -1803,6 +1803,9 @@ impl Catalog {
         // BIGNUM or DOUBLE cast, which can be lossy or unsupported.
         if union || has_values {
             for (i, input) in inputs.iter().enumerate() {
+                if input.bignum && types[i] == Type::Mixed {
+                    return Err("incompatible BIGNUM column types".into());
+                }
                 // An earlier signed/UHUGEINT pair can select DOUBLE before
                 // encountering a BIGNUM that covers both ranges exactly.
                 if types[i] == Type::Double && input.bignum && !input.floating {
