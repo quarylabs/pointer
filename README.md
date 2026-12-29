@@ -95,6 +95,10 @@ project alongside expressions of the group key or constants when grouped.
 Each single-expression aggregate accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
+MIN(expr, n) and MAX(expr, n) return typed lists of up to n non-NULL values
+in ascending and descending order respectively. The first non-NULL input
+per group sets n (a BIGINT from 1 through 999999). Duplicates are kept
+unless DISTINCT is specified, which deduplicates (expr, n) pairs.
 Range and generate_series values and counts use BIGINT. UHUGEINT sums use
 checked UHUGEINT; other integer and boolean sums use checked HUGEINT.
 BIGNUM sums retain arbitrary precision. Floating sums and all products use DOUBLE.

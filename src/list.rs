@@ -451,6 +451,13 @@ fn concat(ty: Type, values: Vec<Value>) -> Result<Value> {
 pub(super) struct Budget(usize);
 
 impl Budget {
+    pub(super) fn replace(&mut self, old: &Value, new: &Value) -> Result<()> {
+        let mut removed = Self::default();
+        removed.charge(old)?;
+        self.0 -= removed.0;
+        self.charge(new)
+    }
+
     pub(super) fn charge(&mut self, value: &Value) -> Result<()> {
         self.0 += size_of::<Value>();
         match value {
