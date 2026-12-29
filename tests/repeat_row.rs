@@ -1,6 +1,18 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn validates_constants_even_when_ctas_skips_creation() {
+    let mut db = Session::default();
+    db.execute_one("CREATE TABLE t(a INT)").unwrap();
+    for args in ["1,num_rows=NULL", "1,num_rows=-1", "'x'::int,num_rows=1"] {
+        let sql = format!("CREATE TABLE IF NOT EXISTS t AS SELECT * FROM repeat_row({args})");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+    db.execute_one("CREATE TABLE IF NOT EXISTS t AS SELECT * FROM repeat_row(1,num_rows=1000001)")
+        .unwrap();
+}
+
+#[test]
 fn repeats_typed_values_with_default_names_and_aliases() {
     let mut db = Session::default();
     let result = db

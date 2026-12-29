@@ -739,22 +739,22 @@ fn repeat_row(mut args: Vec<Expr>, mut count: Expr, schema_only: bool) -> Result
     }
     let names = (0..args.len()).map(|i| format!("column{i}")).collect();
     let types = args.iter().map(|arg| arg.ty(&[])).collect();
+    let Value::BigInt(n) = count.eval(&[])?.cast(Type::BigInt)? else {
+        return Err("Binder Error: num_rows should be an integer value >= 0".into());
+    };
+    if n < 0 {
+        return Err("Binder Error: num_rows cannot be less than zero".into());
+    }
+    let row = args
+        .iter()
+        .map(|arg| arg.eval(&[]))
+        .collect::<Result<super::Row>>()?;
     let rows = if schema_only {
         vec![]
     } else {
-        let Value::BigInt(n) = count.eval(&[])?.cast(Type::BigInt)? else {
-            return Err("Binder Error: num_rows should be an integer value >= 0".into());
-        };
-        if n < 0 {
-            return Err("Binder Error: num_rows cannot be less than zero".into());
-        }
         if n > MAX_PRODUCT_ROWS as i64 {
             return Err("repeat_row limit".into());
         }
-        let row = args
-            .iter()
-            .map(|arg| arg.eval(&[]))
-            .collect::<Result<_>>()?;
         vec![row; n as usize]
     };
     Ok(Table {
