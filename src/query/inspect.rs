@@ -36,7 +36,10 @@ impl Query {
                 }
             }
             for item in items {
-                if let Item::Expression(_, Some(name)) | Item::Aggregate(_, Some(name)) = item {
+                if let Item::Expression(_, Some(name))
+                | Item::Aggregate(_, Some(name))
+                | Item::Window(_, Some(name)) = item
+                {
                     aliases.insert(name.to_ascii_lowercase(), name.clone());
                 }
             }

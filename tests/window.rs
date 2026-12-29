@@ -353,3 +353,25 @@ fn lead_validates_arguments_even_without_rows() {
         assert!(Session::default().execute_one(&sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn lead_aliases_resolve_case_insensitively() {
+    check(
+        "select lead(i) over () as MyLead from range(3) t(i)
+         qualify mylead is not null order by MyLEAD desc",
+        &["2", "1"],
+    );
+    let mut db = Session::default();
+    db.execute_one("create table t as select * from range(3) r(i)")
+        .unwrap();
+    let result = db
+        .execute_one("select mylead from (select lead(i) over () as MyLead from t limit 1) q")
+        .unwrap();
+    assert_eq!(result.rows, [vec![pointer::Value::BigInt(1)]]);
+    assert!(
+        db.execute_one(
+            "create table dup as select lead(i) over () as N, lead(i) over () as n from t limit 1"
+        )
+        .is_err()
+    );
+}
