@@ -375,6 +375,61 @@ fn nullif_reuses_returning_only_for_matching_literal_types() {
 }
 
 #[test]
+fn returning_matches_decimal_arithmetic_and_branch_types() {
+    for (target, source, matching, different) in [
+        ("double", "nullif(1.0+2.0, $1)", "30.0", "3.0"),
+        (
+            "double",
+            "nullif(1.0+2::double, $1)",
+            "3.0+2::double",
+            "3.0",
+        ),
+        ("double", "nullif(1.0*2.0, $1)", "30.00", "3.00"),
+        ("double", "coalesce($1,1.0)", "3.0", "3::double"),
+        (
+            "double",
+            "case when true then $1 else 1.0 end",
+            "3.0",
+            "3.00",
+        ),
+        ("bool", "$1 in (1.0,2.0)", "3.0", "3::double"),
+        ("bool", "$1 in [1.0,2.0]", "3.0", "30.0"),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i {target});
+             prepare p as insert into t values ({source}) returning getvariable('x');
+             set variable x=7"
+        ))
+        .unwrap();
+        for (arg, expected) in [(matching, Null), (different, Int(7))] {
+            assert_eq!(
+                db.execute_one(&format!("execute p({arg})")).unwrap().rows,
+                [[expected]],
+                "{source}, {arg}"
+            );
+        }
+    }
+}
+
+#[test]
+fn returning_matches_named_decimal_variables_after_reassignment() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i double);
+        set variable arg=3.0;
+        prepare p as insert into t values (nullif(1.0,$arg)) returning getvariable('x');
+        set variable x=7",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Null]]);
+    for (arg, expected) in [("3::double", Int(7)), ("30.0", Int(7)), ("4.0", Null)] {
+        db.execute_one(&format!("set variable arg={arg}")).unwrap();
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [[expected]]);
+    }
+}
+
+#[test]
 fn conditional_source_parameters_bind_in_expression_order() {
     for (source, integer, bigint) in [
         ("case when true then $1 else $1::int end", Null, Int(7)),

@@ -1,8 +1,14 @@
 use super::{
     Expr, Output, Parser, Result, Session, Token, Type, Value,
+    prepared::InputType,
     query::{NullOrder, Query, Statement},
 };
 use std::sync::{Arc, OnceLock};
+
+pub(super) struct Variable {
+    pub(super) data: (Type, Value),
+    pub(super) input: InputType,
+}
 
 pub(super) enum Action {
     Statement(Statement),
@@ -163,7 +169,7 @@ impl Session {
         for mut lookup in lookups {
             let value = match lookup.name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
-                    Some(value) => value.clone(),
+                    Some(value) => value.data.clone(),
                     None if lookup.required => {
                         return Err(format!("Values were not provided for parameter {name}"));
                     }
@@ -196,7 +202,14 @@ impl Session {
             }
             Action::Set(name, mut expr) => {
                 let value = expr.eval_constant()?;
-                self.variables.insert(name, (expr.ty(&[]), value));
+                let ty = expr.ty(&[]);
+                self.variables.insert(
+                    name,
+                    Variable {
+                        data: (ty, value),
+                        input: InputType::of(&expr, ty),
+                    },
+                );
             }
             Action::SetQuery(name, query) => {
                 let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
@@ -209,7 +222,14 @@ impl Session {
                     .pop()
                     .and_then(|mut row| row.pop())
                     .unwrap_or(Value::Null);
-                self.variables.insert(name, (table.types.remove(0), value));
+                let ty = table.types.remove(0);
+                self.variables.insert(
+                    name,
+                    Variable {
+                        data: (ty, value),
+                        input: InputType::Native(ty),
+                    },
+                );
             }
         }
         Ok(Output::default())

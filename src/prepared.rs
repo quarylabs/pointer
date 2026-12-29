@@ -57,21 +57,48 @@ pub(super) enum InputType {
 }
 
 impl InputType {
-    pub(super) fn of(expr: &Expr, runtime: Type) -> Option<Self> {
+    pub(super) fn of(expr: &Expr, runtime: Type) -> Self {
         match expr {
-            Expr::Decimal(_, width, scale) => Some(Self::Decimal(*width, *scale)),
+            Expr::Decimal(_, width, scale) => Self::Decimal(*width, *scale),
+            Expr::Literal(value) => Self::Native(value.ty()),
+            Expr::Cast(_, ty) => Self::Native(*ty),
             Expr::Neg(x) | Expr::Abs(x) | Expr::NullIf(x, _) => Self::of(x, runtime),
-            // Fixed-point arithmetic can change precision and scale. Do not
-            // assume its result has the type of either operand.
-            Expr::Binary(l, Token::Plus | Token::Minus | Token::Mul | Token::Mod, r)
+            Expr::Binary(l, op @ (Token::Plus | Token::Minus | Token::Mul | Token::Mod), r)
                 if runtime == Type::Double =>
             {
-                match (Self::of(l, runtime)?, Self::of(r, runtime)?) {
-                    (Self::Decimal(..), _) | (_, Self::Decimal(..)) => None,
-                    _ => Some(Self::Native(runtime)),
-                }
+                Self::of(l, runtime).combine(Self::of(r, runtime), Some(op))
             }
-            _ => Some(Self::Native(runtime)),
+            _ => Self::Native(runtime),
+        }
+    }
+
+    fn decimal_parts(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Decimal(w, s) => Some((w, s)),
+            Self::Native(Type::Int) => Some((10, 0)),
+            Self::Native(Type::BigInt) => Some((19, 0)),
+            Self::Native(Type::HugeInt) => Some((38, 0)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn combine(self, other: Self, op: Option<&Token>) -> Self {
+        use InputType::*;
+        match (self, other) {
+            (Native(Type::Null), t) | (t, Native(Type::Null)) => t,
+            (Native(a), Native(b)) => Native(a.common(b)),
+            (Native(t), _) | (_, Native(t)) if !t.integer() => Native(t),
+            _ => {
+                let (lw, ls) = self.decimal_parts().unwrap();
+                let (rw, rs) = other.decimal_parts().unwrap();
+                if matches!(op, Some(Token::Mul)) {
+                    return Decimal(lw + rw, ls + rs);
+                }
+                // Align the decimal points and allow for carry on addition/subtraction.
+                let scale = ls.max(rs);
+                let carry = usize::from(matches!(op, Some(Token::Plus | Token::Minus)));
+                Decimal((lw - ls).max(rw - rs) + scale + carry, scale)
+            }
         }
     }
 }
@@ -363,9 +390,7 @@ impl Session {
                         .ok_or("unknown or duplicate parameter")?;
                     let value = expr.eval_constant()?;
                     let ty = expr.ty(&[]);
-                    bound = bound.filter(|b| {
-                        InputType::of(&expr, ty).is_some_and(|arg| b.types.get(&key) == Some(&arg))
-                    });
+                    bound = bound.filter(|b| b.types.get(&key) == Some(&InputType::of(&expr, ty)));
                     slot.get_or_init(|| (ty, value));
                 }
                 for (name, slot) in params.slots {
@@ -373,9 +398,8 @@ impl Session {
                         .variables
                         .get(&name)
                         .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
-                    bound =
-                        bound.filter(|b| b.types.get(&name) == Some(&InputType::Native(value.0)));
-                    slot.get_or_init(|| value.clone());
+                    bound = bound.filter(|b| b.types.get(&name) == Some(&value.input));
+                    slot.get_or_init(|| value.data.clone());
                 }
                 // A changed argument type or target schema forces a fresh bind.
                 if let Some(bound) = bound

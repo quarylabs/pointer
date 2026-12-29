@@ -1,4 +1,6 @@
-use super::{Catalog, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value};
+use super::{
+    Catalog, Expr, GroupKey, HashSet, InputType, Parser, Query, Result, Token, Type, Value,
+};
 use std::sync::{Arc, OnceLock};
 
 type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
@@ -229,13 +231,16 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
 impl Predicate {
     pub(super) fn infer_parameters(&self, binder: &mut super::SourceParameters) -> Option<Type> {
         let mut pending = Vec::new();
+        let mut input = InputType::Native(Type::Null);
         let mut operand = |expr: &Expr| {
             if let Expr::Parameter(slot) = expr {
                 binder.defer(slot);
                 pending.push(slot.clone());
                 Some(Type::Null)
             } else {
-                binder.infer(expr)
+                let ty = binder.infer(expr)?;
+                input = input.combine(InputType::of(expr, ty), None);
+                Some(ty)
             }
         };
         let probe = operand(&self.probe)?;
@@ -260,8 +265,11 @@ impl Predicate {
             }
             Candidates::Bound(_) => return None,
         };
+        if ty != Type::Double || !matches!(input, InputType::Decimal(..)) {
+            input = InputType::Native(ty);
+        }
         for slot in pending {
-            binder.coerce(&slot, ty)?;
+            binder.coerce(&slot, input)?;
         }
         Some(Type::Bool)
     }

@@ -330,6 +330,7 @@ impl SourceParameters {
         // parameters to the common type. Explicit casts bind immediately.
         let mut pending = Vec::new();
         let mut common = Type::Null;
+        let mut input = InputType::Native(Type::Null);
         for (expr, role) in children {
             if role != BranchRole::Comparison
                 && let Expr::Parameter(slot) = expr
@@ -340,16 +341,17 @@ impl SourceParameters {
                 let ty = self.infer(expr)?;
                 if role == BranchRole::Result {
                     common = common.common(ty);
+                    input = input.combine(InputType::of(expr, ty), None);
                 }
             }
         }
         for (slot, role) in pending {
-            let common = if role == BranchRole::Predicate {
-                Type::Bool
+            let ty = if role == BranchRole::Predicate {
+                InputType::Native(Type::Bool)
             } else {
-                common
+                input
             };
-            self.coerce(slot, common)?;
+            self.coerce(slot, ty)?;
         }
         Some(common)
     }
@@ -359,15 +361,15 @@ impl SourceParameters {
         self.rebind |= self.types.contains_key(&Arc::as_ptr(slot));
     }
 
-    fn coerce(&mut self, slot: &crate::prepared::Slot, common: Type) -> Option<()> {
-        if matches!(common, Type::Mixed | Type::Null) {
+    fn coerce(&mut self, slot: &crate::prepared::Slot, common: InputType) -> Option<()> {
+        if matches!(common, InputType::Native(Type::Mixed | Type::Null)) {
             return None;
         }
         let (_, ty) = self
             .types
             .entry(Arc::as_ptr(slot))
-            .or_insert((self.index, Some(InputType::Native(common))));
-        self.rebind |= *ty != Some(InputType::Native(common));
+            .or_insert((self.index, Some(common)));
+        self.rebind |= *ty != Some(common);
         Some(())
     }
 
@@ -399,9 +401,7 @@ impl SourceParameters {
                     if matches!(ty, Type::Null | Type::Mixed) {
                         return None;
                     }
-                    let input = InputType::of(left, ty);
-                    self.rebind |= input.is_none();
-                    self.bind(slot, input);
+                    self.bind(slot, Some(InputType::of(left, ty)));
                 } else {
                     self.infer(right)?;
                 }
