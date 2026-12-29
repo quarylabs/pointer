@@ -193,6 +193,15 @@ enum Destination<'a> {
     },
 }
 
+impl Destination<'_> {
+    fn exists() -> Self {
+        Self::Exists {
+            keys: vec![],
+            needs_order: true,
+        }
+    }
+}
+
 enum Projection<'a> {
     All { prior_rows: usize },
     Exists(&'a [&'a SortKey]),
@@ -1483,6 +1492,17 @@ fn top_n<T>(
 }
 
 impl Query {
+    fn guaranteed_empty(&self) -> bool {
+        if matches!(&self.limit, Some(RowCount::Expression(x)) if matches!(**x, Expr::Literal(Value::Int(0))))
+        {
+            return true;
+        }
+        // A global aggregate still produces a row over empty input.
+        matches!(self.terms.as_slice(), [Term::Select {filter: Some(filter), group, items, ..}]
+            if filter.constant_filter() == Some(false)
+                && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
+    }
+
     fn direct_scan(&self) -> Option<&str> {
         if let [
             Term::Select {
@@ -1749,6 +1769,11 @@ impl Catalog {
         destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
+        if !self.schema_only && q.membership && q.guaranteed_empty() {
+            let mut scope = self.clone();
+            scope.schema_only = true;
+            return scope.query_for_destination(q, destination, outer_aliases);
+        }
         let inserting = matches!(destination, Destination::Insert);
         let (required, needs_order) = match destination {
             Destination::Exists {
@@ -1846,83 +1871,86 @@ impl Catalog {
             let Table {
                 types: branch_types,
                 data,
-            } =
-                match term {
-                    Term::Grouped(query) => {
-                        let inner = required.clone().map_or(Destination::Read, |keys| {
-                            Destination::Exists { keys, needs_order }
+            } = match term {
+                Term::Grouped(query) => {
+                    let inner = match &required {
+                        Some(keys) => Destination::Exists {
+                            keys: keys.clone(),
+                            needs_order,
+                        },
+                        None => Destination::Read,
+                    };
+                    self.query_for_destination(*query, inner, Some(&mut grouped_aliases))?
+                }
+                Term::ShowTables => self.show_tables(),
+                Term::Describe(name) => self.describe(&name)?,
+                Term::Values(rows) => {
+                    let width = rows[0].len();
+                    let mut types = vec![Type::Null; width];
+                    let mut data = Output {
+                        names: (0..width).map(|i| format!("col{i}")).collect(),
+                        rows: vec![],
+                    };
+                    for mut row in rows {
+                        if row.len() != width {
+                            return Err("inconsistent VALUES width".into());
+                        }
+                        for expr in &mut row {
+                            expr.bind(&[], &[])?;
+                        }
+                        if !self.schema_only {
+                            data.rows
+                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                        }
+                        for (ty, expr) in types.iter_mut().zip(row) {
+                            *ty = if q.membership {
+                                membership::values_type(*ty, &expr)
+                            } else {
+                                ty.common(expr.ty(&[]))
+                            };
+                        }
+                    }
+                    // Resolve VALUES before UNION can widen the branch to VARCHAR.
+                    if q.membership {
+                        coerce_input_rows(&types, &mut data.rows, true)?;
+                    }
+                    Table { types, data }
+                }
+                Term::Select {
+                    distinct,
+                    items,
+                    sources,
+                    filter,
+                    group,
+                    qualify,
+                } => {
+                    let projection = if let Some(keys) = &required
+                        && !distinct
+                    {
+                        Projection::Exists(keys)
+                    } else {
+                        // DISTINCT only determines its contribution after deduplication.
+                        Projection::All {
+                            prior_rows: if distinct { 0 } else { result.rows.len() },
+                        }
+                    };
+                    let mut table =
+                        self.select(items, sources, filter, group, qualify, projection)?;
+                    if distinct {
+                        has_distinct = true;
+                        let mut seen = HashSet::new();
+                        table.data.rows.retain(|row| {
+                            seen.insert(
+                                row.iter()
+                                    .zip(&table.types)
+                                    .map(|(value, &ty)| GroupKey::typed(value, ty))
+                                    .collect::<Vec<_>>(),
+                            )
                         });
-                        self.query_for_destination(*query, inner, Some(&mut grouped_aliases))?
                     }
-                    Term::ShowTables => self.show_tables(),
-                    Term::Describe(name) => self.describe(&name)?,
-                    Term::Values(rows) => {
-                        let width = rows[0].len();
-                        let mut types = vec![Type::Null; width];
-                        let mut data = Output {
-                            names: (0..width).map(|i| format!("col{i}")).collect(),
-                            rows: vec![],
-                        };
-                        for mut row in rows {
-                            if row.len() != width {
-                                return Err("inconsistent VALUES width".into());
-                            }
-                            for expr in &mut row {
-                                expr.bind(&[], &[])?;
-                            }
-                            if !self.schema_only {
-                                data.rows
-                                    .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
-                            }
-                            for (ty, expr) in types.iter_mut().zip(row) {
-                                *ty = if q.membership {
-                                    membership::values_type(*ty, &expr)
-                                } else {
-                                    ty.common(expr.ty(&[]))
-                                };
-                            }
-                        }
-                        // Resolve VALUES before UNION can widen the branch to VARCHAR.
-                        if q.membership {
-                            coerce_input_rows(&types, &mut data.rows, true)?;
-                        }
-                        Table { types, data }
-                    }
-                    Term::Select {
-                        distinct,
-                        items,
-                        sources,
-                        filter,
-                        group,
-                        qualify,
-                    } => {
-                        let projection = if let Some(keys) = &required
-                            && !distinct
-                        {
-                            Projection::Exists(keys)
-                        } else {
-                            // DISTINCT only determines its contribution after deduplication.
-                            Projection::All {
-                                prior_rows: if distinct { 0 } else { result.rows.len() },
-                            }
-                        };
-                        let mut table =
-                            self.select(items, sources, filter, group, qualify, projection)?;
-                        if distinct {
-                            has_distinct = true;
-                            let mut seen = HashSet::new();
-                            table.data.rows.retain(|row| {
-                                seen.insert(
-                                    row.iter()
-                                        .zip(&table.types)
-                                        .map(|(value, &ty)| GroupKey::typed(value, ty))
-                                        .collect::<Vec<_>>(),
-                                )
-                            });
-                        }
-                        table
-                    }
-                };
+                    table
+                }
+            };
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
             }
@@ -1988,7 +2016,12 @@ impl Catalog {
         }
         Ok(table)
     }
-    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
+    fn scan(
+        &self,
+        source: Source,
+        filter: &mut Option<Expr>,
+        destination: Destination<'_>,
+    ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
@@ -1999,7 +2032,7 @@ impl Catalog {
                     .table,
             ),
             Relation::Derived(q) => {
-                let mut table = self.query(q)?;
+                let mut table = self.query_for_destination(q, destination, None)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
@@ -2074,9 +2107,13 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None)?;
+            let mut chain = self.scan(source.first, &mut None, Destination::Read)?;
             for (kind, right, condition) in source.joins {
-                chain.join(kind, self.scan(right, &mut None)?, condition)?;
+                chain.join(
+                    kind,
+                    self.scan(right, &mut None, Destination::Read)?,
+                    condition,
+                )?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, Condition::Cross)?;
@@ -2124,7 +2161,21 @@ impl Catalog {
             columns,
             rows,
         } = if sources.len() == 1 && sources[0].joins.is_empty() {
-            self.scan(sources.pop().unwrap().first, &mut filter)?
+            // A single derived source can discard values when the outer
+            // EXISTS needs only its row count, not any input columns.
+            let destination = if matches!(projection, Projection::Exists([]))
+                && filter
+                    .as_ref()
+                    .is_none_or(|x| x.constant_filter().is_some())
+                && group.is_none()
+                && qualify.is_none()
+                && !items.iter().any(|item| matches!(item, Item::Window(..)))
+            {
+                Destination::exists()
+            } else {
+                Destination::Read
+            };
+            self.scan(sources.pop().unwrap().first, &mut filter, destination)?
         } else {
             let input = self.scan_sources(sources)?;
             if let Some(x) = &mut filter {

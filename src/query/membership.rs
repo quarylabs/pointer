@@ -24,14 +24,7 @@ pub(crate) struct Input {
 impl Input {
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
         let table = if self.unused || matches!(self.target, Target::Exists(_)) {
-            catalog.query_for_destination(
-                self.query,
-                Destination::Exists {
-                    keys: vec![],
-                    needs_order: true,
-                },
-                None,
-            )?
+            catalog.query_for_destination(self.query, Destination::exists(), None)?
         } else {
             catalog.query(self.query)?
         };

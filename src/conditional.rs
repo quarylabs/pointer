@@ -12,17 +12,33 @@ struct Arm {
     result: Expr,
 }
 
-fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
-    match (operand, test) {
-        (None, Expr::Literal(_)) => test.matches_filter(&[], true).ok(),
-        (None, Expr::Binary(l, _, r))
-            if matches!((&**l, &**r), (Expr::Literal(_), Expr::Literal(_))) =>
-        {
-            test.matches_filter(&[], true).ok()
+impl Expr {
+    // Only evaluate expressions that need neither binding nor a row.
+    fn literal_expression(&self) -> bool {
+        match self {
+            Self::Literal(_) => true,
+            Self::Cast(x, _) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
+                x.literal_expression()
+            }
+            Self::Binary(l, _, r) => l.literal_expression() && r.literal_expression(),
+            _ => false,
         }
-        (Some(Expr::Literal(l)), Expr::Literal(r)) => l
-            .clone()
-            .binary(op, r.clone())
+    }
+
+    pub(super) fn constant_filter(&self) -> Option<bool> {
+        self.literal_expression()
+            .then(|| self.matches_filter(&[], true).ok())
+            .flatten()
+    }
+}
+
+fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
+    match operand {
+        None => test.constant_filter(),
+        Some(left) if left.literal_expression() && test.literal_expression() => left
+            .eval(&[])
+            .ok()?
+            .binary(op, test.eval(&[]).ok()?)
             .ok()
             .map(|v| v == Value::Bool(true)),
         _ => None,
