@@ -344,6 +344,14 @@ fn zoned_offsets_are_strict_and_cannot_overflow_or_create_infinity() {
 
 #[test]
 fn between_uses_one_instant_for_mixed_timestamp_bounds() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable lo = '2025-01-01 00:00';
+        prepare p as select $1 between getvariable('lo') and timestamptz '2025-01-01 01:00'",
+    )
+    .unwrap();
+    let out = db.execute_one("execute p('2025-01-01 08:00+08')").unwrap();
+    assert_eq!(out.rows[0][0].to_string(), "true");
     assert_eq!(
         row(
             "select '2025-01-01 08:00+08' between timestamp '2025-01-01 07:00'

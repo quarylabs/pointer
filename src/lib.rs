@@ -695,7 +695,12 @@ impl Expr {
                         if ty == Type::TimestampTz || ty == Type::Null {
                             continue;
                         }
-                        if !ty.temporal() && !matches!(arg, Self::Literal(Value::Text(_))) {
+                        let text_input = ty == Type::Text
+                            && matches!(
+                                arg,
+                                Self::Literal(_) | Self::Parameter(_) | Self::Variable(_)
+                            );
+                        if !ty.temporal() && !text_input {
                             return Err("incompatible TIMESTAMPTZ BETWEEN operands".into());
                         }
                         arg.coerce(Type::TimestampTz);
