@@ -1,6 +1,9 @@
 -- Offline generation only. Execute from this directory in a fresh in-memory
 -- DuckDB 0a7e8df597f639b8e9d582962b9ae329a76e38e9 shared library (Linux amd64,
 -- Actions artifact 18036930161; see LICENSE.duckdb). The CLI adds shell functions.
+-- Materialize lazy macro OIDs before auxiliary checks can affect allocation.
+SELECT * FROM duckdb_functions();
+
 SELECT CASE WHEN source_id <> '0a7e8df597' THEN error('wrong revision') END
 FROM pragma_version();
 
