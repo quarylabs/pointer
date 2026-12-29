@@ -182,6 +182,8 @@ impl Expr {
                     NumericFn::Sin => "sin",
                     NumericFn::Cos => "cos",
                     NumericFn::Tan => "tan",
+                    NumericFn::Asin => "asin",
+                    NumericFn::Acos => "acos",
                     NumericFn::Atan => "atan",
                     NumericFn::Atan2 => "atan2",
                 };

@@ -22,11 +22,48 @@ fn numeric_calls_preserve_integer_width_and_bind_on_empty_inputs() {
     for sql in [
         "select bit_count(1.5) from range(0)",
         "select sin(true) from range(0)",
+        "select asin(true) from range(0)",
+        "select acos(1,2)",
         "select factorial(1,2)",
         "select pow(1)",
         "select +'x'",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn inverse_trig_returns_double_radians() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select ASIN(i::tinyint), ACOS(i::smallint)
+             from (values (-1), (0), (1), (null)) t(i) order by i",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Real(-FRAC_PI_2), Real(PI)],
+            vec![Real(0.), Real(FRAC_PI_2)],
+            vec![Real(FRAC_PI_2), Real(0.)],
+            vec![Null, Null],
+        ]
+    );
+    let out = db
+        .execute_one(
+            "select typeof(asin(null)), typeof(acos(0.5::float)),
+                    asin(-2::smallint), acos(2::tinyint)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows[0][..2],
+        [Text("DOUBLE".into()), Text("DOUBLE".into())]
+    );
+    for value in &out.rows[0][2..] {
+        assert!(matches!(value, Real(n) if n.is_nan()));
     }
 }
 
