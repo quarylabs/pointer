@@ -1766,30 +1766,41 @@ impl Catalog {
                 }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
-                Term::Values(rows) => {
+                Term::Values(mut rows) => {
                     let width = rows[0].len();
                     let mut types = vec![Type::Null; width];
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for mut row in rows {
+                    let standalone = !inserting && !union && !q.membership;
+                    for row in &mut rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        for expr in &mut row {
-                            expr.bind(&[], &[])?;
-                        }
-                        if !self.schema_only {
-                            data.rows
-                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
-                        }
                         for (ty, expr) in types.iter_mut().zip(row) {
+                            expr.bind(&[], &[])?;
+                            if standalone
+                                && *ty == Type::Blob
+                                && matches!(expr, Expr::Literal(Value::Text(_)))
+                            {
+                                let literal = std::mem::replace(expr, Expr::Literal(Value::Null));
+                                *expr = Expr::Cast(Box::new(literal), Type::Blob);
+                            }
                             *ty = if q.membership {
-                                membership::values_type(*ty, &expr)
+                                membership::values_type(*ty, expr)
                             } else {
                                 ty.common(expr.ty(&[]))
                             };
+                            if standalone && *ty == Type::MixedWithBlob {
+                                return Err("incompatible VALUES input types".into());
+                            }
+                        }
+                    }
+                    if !self.schema_only && (!standalone || limit != Some(0)) {
+                        for row in rows {
+                            data.rows
+                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                     }
                     // Resolve VALUES before UNION can widen the branch to VARCHAR.

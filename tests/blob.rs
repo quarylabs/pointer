@@ -50,14 +50,49 @@ fn mixed_non_binary_concatenation_still_has_a_text_schema() {
 }
 
 #[test]
-fn mixed_binary_results_are_not_silently_stored_as_text() {
+fn later_string_literals_preserve_binary_storage() {
     let mut db = Session::default();
+    db.execute_one(r"create table t as select b||b as x from (values (blob '\x80'),('a')) t(b)")
+        .unwrap();
+    assert_eq!(
+        db.connect()
+            .execute_one("select typeof(x), x from t order by x")
+            .unwrap()
+            .rows,
+        [
+            vec![Text("BLOB".into()), Blob(vec![97, 97].into())],
+            vec![Text("BLOB".into()), Blob(vec![128, 128].into())],
+        ]
+    );
+}
+
+#[test]
+fn blob_values_bind_before_evaluating_literals() {
+    let mut db = Session::default();
+    for sql in [
+        "values ('a'), (blob 'b') limit 0",
+        "values (blob 'b'), ('a'::varchar) limit 0",
+        "values (blob 'b'), ('a'||'b') limit 0",
+        "values (blob 'b'), (1) limit 0",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .contains("incompatible VALUES")
+        );
+    }
+    db.execute_one(r"values (blob 'b'), ('\xGG') limit 0")
+        .unwrap();
     assert!(
-        db.execute_one(
-            r"create table t as select b||b as x from (values (blob '\x80'),('a')) t(b)"
-        )
-        .unwrap_err()
-        .contains("mixed column types")
+        db.execute_one(r"create table t as select * from (values (blob 'b'), ('\xGG')) t(b)")
+            .unwrap_err()
+            .contains("Invalid hex escape")
+    );
+    assert_eq!(
+        db.execute_one(r"values (null), (null::blob), ('\x00\xFF')")
+            .unwrap()
+            .rows,
+        [vec![Null], vec![Null], vec![Blob(vec![0, 255].into())]]
     );
 }
 
