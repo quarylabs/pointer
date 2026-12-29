@@ -425,8 +425,10 @@ impl Aggregate {
                     Value::Null
                 } else if matches!(self.kind, AggregateKind::Sum) {
                     Value::HugeInt(sum)
+                } else if let AggregateKind::Reduce(Reduction::Avg { rewrite, .. }) = self.kind {
+                    Value::Real(reduction::integer_average(sum, count, rewrite))
                 } else {
-                    Value::Real(reduction::integer_average(sum, count))
+                    unreachable!()
                 }
             }
             (AggregateKind::Min | AggregateKind::Max, Expr::Slot(i), _)
@@ -2246,6 +2248,34 @@ impl Catalog {
             }
             return Ok(Table { types, data: out });
         }
+        // DuckDB rewrites AVG (not MEAN) to DOUBLE(sum) / DOUBLE(count).
+        // Grouped AVG needs a matching SUM or COUNT to share. Equivalent
+        // column aggregates use the first spelling of AVG/MEAN.
+        let shared: HashSet<_> = aggregates
+            .iter()
+            .filter(|_| group.is_some())
+            .filter_map(|(_, agg, _)| match (&agg.kind, &agg.arg, agg.distinct) {
+                (AggregateKind::Sum | AggregateKind::Count, Expr::Slot(slot), false) => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        let mut averages = HashMap::new();
+        for (_, agg, _) in &mut aggregates {
+            if let AggregateKind::Reduce(Reduction::Avg {
+                integer: true,
+                rewrite,
+                ..
+            }) = &mut agg.kind
+            {
+                if let Expr::Slot(slot) = agg.arg {
+                    *rewrite = *averages
+                        .entry(slot)
+                        .or_insert(*rewrite && (group.is_none() || shared.contains(&slot)));
+                } else {
+                    *rewrite &= group.is_none();
+                }
+            }
+        }
         if group.is_none()
             && filter.is_none()
             && let Some(values) = aggregates
@@ -2305,12 +2335,15 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
-            if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
+            if let AggregateKind::Reduce(Reduction::Avg {
+                counts, rewrite, ..
+            }) = &agg.kind
+            {
                 for (group, row) in out.rows.iter_mut().enumerate() {
                     row[i] = match row[i] {
                         Value::Null => continue,
                         Value::HugeInt(sum) => {
-                            Value::Real(reduction::integer_average(sum, counts[group]))
+                            Value::Real(reduction::integer_average(sum, counts[group], *rewrite))
                         }
                         Value::Real(sum) => Value::Real(sum / counts[group] as f64),
                         _ => unreachable!(),

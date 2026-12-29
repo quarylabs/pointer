@@ -146,7 +146,7 @@ fn numeric_winners_use_the_declared_double_type() {
 }
 
 #[test]
-fn wide_integer_averages_round_after_division() {
+fn global_integer_averages_round_the_sum_before_division() {
     let result = Session::default()
         .execute_one(
             "select avg(i), avg(-i::hugeint), avg(i+2)
@@ -156,11 +156,52 @@ fn wide_integer_averages_round_after_division() {
     assert_eq!(
         result.rows,
         [vec![
-            Real(3002399751580331.),
-            Real(-3002399751580331.),
-            Real(3002399751580333.)
+            Real(3002399751580330.5),
+            Real(-3002399751580330.5),
+            Real(3002399751580333.5)
         ]]
     );
+}
+
+#[test]
+fn wide_integer_avg_and_mean_share_the_first_spelling() {
+    for (projection, expected) in [
+        ("mean(i)", 3002399751580331.),
+        ("mean(i), avg(i)", 3002399751580331.),
+        ("avg(i), mean(i)", 3002399751580330.5),
+    ] {
+        for suffix in ["", " where i is not null"] {
+            let query = format!(
+                "select {projection} from (values (9007199254740993),(0),(0),(null)) t(i){suffix}"
+            );
+            let result = Session::default().execute_one(&query).unwrap();
+            assert_eq!(
+                result.rows,
+                [vec![Real(expected); projection.split(',').count()]]
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_integer_averages_round_after_division_unless_sharing_sum_or_count() {
+    let mut db = Session::default();
+    let source = "from (values (1,9007199254740993),(2,-9007199254740993),(3,null),
+                  (1,0),(2,0),(1,0),(2,0),(1,null)) t(k,i) group by k order by k";
+    for (extra, expected) in [
+        ("count(*)", 3002399751580331.),
+        ("count(distinct i)", 3002399751580331.),
+        ("sum(k)", 3002399751580331.),
+        ("sum(i)", 3002399751580330.5),
+        ("count(i)", 3002399751580330.5),
+    ] {
+        let query = format!("select k, avg(i), mean(i), {extra} {source}");
+        let rows = db.execute_one(&query).unwrap().rows;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][1..3], [Real(expected), Real(expected)], "{query}");
+        assert_eq!(rows[1][1..3], [Real(-expected), Real(-expected)], "{query}");
+        assert_eq!(rows[2][1..3], [Null, Null]);
+    }
 }
 
 #[test]
@@ -196,7 +237,7 @@ fn direct_integer_reductions_match_filtered_scan() {
             [vec![
                 BigInt(-4),
                 BigInt(9007199254740993),
-                Real(3002399751580331.),
+                Real(3002399751580330.5),
                 BigInt(4),
                 BigInt(3),
                 HugeInt(9007199254740993)
