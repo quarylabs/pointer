@@ -60,7 +60,11 @@ Named STRUCTs preserve field order and spelling; keys bind case-insensitively.
 Use `{x: 1, y: [2]}` or `struct_pack(x := 1, y := [2])`, and read fields with
 `s.x`, `s['x']`, STRUCT_EXTRACT or one-based STRUCT_EXTRACT_AT. STRUCT_INSERT,
 STRUCT_UPDATE and STRUCT_CONCAT return new values. ROW and tuple literals
-produce positional TUPLEs. Named casts align matching keys and fill missing
+produce positional TUPLEs. REMAP_STRUCT(source, target, mapping, defaults)
+uses the target expression's type, constant field mappings and exactly typed
+defaults. For example, `remap_struct([{i: 1}], NULL::STRUCT(x INT, y INT)[],
+{list: ('list', {x: 'i'})}, {list: {y: NULL::INT}})` renames i to x and adds
+y to each element without changing list lengths. Named casts align matching keys and fill missing
 fields with NULL; tuple casts match by position. LISTs and STRUCTs can nest
 within the same depth and computed payload limits. No dynamic field keys,
 string-to-struct parsing, star expansion of structs or UNNEST.

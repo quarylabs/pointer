@@ -1,6 +1,9 @@
 use super::{Expr, Parser, Result, Token, Type, Value};
 use std::{cmp::Ordering, fmt, sync::Arc};
 
+mod remap;
+use remap::Remap;
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Schema {
     pub depth: usize,
@@ -151,6 +154,7 @@ impl fmt::Display for Struct {
 }
 
 pub(super) enum StructFn {
+    Remap(Option<Box<Remap>>),
     Pack(bool, Vec<Option<String>>),
     Modify { replace: bool, slots: Vec<usize> },
     Extract,
@@ -200,6 +204,8 @@ impl Parser {
             StructFn::ExtractAt
         } else if self.function("struct_concat") {
             StructFn::Concat(vec![])
+        } else if self.function("remap_struct") {
+            StructFn::Remap(None)
         } else {
             return Ok(None);
         };
@@ -316,11 +322,11 @@ impl StructFn {
                 args[0].default_sql()?,
                 index + 1
             )),
-            Self::Pack(false, _) | Self::Concat(_) => {
-                let name = if matches!(self, Self::Concat(_)) {
-                    "struct_concat"
-                } else {
-                    "row"
+            Self::Pack(false, _) | Self::Concat(_) | Self::Remap(_) => {
+                let name = match self {
+                    Self::Concat(_) => "struct_concat",
+                    Self::Remap(_) => "remap_struct",
+                    _ => "row",
                 };
                 let parts = args
                     .iter()
@@ -348,6 +354,28 @@ impl StructFn {
 
     pub(super) fn bind(&mut self, args: &[Expr], columns: &[Type]) -> Result<Type> {
         match self {
+            Self::Remap(plan) => {
+                let [source, target, mapping, defaults] = args else {
+                    return Err("remap_struct expects four arguments".into());
+                };
+                if !mapping.depends_only_on(None) || !defaults.depends_only_on(None) {
+                    return Err("remap_struct mappings and defaults must be constant".into());
+                }
+                match mapping.ty(columns) {
+                    Type::Null => (),
+                    Type::Struct(s) if s.named => (),
+                    _ => return Err("expected named STRUCT mapping".into()),
+                }
+                let ty = target.ty(columns);
+                *plan = Some(Box::new(Remap::bind(
+                    &source.ty(columns),
+                    &ty,
+                    &mapping.eval(&[])?,
+                    &defaults.ty(columns),
+                    &defaults.eval(&[])?,
+                )?));
+                Ok(ty)
+            }
             Self::Modify { replace, slots } => {
                 let (Type::Struct(base), Type::Struct(changes)) =
                     (args[0].ty(columns), args[1].ty(columns))
@@ -429,6 +457,9 @@ impl StructFn {
         }
     }
     pub(super) fn eval(&self, args: &[Expr], ty: &Type, row: &[Value]) -> Result<Value> {
+        if let Self::Remap(Some(plan)) = self {
+            return plan.apply(args[0].eval(row)?);
+        }
         if let Self::Field(index) = self {
             return match args[0].eval(row)? {
                 Value::Null => Ok(Value::Null),
