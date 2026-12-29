@@ -69,7 +69,9 @@ MAP(key_type, value_type) columns preserve entry order. Use `MAP()`,
 `MAP([2, 1], ['b', 'a'])` or `MAP_FROM_ENTRIES([(2, 'b'), (1, 'a')])`.
 Entry fields are positional. NULL lists yield NULL maps. Keys (including
 LISTs and STRUCTs) must be non-NULL and unique after casting within each
-map; values may be NULL. No brace literals or key lookups yet.
+map; values may be NULL. `MAP_ENTRIES(m)` returns an ordered list of named
+`key` and `value` structs, an empty list for an empty map, or NULL for a
+NULL map. No brace literals or key lookups yet.
 
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as

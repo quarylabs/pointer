@@ -1,7 +1,8 @@
 use super::{
-    ListFn, Result, Type, Value,
+    List, ListFn, Result, Struct, Type, Value,
     list::{compare_children, display_child, elements},
     query::GroupKey,
+    structs::Schema,
 };
 use std::{cmp::Ordering, collections::HashSet, fmt, sync::Arc};
 
@@ -67,8 +68,42 @@ pub(super) fn bind(op: ListFn, types: &[Type]) -> Result<Type> {
             }
             _ => Err("expected list of two-field structs".into()),
         },
+        (ListFn::MapEntries, [map]) => {
+            let (key, value) = match map {
+                Type::Map(types) => types.as_ref().clone(),
+                Type::Null => (Type::Null, Type::Null),
+                _ => return Err("map_entries expects a MAP".into()),
+            };
+            let ty = Schema::checked(
+                true,
+                vec![(Some("key".into()), key), (Some("value".into()), value)],
+            )?
+            .list();
+            if ty == Type::Mixed {
+                return Err("list depth limit".into());
+            }
+            Ok(ty)
+        }
+        (ListFn::MapEntries, _) => Err("map_entries expects one argument".into()),
         _ => Err("wrong number of arguments to map constructor".into()),
     }
+}
+
+pub(super) fn entries(ty: Type, map: Value) -> Result<Value> {
+    let (Value::Map(map), Type::Struct(schema)) = (map, ty.child()?) else {
+        return Err("invalid map_entries types".into());
+    };
+    let values = map
+        .entries()
+        .iter()
+        .map(|(key, value)| {
+            Value::Struct(Arc::new(Struct {
+                schema: schema.clone(),
+                values: vec![key.clone(), value.clone()],
+            }))
+        })
+        .collect();
+    Ok(Value::List(Arc::new(List { ty, values })))
 }
 
 const NULL_KEY: &str = "Map keys can not be NULL";
