@@ -354,3 +354,18 @@ fn checker_arguments_cannot_contain_subqueries() {
         assert!(err.contains("cannot contain subqueries"));
     }
 }
+
+#[test]
+fn unicode_space_pass_allows_overlapping_dollar_tags() {
+    let mut db = Session::default();
+    for tag in ["$$$", "$a$a$", "$a$$a$"] {
+        db.execute_one(&format!(
+            "call check_peg_parser($w$select foo{tag}, x\u{a0}E'it\\'s'$w$)"
+        ))
+        .unwrap();
+    }
+    assert!(
+        db.execute_one("call check_peg_parser($w$select foo$$$\u{a0}E'it\\'s'$w$)")
+            .is_err()
+    );
+}

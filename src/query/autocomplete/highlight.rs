@@ -306,9 +306,21 @@ fn parser_sql(sql: &str) -> std::borrow::Cow<'_, str> {
         let width = match bytes[0] {
             b'\'' | b'"' => quoted(bytes, 0).unwrap_or(rest.len()),
             b'-' if rest.starts_with("--") => rest.find(['\r', '\n']).unwrap_or(rest.len()),
-            b'$' => dollar_marker(bytes).map_or(1, |n| {
-                rest[n..].find(&rest[..n]).map_or(rest.len(), |i| i + 2 * n)
-            }),
+            b'$' if !bytes[1].is_ascii_digit() => {
+                // StripUnicodeSpaces searches from the opening tag's final
+                // dollar and resumes at the closing tag's final dollar.
+                let end = bytes[1..]
+                    .iter()
+                    .position(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && *c != b'_')
+                    .map_or(rest.len(), |i| i + 1);
+                if bytes.get(end) == Some(&b'$') {
+                    rest[end..]
+                        .find(&rest[..=end])
+                        .map_or(rest.len(), |i| i + 2 * end)
+                } else {
+                    end
+                }
+            }
             _ => {
                 let c = rest.chars().next().unwrap();
                 if matches!(
