@@ -83,3 +83,19 @@ fn rejects_invalid_lengths_in_declarations_and_both_cast_forms() {
         }
     }
 }
+
+#[test]
+fn cast_labels_bind_case_insensitively_without_colliding_in_storage() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            r#"select "cast(1 as varchar(2))" from
+        (select 1::varchar(2) order by "CAST(1 AS VARCHAR(2))")"#,
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![text("1")]]);
+    let err = db
+        .execute_one("create table t as select 'a'::varchar(2), 'A'::varchar(2)")
+        .unwrap_err();
+    assert!(err.contains("duplicate column"));
+}

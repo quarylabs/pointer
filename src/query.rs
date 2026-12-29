@@ -275,7 +275,9 @@ impl SortKey {
                 let mut slot = None;
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
-                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
+                        if n.eq_ignore_ascii_case(name)
+                            && slot.replace(i).is_some_and(|old| old != i)
+                        {
                             return Err(format!("ambiguous ORDER BY column {name}"));
                         }
                     }
@@ -1592,7 +1594,7 @@ impl Catalog {
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
-                    if !seen.insert(col) {
+                    if !seen.insert(col.to_ascii_lowercase()) {
                         return Err(format!("duplicate column {col}"));
                     }
                 }
@@ -1924,7 +1926,7 @@ impl Catalog {
             .map(|(i, name)| {
                 super::Binding::new(
                     qualifier.clone(),
-                    source.columns.get(i).unwrap_or(name).clone(),
+                    source.columns.get(i).unwrap_or(name).to_ascii_lowercase(),
                     i,
                 )
             })
