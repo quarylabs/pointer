@@ -1906,13 +1906,24 @@ impl Catalog {
                             }
                         }
                     }
-                    Table {
-                        types: types
-                            .into_iter()
-                            .map(super::InferredType::resolve)
-                            .collect(),
-                        data,
+                    let types: Vec<_> = types
+                        .into_iter()
+                        .map(super::InferredType::resolve)
+                        .collect();
+                    // Apply the final VALUES type to bare strings before UNION widens it.
+                    // Direct INSERT instead interprets strings at the destination type.
+                    if union {
+                        for (i, &ty) in types.iter().enumerate() {
+                            if ty.temporal() {
+                                for row in &mut data.rows {
+                                    if matches!(row[i], Value::Text(_)) {
+                                        row[i] = row[i].clone().cast(ty)?;
+                                    }
+                                }
+                            }
+                        }
                     }
+                    Table { types, data }
                 }
                 Term::Select {
                     distinct,
