@@ -51,20 +51,17 @@ impl Cosine {
                 return Err(format!("{name}: expected numeric elements").into());
             }
         }
-        if fixed
-            && !types.contains(&Type::Null)
-            && !children.contains(&Type::Float)
-            && !children.contains(&Type::Double)
-        {
-            return Err(format!("{name}: Arguments must be arrays of FLOAT or DOUBLE").into());
-        }
-        let ty = if children.contains(&Type::Float)
-            && !children.contains(&Type::Double)
-            && !children.contains(&Type::BigNum)
-        {
-            Type::Float
-        } else {
-            Type::Double
+        let ty = match children {
+            [Type::BigNum, Type::Decimal(..)] | [Type::Decimal(..), Type::BigNum] => Type::Double,
+            [Type::Float, other] | [other, Type::Float]
+                if !matches!(other, Type::Double | Type::BigNum) =>
+            {
+                Type::Float
+            }
+            [a, b] if !fixed || types.contains(&Type::Null) || a.common(b) == Type::Double => {
+                Type::Double
+            }
+            _ => return Err(format!("{name}: Arguments must be arrays of FLOAT or DOUBLE").into()),
         };
         let target = width.map_or_else(|| ty.list(), |n| ty.array(n));
         for (arg, input) in args.iter_mut().zip(types) {

@@ -7,6 +7,8 @@ fn bignum_vectors_promote_to_double() {
             "select list_cosine_similarity([3,4]::bignum[],[4,3]),
                 list_cosine_distance([1]::bignum[],[1]::float[]),
                 array_cosine_similarity([1]::bignum[1],[1]::float[1]),
+                array_cosine_similarity([1]::bignum[1],[1]::decimal(10,2)[1]),
+                array_cosine_distance([1]::int[1],[1]::uhugeint[1]),
                 isnan(1::bignum)",
         )
         .unwrap();
@@ -16,6 +18,8 @@ fn bignum_vectors_promote_to_double() {
             Value::Real(0.96),
             Value::Real(0.0),
             Value::Real(1.0),
+            Value::Real(1.0),
+            Value::Real(0.0),
             Value::Bool(false)
         ]
     );
