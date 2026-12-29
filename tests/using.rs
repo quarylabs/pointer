@@ -122,3 +122,15 @@ fn update_from_offsets_merged_and_qualified_join_keys() {
         [vec![Int(0)], vec![Int(4)]]
     );
 }
+
+#[test]
+fn qualify_alias_follows_the_full_join_coalesced_slot() {
+    let out = Session::default()
+        .execute_one(
+            "select k, row_number() over (order by k) as rn
+             from (values (1)) a(k) full join (values (2)) b(k) using(k)
+             qualify rn=2",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(2), Int(2)]]);
+}
