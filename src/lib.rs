@@ -50,6 +50,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -482,18 +483,21 @@ impl Expr {
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
-            Self::Binary(l, op, r) => match op {
-                Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
-                    Type::Bool
-                }
-                _ => match (l.ty(columns), r.ty(columns)) {
-                    (Type::Float, Type::Float) => Type::Float,
-                    _ if *op == Token::Div => Type::Double,
-                    (a, b) if a.integer() && b.integer() => a.common(b),
-                    (Type::Null, t) | (t, Type::Null) => t,
-                    (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
-                    _ => Type::Double,
-                },
+            Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
+        }
+    }
+    fn binary_type(left: Type, op: &Token, right: Type) -> Type {
+        match op {
+            Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                Type::Bool
+            }
+            _ => match (left, right) {
+                (Type::Float, Type::Float) => Type::Float,
+                _ if *op == Token::Div => Type::Double,
+                (a, b) if a.integer() && b.integer() => a.common(b),
+                (Type::Null, t) | (t, Type::Null) => t,
+                (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
+                _ => Type::Double,
             },
         }
     }
@@ -727,7 +731,7 @@ impl Session {
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }
-            results.push(stmt);
+            results.push(parser.bind_error.take().map_or(stmt, Command::BindError));
         }
         Ok(results)
     }

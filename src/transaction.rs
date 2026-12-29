@@ -3,6 +3,7 @@ use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    BindError(&'static str),
     Prepared(super::prepared::Action),
     Begin,
     Checkpoint,
@@ -120,6 +121,10 @@ impl Session {
                     return Err("cannot checkpoint inside a transaction".into());
                 }
                 self.flush_checkpoint()?;
+            }
+            Command::BindError(message) => {
+                self.abort();
+                return Err(message.into());
             }
             Command::Prepared(action) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
