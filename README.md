@@ -90,9 +90,10 @@ Each of these single-expression aggregates accepts DISTINCT independently, per g
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
 
-Grouped and ungrouped queries also support numeric AVG (DOUBLE),
+Grouped and ungrouped queries also support numeric AVG and STDDEV_SAMP (DOUBLE),
 BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
-These return NULL on empty input. FIRST and LAST include NULLs; ANY_VALUE
+These return NULL on empty input. STDDEV_SAMP ignores NULLs and returns NULL
+for fewer than two observations. FIRST and LAST include NULLs; ANY_VALUE
 takes the first non-NULL value. These three accept independent input orderings
 and filters, e.g. `first(v ORDER BY k DESC NULLS LAST, id) FILTER (WHERE active)`.
 Values and keys are evaluated even on rows excluded by the aggregate

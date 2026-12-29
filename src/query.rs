@@ -2305,6 +2305,12 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::StddevSamp(samples)) = &agg.kind {
+                for (row, sample) in out.rows.iter_mut().zip(samples) {
+                    row[i] = sample.stddev();
+                }
+                continue;
+            }
             if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
                 for (group, row) in out.rows.iter_mut().enumerate() {
                     row[i] = match row[i] {
