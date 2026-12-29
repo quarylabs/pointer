@@ -8,6 +8,10 @@ pub(crate) struct ConflictClause {
 }
 
 impl ConflictClause {
+    pub(super) fn is_replace(&self) -> bool {
+        matches!(self.update, Some(ConflictUpdate::Replace))
+    }
+
     pub(super) fn ignore_all_keys(&self) -> bool {
         self.target.is_empty() && self.update.is_none()
     }
@@ -92,6 +96,7 @@ impl StoredTable {
         rows: Vec<Row>,
         mut projection: Projection,
     ) -> Result<PreparedInsert> {
+        let replace = clause.is_replace();
         let mut slots = vec![];
         for col in clause.target {
             let slot = self.slot(&col)?;
@@ -138,7 +143,7 @@ impl StoredTable {
             if let Some(expr) = &mut filter {
                 bind(expr)?;
             }
-        } else if !do_nothing {
+        } else if replace {
             // Only supplied non-key fields overwrite a match, not omitted defaults.
             let width = self.table.types.len();
             let replace = |slot| {
@@ -198,6 +203,9 @@ impl StoredTable {
                 self.generated.read(&updated, &self.table.types)?;
                 updates.insert(i, updated);
             }
+        }
+        if replace {
+            self.check_generated(&inserts)?;
         }
         // Validate all keys (including non-target keys) before publishing any writes.
         let result = stored

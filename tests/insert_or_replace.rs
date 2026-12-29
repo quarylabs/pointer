@@ -63,6 +63,25 @@ fn nullable_unique_keys_and_generated_columns_use_final_values() {
 }
 
 #[test]
+fn generated_constraints_use_defaults_only_for_new_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int primary key,x int default 2147483647,y int,g as (x+y));
+         insert into t values(1,5,1)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("insert or replace into t(i,y) values(1,2) returning *")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1), Int(5), Int(2), Int(7)]]);
+    assert!(
+        db.execute_one("insert or replace into t(i,y) values(1,3),(2,3)")
+            .is_err()
+    );
+    assert_eq!(db.execute_one("select * from t").unwrap().rows, out.rows);
+}
+
+#[test]
 fn requires_one_key_and_rejects_explicit_conflict_actions() {
     let mut db = Session::default();
     db.execute(

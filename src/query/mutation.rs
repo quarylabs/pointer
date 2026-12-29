@@ -387,6 +387,15 @@ impl StoredTable {
         Ok(Some(slots))
     }
 
+    fn check_generated(&self, rows: &[crate::Row]) -> Result<()> {
+        if !self.generated.is_empty() {
+            for row in rows {
+                self.generated.read(row, &self.table.types)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_insert(
         &self,
         name: &str,
@@ -409,10 +418,9 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
-        if !self.generated.is_empty() {
-            for row in &data.rows {
-                self.generated.read(row, &self.table.types)?;
-            }
+        // Replacement matches retain omitted fields, so validate only their final rows.
+        if !conflict.as_deref().is_some_and(ConflictClause::is_replace) {
+            self.check_generated(&data.rows)?;
         }
         if let Some(clause) = conflict {
             if !clause.ignore_all_keys() {
