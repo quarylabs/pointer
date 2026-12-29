@@ -171,14 +171,14 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: Option<usize>) -> bool {
+    pub(super) fn depends_only_on(&self, slot: Option<usize>, names: &[crate::Binding]) -> bool {
         self.operand
             .as_ref()
-            .is_none_or(|x| x.depends_only_on(slot))
-            && self.fallback.depends_only_on(slot)
+            .is_none_or(|x| x.depends_only_on(slot, names))
+            && self.fallback.depends_only_on(slot, names)
             && self.arms.iter().all(|a| {
-                a.result.depends_only_on(slot)
-                    && a.tests.iter().all(|(_, x)| x.depends_only_on(slot))
+                a.result.depends_only_on(slot, names)
+                    && a.tests.iter().all(|(_, x)| x.depends_only_on(slot, names))
             })
     }
 

@@ -131,3 +131,89 @@ fn lateral_remains_a_table_name_outside_series_calls() {
     let out = db.execute_one("from lateral, lateral range(n)").unwrap();
     assert_eq!(out.rows, [vec![Int(1), BigInt(0)]]);
 }
+
+#[test]
+fn mixed_joins_bind_local_and_earlier_comma_inputs() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one("from range(2) a(n), range(1) b(x) cross join lateral range(a.n+b.x) r(i)")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(1), BigInt(0), BigInt(0)]]);
+    let rows = db
+        .execute_one("from range(2) a(n), range(1) b(x) join generate_series(b.x) r(i) on r.i=a.n")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(0), BigInt(0), BigInt(0)]]);
+    let rows = db
+        .execute_one("from range(2) a(n), range(1) b(x) left join range(n) r(i) on i=x order by n")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![BigInt(0), BigInt(0), Null],
+            vec![BigInt(1), BigInt(0), BigInt(0)]
+        ]
+    );
+}
+
+#[test]
+fn correlated_comma_series_can_start_an_inner_or_left_chain() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one("from range(2) a(n), range(a.n) b(x) join range(2) c(i) on c.i=b.x")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(1), BigInt(0), BigInt(0)]]);
+    let rows = db.execute_one(
+        "from range(2) a(n), generate_series(a.n) b(x) left join range(1) c(i) on x=i order by all"
+    ).unwrap().rows;
+    assert_eq!(
+        rows,
+        [
+            vec![BigInt(0), BigInt(0), BigInt(0)],
+            vec![BigInt(1), BigInt(0), BigInt(0)],
+            vec![BigInt(1), BigInt(1), Null]
+        ]
+    );
+}
+
+#[test]
+fn mixed_join_scope_does_not_leak_into_using_or_projection() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one("from range(2) a(n), range(a.n) b(n) join range(2) c(n) using(n)")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(1), BigInt(0)]]);
+    let rows = db
+        .execute_one("from range(2) a(n), range(a.n) b(x) left join range(2) c(n) on n=0")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(1), BigInt(0), BigInt(0)]]);
+    for sql in [
+        "from range(0) a(n), range(a.n) b(x) join range(2) c(n) using(n)",
+        "select n from range(2) a(n), range(a.n) b(n) join range(2) c(n) using(n)",
+        "from range(2) a(n), range(1) b(x) cross join range(missing) r(i)",
+        "from range(2) a(n), range(a.n) b(x) full join range(1) c(i) on true",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn mixed_joins_keep_product_limit_and_defer_independent_products() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select count(*) from range(1001) a(n), range(1000) b(n) cross join range(n-n) r(i)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(0)]]);
+    assert_eq!(
+        db.execute_one("from range(1001) a(n), range(1000) b(x) join range(a.n) r(i) on false")
+            .unwrap_err(),
+        "cross product limit"
+    );
+}
