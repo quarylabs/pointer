@@ -614,6 +614,11 @@ impl Expr {
                         .iter()
                         .any(|ty| matches!(ty, Type::Float | Type::Double))
                 {
+                    let target = if types.contains(&Type::Double) || types.contains(&Type::BigNum) {
+                        Type::Double
+                    } else {
+                        Type::Float
+                    };
                     for (arg, ty) in args.iter_mut().zip(types) {
                         if ty.integer()
                             || matches!(
@@ -621,7 +626,7 @@ impl Expr {
                                 Type::BigNum | Type::Decimal(..) | Type::Float | Type::Double
                             )
                         {
-                            arg.bind_as_double();
+                            arg.bind_as_float(target);
                         }
                     }
                 }
@@ -644,7 +649,7 @@ impl Expr {
                     _ => None,
                 };
                 if let Some(expr) = floating {
-                    expr.bind_as_double();
+                    expr.bind_as_float(Type::Double);
                     return Ok(());
                 }
                 // A fitting integer literal takes the other operand's narrow width.
@@ -668,9 +673,9 @@ impl Expr {
         }
         Ok(())
     }
-    fn bind_as_double(&mut self) {
+    fn bind_as_float(&mut self, target: Type) {
         let input = std::mem::replace(self, Self::Literal(Value::Null));
-        *self = Self::Cast(Box::new(input), Type::Double, false);
+        *self = Self::Cast(Box::new(input), target, false);
     }
     fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
         let ty = other.ty(columns);

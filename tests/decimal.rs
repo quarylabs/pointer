@@ -214,3 +214,14 @@ fn decimal_average_accumulates_before_rounding() {
         ["0.3333333333333333"]
     );
 }
+
+#[test]
+fn decimal_between_uses_float_bounds_at_single_precision() {
+    assert_eq!(
+        row(
+            "select 16777217.0000000001 between 0::float and 16777216.9999999999,
+                        16777216.1 between 0::float and 16777216.0"
+        ),
+        ["false", "true"]
+    );
+}
