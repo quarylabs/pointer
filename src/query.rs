@@ -2014,7 +2014,7 @@ impl Catalog {
     }
     fn select(
         &self,
-        items: Vec<Item>,
+        mut items: Vec<Item>,
         mut sources: Vec<FromItem>,
         mut filter: Option<Expr>,
         group: Option<Expr>,
@@ -2022,24 +2022,39 @@ impl Catalog {
         prior_rows: usize,
     ) -> Result<Table> {
         let mut types = vec![];
-        for item in &items {
-            if let Item::QualifiedStar(table) = item {
-                let mut matches = sources
-                    .iter()
-                    .flat_map(|chain| {
-                        std::iter::once(&chain.first).chain(
-                            chain
-                                .joins
-                                .iter()
-                                .filter(|(kind, _, _)| !matches!(kind, Join::Semi | Join::Anti))
-                                .map(|(_, source, _)| source),
-                        )
-                    })
-                    .filter(|source| source.qualifier() == Some(table));
-                if matches.nth(1).is_some() {
-                    return Err(format!("ambiguous table {table}"));
-                }
+        let check_qualifier = |table: &str| -> Result<()> {
+            let mut matches = sources
+                .iter()
+                .flat_map(|chain| {
+                    std::iter::once(&chain.first).chain(
+                        chain
+                            .joins
+                            .iter()
+                            .filter(|(kind, _, _)| !matches!(kind, Join::Semi | Join::Anti))
+                            .map(|(_, source, _)| source),
+                    )
+                })
+                .filter(|source| source.qualifier() == Some(table));
+            if matches.nth(1).is_some() {
+                return Err(format!("ambiguous table {table}"));
             }
+            Ok(())
+        };
+        for item in &mut items {
+            if let Item::QualifiedStar(table) = item {
+                check_qualifier(table)?;
+            }
+            item.visit_projection(|expr| {
+                if let Expr::Columns(selector) = expr
+                    && let Selector::Star {
+                        qualifier: Some(table),
+                        ..
+                    } = selector.as_ref()
+                {
+                    check_qualifier(table)?;
+                }
+                Ok(())
+            })?;
         }
         let Input {
             names,

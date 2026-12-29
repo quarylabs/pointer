@@ -136,3 +136,11 @@ fn expand_comparison_keys_alongside_aggregate_arguments() {
         [Value::Int(1), Value::Int(3), Value::Int(1), Value::Int(2)]
     );
 }
+
+#[test]
+fn qualified_columns_reject_ambiguous_source_aliases() {
+    let err = Session::default()
+        .execute_one("select columns(t.*)::varchar from (select 1 a) t,(select 2 b) t")
+        .unwrap_err();
+    assert_eq!(err, "ambiguous table t");
+}

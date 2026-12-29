@@ -146,7 +146,10 @@ fn output_name(alias: Option<&str>, name: &str, regex: Option<&Regex>) -> Result
 }
 
 impl Item {
-    fn visit_projection(&mut self, mut f: impl FnMut(&mut Expr) -> Result<()>) -> Result<()> {
+    pub(super) fn visit_projection(
+        &mut self,
+        mut f: impl FnMut(&mut Expr) -> Result<()>,
+    ) -> Result<()> {
         match self {
             Item::Expression(x, _) => visit(x, &mut f)?,
             Item::Aggregate(agg, _) => {
