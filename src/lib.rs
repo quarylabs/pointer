@@ -355,6 +355,17 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
+    fn bind_blob_operand(&mut self, columns: &[Type], equality: bool) -> Result<()> {
+        if self.ty(columns) == Type::Text {
+            if !equality && !matches!(self, Self::Literal(Value::Text(_))) {
+                return Err("BLOB ordering requires an explicit VARCHAR cast to BLOB".into());
+            }
+            let text = std::mem::replace(self, Self::Literal(Value::Null));
+            *self = Self::Cast(Box::new(text), Type::Blob);
+        }
+        Ok(())
+    }
+
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::TypeOf(_) => true,
@@ -452,6 +463,30 @@ impl Expr {
             Self::Between(args) => {
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
+                }
+                if args.iter().any(|x| x.ty(columns) == Type::Blob) {
+                    // BETWEEN resolves the input and lower bound before the upper bound.
+                    if args[0].ty(columns).common(args[1].ty(columns)) == Type::Text {
+                        return Err("incompatible BETWEEN types".into());
+                    }
+                    for x in args.iter_mut() {
+                        x.bind_blob_operand(columns, false)?;
+                    }
+                }
+            }
+            Self::Binary(l, op, r)
+                if matches!(
+                    op,
+                    Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
+                ) =>
+            {
+                l.bind_scope(names, aliases, offset, input_width, columns)?;
+                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                let equality = matches!(op, Token::Eq | Token::Neq);
+                if l.ty(columns) == Type::Blob {
+                    r.bind_blob_operand(columns, equality)?;
+                } else if r.ty(columns) == Type::Blob {
+                    l.bind_blob_operand(columns, equality)?;
                 }
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {

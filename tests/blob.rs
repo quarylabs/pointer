@@ -97,6 +97,57 @@ fn blob_values_bind_before_evaluating_literals() {
 }
 
 #[test]
+fn binary_union_resolves_values_before_ordering_and_projection() {
+    let mut db = Session::default();
+    for sql in [
+        r"values (blob 'b'), ('\x61') union all select blob 'c'",
+        r"select '\x61'::varchar union all values (blob 'c'), (blob 'b')",
+    ] {
+        let query = format!("select typeof(b||b), b||b from ({sql}) t(b) order by 2");
+        assert_eq!(
+            db.execute_one(&query).unwrap().rows,
+            b"abc".map(|b| vec![Text("BLOB".into()), Blob(vec![b; 2].into())])
+        );
+    }
+    assert_eq!(
+        db.execute_one(r"select blob 'a' in (select '\x61' union all select blob 'b')")
+            .unwrap()
+            .rows,
+        [vec![Value::Bool(true)]]
+    );
+    for sql in [
+        "values ('a'), (blob 'b') union all select blob 'c'",
+        "values (blob 'a'), ('b'::varchar) union all select blob 'c'",
+        r"select blob 'a' union all select '\xGG'",
+        "select blob 'a' union all select 1",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn binary_comparisons_decode_escapes_and_distinguish_typed_text() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            r"select '\x61'=b, b<'\x62', b between '\x61' and '\x62',
+                 '\x61' between b and blob 'z', b = '\x61'::varchar
+          from (select blob 'a' b) t where b='a'",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Value::Bool(true); 5]]);
+    for sql in [
+        r"select blob 'a' = '\xGG'",
+        "select blob 'a' < 'b'::varchar",
+        "select blob 'a' between 'a'::varchar and 'z'",
+        "select 'a' between 'a' and blob 'b'",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn concatenation_in_both_between_bounds() {
     let rows = Session::default()
         .execute_one(
