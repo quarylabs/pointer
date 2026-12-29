@@ -571,3 +571,19 @@ fn nested_coalesce_arithmetic_preserves_cardinality_when_widened() {
         );
     }
 }
+
+#[test]
+fn nested_scalar_width_controls_coalesce_inlining() {
+    let mut db = Session::default();
+    let scalar = "(select (select 1 from range(2))+1)";
+    for prior in ["1::int", "null,1", "2147483647"] {
+        let sql = format!("select coalesce({prior},{scalar})");
+        assert!(db.execute_one(&sql).is_ok(), "{sql}");
+    }
+    let sql = format!("select coalesce(2147483648,{scalar})");
+    assert!(
+        db.execute_one(&sql)
+            .unwrap_err()
+            .contains("More than one row")
+    );
+}
