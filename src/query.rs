@@ -1349,42 +1349,40 @@ impl Parser {
         let mut sources = vec![];
         if self.keyword("from") {
             loop {
-                let mut first = self.source(depth)?;
-                let mut joins = vec![];
-                let mut nesting = depth;
-                loop {
-                    if self.keyword("unpivot") {
-                        if !joins.is_empty() {
-                            first = Source {
-                                relation: Relation::Derived(Query {
-                                    terms: vec![Term::all_from(first, std::mem::take(&mut joins))],
-                                    ..Query::default()
-                                }),
-                                alias: None,
-                                columns: vec![],
-                            };
-                        }
-                        first = self.standard_unpivot(first, &mut nesting)?;
-                        continue;
-                    }
-                    let Some(kind) = self.join_kind()? else { break };
-                    let mut right = self.source(depth)?;
-                    // CROSS JOIN is complete immediately; other joins still need ON/USING.
-                    if kind != Join::Cross {
-                        while self.keyword("unpivot") {
-                            right = self.standard_unpivot(right, &mut nesting)?;
-                        }
-                    }
-                    let condition = self.join_condition(kind)?;
-                    joins.push((kind, right, condition));
-                }
-                sources.push(FromItem { first, joins });
+                sources.push(self.parse_from_item(depth)?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
             }
         }
         Ok(sources)
+    }
+    fn parse_from_item(&mut self, depth: u8) -> Result<FromItem> {
+        let mut item = FromItem {
+            first: self.source(depth)?,
+            joins: vec![],
+        };
+        let mut nesting = depth;
+        loop {
+            if self.keyword("unpivot") {
+                item = FromItem {
+                    first: self.standard_unpivot(item.into_source(), &mut nesting)?,
+                    joins: vec![],
+                };
+                continue;
+            }
+            let Some(kind) = self.join_kind()? else { break };
+            let mut right = self.source(depth)?;
+            // CROSS JOIN is complete immediately; other joins still need ON/USING.
+            if kind != Join::Cross {
+                while self.keyword("unpivot") {
+                    right = self.standard_unpivot(right, &mut nesting)?;
+                }
+            }
+            let condition = self.join_condition(kind)?;
+            item.joins.push((kind, right, condition));
+        }
+        Ok(item)
     }
     fn source(&mut self, depth: u8) -> Result<Source> {
         let relation = if self.eat(Token::LParen) {

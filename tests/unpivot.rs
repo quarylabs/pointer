@@ -42,16 +42,19 @@ fn postfix_unpivot_uses_the_completed_join_or_prior_unpivot() {
             ]
         );
     }
-    let out = s
-        .execute_one("from (select 1 a,2 b) t unpivot (v for n in (a)) unpivot (x for k in (b,v))")
-        .unwrap();
-    assert_eq!(
-        out.rows,
-        [
-            vec![Text("a".into()), Text("b".into()), Int(2)],
-            vec![Text("a".into()), Text("v".into()), Int(1)]
-        ]
-    );
+    for sql in [
+        "from (select 1 a,2 b) t unpivot (v for n in (a)) unpivot (x for k in (b,v))",
+        "unpivot (select 1 a,2 b) t unpivot (v for n in (a)) on b,v into name k value x",
+    ] {
+        let out = s.execute_one(sql).unwrap();
+        assert_eq!(
+            out.rows,
+            [
+                vec![Text("a".into()), Text("b".into()), Int(2)],
+                vec![Text("a".into()), Text("v".into()), Int(1)]
+            ]
+        );
+    }
 }
 
 #[test]

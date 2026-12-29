@@ -37,9 +37,25 @@ impl Term {
     }
 }
 
+impl FromItem {
+    pub(super) fn into_source(self) -> Source {
+        if self.joins.is_empty() {
+            return self.first;
+        }
+        Source {
+            relation: Relation::Derived(super::Query {
+                terms: vec![Term::all_from(self.first, self.joins)],
+                ..super::Query::default()
+            }),
+            alias: None,
+            columns: vec![],
+        }
+    }
+}
+
 impl Parser {
     pub(super) fn simple_unpivot(&mut self, depth: u8) -> Result<Source> {
-        let source = self.source(depth)?;
+        let source = self.parse_from_item(depth)?.into_source();
         self.require("on")?;
         let selectors = self.unpivot_selectors()?;
         let (name, value) = if self.keyword("into") {
