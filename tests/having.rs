@@ -157,3 +157,14 @@ fn group_by_all_keeps_hidden_keys_separate_from_aggregate_arguments() {
         assert!(db.execute(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn group_by_all_widens_keyless_min_before_having() {
+    let result = Session::default()
+        .execute_one(
+            "select count(*) from (values (3),(4::double)) t(x)
+         group by all having min(x)//2=1.5",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![BigInt(2)]]);
+}
