@@ -1,6 +1,34 @@
 use pointer::{Session, Value};
 
 #[test]
+fn unordered_pages_can_start_beyond_the_materialization_limit() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select * from range(1000000) r(i);
+         insert into t values (7), (8), (9)",
+    )
+    .unwrap();
+    let page = db
+        .execute_one("select * from t limit 5 offset 1000000")
+        .unwrap();
+    assert_eq!(page.names, ["i"]);
+    assert_eq!(page.rows, [7, 8, 9].map(|n| [Value::BigInt(n)]));
+    for sql in [
+        "select * from t limit 0",
+        "select * from t limit 5 offset 1000004",
+    ] {
+        assert!(db.execute_one(sql).unwrap().rows.is_empty());
+    }
+    for sql in [
+        "select * from t",
+        "select * from t limit 1000001",
+        "select * from t where i=7 limit 1",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn copying_a_table_preserves_text_and_nullable_list_items() {
     let mut db = Session::default();
     db.execute(

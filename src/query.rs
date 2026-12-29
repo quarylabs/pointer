@@ -1704,6 +1704,25 @@ impl Catalog {
             .offset
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
+        // A direct, unordered page materializes only the requested slice, even
+        // when repeated appends have grown the table beyond the scan limit.
+        if !self.schema_only
+            && q.order.is_empty()
+            && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
+            && let Some(name) = q.direct_scan()
+            && let Some(stored) = self.tables.get(name)
+        {
+            let table = &stored.table;
+            let rows = table.data.rows.get(offset..).unwrap_or_default();
+            return Ok(Table {
+                types: table.types.clone(),
+                data: Output {
+                    names: table.data.names.clone(),
+                    rows: copy_scan(&rows[..n.min(rows.len())])
+                        .map_err(|_| "not enough memory for scan")?,
+                },
+            });
+        }
         if !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
