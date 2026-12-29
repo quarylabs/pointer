@@ -1,5 +1,6 @@
 use super::{Catalog, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value};
 use std::sync::{Arc, OnceLock};
+mod correlation;
 
 type QueryResult = Arc<OnceLock<super::Table>>;
 
@@ -7,6 +8,8 @@ type QueryResult = Arc<OnceLock<super::Table>>;
 pub(crate) struct Input {
     query: Query,
     result: QueryResult,
+    pub(super) term: usize,
+    multi_column: bool,
 }
 
 impl Input {
@@ -126,10 +129,15 @@ impl Parser {
             };
             return Ok(Expr::In(Box::new(Predicate {
                 probe: fields,
-                candidates: self.comparison_input(depth, op)?,
+                candidates: self.comparison_input(depth, op, true)?,
                 negated: all,
                 ty: Type::Null,
             })));
+        }
+        // Resolve outer references before reporting an unsupported nested tuple value.
+        if self.row_references.is_some() && !self.at_keyword(0, "in") && !self.at_keyword(0, "not")
+        {
+            return Ok(Expr::UnsupportedRow);
         }
         self.in_predicate(fields, depth, true)
     }
@@ -138,16 +146,23 @@ impl Parser {
         self.in_predicate(vec![probe], depth, false)
     }
 
-    fn comparison_input(&mut self, depth: u8, op: Token) -> Result<Candidates> {
+    fn comparison_input(&mut self, depth: u8, op: Token, multi_column: bool) -> Result<Candidates> {
+        let previous = self.row_references.take();
+        if multi_column {
+            self.row_references = Some(vec![]);
+        }
         self.outer_depth += depth + 1;
         let windows = self.qualify_windows.take();
         let query = self.query(self.query_depth + 1)?;
+        self.row_references = previous;
         self.qualify_windows = windows;
         self.outer_depth -= depth + 1;
         self.expect(Token::RParen)?;
         let result = QueryResult::default();
         self.inputs.push(Input {
             query,
+            term: 0,
+            multi_column,
             result: result.clone(),
         });
         Ok(Candidates::Query(result, op))
@@ -161,7 +176,7 @@ impl Parser {
             self.expect(Token::LParen)?;
         }
         let candidates = if !list && self.starts_query(0) {
-            self.comparison_input(depth, Token::Eq)?
+            self.comparison_input(depth, Token::Eq, probe.len() > 1)?
         } else if require_query {
             return Err("row IN requires a subquery".into());
         } else {

@@ -258,6 +258,48 @@ fn quantified_rows_check_types_and_arity_before_lookup() {
 }
 
 #[test]
+fn correlated_row_inputs_fail_before_prepared_statement_registration() {
+    let mut db = Session::default();
+    db.execute("create table outer_t(i int); create table rhs(x int,y int)")
+        .unwrap();
+    for sql in [
+        "select i, (1,10) <> any(select x,y from (values (1,null::int),(2,20)) t(x,y) where x=i) from (values (1),(2),(3)) outer_t(i) order by i",
+        "select row(a,b) <> any(select s from (values (1,row(1,null::int))) rhs(k,s) where k=lhs.a) from (values (1,1)) lhs(a,b)",
+        "select (1,2) in (select x,y from rhs where x=i) from outer_t",
+        "select (1,2) not in (select x,o.i from rhs) from outer_t o",
+        "select (1,2) < all(select x,y from rhs where x=o.i) from outer_t o",
+    ] {
+        for statement in [sql.to_owned(), format!("prepare p as {sql}")] {
+            assert_eq!(
+                db.execute_one(&statement).unwrap_err(),
+                "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+            );
+        }
+        assert_eq!(
+            db.execute_one("execute p").unwrap_err(),
+            "unknown prepared statement"
+        );
+    }
+}
+
+#[test]
+fn prepare_row_inputs_respects_local_names_and_defers_parameters() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int, j int); insert into t values (1,2);
+        prepare p as select (i,j) = any(select i,j from t where i=$1),
+            (i,j) in (select a.i,a.j from (values (1,2)) a(i,j)),
+            (i,j) > all(select i,j from (select 0 as i, 3 as j) s)
+        from t a",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p(1)").unwrap().rows,
+        [vec![Bool(true); 3]]
+    );
+}
+
+#[test]
 fn mutation_subqueries_see_the_statement_snapshot() {
     let mut db = Session::default();
     db.execute(

@@ -187,6 +187,7 @@ pub(super) enum Statement {
 #[derive(Default)]
 pub(super) struct Query {
     inputs: Vec<membership::Input>,
+    references: Vec<Vec<(Option<String>, String)>>,
     membership: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
@@ -1058,7 +1059,10 @@ impl Parser {
         let previous_depth = std::mem::replace(&mut self.query_depth, depth);
         let start = self.inputs.len();
         let mut terms = vec![];
+        let mut references = vec![];
         loop {
+            let first_input = self.inputs.len();
+            let first_ref = self.row_references.as_ref().map_or(0, Vec::len);
             if self.outer_depth > 0 && self.eat(Token::LParen) {
                 terms.push(Term::Grouped(Box::new(self.query(depth + 1)?)));
                 self.expect(Token::RParen)?;
@@ -1125,6 +1129,12 @@ impl Parser {
                     qualify: self.qualify()?,
                 });
             }
+            for input in &mut self.inputs[first_input..] {
+                input.term = terms.len() - 1;
+            }
+            if let Some(refs) = &mut self.row_references {
+                references.push(refs.split_off(first_ref));
+            }
             if !self.keyword("union") {
                 break;
             }
@@ -1162,6 +1172,7 @@ impl Parser {
         self.query_depth = previous_depth;
         Ok(Query {
             inputs: self.inputs.split_off(start),
+            references,
             membership: self.outer_depth > 0,
             terms,
             order,
@@ -1694,6 +1705,7 @@ impl Catalog {
         inserting: bool,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
+        q.check_row_inputs(self)?;
         for input in std::mem::take(&mut q.inputs) {
             input.materialize(self)?;
         }

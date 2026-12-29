@@ -14,7 +14,7 @@ pub(super) struct Parameters {
 }
 
 pub(super) enum Action {
-    Prepare(String, Template),
+    Prepare(String, Template, Option<Box<super::query::Query>>),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -99,8 +99,14 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
-            return Ok(Some(Action::Prepare(name, template)));
+            let query = match template.instantiate()?.0 {
+                Command::Sql(
+                    super::variables::Action::Statement(super::query::Statement::Read(q)),
+                    ..,
+                ) if q.has_row_inputs() => Some(Box::new(q)),
+                _ => None,
+            };
+            return Ok(Some(Action::Prepare(name, template, query)));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -139,7 +145,10 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template) => {
+            Action::Prepare(name, template, query) => {
+                if let Some(query) = query {
+                    self.with_catalog(true, |catalog, _| query.check_row_inputs(catalog))?;
+                }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {

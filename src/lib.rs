@@ -51,6 +51,7 @@ struct Catalog {
 #[derive(Default)]
 struct Parser {
     inputs: Vec<membership::Input>,
+    row_references: Option<Vec<(Option<String>, String)>>,
     query_depth: u8,
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
@@ -188,11 +189,15 @@ impl Parser {
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
-                    if self.eat(Token::Period) {
-                        Expr::Column(Some(name), self.ident()?)
+                    let (qualifier, name) = if self.eat(Token::Period) {
+                        (Some(name), self.ident()?)
                     } else {
-                        Expr::Column(None, name)
+                        (None, name)
+                    };
+                    if let Some(refs) = &mut self.row_references {
+                        refs.push((qualifier.clone(), name.clone()));
                     }
+                    Expr::Column(qualifier, name)
                 }
                 t => return Err(format!("unsupported expression {t:?}")),
             }
@@ -316,6 +321,7 @@ impl Binding {
 }
 
 enum Expr {
+    UnsupportedRow,
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
@@ -351,7 +357,7 @@ impl Expr {
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::Column(..) => false,
+            Self::Column(..) | Self::UnsupportedRow => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
@@ -374,6 +380,7 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::UnsupportedRow => return Err("unsupported row value".into()),
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -435,7 +442,7 @@ impl Expr {
     }
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
-            Self::Column(..) => unreachable!("unbound expression"),
+            Self::Column(..) | Self::UnsupportedRow => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
@@ -604,6 +611,7 @@ impl Expr {
                 }
             }
             Self::Slot(i) => Ok(row[*i].clone()),
+            Self::UnsupportedRow => Err("unsupported row value".into()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
             Self::Like(op, args) => op.eval(args, row),
