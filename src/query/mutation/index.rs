@@ -549,6 +549,23 @@ mod tests {
     }
 
     #[test]
+    fn pending_updates_follow_renames_not_reused_names() {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(k int); insert into t values (1); begin;
+                    alter table t rename to u; update u set k=2",
+        )
+        .unwrap();
+        assert!(db.execute("create index idx on u(k)").is_err());
+        db.execute(
+            "rollback; begin; drop table t; create table t(k int);
+                    insert into t values (1); update t set k=2; create index idx on t(k); commit",
+        )
+        .unwrap();
+        compare(&mut db, 2, 1);
+    }
+
+    #[test]
     fn outstanding_updates_are_column_and_transaction_scoped() {
         let mut a = Session::default();
         a.execute("create table t(k int, v int); insert into t values (1,2)")
