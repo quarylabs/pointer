@@ -93,6 +93,13 @@ impl Parser {
 }
 
 impl Definition {
+    pub(super) fn not_null(column: String) -> Self {
+        Self {
+            kind: Kind::NotNull,
+            columns: vec![column],
+        }
+    }
+
     pub(super) fn bind(self, names: &[String]) -> Result<Constraint> {
         let mut columns = vec![];
         for name in self.columns {
