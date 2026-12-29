@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-#[derive(Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 pub(crate) struct Definition {
     labels: Vec<Arc<str>>,
     positions: BTreeMap<Arc<str>, usize>,
@@ -16,9 +16,20 @@ pub(crate) type References = HashMap<String, EnumType>;
 
 // A batch is parsed up front. Resolve names against the statement snapshot,
 // including any CREATE TYPE earlier in the same batch.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[serde(from = "Arc<Definition>", into = "Arc<Definition>")]
 pub(crate) struct EnumType(Arc<OnceLock<Arc<Definition>>>);
 
+impl From<Arc<Definition>> for EnumType {
+    fn from(def: Arc<Definition>) -> Self {
+        Self(Arc::new(OnceLock::from(def)))
+    }
+}
+impl From<EnumType> for Arc<Definition> {
+    fn from(ty: EnumType) -> Self {
+        ty.definition().clone()
+    }
+}
 impl EnumType {
     fn definition(&self) -> &Arc<Definition> {
         self.0.get().expect("enum resolved before execution")
@@ -64,7 +75,7 @@ impl fmt::Display for EnumType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct EnumValue {
     pub(crate) ty: EnumType,
     index: usize,
@@ -117,7 +128,7 @@ impl Parser {
             if def.labels.is_empty() {
                 return Err("ENUM type requires at least one argument".into());
             }
-            return Ok(Type::Enum(EnumType(Arc::new(OnceLock::from(def)))));
+            return Ok(Type::Enum(EnumType::from(def)));
         }
         Type::parse(name).or_else(|_| {
             Ok(Type::Enum(
@@ -146,6 +157,19 @@ impl Parser {
 }
 
 impl Catalog {
+    pub(crate) fn enum_dependencies(&self, names: Vec<String>) -> Result<Registry> {
+        names
+            .into_iter()
+            .map(|name| {
+                let def = self
+                    .enums
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown type {name}"))?;
+                Ok((name, def.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) fn resolve_enums(&self, refs: References) -> Result<()> {
         for (name, ty) in refs {
             let def = self

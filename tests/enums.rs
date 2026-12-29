@@ -117,9 +117,17 @@ fn bad_writes_are_atomic_and_columns_keep_their_dictionary() {
     ] {
         assert!(db.execute_one(sql).is_err());
     }
-    db.execute("drop type e; drop type if exists e; create type e as enum ('new'); insert into t values ('y')").unwrap();
+    for sql in ["drop type e", "drop type if exists e"] {
+        let err = db.execute_one(sql).unwrap_err();
+        assert!(err.contains(r#"table "t" depends on type "e""#), "{err}");
+        assert_eq!(cells(&mut db, "select v, 'y'::e from t"), ["x", "y"]);
+    }
+    db.execute_one("insert into t values ('y')").unwrap();
     assert!(db.execute_one("insert into t values ('new')").is_err());
     assert_eq!(cells(&mut db, "select v from t order by v"), ["x", "y"]);
+    db.execute("drop table t; drop type e; drop type if exists e; create type e as enum ('new')")
+        .unwrap();
+    assert_eq!(cells(&mut db, "select 'new'::e"), ["new"]);
 }
 
 #[test]
@@ -177,4 +185,73 @@ fn try_cast_checks_declared_types_before_evaluating_nulls() {
         ),
         ["NULL", "NULL"]
     );
+}
+
+#[test]
+fn named_types_survive_checkpoints_and_bind_in_prepared_arguments() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create type mood as enum ('z','a');
+                create table t(v mood default 'z'::mood);
+                insert into t values ('a'), (null), ('z')",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    assert!(
+        db.execute_one("drop type mood")
+            .unwrap_err()
+            .contains("depends on type")
+    );
+    db.execute(
+        "set variable m = 'a'::mood;
+                prepare p as select v from t where v <= $1::mood order by v",
+    )
+    .unwrap();
+    assert_eq!(
+        cells(&mut db, "execute p(getvariable('m')::mood)"),
+        ["z", "a"]
+    );
+    assert_eq!(
+        cells(&mut db, "select v from t order by v"),
+        ["z", "a", "NULL"]
+    );
+    assert!(db.execute_one("execute p('bad'::mood)").is_err());
+}
+
+#[test]
+fn dependencies_follow_names_not_equal_dictionaries() {
+    let mut db = Session::default();
+    db.execute(
+        "create type e as enum ('x'); create type f as enum ('x');
+                create table t(v e, i int); create table u(v enum('x'));
+                create table copy_t as select 'x'::e as v;
+                drop type f; alter table t rename to renamed",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("drop type e")
+            .unwrap_err()
+            .contains("renamed")
+    );
+    db.execute("alter table renamed drop column v; drop type e")
+        .unwrap();
+    assert_eq!(cells(&mut db, "select v from copy_t"), ["x"]);
+}
+
+#[test]
+fn concurrent_dependency_changes_cannot_orphan_a_table() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("create type e as enum('x'); begin; drop type e")
+        .unwrap();
+    b.execute_one("create table t(v e)").unwrap();
+    assert!(a.execute_one("commit").is_err());
+    b.execute("insert into t values ('x'); drop table t")
+        .unwrap();
+    a.execute("begin; create table u(v e)").unwrap();
+    b.execute("drop type e; create type e as enum ('y')")
+        .unwrap();
+    assert!(a.execute_one("commit").is_err());
+    assert!(b.execute_one("select * from u").is_err());
+    assert_eq!(cells(&mut b, "select 'y'::e"), ["y"]);
 }
