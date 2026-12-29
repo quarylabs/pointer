@@ -347,3 +347,19 @@ fn qualify_binds_before_sequence_bearing_derived_sources() {
     assert_eq!(output.rows[0][0], BigInt(3));
     scalar(&mut s, "SELECT currval('s')", 3);
 }
+
+#[test]
+fn qualify_schema_check_does_not_consume_in_subquery() {
+    let mut s = Session::default();
+    s.execute("CREATE SEQUENCE s").unwrap();
+    let query = "SELECT nextval('s') AS n, row_number() OVER () AS r
+                 FROM (SELECT 1 AS i WHERE 1 IN (SELECT nextval('s'))) t QUALIFY";
+    assert!(
+        s.execute_one(&format!("{query} n < 3"))
+            .unwrap_err()
+            .contains("side effects")
+    );
+    let output = s.execute_one(&format!("{query} r = 1")).unwrap();
+    assert_eq!(output.rows[0][0], BigInt(2));
+    scalar(&mut s, "SELECT currval('s')", 2);
+}

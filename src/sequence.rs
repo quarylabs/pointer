@@ -351,6 +351,7 @@ impl Expr {
         match self {
             Self::Sequence(call, args) => test(call) || args.iter().any(|x| x.any_sequence(test)),
             Self::Case(case) => case.any_sequence(test),
+            Self::In(p) => p.any_sequence(test),
             Self::Coalesce(args, _) | Self::Concat(args) | Self::Like(_, args) => {
                 args.iter().any(|x| x.any_sequence(test))
             }
