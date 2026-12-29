@@ -1,6 +1,14 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn projected_source_aliases_preserve_spelling_for_regex_and_labels() {
+    let out = Session::default()
+        .execute_one(r#"UNPIVOT (SELECT * FROM (VALUES (1,2)) t("Ab",b)) ON COLUMNS('A')"#)
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(2), Text("Ab".into()), Int(1)]]);
+}
+
+#[test]
 fn postfix_unpivot_uses_the_completed_join_or_prior_unpivot() {
     let mut s = Session::default();
     for join in ["cross join (select 2 b) u", "join (select 2 b) u on true"] {
