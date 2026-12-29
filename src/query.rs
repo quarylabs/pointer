@@ -272,6 +272,7 @@ impl<C> SortKey<C> {
     }
 }
 pub(super) enum Term {
+    Grouped(Box<Query>),
     ShowTables,
     Describe(String),
     Values(Vec<Vec<Expr>>),
@@ -948,7 +949,10 @@ impl Parser {
         let start = self.inputs.len();
         let mut terms = vec![];
         loop {
-            if self.keyword("values") {
+            if self.outer_depth > 0 && self.eat(Token::LParen) {
+                terms.push(Term::Grouped(Box::new(self.query(depth + 1)?)));
+                self.expect(Token::RParen)?;
+            } else if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
                 let leading = self.parse_from_clause(depth)?;
@@ -1611,6 +1615,7 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
+                Term::Grouped(query) => self.query(*query)?,
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
