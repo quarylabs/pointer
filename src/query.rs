@@ -815,7 +815,11 @@ impl Parser {
             }
             let name = self.declared_name()?;
             if self.keyword("as") {
-                return Ok(Statement::CreateAs(name, self.query(0)?, if_missing));
+                return Ok(Statement::CreateAs(
+                    name,
+                    self.top_level_query()?,
+                    if_missing,
+                ));
             }
             if if_missing {
                 return Err("IF NOT EXISTS requires CREATE TABLE AS".into());
@@ -859,7 +863,7 @@ impl Parser {
             } else {
                 None
             };
-            let query = self.query(0)?;
+            let query = self.top_level_query()?;
             let conflict = self.conflict_clause()?;
             Ok(Statement::Insert(
                 name,
@@ -931,12 +935,21 @@ impl Parser {
                 Mutation::DropTable { if_exists },
             ))
         } else {
-            Ok(Statement::Read(self.query(0)?))
+            Ok(Statement::Read(self.top_level_query()?))
         }
     }
     fn filter(&mut self) -> Result<Option<Expr>> {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
+    fn top_level_query(&mut self) -> Result<Query> {
+        let mut query = self.query(0)?;
+        // Nested results can feed scalar assignments and order-sensitive aggregates.
+        if query.terms.len() > 1 && query.order.is_empty() {
+            query.settings = Some(self.settings.get_or_insert_default().clone());
+        }
+        Ok(query)
+    }
+
     pub(super) fn query(&mut self, depth: u8) -> Result<Query> {
         if depth > 24 {
             return Err("query depth limit".into());
@@ -1039,9 +1052,7 @@ impl Parser {
             }
         }
         Ok(Query {
-            // Nested results can feed order-sensitive accumulators and mixed-type MIN ties.
-            settings: (depth == 0 && terms.len() > 1 && order.is_empty())
-                .then(|| self.settings.get_or_insert_default().clone()),
+            settings: None,
             terms,
             order,
             limit,

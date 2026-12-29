@@ -24,6 +24,22 @@ fn settings_resolve_variables_and_named_parameters_in_a_batch() {
 }
 
 #[test]
+fn scalar_assignment_preserves_the_query_depth_budget() {
+    let mut db = Session::default();
+    let query = format!(
+        "{}select 1{}",
+        "select * from (".repeat(24),
+        ") t".repeat(24)
+    );
+    db.execute_one(&format!("set variable a=({query})"))
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select getvariable('a')").unwrap().rows,
+        [[Value::Int(1)]]
+    );
+}
+
+#[test]
 fn scalar_assignments_keep_nested_union_order() {
     let mut db = Session::default();
     db.execute(
