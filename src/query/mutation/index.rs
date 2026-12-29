@@ -137,6 +137,19 @@ fn constant(expr: &Expr) -> bool {
 }
 
 impl StoredTable {
+    pub(in crate::query) fn index_definitions(&self) -> Vec<(String, String)> {
+        self.indexes
+            .iter()
+            .flat_map(|index| {
+                let column = &self.table.data.names[index.slot];
+                index
+                    .names
+                    .iter()
+                    .map(move |name| (name.clone(), column.clone()))
+            })
+            .collect()
+    }
+
     pub(super) fn rebuild_indexes(&mut self) {
         for index in &mut self.indexes {
             index.postings = Default::default();
@@ -166,7 +179,15 @@ impl StoredTable {
         };
         let index = self.indexes.iter().find(|i| i.slot == slot)?;
         let value = expr.eval(&[]).ok()?;
-        if self.table.types[slot].common(value.ty()) == Type::Mixed {
+        let ty = self.table.types[slot];
+        // Floating comparisons round wide integers, unlike exact integer postings.
+        if matches!(ty.common(value.ty()), Type::Mixed | Type::TextList)
+            || matches!(
+                (ty, value.ty()),
+                (Type::BigInt | Type::HugeInt, Type::Float | Type::Double)
+                    | (Type::Float | Type::Double, Type::BigInt | Type::HugeInt)
+            )
+        {
             return None;
         }
         let versions = self.versions();
@@ -210,6 +231,35 @@ mod tests {
             indexed,
             check(db, &format!("select * from t where k+0={k}"), None)
         );
+    }
+
+    #[test]
+    fn upsert_and_restart_keep_index_entries_current() {
+        let mut db = Session::default().load_temporary().unwrap();
+        db.execute(
+            "create table t(id int primary key, k int); insert into t values (1,7);
+            create index idx on t(k); insert into t values (1,8),(2,8)
+            on conflict(id) do update set k=excluded.k",
+        )
+        .unwrap();
+        compare(&mut db, 7, 0);
+        compare(&mut db, 8, 2);
+        let mut db = db.restart().unwrap();
+        compare(&mut db, 8, 2);
+        db.execute("drop index idx").unwrap();
+    }
+
+    #[test]
+    fn floating_comparison_of_wide_keys_matches_scan() {
+        let mut db = Session::default();
+        db.execute("create table t(k bigint); insert into t values (9007199254740993); create index idx on t(k)").unwrap();
+        let rows = check(
+            &mut db,
+            "select * from t where k=cast(9007199254740992 as double)",
+            None,
+        );
+        assert_eq!(rows.len(), 1);
+        check(&mut db, "select * from t where k=9007199254740992", Some(0));
     }
 
     #[test]
