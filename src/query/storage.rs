@@ -19,7 +19,7 @@ struct Schema {
     types: Vec<Type>,
     defaults: Vec<(Value, Option<String>)>,
     constraints: Vec<super::constraint::Definition>,
-    indexes: Vec<(String, String)>,
+    indexes: Vec<(String, String, super::IndexMethod)>,
     count: usize,
 }
 
@@ -328,9 +328,9 @@ impl Snapshot {
                 stored.add_constraint(constraint).map_err(storage_error)?;
             }
             catalog.tables.insert(name.clone(), Arc::new(stored));
-            for (index, column) in indexes {
+            for (index, column, method) in indexes {
                 catalog
-                    .add_index(index, name.clone(), column, false)
+                    .add_index(index, name.clone(), column, false, method)
                     .map_err(storage_error)?;
             }
         }

@@ -162,8 +162,14 @@ pub(super) struct Table {
     pub(super) data: Output,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum IndexMethod {
+    Default,
+    Art(String),
+}
+
 pub(super) enum Statement {
-    CreateIndex(String, String, String, bool),
+    CreateIndex(String, String, String, bool, IndexMethod),
     DropIndex(String, bool),
     Threads(Option<Expr>),
     Create(
@@ -1552,8 +1558,8 @@ impl Catalog {
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
-            Statement::CreateIndex(name, table, column, optional) => {
-                self.add_index(name, table, column, optional)?
+            Statement::CreateIndex(name, table, column, optional, method) => {
+                self.add_index(name, table, column, optional, method)?
             }
             Statement::DropIndex(name, optional) => self.drop_index(name, optional)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),

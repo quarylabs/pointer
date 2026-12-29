@@ -47,7 +47,9 @@ result is evaluated. Numeric results widen to a common type. WHERE and WHEN
 accept numeric predicates (zero is false); JOIN ON requires booleans.
 
 `CREATE INDEX [IF NOT EXISTS] name ON table_name(column_name)` builds a
-nonunique in-memory hash index. Names on the same column share postings.
+nonunique in-memory hash index. Use `ON table_name USING ART(column_name)`
+for a path-compressed adaptive radix tree instead. Other explicit methods
+are rejected. Names on the same column and method share postings.
 Single-table equality filters against constant expressions can use it in
 SELECT, UPDATE and DELETE. SELECT can also probe the leftmost equality in
 an AND filter, then recheck the whole predicate. Other predicates scan. Duplicate keys retain row order, NULLs are omitted
@@ -59,7 +61,10 @@ supported.
 
 `SELECT * FROM duckdb_indexes()` lists one row per explicit index in the
 current snapshot, even when names share postings. Constraint keys are not
-listed. This pilot uses local INT object IDs and renders empty tags as
+listed. As in DuckDB, catalog SQL omits uppercase `USING ART` but keeps
+other spellings such as `USING ArT`, including after restart. Replaying
+SQL without a method selects Pointer's default hash index. This pilot
+uses local INT object IDs and renders empty tags as
 the text `{}` rather than a MAP.
 
 range(end), range(start, end) and range(start, end, step) exclude the end.

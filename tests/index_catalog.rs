@@ -81,6 +81,30 @@ fn optional_clause_keyword_round_trips_as_index_name() {
 }
 
 #[test]
+fn catalog_preserves_art_spelling_per_name_across_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(k int);
+         create index x on t using ART(k);
+         create index y on t using art(K);
+         create index z on t using ArT(k);
+         create index h on t(K)",
+    )
+    .unwrap();
+    let query = "select index_name, expressions, sql from duckdb_indexes() order by index_name";
+    let expected = [
+        ["h", "[K]", "CREATE INDEX h ON t(K);"],
+        ["x", "[k]", "CREATE INDEX x ON t(k);"],
+        ["y", "[K]", "CREATE INDEX y ON t USING art (K);"],
+        ["z", "[k]", "CREATE INDEX z ON t USING ArT (k);"],
+    ]
+    .map(|row| row.map(|s| Value::Text(s.into())).to_vec());
+    assert_eq!(db.execute_one(query).unwrap().rows, expected);
+    let mut db = db.restart().unwrap();
+    assert_eq!(db.execute_one(query).unwrap().rows, expected);
+}
+
+#[test]
 fn restart_preserves_each_shared_index_definition() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
