@@ -1,5 +1,6 @@
 use super::{Expr, GroupKey, HashSet, Parser, Result, Token, Value};
 use crate::Row;
+use num_traits::Zero;
 
 const DUPLICATE_PRIMARY: &str = "Constraint Error: Duplicate key violates primary key constraint";
 
@@ -166,15 +167,22 @@ impl Checks {
         for expr in &self.predicates {
             let failure =
                 |err: crate::Error| format!("Constraint Error: CHECK constraint failed ({err})");
-            let passes = match expr.eval(row).map_err(failure)? {
-                Value::Null => true,
-                Value::Bool(b) => b,
-                Value::Text(s) => matches!(
-                    s.to_ascii_lowercase().as_str(),
-                    "true" | "t" | "yes" | "y" | "on" | "1"
-                ),
-                value => value.real().map_err(failure)? != 0.0,
-            };
+            let passes =
+                match expr.eval(row).map_err(failure)? {
+                    Value::Null => true,
+                    Value::Bool(b) => b,
+                    Value::Decimal(d) => !d.coefficient.is_zero(),
+                    // DuckDB has no BIGNUM-to-BOOLEAN cast.
+                    Value::BigNum(_) => return Err(
+                        "Constraint Error: CHECK constraint failed (cannot cast BIGNUM to BOOLEAN)"
+                            .into(),
+                    ),
+                    Value::Text(s) => matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "true" | "t" | "yes" | "y" | "on" | "1"
+                    ),
+                    value => value.real().map_err(failure)? != 0.0,
+                };
             if !passes {
                 return Err("Constraint Error: CHECK constraint failed".into());
             }

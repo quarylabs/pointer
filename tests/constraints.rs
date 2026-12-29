@@ -309,3 +309,18 @@ fn malformed_check_prevents_earlier_batch_writes() {
     );
     assert!(db.execute_one("from t").unwrap().rows.is_empty());
 }
+
+#[test]
+fn exact_check_predicates_do_not_round_through_double() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x decimal(400,400) check(x), y decimal(400,0) check(y));
+                create table u(b bignum check(b))",
+    )
+    .unwrap();
+    let zeros = "0".repeat(399);
+    db.execute_one(&format!("insert into t values ('0.{zeros}1','1{zeros}')"))
+        .unwrap();
+    rejected(&mut db, "update t set x=0", "CHECK");
+    rejected(&mut db, "insert into u values (1)", "CHECK");
+}
