@@ -169,7 +169,7 @@ impl Cte {
             // Each reference reads only the preceding iteration, never the
             // accumulated output. An anti join can emit rows even on an empty anchor.
             local.bind_cte(self.name.clone(), frontier);
-            let mut next = local.scoped_query(step.clone(), catalog, false)?;
+            let mut next = local.scoped_query(step.clone(), catalog, true)?;
             if next.types.len() != result.types.len() {
                 return Err("UNION width mismatch".into());
             }
