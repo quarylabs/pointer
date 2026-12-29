@@ -86,11 +86,11 @@ impl Parser {
             }
         }
         let group = if kind == Kind::Extract && args.len() - usize::from(has_flags) == 3 {
-            let arg = &args[2];
+            let arg = &mut args[2];
             if !constant_group(arg) {
                 return Err("Group index must be a constant integer".into());
             }
-            match arg.eval(&[])? {
+            match arg.eval_constant()? {
                 Value::Null => None,
                 Value::Int(n @ 0..=9) => Some(n as usize),
                 Value::Int(_) => {
