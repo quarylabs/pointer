@@ -703,6 +703,21 @@ fn exists_prunes_derived_values_but_keeps_source_dependencies() {
 }
 
 #[test]
+fn update_scalars_read_computed_derived_values() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int, y int); insert into t values (1,0);
+         update t set x=(select x+n from (select 40+1 as n) a),
+                      y=(select n from (select 3+4 as n) b where true);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(42), Int(7)]]
+    );
+}
+
+#[test]
 fn update_skips_unused_scalar_projections_but_binds_them() {
     let mut db = Session::default();
     db.execute(

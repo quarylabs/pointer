@@ -504,7 +504,8 @@ impl Prepared {
             names,
             columns,
             rows,
-        } = if sources.len() == 1
+        } = if skip_projection
+            && sources.len() == 1
             && sources[0].joins.is_empty()
             && filter
                 .as_ref()
