@@ -395,6 +395,23 @@ enum AggregateKind {
     Product,
 }
 
+impl AggregateKind {
+    fn extreme_order(&self) -> Option<std::cmp::Ordering> {
+        match self {
+            Self::Min => Some(std::cmp::Ordering::Less),
+            Self::Max => Some(std::cmp::Ordering::Greater),
+            _ => None,
+        }
+    }
+}
+
+fn update_extreme(state: &mut Value, value: Value, better: std::cmp::Ordering) -> Result<()> {
+    if value != Value::Null && (*state == Value::Null || value.compare(state)? == better) {
+        *state = value;
+    }
+    Ok(())
+}
+
 pub(super) struct Aggregate {
     kind: AggregateKind,
     arg: Expr,
@@ -582,16 +599,7 @@ impl Aggregate {
                     state.clone().binary(&op, value)?
                 };
             }
-            Min | Max => {
-                let better = if matches!(self.kind, Min) {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Greater
-                };
-                if *state == Value::Null || value.compare(state)? == better {
-                    *state = value;
-                }
-            }
+            Min | Max => update_extreme(state, value, self.kind.extreme_order().unwrap())?,
         }
         Ok(())
     }

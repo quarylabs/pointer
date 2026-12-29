@@ -699,6 +699,7 @@ pub(crate) struct Probe {
     projection: Vec<Expr>,
     limit: usize,
     scalar_type: Option<Type>,
+    extreme: Option<std::cmp::Ordering>,
 }
 
 impl Prepared {
@@ -730,13 +731,20 @@ impl Prepared {
             [
                 Term::Select {
                     items,
+                    filter,
                     group: None,
                     qualify: None,
                     distinct: false,
                     ..
                 },
             ] => match kind {
-                Kind::Scalar => update && matches!(items.as_slice(), [Item::Expression(..)]),
+                Kind::Scalar => match items.as_slice() {
+                    [Item::Expression(..)] => update,
+                    [Item::Aggregate(agg, _)] => {
+                        agg.kind.extreme_order().is_some() && filter.is_some()
+                    }
+                    _ => false,
+                },
                 Kind::Exists => items.iter().all(|item| {
                     matches!(
                         item,
@@ -819,9 +827,14 @@ impl Prepared {
             catalog.scan_sources(sources)?
         };
         let mut projection = vec![];
+        let mut extreme = None;
         for item in items {
             match item {
                 Item::Expression(expr, _) => projection.push(expr),
+                Item::Aggregate(agg, _) => {
+                    extreme = agg.kind.extreme_order();
+                    projection.push(agg.arg);
+                }
                 Item::Star if names.iter().any(|b| b.visible.is_some()) => (),
                 Item::QualifiedStar(table)
                     if names.iter().any(|b| b.table.as_ref() == Some(&table)) =>
@@ -837,6 +850,7 @@ impl Prepared {
             width,
             filter,
             projection,
+            extreme,
             scalar_type: (kind == Kind::Scalar).then_some(Type::Null),
             limit: query
                 .limit
@@ -954,7 +968,19 @@ impl Prepared {
 impl Probe {
     fn bound(&self, names: &[crate::Binding], columns: &[Type]) -> Result<Self> {
         let mut probe = self.clone();
-        for expr in probe.filter.iter_mut().chain(&mut probe.projection) {
+        if let Some(filter) = &mut probe.filter {
+            filter.bind(names, columns)?;
+        }
+        // Only the predicate can correlate. An outer-only aggregate argument
+        // would belong to a different query level.
+        let (names, columns) = if self.extreme.is_some() {
+            // FULL JOIN USING adds coalesced slots without adding names.
+            let local = names.partition_point(|b| b.slot < self.width);
+            (&names[..local], &columns[..self.width])
+        } else {
+            (names, columns)
+        };
+        for expr in &mut probe.projection {
             expr.bind(names, columns)?;
         }
         if probe.scalar_type.is_some() {
@@ -992,7 +1018,9 @@ impl Probe {
             if self.matches(row)? {
                 if !skip_projection {
                     let projected = self.projection[0].eval(row)?;
-                    if count == 0 {
+                    if let Some(order) = self.extreme {
+                        super::update_extreme(&mut value, projected, order)?;
+                    } else if count == 0 {
                         value = projected;
                     }
                 }
@@ -1001,7 +1029,7 @@ impl Probe {
         }
         let count = count.min(self.limit);
         if let Some(ty) = self.scalar_type {
-            if !skip_projection && count > 1 {
+            if self.extreme.is_none() && !skip_projection && count > 1 {
                 return Err(TOO_MANY.into());
             }
             Prepared::scalar(ty, if count == 0 { Value::Null } else { value })
@@ -1033,18 +1061,30 @@ impl Probe {
             if !self.matches(row)? {
                 continue;
             }
-            let Some(ty) = self.scalar_type else {
+            if self.scalar_type.is_none() {
                 return Ok(Value::Bool(true));
-            };
+            }
+            if let Some(order) = self.extreme {
+                super::update_extreme(
+                    result.get_or_insert(Value::Null),
+                    self.projection[0].eval(row)?,
+                    order,
+                )?;
+                // LIMIT applies to the aggregate row, not its inputs.
+                continue;
+            }
             if result.is_some() {
                 return Err(TOO_MANY.into());
             }
-            result = Some(coerce(self.projection[0].eval(row)?, ty)?);
+            result = Some(self.projection[0].eval(row)?);
             if self.limit == 1 {
                 break;
             }
         }
-        Ok(result.unwrap_or(empty))
+        match (result, self.scalar_type) {
+            (Some(value), Some(ty)) => coerce(value, ty),
+            _ => Ok(empty),
+        }
     }
 }
 
