@@ -5,6 +5,16 @@ fn csv(text: &'static str) -> Session {
 }
 
 #[test]
+fn skipped_ctas_still_checks_auto_detected_width() {
+    let mut db = csv("1\n2\n");
+    db.execute_one("create table t(i int)").unwrap();
+    let sql = "create table if not exists t as from read_csv('test', columns={'i':'int','j':'int'}, header=false";
+    assert!(db.execute_one(&format!("{sql})")).is_err());
+    db.execute_one(&format!("{sql}, auto_detect=false)"))
+        .unwrap();
+}
+
+#[test]
 fn skipped_ctas_binds_declared_columns_without_converting_csv_rows() {
     let mut db = csv("bad\n");
     db.execute_one("create table t(i int)").unwrap();
