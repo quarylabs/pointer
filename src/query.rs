@@ -610,6 +610,7 @@ impl Input<'_> {
         let existence = matches!(kind, Join::Semi | Join::Anti);
         let mut predicates = vec![];
         let mut coalesce = vec![];
+        let mut declared_rowid = None;
         self.columns.extend_from_slice(&right.columns);
         match condition {
             Condition::Cross => (),
@@ -624,6 +625,9 @@ impl Input<'_> {
                         Token::Eq,
                         Box::new(Expr::Slot(r)),
                     ));
+                    if !existence && self.names[li].hidden && !right.names[ri].hidden {
+                        declared_rowid = Some((li, left_names + ri));
+                    }
                     right.names[ri].visible = None;
                     if kind == Join::Right {
                         self.names[li].visible = Some(r);
@@ -641,6 +645,10 @@ impl Input<'_> {
         }
         self.names
             .extend(right.names.into_iter().map(|b| b.offset(left_width)));
+        // Keep the merged key at the declared column's position in *.
+        if let Some((left, right)) = declared_rowid {
+            self.names[right].visible = self.names[left].visible.take();
+        }
         for expr in &mut predicates {
             expr.bind(&self.names, &self.columns)?;
         }

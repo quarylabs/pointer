@@ -263,3 +263,22 @@ fn restart_preserves_gaps_and_allocation_after_a_trailing_delete() {
         [vec![BigInt(1), Int(2)], vec![BigInt(3), Int(4)]]
     );
 }
+
+#[test]
+fn using_keeps_the_declared_rowid_at_its_star_position() {
+    let mut db = Session::default();
+    db.execute(
+        "create table a(i int); insert into a values(3),(2);
+        create table b(j int,rowid int);insert into b values(7,0)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select * from a right join b using(rowid)")
+        .unwrap();
+    assert_eq!(out.names, ["i", "j", "rowid"]);
+    assert_eq!(out.rows, [vec![Int(3), Int(7), Int(0)]]);
+    let out = db
+        .execute_one("select *,b.rowid from a left join b using(rowid) order by i")
+        .unwrap();
+    assert_eq!(out.rows[0], [Int(2), Null, BigInt(1), Null]);
+}
