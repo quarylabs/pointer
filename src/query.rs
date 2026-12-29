@@ -260,6 +260,8 @@ impl NullOrder {
 }
 
 enum SortColumn {
+    GroupExpr(Box<Expr>),
+    GroupKey(usize),
     All,
     Name(String),
     Position(usize),
@@ -268,6 +270,8 @@ enum SortColumn {
 impl SortKey {
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
+            SortColumn::GroupExpr(_) => return Err("unbound grouping expression".into()),
+            SortColumn::GroupKey(i) => *i,
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
@@ -1164,6 +1168,16 @@ impl Parser {
             loop {
                 let column = if order.is_empty() && self.keyword("all") {
                     SortColumn::All
+                } else if matches!(terms.as_slice(), [Term::Select { group: Some(_), .. }]) {
+                    match self.expr(0, 0)? {
+                        Expr::Column(None, name) => SortColumn::Name(name),
+                        Expr::Literal(v) if v.ty().integer() => SortColumn::Position(
+                            v.integer()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or("invalid ORDER BY position")?,
+                        ),
+                        expr => SortColumn::GroupExpr(Box::new(expr)),
+                    }
                 } else if matches!(self.peek(), Token::Number(..)) {
                     SortColumn::Position(self.nonnegative_integer()?)
                 } else {
@@ -1833,13 +1847,21 @@ impl Catalog {
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
-                    let mut table = self.select(items, sources, filter, group, qualify, prior)?;
+                    let mut table = self.select(
+                        items,
+                        sources,
+                        filter,
+                        group,
+                        qualify,
+                        (prior, &mut q.order),
+                    )?;
                     if distinct {
                         has_distinct = true;
                         let mut seen = HashSet::new();
                         table.data.rows.retain(|row| {
                             seen.insert(
                                 row.iter()
+                                    .take(table.data.names.len())
                                     .zip(&table.types)
                                     .map(|(value, &ty)| GroupKey::typed(value, ty))
                                     .collect::<Vec<_>>(),
@@ -1901,6 +1923,12 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        if types.len() > result.names.len() {
+            types.truncate(result.names.len());
+            for row in &mut result.rows {
+                row.truncate(result.names.len());
+            }
+        }
         if let Some(aliases) = outer_aliases {
             aliases.extend(branches);
         }
@@ -2023,7 +2051,7 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        prior_rows: usize,
+        (prior_rows, order): (usize, &mut [SortKey]),
     ) -> Result<Table> {
         let mut types = vec![];
         for item in &items {
@@ -2177,6 +2205,32 @@ impl Catalog {
                 group_output = None;
             } else {
                 group = Some(std::mem::replace(&mut exprs[i], Expr::Literal(Value::Null)));
+            }
+        }
+        let mut key_outputs: Vec<_> = group_output.into_iter().collect();
+        if let Some(key) = &group
+            && !matches!(key, Expr::Slot(_))
+        {
+            for (i, expr) in exprs.iter_mut().enumerate() {
+                if !matches!(expr, Expr::Literal(_)) && expr.same_group_expr(key) {
+                    *expr = Expr::Literal(Value::Null);
+                    key_outputs.push(i);
+                }
+            }
+            for sort in order {
+                if let SortColumn::GroupExpr(expr) = &mut sort.column {
+                    expr.bind(&names, &columns)?;
+                    if !expr.same_group_expr(key) {
+                        return Err("ungrouped expression in ORDER BY".into());
+                    }
+                    // Keep a non-projected computed key outside the visible schema.
+                    if key_outputs.is_empty() {
+                        key_outputs.push(exprs.len());
+                        exprs.push(Expr::Literal(Value::Null));
+                        types.push(key.ty(&columns));
+                    }
+                    sort.column = SortColumn::GroupKey(key_outputs[0]);
+                }
             }
         }
         let group_slot = match &group {
@@ -2335,7 +2389,7 @@ impl Catalog {
                             out.rows.push(project(&widened)?);
                         } else {
                             let mut output = project(row)?;
-                            if let Some(i) = group_output {
+                            for &i in &key_outputs {
                                 output[i] = value.clone();
                             }
                             out.rows.push(output);
