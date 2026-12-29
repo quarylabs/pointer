@@ -194,6 +194,18 @@ fn calendar_defaults_and_typed_dates_survive_restart() {
 }
 
 #[test]
+fn described_calendar_default_keeps_variable_date_typed() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable dt = date '2024-02-01';
+         create table t(d date default last_day(getvariable('dt')))",
+    )
+    .unwrap();
+    let default = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(row(&format!("select {default}")), ["2024-02-29"]);
+}
+
+#[test]
 fn calendar_calls_bind_visible_aliases() {
     assert_eq!(
         row("select date 'epoch' as d qualify row_number() over () = 1 and year(d) = 1970"),
