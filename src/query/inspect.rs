@@ -13,7 +13,7 @@ impl Query {
             if let [source] = sources.as_slice()
                 && source.joins.is_empty()
                 && let super::Relation::Table(name, ..) = &source.first.relation
-                && let Some(table) = catalog.tables.get(name)
+                && let Some(table) = catalog.lookup_table(name)
             {
                 for item in items {
                     match item {
@@ -60,7 +60,8 @@ impl Catalog {
         let mut names: Vec<_> = if self.schema_only {
             vec![]
         } else {
-            self.tables
+            self.selected_catalog()
+                .tables
                 .iter()
                 .filter(|(name, _)| name.schema.as_ref() == "main")
                 .map(|(_, t)| t.display_name.clone())
@@ -91,8 +92,7 @@ impl Catalog {
             rows: vec![],
         };
         let stored = self
-            .tables
-            .get(name)
+            .lookup_table(name)
             .ok_or_else(|| format!("Catalog Error: Table with name {name} does not exist!"))?;
         let types = vec![Type::Text; data.names.len()];
         if self.schema_only {

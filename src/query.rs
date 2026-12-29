@@ -165,21 +165,95 @@ pub(super) struct Table {
 
 #[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) struct TableName {
+    // Resolved before storage; catalog-local keys never carry a database.
+    #[serde(skip)]
+    catalog: Option<Box<str>>,
     schema: Box<str>,
     table: Box<str>,
 }
 
 impl std::fmt::Display for TableName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.schema.as_ref() != "main" {
+        if let Some(db) = &self.catalog {
+            write!(f, "{db}.")?;
+        }
+        if self.schema.as_ref() != "main" || self.catalog.is_some() {
             write!(f, "{}.", self.schema)?;
         }
         f.write_str(&self.table)
     }
 }
 
+impl TableName {
+    // Three parts always identify a database. Two parts identify one only
+    // when the prefix was resolved as a catalog at statement start.
+    pub(super) fn resolve<'a>(
+        &'a self,
+        is_catalog: impl FnOnce(&str) -> bool,
+    ) -> (Option<&'a str>, Cow<'a, Self>) {
+        let mut key = Cow::Borrowed(self);
+        let db = if let Some(db) = &self.catalog {
+            key.to_mut().catalog = None;
+            Some(db.as_ref())
+        } else if is_catalog(&self.schema) {
+            key.to_mut().schema = "main".into();
+            Some(self.schema.as_ref())
+        } else {
+            None
+        };
+        (db, key)
+    }
+
+    fn qualifier(&self, db: &str) -> crate::Qualifier {
+        crate::Qualifier {
+            catalog: Some(db.to_ascii_lowercase().into()),
+            schema: Some(self.schema.clone()),
+            table: self.table.clone(),
+        }
+    }
+}
+
+impl Statement {
+    pub(super) fn target(&mut self) -> Option<&mut TableName> {
+        match self {
+            Self::Create(n, ..)
+            | Self::CreateAs(n, ..)
+            | Self::Insert(n, ..)
+            | Self::Mutate(n, ..) => Some(n),
+            _ => None,
+        }
+    }
+}
+
 impl Catalog {
-    fn has_schema(&self, schema: &str) -> bool {
+    fn source<'a, 'n>(&'a self, name: &'n TableName) -> (&'a Self, Cow<'n, TableName>) {
+        let Some(scope) = &self.scope else {
+            return (self, Cow::Borrowed(name));
+        };
+        let (db, key) =
+            name.resolve(|prefix| scope.others.contains_key(prefix) || scope.target == prefix);
+        (
+            scope
+                .others
+                .get(db.unwrap_or(&scope.selected))
+                .unwrap_or(self),
+            key,
+        )
+    }
+
+    fn selected_catalog(&self) -> &Self {
+        self.scope
+            .as_ref()
+            .and_then(|s| s.others.get(&s.selected))
+            .unwrap_or(self)
+    }
+
+    fn lookup_table(&self, name: &TableName) -> Option<&Arc<StoredTable>> {
+        let (catalog, key) = self.source(name);
+        catalog.tables.get(key.as_ref())
+    }
+
+    pub(super) fn has_schema(&self, schema: &str) -> bool {
         schema == "main" || self.schemas.contains(schema)
     }
 
@@ -736,11 +810,14 @@ struct Source {
     columns: Vec<String>,
 }
 impl Source {
-    fn schema(&self) -> Option<&str> {
-        match &self.relation {
-            Relation::Table(name) if self.alias.is_none() => Some(&name.schema),
-            _ => None,
+    fn binding(&self, catalog: &Catalog) -> Option<crate::Qualifier> {
+        if self.alias.is_none()
+            && let Relation::Table(name) = &self.relation
+        {
+            let (db, key) = catalog.source(name);
+            return Some(key.qualifier(db.database_name()));
         }
+        self.qualifier().map(crate::Qualifier::local)
     }
 
     fn qualifier(&self) -> Option<&str> {
@@ -949,12 +1026,27 @@ impl Parser {
     }
     fn declared_table(&mut self) -> Result<TableName> {
         let first = self.declared_name()?;
-        let (schema, table) = if self.eat(Token::Period) {
-            (first.to_ascii_lowercase().into(), self.declared_name()?)
+        let (catalog, schema, table) = if self.eat(Token::Period) {
+            let prefix = first.to_ascii_lowercase();
+            let second = self.declared_name()?;
+            if self.eat(Token::Period) {
+                self.prefixes
+                    .push(crate::attachment::Prefix::Catalog(prefix.clone()));
+                (
+                    Some(prefix.into()),
+                    second.to_ascii_lowercase().into(),
+                    self.declared_name()?,
+                )
+            } else {
+                self.prefixes
+                    .push(crate::attachment::Prefix::Either(prefix.clone()));
+                (None, prefix.into(), second)
+            }
         } else {
-            ("main".into(), first)
+            (None, "main".into(), first)
         };
         Ok(TableName {
+            catalog,
             schema,
             table: table.into(),
         })
@@ -1061,24 +1153,6 @@ impl Parser {
                 }
             }
             let sources = self.parse_from_clause(0)?;
-            if !sources.is_empty() {
-                let target = match alias.as_deref() {
-                    Some(alias) => (None, alias),
-                    None => (Some(name.schema.as_ref()), name.table.as_ref()),
-                };
-                let mut names = HashSet::from([target]);
-                for item in &sources {
-                    for source in
-                        std::iter::once(&item.first).chain(item.joins.iter().map(|(_, s, _)| s))
-                    {
-                        if let Some(q) = source.qualifier()
-                            && !names.insert((source.schema(), q))
-                        {
-                            return Err(format!("duplicate table alias {q}"));
-                        }
-                    }
-                }
-            }
             Ok(Statement::Mutate(
                 name,
                 Mutation::Update {
@@ -1570,7 +1644,7 @@ impl Catalog {
         if !from.joins.is_empty() || !from.first.columns.is_empty() {
             return None;
         }
-        let table = &self.tables.get(name)?.table;
+        let table = &self.lookup_table(name)?.table;
         let rows = &table.data.rows;
         if rows.len() > MAX_PRODUCT_ROWS {
             return None;
@@ -1737,6 +1811,10 @@ impl Catalog {
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
                 let data = self.query_for_destination(q, true, None)?.data;
+                let target = alias.map_or_else(
+                    || name.qualifier(self.database_name()),
+                    crate::Qualifier::local,
+                );
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1745,13 +1823,7 @@ impl Catalog {
                     rows,
                     updates,
                     output,
-                } = table.prepare_insert(
-                    alias.as_deref().unwrap_or(&name.table),
-                    columns,
-                    data,
-                    conflict,
-                    returning,
-                )?;
+                } = table.prepare_insert(&target, columns, data, conflict, returning)?;
                 if !updates.is_empty() {
                     Arc::make_mut(table).apply_upsert_updates(updates);
                 }
@@ -1808,7 +1880,7 @@ impl Catalog {
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
             && let Some(name) = q.direct_scan()
-            && let Some(stored) = self.tables.get(name)
+            && let Some(stored) = self.lookup_table(name)
         {
             let table = &stored.table;
             let rows = &table.data.rows;
@@ -1974,15 +2046,11 @@ impl Catalog {
         Ok(table)
     }
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
-        let qualifier = source.qualifier().map(|table| super::Qualifier {
-            schema: source.schema().map(Into::into),
-            table: table.into(),
-        });
+        let qualifier = source.binding(self);
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
                 &self
-                    .tables
-                    .get(&n)
+                    .lookup_table(&n)
                     .ok_or_else(|| format!("unknown table {n}"))?
                     .table,
             ),
@@ -1991,7 +2059,7 @@ impl Catalog {
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
-            Relation::DatabaseSize => Cow::Owned(self.database_size()?),
+            Relation::DatabaseSize => Cow::Owned(self.selected_catalog().database_size()?),
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;

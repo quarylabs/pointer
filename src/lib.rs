@@ -45,6 +45,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    scope: Option<Box<attachment::Scope>>,
     attached_name: Option<String>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
@@ -55,6 +56,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    prefixes: Vec<attachment::Prefix>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -195,12 +197,19 @@ impl Parser {
                     if self.eat(Token::Period) {
                         let second = self.ident()?;
                         if self.eat(Token::Period) {
+                            let third = self.ident()?;
+                            let (catalog, schema, table, column) = if self.eat(Token::Period) {
+                                (Some(name.into()), second, third, self.ident()?)
+                            } else {
+                                (None, name, second, third)
+                            };
                             Expr::Column(
                                 Some(Qualifier {
-                                    schema: Some(name.into()),
-                                    table: second.into(),
+                                    catalog,
+                                    schema: Some(schema.into()),
+                                    table: table.into(),
                                 }),
-                                self.ident()?,
+                                column,
                             )
                         } else {
                             Expr::Column(Some(Qualifier::local(name)), second)
@@ -273,8 +282,9 @@ impl Parser {
         Ok(left)
     }
 }
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq, Hash)]
 struct Qualifier {
+    catalog: Option<Box<str>>,
     schema: Option<Box<str>>,
     table: Box<str>,
 }
@@ -282,6 +292,7 @@ struct Qualifier {
 impl Qualifier {
     fn local(table: impl Into<Box<str>>) -> Self {
         Self {
+            catalog: None,
             schema: None,
             table: table.into(),
         }
@@ -339,8 +350,14 @@ impl Binding {
             return self.visible;
         };
         let source = self.table.as_ref()?;
-        (q.table == source.table && (q.schema.is_none() || q.schema == source.schema))
-            .then_some(self.slot)
+        (q.table == source.table
+            && match &q.catalog {
+                Some(_) => q.catalog == source.catalog && q.schema == source.schema,
+                None => {
+                    q.schema.is_none() || q.schema == source.schema || q.schema == source.catalog
+                }
+            })
+        .then_some(self.slot)
     }
 }
 
