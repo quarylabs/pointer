@@ -276,7 +276,9 @@ impl SortKey {
                 let mut slot = None;
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
-                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
+                        if n.eq_ignore_ascii_case(name)
+                            && slot.replace(i).is_some_and(|old| old != i)
+                        {
                             return Err(format!("ambiguous ORDER BY column {name}"));
                         }
                     }
@@ -2123,7 +2125,11 @@ impl Catalog {
                 Item::SortRowId(index) => {
                     let key = &mut order[index];
                     let qualifier = match &key.column {
-                        SortColumn::Name(n) if !out.names.contains(n) => None,
+                        SortColumn::Name(n)
+                            if !out.names.iter().any(|alias| alias.eq_ignore_ascii_case(n)) =>
+                        {
+                            None
+                        }
                         SortColumn::QualifiedRowId(table) => Some(table.clone()),
                         _ => continue,
                     };

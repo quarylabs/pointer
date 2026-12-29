@@ -296,3 +296,14 @@ fn delete_returning_can_read_the_old_id_but_updates_cannot() {
     assert_eq!(out.names, ["rowid", "i"]);
     assert_eq!(out.rows, [vec![BigInt(1), Int(2)]]);
 }
+
+#[test]
+fn ranking_alias_wins_over_hidden_sort_key_case_insensitively() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values(2),(1)")
+        .unwrap();
+    let out = db
+        .execute_one("select i,row_number() over(order by i) as ROWID from t order by rowid")
+        .unwrap();
+    assert_eq!(out.rows[0][0], Int(1));
+}
