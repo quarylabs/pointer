@@ -344,6 +344,7 @@ impl Snapshot {
             default_null_order: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,
+            temporary_sequences: Default::default(),
         })
     }
 }

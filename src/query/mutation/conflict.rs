@@ -71,6 +71,7 @@ impl Parser {
 impl StoredTable {
     pub(super) fn upsert(
         &self,
+        defaults: &[std::sync::Arc<Expr>],
         name: &str,
         clause: ConflictClause,
         rows: Vec<Row>,
@@ -157,7 +158,7 @@ impl StoredTable {
                 for (slot, expr) in &assignments {
                     updated[*slot] = expr
                         .as_ref()
-                        .unwrap_or(&self.defaults[*slot])
+                        .unwrap_or(&defaults[*slot])
                         .eval(&input)?
                         .cast(self.table.types[*slot])?;
                 }

@@ -993,13 +993,22 @@ impl Parser {
     }
     pub(super) fn statement(&mut self) -> Result<Statement> {
         if self.keyword("create") {
-            if self.keyword("sequence") {
-                return self.create_sequence(false);
-            }
-            if self.keyword("or") {
+            let replace = self.keyword("or");
+            if replace {
                 self.require("replace")?;
+            }
+            let local = usize::from(self.at_keyword(0, "local"));
+            if (self.at_keyword(local, "temporary") || self.at_keyword(local, "temp"))
+                && self.at_keyword(local + 1, "sequence")
+            {
+                self.keyword("local");
+                self.tokens.next();
                 self.require("sequence")?;
-                return self.create_sequence(true);
+                return self.create_sequence(replace, true);
+            }
+            if replace || self.at_keyword(0, "sequence") {
+                self.require("sequence")?;
+                return self.create_sequence(replace, false);
             }
             self.require("table")?;
             let if_missing = matches!(self.tokens.as_slice().get(1), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("not"))
@@ -1663,6 +1672,7 @@ impl Catalog {
     pub(super) fn run(
         &mut self,
         stmt: Statement,
+        temporary: &mut super::sequence::Registry,
         mut pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
         if let Some(slot) = &mut pending
@@ -1680,7 +1690,7 @@ impl Catalog {
             }
         }
         match stmt {
-            Statement::Sequence(ddl) => self.sequence_ddl(ddl)?,
+            Statement::Sequence(ddl) => self.sequence_ddl(temporary, ddl)?,
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, if_missing) => {
@@ -1739,7 +1749,7 @@ impl Catalog {
                 let defaults = defaults
                     .into_iter()
                     .zip(&types)
-                    .map(|(expr, ty)| mutation::default_value(expr, *ty))
+                    .map(|(expr, ty)| mutation::default_value(expr, *ty, self.checkpoint.is_some()))
                     .collect::<Result<_>>()?;
                 let table = Table {
                     types,
@@ -1766,26 +1776,22 @@ impl Catalog {
                     .get(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
                 let slots = target.insert_slots(columns)?;
-                let defaults = slots
-                    .iter()
-                    .map(|&i| target.defaults[i].as_ref())
-                    .collect::<Vec<_>>();
+                let bound = self.insert_defaults(&target.defaults, temporary)?;
+                let defaults = slots.iter().map(|&i| bound[i].as_ref()).collect::<Vec<_>>();
                 let data = self.query_for_destination(q, Some(&defaults), None)?.data;
-                let table = self
-                    .tables
-                    .get_mut(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?;
                 let mutation::PreparedInsert {
                     rows,
                     updates,
                     output,
-                } = table.prepare_insert(
+                } = target.prepare_insert(
+                    &bound,
                     alias.as_deref().unwrap_or(&name),
                     slots,
                     data,
                     conflict,
                     returning,
                 )?;
+                let table = self.tables.get_mut(&name).unwrap();
                 if !updates.is_empty() {
                     Arc::make_mut(table).apply_upsert_updates(updates);
                 }

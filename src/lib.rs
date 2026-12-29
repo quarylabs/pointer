@@ -39,6 +39,7 @@ pub struct Session {
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
+    temporary_sequences: sequence::Registry,
 }
 
 #[derive(Clone, Default)]
@@ -384,25 +385,35 @@ impl Expr {
         input_width: usize,
         columns: &[Type],
     ) -> Result<()> {
+        self.bind_inner(names, aliases, offset, input_width, columns, None)
+    }
+    fn bind_inner(
+        &mut self,
+        names: &[Binding],
+        aliases: &mut [query::SelectAlias],
+        offset: usize,
+        input_width: usize,
+        columns: &[Type],
+        sequences: Option<(&sequence::Registry, &sequence::Registry)>,
+    ) -> Result<()> {
+        if let (Self::Sequence(call, _), Some((shared, temporary))) = (&mut *self, sequences) {
+            *call = call.rebind(shared, temporary)?;
+        }
+        let mut bind =
+            |x: &mut Expr| x.bind_inner(names, aliases, offset, input_width, columns, sequences);
         match self {
-            Self::In(p) => p.bind(
-                |x| x.bind_scope(names, aliases, offset, input_width, columns),
-                columns,
-            )?,
-            Self::Case(case) => case.bind(
-                |x| x.bind_scope(names, aliases, offset, input_width, columns),
-                columns,
-            )?,
+            Self::In(p) => p.bind(bind, columns)?,
+            Self::Case(case) => case.bind(bind, columns)?,
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    bind(arg)?;
                 }
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
             Self::Regex(call) => {
                 call.bind_pattern()?;
                 for arg in &mut call.args {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    bind(arg)?;
                 }
             }
             Self::Column(qualifier, name) => {
@@ -430,20 +441,20 @@ impl Expr {
             }
             Self::Sequence(_, args) | Self::Concat(args) | Self::Like(_, args) => {
                 for arg in args {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    bind(arg)?;
                 }
             }
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?
+                bind(x)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_scope(names, aliases, offset, input_width, columns)?;
+                    bind(x)?;
                 }
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.bind_scope(names, aliases, offset, input_width, columns)?;
-                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                bind(l)?;
+                bind(r)?;
             }
             _ => {}
         }

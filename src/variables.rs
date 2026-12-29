@@ -192,9 +192,9 @@ impl Session {
             Action::Statement(stmt) => {
                 return self.with_catalog(
                     matches!(stmt, Statement::Read(_)),
-                    |catalog, pending| {
-                        catalog.resolve_sequences(calls)?;
-                        catalog.run(stmt, pending)
+                    |catalog, temporary, pending| {
+                        catalog.resolve_sequences(temporary, calls)?;
+                        catalog.run(stmt, temporary, pending)
                     },
                 );
             }
@@ -202,15 +202,15 @@ impl Session {
                 self.variables.remove(&name);
             }
             Action::Set(name, mut expr) => {
-                let value = self.with_catalog(true, |catalog, _| {
-                    catalog.resolve_sequences(calls)?;
+                let value = self.with_catalog(true, |catalog, temporary, _| {
+                    catalog.resolve_sequences(temporary, calls)?;
                     expr.eval_constant()
                 })?;
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self.with_catalog(true, |catalog, _| {
-                    catalog.resolve_sequences(calls)?;
+                let mut table = self.with_catalog(true, |catalog, temporary, _| {
+                    catalog.resolve_sequences(temporary, calls)?;
                     catalog.query(query)
                 })?;
                 let mut output = table.data;

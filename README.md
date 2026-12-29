@@ -188,9 +188,13 @@ For example, `CREATE SEQUENCE s START 100 INCREMENT 2; SELECT nextval('s') FROM 
 returns 100 and 102. The name must be constant. NEXTVAL, CURRVAL and SETVAL
 return BIGINT. Sequence calls in column defaults run when the default is used;
 drop dependent defaults before dropping or replacing a sequence.
-DDL rolls back, but changes to an existing counter are visible to other
-connections immediately and survive rollback. Checkpoint-backed databases reject CREATE SEQUENCE. No temporary sequences, custom
-schemas, CASCADE or disk persistence.
+DDL rolls back, but changes to an existing counter survive rollback. Regular
+counters are visible to other connections immediately. CREATE TEMP[ORARY]
+SEQUENCE creates a connection-local counter that shadows a regular one even
+for main.s; use memory.s or temp.s to select a catalog explicitly. INSERT
+resolves sequence defaults in the inserting connection. Checkpoint-backed
+databases allow temporary sequences but not regular sequences or stored
+sequence defaults. No custom schemas, CASCADE or sequence persistence.
 
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted

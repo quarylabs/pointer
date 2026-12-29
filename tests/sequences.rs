@@ -521,3 +521,128 @@ fn invalid_set_pagination_does_not_cancel_earlier_commit() {
         scalar(&mut peer, "select count(*) from t", 1);
     }
 }
+
+#[test]
+fn temporary_shadowing_and_qualified_calls() {
+    let mut s = Session::default();
+    s.execute(
+        "create sequence s start 100;
+        prepare q as select nextval('s');
+        create temporary sequence main.S minvalue 3 maxvalue 5 start with 4 cycle;
+        create temp sequence if not exists s start 40",
+    )
+    .unwrap();
+    assert!(s.execute_one("create temp sequence s").is_err());
+    assert!(s.execute_one("create sequence temp.x").is_err());
+    assert!(s.execute_one("create temp sequence memory.x").is_err());
+    scalar(&mut s, "execute q", 4);
+    assert_eq!(
+        s.execute_one("select nextval('main.s'),nextval('temp.main.s'),nextval('memory.s')")
+            .unwrap()
+            .rows,
+        [vec![BigInt(5), BigInt(3), BigInt(100)]]
+    );
+    s.execute("create or replace sequence s start 200").unwrap();
+    scalar(&mut s, "select currval('temp.s')", 3);
+    scalar(&mut s, "select nextval('memory.main.s')", 200);
+    s.execute("drop sequence main.s; drop sequence if exists temp.s")
+        .unwrap();
+    assert!(s.execute_one("select nextval('temp.s')").is_err());
+    scalar(&mut s, "execute q", 201);
+}
+
+#[test]
+fn temporary_ddl_rolls_back_but_existing_counters_do_not() {
+    let mut s = Session::default();
+    s.execute("begin; create local temporary sequence temp.s; commit; begin")
+        .unwrap();
+    scalar(&mut s, "select nextval('s')", 1);
+    scalar(&mut s, "select setval('s', 10, false)", 10);
+    s.execute("create or replace temp sequence s start 30")
+        .unwrap();
+    scalar(&mut s, "select nextval('s')", 30);
+    s.execute("drop sequence s; create temp sequence x; rollback")
+        .unwrap();
+    assert!(s.execute_one("select currval('x')").is_err());
+    assert!(s.execute_one("select nextval('x')").is_err());
+    scalar(&mut s, "select currval('s')", 1);
+    scalar(&mut s, "select nextval('s')", 10);
+    let mut other = s.connect();
+    s.execute("begin; drop sequence s; create sequence shared")
+        .unwrap();
+    other.execute("create sequence shared").unwrap();
+    assert!(s.execute_one("commit").is_err());
+    scalar(&mut s, "select nextval('s')", 11);
+}
+
+#[test]
+fn concurrent_connections_never_publish_temporary_counters() {
+    let mut db = Session::default();
+    db.execute("create sequence s start 100; create temp sequence private_seq")
+        .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for start in [10, 20] {
+            let mut conn = db.connect();
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                assert!(conn.execute_one("select nextval('private_seq')").is_err());
+                conn.execute(&format!("begin; create temp sequence s start {start}"))
+                    .unwrap();
+                conn.execute("commit").unwrap();
+                scalar(&mut conn, "select nextval('s')", start);
+                scalar(&mut conn, "select setval('s', 42)", 42);
+                scalar(&mut conn, "select nextval('s')", 43);
+            });
+        }
+    });
+    let mut survivor = db.connect();
+    drop(db);
+    assert!(
+        survivor
+            .execute_one("select nextval('private_seq')")
+            .is_err()
+    );
+    scalar(&mut survivor, "select nextval('s')", 100);
+}
+
+#[test]
+fn defaults_follow_the_inserting_connection_without_leaking_dependencies() {
+    let mut a = Session::default();
+    a.execute(
+        "create sequence s start 100;
+        create table t(k int primary key, i bigint default nextval('s'));
+        create temp sequence s start 10;
+        create table u(k int, i bigint default case when true then nextval('s') else 0 end)",
+    )
+    .unwrap();
+    let mut b = a.connect();
+    scalar(&mut a, "insert into t(k) values (1) returning i", 10);
+    scalar(&mut b, "insert into u values (1,default) returning i", 100);
+    scalar(
+        &mut a,
+        "insert into t values(1,0) on conflict(k) do update set i=default returning i",
+        11,
+    );
+    a.execute("drop sequence s").unwrap();
+    assert!(a.execute_one("drop sequence s").is_err());
+    a.execute("drop table t; drop sequence s").unwrap();
+    assert!(b.execute_one("insert into u(k) values(2)").is_err());
+    b.execute("create temp sequence s start 30").unwrap();
+    scalar(&mut b, "insert into u(k) values(3) returning i", 30);
+    assert!(a.execute_one("insert into u(k) values(4)").is_err());
+}
+
+#[test]
+fn temporary_sequences_survive_checkpoint_not_restart() {
+    let mut s = Session::default().load_temporary().unwrap();
+    s.execute("create temp sequence s; checkpoint").unwrap();
+    scalar(&mut s, "select nextval('s')", 1);
+    assert!(
+        s.execute_one("create table t(i bigint default nextval('s'))")
+            .is_err()
+    );
+    let mut s = s.restart().unwrap();
+    assert!(s.execute_one("select nextval('s')").is_err());
+}
