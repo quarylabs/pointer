@@ -90,6 +90,14 @@ fn integer_paths_are_for_extraction_only() {
 }
 
 #[test]
+fn list_cast_preserves_json_strings() {
+    assert_eq!(
+        row("select regexp_extract_all('12','[0-9]')::json"),
+        [Json(r#"["1","2"]"#.into())]
+    );
+}
+
+#[test]
 fn json_defaults_survive_restart() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(

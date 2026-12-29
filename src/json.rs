@@ -147,6 +147,11 @@ impl Function {
 
 pub(super) fn cast(input: Value, target: Type) -> Result<Value> {
     if target == Type::Json {
+        if let Value::TextList(items) = input {
+            return serde_json::to_string(&items)
+                .map(Value::Json)
+                .map_err(|e| e.to_string());
+        }
         let text = input.to_string();
         Node::parse(&text)?;
         return Ok(Value::Json(text));
