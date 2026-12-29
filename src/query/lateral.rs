@@ -324,6 +324,9 @@ impl Projection {
                     .collect::<Result<Row>>()?,
             );
         }
+        for group in &mut groups {
+            super::Table::promote_wide_doubles(&types, group)?;
+        }
         Ok((super::Lateral::Groups(groups), names, types))
     }
 

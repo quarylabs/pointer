@@ -249,3 +249,13 @@ fn ordinary_join_uses_local_names_before_the_prefix() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn lateral_from_promotes_wide_double_results_before_comparison() {
+    check(
+        "select count(*) from range(1) a, lateral
+        (select x+9007199254740992 as v from (values (1),(0e0)) b(x)) s
+        where v=9007199254740992",
+        &["2"],
+    );
+}

@@ -957,10 +957,10 @@ fn range_bounds(kind: RangeKind, args: &[Expr], row: &[Value]) -> Result<Series>
 }
 
 impl Table {
-    fn promote_wide_doubles(&mut self) -> Result<()> {
-        for (i, &ty) in self.types.iter().enumerate() {
+    fn promote_wide_doubles(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
+        for (i, &ty) in types.iter().enumerate() {
             if ty == Type::Double {
-                for row in &mut self.data.rows {
+                for row in &mut *rows {
                     if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
                         row[i] = row[i].clone().cast(ty)?;
                     }
@@ -2074,7 +2074,7 @@ impl Catalog {
         };
         // Resolve UNION types before rounding DISTINCT results for reads.
         if has_distinct && !inserting {
-            table.promote_wide_doubles()?;
+            Table::promote_wide_doubles(&table.types, &mut table.data.rows)?;
         }
         Ok(table)
     }
@@ -2090,7 +2090,7 @@ impl Catalog {
             ),
             Relation::Derived(q) | Relation::Lateral(q) => {
                 let mut table = self.query(q)?;
-                table.promote_wide_doubles()?;
+                Table::promote_wide_doubles(&table.types, &mut table.data.rows)?;
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
