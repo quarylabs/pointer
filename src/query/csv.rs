@@ -320,12 +320,19 @@ fn infer(s: &str) -> Type {
 }
 
 fn detect_delimiter(input: &str) -> char {
-    let mut quoted = false;
-    for c in input.trim_start_matches(['\r', '\n']).chars() {
+    let mut chars = input.trim_start_matches(['\r', '\n']).chars().peekable();
+    chars.next_if_eq(&' ');
+    if chars.next_if_eq(&'"').is_some() {
+        while let Some(c) = chars.next() {
+            if c == '"' && chars.next_if_eq(&'"').is_none() {
+                break;
+            }
+        }
+    }
+    for c in chars {
         match c {
-            '"' => quoted = !quoted,
-            '\r' | '\n' if !quoted => break,
-            ',' | ';' | '|' | '\t' if !quoted => return c,
+            '\r' | '\n' => break,
+            ',' | ';' | '|' | '\t' => return c,
             _ => {}
         }
     }
