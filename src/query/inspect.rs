@@ -131,7 +131,7 @@ impl Catalog {
 }
 
 impl Type {
-    pub(super) fn sql_name(&self) -> Result<String> {
+    pub(crate) fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Bool => "BOOLEAN",
             Self::Int => "INTEGER",

@@ -98,6 +98,7 @@ impl Parser {
         if depth > 64 {
             return Err("expression depth limit".into());
         }
+        let start = self.tokens.len();
         let mut left = if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
         } else if self.keyword("not") {
@@ -163,7 +164,7 @@ impl Parser {
             if !self.keyword("as") {
                 return Err("expected AS".into());
             }
-            let ty = self.ty()?;
+            let ty = self.cast_type(None)?;
             self.expect(Token::RParen)?;
             Expr::Cast(Box::new(x), ty)
         } else if self.keyword("true") {
@@ -191,7 +192,7 @@ impl Parser {
         let mut chain = 0;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                left = Expr::Cast(Box::new(left), self.cast_type(Some(start))?);
             } else if min <= 1 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {

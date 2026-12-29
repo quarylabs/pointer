@@ -576,7 +576,8 @@ fn rendered_select_sources_and_window_aliases_replay() {
     db.execute(
         "create table t(i int);
         prepare p as insert into t select 3 returning abs(i), getvariable('x');
-        prepare q as select date from (select row_number() over () as date) s",
+        prepare q as select date from (select row_number() over () as date) s;
+        prepare r as select set from (select row_number() over () as set) s",
     )
     .unwrap();
     let statements = db
@@ -595,6 +596,16 @@ fn rendered_select_sources_and_window_aliases_replay() {
             db.execute_one(&format!("execute {name}")).unwrap().rows
         );
     }
+}
+
+#[test]
+fn cast_rendering_uses_boundaries_and_canonical_type_names() {
+    let mut db = Session::default();
+    db.execute("prepare p as select getvariable('x')::bigint, (1+2)::bigint, ?::int::bigint, cast(1 as int)").unwrap();
+    let out = db
+        .execute_one("select statement from duckdb_prepared_statements()")
+        .unwrap();
+    assert_eq!(out.rows, [[Text("SELECT CAST(getvariable('x') AS BIGINT), CAST((1 + 2) AS BIGINT), CAST(CAST($1 AS INTEGER) AS BIGINT), CAST(1 AS INTEGER)".into())]]);
 }
 
 #[test]

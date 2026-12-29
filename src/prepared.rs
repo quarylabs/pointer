@@ -11,6 +11,8 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 #[derive(Default)]
 pub(super) struct Parameters {
     occurrences: Vec<String>,
+    cast_starts: Vec<usize>,
+    cast_types: Vec<(usize, Type)>,
     pub(super) insert_source: Option<(usize, usize)>,
     pub(super) returning_lookup_start: usize,
     pub(super) returning_parameter: bool,
@@ -73,6 +75,15 @@ impl Template {
 }
 
 impl Parser {
+    pub(super) fn cast_type(&mut self, postfix_start: Option<usize>) -> Result<Type> {
+        let ty = self.ty()?;
+        if let Some(params) = &mut self.parameters {
+            params.cast_starts.extend(postfix_start);
+            params.cast_types.push((self.tokens.len(), ty));
+        }
+        Ok(ty)
+    }
+
     pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
         let suffix = &key[1..];
         let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
@@ -360,7 +371,7 @@ fn type_list(types: Option<Vec<String>>) -> Value {
 impl Entry {
     fn new(template: Template, params: Parameters, types: Option<Vec<String>>) -> Self {
         let count = params.slots.len();
-        let statement = render(&template.tokens, params.occurrences, params.insert_source);
+        let statement = render(&template.tokens, params);
         let result_types = type_list(types);
         Entry {
             template,
@@ -428,11 +439,7 @@ impl Session {
 
 // Reuse the pilot's validated tokens. Linking a second SQL parser for
 // formatting alone consumes several MiB of every worker's address space.
-fn render(
-    tokens: &[Token],
-    occurrences: Vec<String>,
-    insert_source: Option<(usize, usize)>,
-) -> String {
+fn render(tokens: &[Token], mut params: Parameters) -> String {
     use std::fmt::Write;
     const CALLS: &[&str] = &[
         "abs",
@@ -479,10 +486,13 @@ fn render(
         "else",
         "end",
     ];
-    let insert_source = insert_source.filter(|&(start, _)| {
+    let insert_source = params.insert_source.filter(|&(start, _)| {
         matches!(&tokens[tokens.len()-start], Token::Word(w) if w.value.eq_ignore_ascii_case("values"))
     });
-    let mut names = occurrences.into_iter();
+    let mut names = params.occurrences.into_iter();
+    // Nested postfix casts finish inside-out. Open them in token order.
+    params.cast_starts.sort_unstable();
+    let mut cast_types = params.cast_types.into_iter().peekable();
     let mut sql = String::new();
     let mut space = false;
     for (i, token) in tokens.iter().enumerate() {
@@ -499,33 +509,47 @@ fn render(
         if insert_source.is_some_and(|(start, _)| start == remaining) {
             sql.push('(');
         }
-        match token {
-            Token::Placeholder(_) => write!(sql, "${}", names.next().unwrap()).unwrap(),
-            Token::SingleQuotedString(s) => write!(sql, "'{}'", s.replace('\'', "''")).unwrap(),
-            Token::Word(w) if w.quote_style == Some('"') => {
-                write!(sql, "\"{}\"", w.value.replace('"', "\"\"")).unwrap()
+        while params.cast_starts.last() == Some(&remaining) {
+            params.cast_starts.pop();
+            sql.push_str("CAST(");
+        }
+        if let Some((_, ty)) = cast_types.next_if(|(end, _)| *end == remaining - 1) {
+            sql.push_str(&ty.sql_name().expect("parsed cast target"));
+            if i > 0 && tokens[i - 1] == Token::DoubleColon {
+                sql.push(')');
             }
-            Token::Word(w) if w.quote_style.is_none() => {
-                // The tokenizer also flags valid identifiers (e.g. date) as keywords.
-                let word = w.value.to_ascii_lowercase();
-                if matches!(tokens.get(i + 1), Some(Token::LParen))
-                    && CALLS.contains(&word.as_str())
-                {
-                    sql.push_str(match word.as_str() {
-                        "cast" => "CAST",
-                        "coalesce" => "COALESCE",
-                        _ => &word,
-                    });
-                    space = false;
-                    continue;
+        } else {
+            match token {
+                Token::DoubleColon => sql.push_str(" AS "),
+                Token::Placeholder(_) => write!(sql, "${}", names.next().unwrap()).unwrap(),
+                Token::SingleQuotedString(s) => write!(sql, "'{}'", s.replace('\'', "''")).unwrap(),
+                Token::Word(w) if w.quote_style == Some('"') => {
+                    write!(sql, "\"{}\"", w.value.replace('"', "\"\"")).unwrap()
                 }
-                if KEYWORDS.contains(&word.as_str()) {
-                    sql.push_str(&word.to_ascii_uppercase());
-                } else {
-                    sql.push_str(&w.value);
+                Token::Word(w) if w.quote_style.is_none() => {
+                    // The tokenizer also flags valid identifiers (e.g. date) as keywords.
+                    let word = w.value.to_ascii_lowercase();
+                    if matches!(tokens.get(i + 1), Some(Token::LParen))
+                        && CALLS.contains(&word.as_str())
+                    {
+                        sql.push_str(match word.as_str() {
+                            "cast" => "CAST",
+                            "coalesce" => "COALESCE",
+                            _ => &word,
+                        });
+                        space = false;
+                        continue;
+                    }
+                    let alias = matches!(tokens[..i].last(), Some(Token::Word(w))
+                        if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("as"));
+                    if !alias && KEYWORDS.contains(&word.as_str()) {
+                        sql.push_str(&word.to_ascii_uppercase());
+                    } else {
+                        sql.push_str(&w.value);
+                    }
                 }
+                _ => write!(sql, "{token}").unwrap(),
             }
-            _ => write!(sql, "{token}").unwrap(),
         }
         if insert_source.is_some_and(|(_, end)| end == remaining - 1) {
             sql.push(')');
