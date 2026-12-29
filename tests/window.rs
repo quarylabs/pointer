@@ -182,7 +182,14 @@ fn reject_invalid_aggregate_windows_before_execution() {
         "select min(1) over (order by 1)",
         "select sum(distinct 1) over ()",
         "select product(1) over ()",
-        "select sum(1) over (partition by 1 rows 1 preceding)",
+        "select count(1) over (partition by 1 rows 1 preceding)",
+        "select sum(1) over (rows unbounded following)",
+        "select sum(1) over (rows between current row and 1 preceding)",
+        "select sum(1) over (rows between 1 following and current row)",
+        "select sum(1) over (rows between current row and unbounded preceding)",
+        "select sum(1) over (rows 1.5 preceding)",
+        "select sum(1) over (rows -1 preceding)",
+        "select sum(1) over (rows between 1 preceding and current row exclude ties)",
         "select min(1) over (range between unbounded preceding and current row)",
         "select count(*) over (groups current row)",
         "select sum(rank() over ()) over ()",
@@ -249,6 +256,67 @@ fn qualify_shares_large_text_extrema_until_filtering() {
 }
 
 #[test]
+fn rows_break_ties_without_changing_default_peers() {
+    check(
+        "select sum(v) over (order by k),
+                sum(v) over (order by k rows unbounded preceding),
+                sum(v) over (order by k rows between 1 preceding and current row)
+         from (values (1,2),(1,3),(2,7)) t(k,v)",
+        &["5,2,2", "5,5,5", "12,12,10"],
+    );
+}
+
+#[test]
+fn rows_clip_to_each_partition_and_restore_input_order() {
+    check(
+        "select sum(v) over (partition by g rows 1 preceding),
+                sum(v) over (partition by g order by k desc rows unbounded preceding)
+         from (values (1,1,2),(2,1,null),(1,3,3),(2,2,4),(1,2,7)) t(g,k,v)",
+        &["2,12", "NULL,4", "5,3", "4,4", "10,10"],
+    );
+    check(
+        "select i from range(6) t(i) where i > 0
+         qualify sum(i) over (order by i rows 1 preceding) > 4 order by i limit 2",
+        &["3", "4"],
+    );
+}
+
+#[test]
+fn rows_empty_and_all_null_frames_return_null() {
+    check(
+        "select sum(v) over (rows between 2 preceding and 1 preceding),
+                sum(v) over (rows between 1 following and unbounded following),
+                sum(v) over (rows between 1 preceding and 2 preceding),
+                sum(v) over (rows between current row and 9223372036854775807 following)
+         from (values (5),(null),(null),(2)) t(v)",
+        &[
+            "NULL,2,NULL,7",
+            "5,2,NULL,2",
+            "5,2,NULL,2",
+            "NULL,NULL,NULL,2",
+        ],
+    );
+    check(
+        "select sum(i) over (rows current row) from range(0) t(i)",
+        &[],
+    );
+}
+
+#[test]
+fn rows_use_wide_integer_and_independent_float_totals() {
+    check(
+        "select sum(v) over (rows 1 preceding), sum(v > 0) over (rows 1 preceding)
+         from (values (2147483647),(2147483647),(-1)) t(v)",
+        &["2147483647,1", "4294967294,2", "2147483646,1"],
+    );
+    check(
+        "select sum(v) over (rows 1 preceding)
+         from (values (1e30),(1.0),(2.0)) t(v)",
+        &["1e30", "1e30", "3.0"],
+    );
+}
+
+#[test]
 fn ordered_wide_sum_and_whole_partition_average() {
     check(
         "select id, sum(v) over (order by k), avg(v) over ()
@@ -304,7 +372,7 @@ fn qualify_sees_complete_peer_groups_after_where() {
     );
     check("select sum(1) over (order by i) from range(0) t(i)", &[]);
     for sql in [
-        "select sum(1) over (order by 1 rows unbounded preceding)",
+        "select max(1) over (order by 1 rows unbounded preceding)",
         "select max(1) over (order by 1 range current row)",
         "select sum(1) over (order by missing) from range(0)",
     ] {
