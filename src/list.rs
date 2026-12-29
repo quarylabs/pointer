@@ -63,6 +63,8 @@ impl fmt::Display for List {
                 } else {
                     f.write_str(&text)?;
                 }
+            } else if let Value::Time(t) = v {
+                write!(f, "'{t}'")?;
             } else if let Value::Timestamp(t) = v
                 && t.date().finite()
             {

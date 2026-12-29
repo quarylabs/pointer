@@ -150,6 +150,7 @@ impl Type {
             Self::Double => "DOUBLE",
             Self::Decimal(w, s) => return Ok(format!("DECIMAL({w},{s})")),
             Self::Text => "VARCHAR",
+            Self::Time => "TIME",
             Self::Timestamp => "TIMESTAMP",
             Self::Interval => "INTERVAL",
             Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
@@ -306,6 +307,7 @@ impl Expr {
             }
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            Self::Literal(Value::Time(t)) => format!("TIME '{t}'"),
             Self::Literal(Value::Timestamp(t)) => format!("TIMESTAMP '{t}'"),
             Self::Literal(Value::Interval(i)) => format!("INTERVAL '{i}'"),
             Self::Literal(Value::Date(d)) => format!("DATE '{d}'"),

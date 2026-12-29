@@ -23,6 +23,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Date(super::Date),
+    Time(super::Time),
     Text(Box<str>),
     Timestamp(super::Timestamp),
     Interval(super::Interval),
@@ -43,6 +44,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Date(d) => return Self::Date(*d),
+            Value::Time(t) => return Self::Time(*t),
             Value::Decimal(d) if ty != Type::Double => {
                 return Self::Decimal(Box::new(d.coefficient.clone()), d.scale);
             }
@@ -1389,7 +1391,7 @@ fn order_by<'a>(
             // Direct inserts retain exact elements; sort by a common-typed hidden key.
             if matches!(
                 ty,
-                Type::List(..) | Type::Date | Type::Timestamp | Type::Interval
+                Type::List(..) | Type::Date | Type::Time | Type::Timestamp | Type::Interval
             ) && untyped
                 .iter()
                 .any(|r| r[slot] != Value::Null && r[slot].ty() != ty)
@@ -1787,7 +1789,9 @@ impl Catalog {
                                 && let Some(target) = targets.and_then(|t| t.get(i))
                                 && matches!(
                                     (target, expr.ty(&[])),
-                                    (Type::Interval, Type::Text) | (Type::Text, Type::Interval)
+                                    (Type::Time, Type::Timestamp)
+                                        | (Type::Interval | Type::Time, Type::Text)
+                                        | (Type::Text, Type::Interval | Type::Time)
                                 )
                             {
                                 expr.coerce(*target);
@@ -1809,9 +1813,9 @@ impl Catalog {
                             }
                             *ty = ty.combine(super::InferredType::of(&expr, &[]));
                             if (!inserting || union)
-                                && [next, previous]
-                                    .iter()
-                                    .any(|t| matches!(t, Type::Timestamp | Type::Interval))
+                                && [next, previous].iter().any(|t| {
+                                    matches!(t, Type::Time | Type::Timestamp | Type::Interval)
+                                })
                                 && ty.resolve() == Type::Mixed
                             {
                                 return Err("incompatible temporal values".into());
@@ -1914,7 +1918,11 @@ impl Catalog {
                     || ((!inserting || union)
                         && matches!(
                             ty,
-                            Type::Date | Type::Timestamp | Type::Interval | Type::List(..)
+                            Type::Date
+                                | Type::Time
+                                | Type::Timestamp
+                                | Type::Interval
+                                | Type::List(..)
                         ))
                     || (!inserting && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!inserting
