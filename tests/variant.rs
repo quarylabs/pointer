@@ -194,3 +194,20 @@ fn qualified_projection_names_still_fold() {
         .unwrap();
     assert_eq!(out.rows, [vec![Int(42)]]);
 }
+
+#[test]
+fn direct_values_preserve_integer_tags_in_reordered_targets() {
+    let mut db = Session::default();
+    db.execute(
+        "create table v(i int, x variant);
+        insert into v(x,i) values (1::tinyint,1), (2::smallint,2)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select variant_typeof(x) from v order by i")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Text("INT8".into())], vec![Text("INT16".into())]]
+    );
+}

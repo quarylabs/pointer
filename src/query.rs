@@ -1695,12 +1695,26 @@ impl Catalog {
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => return self.mutate(name, change),
-            Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let slots = self
+            Statement::Insert(name, columns, mut q, alias, conflict, returning) => {
+                let target = self
                     .tables
                     .get(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?
-                    .insert_slots(columns)?;
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                // Tag direct VALUES before common integer inference widens the column.
+                if let [Term::Values(rows)] = q.terms.as_mut_slice()
+                    && target.table.types.contains(&Type::Variant)
+                {
+                    for row in rows {
+                        for (i, expr) in row.iter_mut().enumerate() {
+                            let slot = slots.as_ref().map_or(Some(i), |s| s.get(i).copied());
+                            if slot.and_then(|j| target.table.types.get(j)) == Some(&Type::Variant)
+                            {
+                                expr.coerce(Type::Variant);
+                            }
+                        }
+                    }
+                }
                 let data = self.query_for_destination(q, true)?.data;
                 let table = self
                     .tables
