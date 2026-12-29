@@ -238,6 +238,7 @@ impl RowCount {
 }
 
 struct SelectContext<'a> {
+    prefix: Option<usize>,
     prior_rows: usize,
     order: &'a mut [SortKey],
 }
@@ -415,7 +416,63 @@ impl Distinct {
     }
 }
 
+#[derive(PartialEq)]
+enum StateKey {
+    CountAll,
+    Count(usize),
+    Sum(usize),
+    Min(usize),
+    Max(usize),
+    SumLength(usize),
+}
+
+struct Prefix {
+    keys: Vec<StateKey>,
+    len: usize,
+    states: crate::Row,
+}
+
+// A COW fork inherits the summary, never subsequent writes to it.
+#[derive(Default)]
+struct AggregateCache(std::sync::Mutex<Option<Arc<Prefix>>>);
+
+impl Clone for AggregateCache {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(self.0.lock().unwrap().clone()))
+    }
+}
+
+impl Expr {
+    fn null_tests(&self) -> bool {
+        match self {
+            Expr::IsNull(x, _) => matches!(**x, Expr::Slot(_)),
+            Expr::And(l, r) | Expr::Or(l, r) => l.null_tests() && r.null_tests(),
+            _ => false,
+        }
+    }
+}
+
 impl Aggregate {
+    fn state_key(&self) -> Option<StateKey> {
+        if self.distinct {
+            return None;
+        }
+        match (&self.kind, &self.arg) {
+            (AggregateKind::Count, Expr::Literal(Value::Int(1))) => Some(StateKey::CountAll),
+            (AggregateKind::Count, Expr::Slot(i)) => Some(StateKey::Count(*i)),
+            (AggregateKind::Sum, Expr::Slot(i)) => Some(StateKey::Sum(*i)),
+            (AggregateKind::Min, Expr::Slot(i)) => Some(StateKey::Min(*i)),
+            (AggregateKind::Max, Expr::Slot(i)) => Some(StateKey::Max(*i)),
+            (AggregateKind::Sum, Expr::ListCall(crate::ListFn::Length, args, _)) => {
+                match args.as_slice() {
+                    [Expr::Slot(i)] => Some(StateKey::SumLength(*i)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     // Direct column reductions can borrow values instead of evaluating and
     // cloning a scalar for each input row.
     fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
@@ -1936,6 +1993,11 @@ impl Catalog {
                         group,
                         qualify,
                         SelectContext {
+                            prefix: if union || distinct || !order.is_empty() {
+                                None
+                            } else {
+                                prefix
+                            },
                             prior_rows: prior,
                             order,
                         },
@@ -2172,7 +2234,11 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        SelectContext { prior_rows, order }: SelectContext<'_>,
+        SelectContext {
+            prior_rows,
+            order,
+            prefix,
+        }: SelectContext<'_>,
     ) -> Result<Table> {
         let mut types = vec![];
         for item in &items {
@@ -2194,11 +2260,15 @@ impl Catalog {
                 }
             }
         }
+        let mut stored = None;
         let Input {
             names,
             columns,
             rows,
         } = if sources.len() == 1 && sources[0].joins.is_empty() {
+            if let Relation::Table(name) = &sources[0].first.relation {
+                stored = self.tables.get(name);
+            }
             self.scan(sources.pop().unwrap().first, &mut filter)?
         } else {
             let input = self.scan_sources(sources)?;
@@ -2393,15 +2463,33 @@ impl Catalog {
             }
             return Ok(Table { types, data: out });
         }
-        // Identity projections can reuse the scan, unless grouping must widen the key.
-        if filter.is_none()
-            && exprs.len() == columns.len()
+        let identity = exprs.len() == columns.len()
             && exprs
                 .iter()
                 .enumerate()
-                .all(|(i, expr)| matches!(expr, Expr::Slot(j) if *j == i))
-            && group.is_none_or(|slot| columns[slot] != Type::Double)
+                .all(|(i, x)| matches!(x, Expr::Slot(j) if *j == i));
+        // For a non-throwing filter and identity projection no discarded row
+        // can raise an evaluation error. Stop once OFFSET + LIMIT is satisfied.
+        if let Some(n) = prefix
+            && stored.is_some()
+            && group.is_none()
+            && aggregates.is_empty()
+            && let Some(predicate) = &filter
+            && predicate.null_tests()
+            && identity
         {
+            for row in rows.iter() {
+                if out.rows.len() == n {
+                    break;
+                }
+                if predicate.matches_filter(row, true)? {
+                    out.rows.push(project(row)?);
+                }
+            }
+            return Ok(Table { types, data: out });
+        }
+        // Identity projections can reuse the scan, unless grouping must widen the key.
+        if filter.is_none() && identity && group.is_none_or(|slot| columns[slot] != Type::Double) {
             out.rows = if let Some(slot) = group {
                 group_identity(rows, slot, columns[slot])?
             } else {
@@ -2431,6 +2519,8 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
+            // Reject unsupported shapes before scanning any columns.
+            && aggregates.iter().all(|(_, agg, _)| agg.reduce(&[], &columns).is_some())
             && let Some(values) = aggregates
                 .iter()
                 .map(|(_, agg, _)| agg.reduce(&rows, &columns))
@@ -2439,6 +2529,32 @@ impl Catalog {
             out.rows[0] = values;
             return Ok(Table { types, data: out });
         }
+        // Only bound, single-state calls can resume from the output slots alone.
+        // One reader extends the prefix; a COW fork inherits the completed state.
+        let cache = stored
+            .filter(|_| group.is_none() && filter.is_none() && matches!(rows, Cow::Borrowed(_)))
+            .and_then(|table| {
+                let keys = aggregates
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, (i, agg, _))| {
+                        if slot != *i {
+                            return None;
+                        }
+                        agg.state_key()
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some((table.prefix.0.lock().unwrap(), keys))
+            });
+        let mut start = 0;
+        if let Some((cache, keys)) = &cache
+            && let Some(saved) = cache.as_ref()
+            && saved.keys == *keys
+        {
+            start = saved.len;
+            out.rows[0].clone_from(&saved.states);
+        }
+        let len = rows.len();
         let mut groups = HashMap::new();
         let mut visit = |row: &super::Row| -> Result<()> {
             if let Some(x) = &filter
@@ -2486,8 +2602,17 @@ impl Catalog {
             Ok(())
         };
         match rows {
-            Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
+            Cow::Borrowed(rows) => rows[start..].iter().try_for_each(visit)?,
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
+        }
+        if let Some((mut cache, keys)) = cache
+            && start < len
+        {
+            *cache = Some(Arc::new(Prefix {
+                keys,
+                len,
+                states: out.rows[0].clone(),
+            }));
         }
         for (i, agg, _) in aggregates {
             if matches!(agg.kind, AggregateKind::Sum) && matches!(types[i], Type::Decimal(..)) {
