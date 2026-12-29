@@ -73,8 +73,48 @@ fn nested_keys_values_and_null_lists() {
 }
 
 #[test]
+fn brace_literals_bind_expressions_and_preserve_nested_types() {
+    assert_eq!(
+        row(
+            "select MaP {a+1: a*2, 1: null,}, typeof(map{[1,null]:map{'a':{x:[1::bigint]}}}),
+             map {1:2} = map([1],[2]), map{}, typeof(map{}) from (values(2)) t(a)"
+        ),
+        [
+            "{3=4, 1=NULL}",
+            "MAP(INTEGER[], MAP(VARCHAR, STRUCT(x BIGINT[])))",
+            "true",
+            "{}",
+            r#"MAP("NULL", "NULL")"#,
+        ]
+    );
+}
+
+#[test]
+fn brace_literals_require_map_and_complete_pairs() {
+    for expr in [
+        r#""map"{1:2}"#,
+        "map{,}",
+        "map{:2}",
+        "map{1:}",
+        "map{1:=2}",
+        "map{1:2,3}",
+        "map{1:2,,}",
+        "map{1:2",
+    ] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select {expr}"))
+                .is_err(),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
 fn invalid_keys_and_shapes() {
     for (expr, reason) in [
+        ("map{null:1}", "NULL"),
+        ("map{1:2,1::bigint:3}", "unique"),
         ("map([1], [])", "align"),
         ("map([null],[1])", "NULL"),
         ("map([1,1],[2,3])", "unique"),
