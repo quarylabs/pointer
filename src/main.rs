@@ -6,15 +6,19 @@ fn main() -> io::Result<ExitCode> {
     io::stdin().read_to_end(&mut sql)?;
     let results = match pointer::Session::default().execute_bytes(&sql) {
         Ok(results) => results,
-        Err(error) => {
+        Err(mut error) => {
             let mut stderr = io::stderr().lock();
             if let Ok(message) = std::str::from_utf8(&error) {
                 writeln!(stderr, "Error: {message:?}")?;
-            } else if stderr.is_terminal() {
-                for line in error.split(|&b| b == b'\n') {
-                    writeln!(stderr, "{}", line.escape_ascii())?;
-                }
             } else {
+                if stderr.is_terminal() {
+                    // Keep one display column per source byte for the caret.
+                    for byte in &mut error {
+                        if !matches!(*byte, b'\n' | b' '..=b'~') {
+                            *byte = b'?';
+                        }
+                    }
+                }
                 stderr.write_all(&error)?;
                 writeln!(stderr)?;
             }
