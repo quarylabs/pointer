@@ -101,6 +101,9 @@ impl Remap {
             }
             let from = sources[index].1;
             let plan = if let Some(mapping) = nested {
+                if default_ty.is_some_and(|dt| !matches!(dt, Type::Struct(_))) {
+                    return Err(format!("expected STRUCT child defaults for {key}").into());
+                }
                 Self::bind(
                     from,
                     ty,

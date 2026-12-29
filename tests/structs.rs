@@ -78,6 +78,7 @@ fn remap_rejects_invalid_plans_before_execution() {
         "{a:1}, NULL::struct(x int), NULL, {x:i}",
         "{a:1}, NULL::struct(x int), {x:i::varchar}, NULL",
         "{a:1}, NULL::struct(x int[]), NULL, {x:{list:1}}",
+        "{s:{i:1}}, NULL::struct(s struct(i int)), {s:('s',{i:'i'})}, {s:NULL}",
     ] {
         let sql = format!("select remap_struct({args}) from range(0) t(i)");
         assert!(Session::default().execute_one(&sql).is_err(), "{sql}");
