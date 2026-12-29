@@ -7,7 +7,7 @@ use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet, TryReserveError, hash_map::Entry};
 use std::sync::Arc;
 use window::Qualify;
 pub(super) use window::Window;
@@ -484,6 +484,38 @@ enum Join {
     Full,
     Semi,
     Anti,
+}
+
+fn copy_scan(rows: &[super::Row]) -> std::result::Result<Vec<super::Row>, TryReserveError> {
+    fn copy_text(text: &str) -> std::result::Result<String, TryReserveError> {
+        let mut copy = String::new();
+        copy.try_reserve_exact(text.len())?;
+        copy.push_str(text);
+        Ok(copy)
+    }
+
+    let mut output = Vec::new();
+    output.try_reserve_exact(rows.len())?;
+    for row in rows {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(row.len())?;
+        for value in row {
+            copy.push(match value {
+                Value::Text(text) => Value::Text(copy_text(text)?),
+                Value::TextList(items) => {
+                    let mut list = Vec::new();
+                    list.try_reserve_exact(items.len())?;
+                    for item in items {
+                        list.push(item.as_deref().map(copy_text).transpose()?);
+                    }
+                    Value::TextList(list)
+                }
+                scalar => scalar.clone(),
+            });
+        }
+        output.push(copy);
+    }
+    Ok(output)
 }
 
 struct Input<'a> {
@@ -2009,7 +2041,13 @@ impl Catalog {
             out.rows = if let Some(slot) = group {
                 group_identity(rows, slot, columns[slot])?
             } else {
-                rows.into_owned()
+                match rows {
+                    Cow::Owned(rows) => rows,
+                    // Drop the partial copy before allocating the diagnostic.
+                    Cow::Borrowed(rows) => {
+                        copy_scan(rows).map_err(|_| "not enough memory for scan")?
+                    }
+                }
             };
             return Ok(Table { types, data: out });
         }

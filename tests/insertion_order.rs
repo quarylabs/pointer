@@ -1,6 +1,25 @@
 use pointer::{Session, Value};
 
 #[test]
+fn copying_a_table_preserves_text_and_nullable_list_items() {
+    let mut db = Session::default();
+    db.execute(
+        "set preserve_insertion_order=false;
+         create table t as select 'abc' as s, regexp_extract_all('aba','(a)?b|a',1) as l;
+         create table u as select * from t;
+         drop table t",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from u").unwrap().rows,
+        [[
+            Value::Text("abc".into()),
+            Value::TextList(vec![Some("a".into()), None])
+        ]]
+    );
+}
+
+#[test]
 fn settings_resolve_variables_and_named_parameters_in_a_batch() {
     let mut db = Session::default();
     let output = db
