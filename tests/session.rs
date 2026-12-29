@@ -1,6 +1,73 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn scalar_sort_keys_are_hidden_and_use_the_session_null_order() {
+    let mut db = Session::default();
+    db.execute(
+        "set default_null_order='nulls_first';
+                create table strings(a varchar);
+                insert into strings values ('13'), ('4'), (null)",
+    )
+    .unwrap();
+    let result = db
+        .execute_one("select * from strings order by cast(a as integer)")
+        .unwrap();
+    assert_eq!(result.names, ["a"]);
+    assert_eq!(
+        result.rows,
+        [vec![Null], vec![Text("4".into())], vec![Text("13".into())]]
+    );
+    let page = db
+        .execute_one(
+            "select a as Label from strings
+        order by cast(label as integer) desc nulls last, label limit 1 offset 1",
+        )
+        .unwrap();
+    assert_eq!(page.names, ["label"]);
+    assert_eq!(page.rows, [vec![Text("4".into())]]);
+    for sql in [
+        "select * from strings order by cast(a as int), 2 limit 1",
+        "select a from strings where false order by missing + 1",
+        "select a from strings order by a+1, 0",
+        "select a from strings order by 1.5",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn scalar_sort_keys_bind_inputs_before_aliases_and_keep_visible_ordinals() {
+    let mut db = Session::default();
+    db.execute(
+        "create table s(a varchar, id integer);
+                insert into s values ('13',1),('4',2),(null,3),('04',4)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select id from s order by cast(a as integer) desc nulls last,
+                         1 desc limit 2 offset 1"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(4)], vec![Int(2)]]
+    );
+    for (key, first) in [("id", -4), ("0 + id", -1)] {
+        let sql = format!("select -id as id from s order by {key} limit 1");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Int(first)]]);
+    }
+    assert_eq!(
+        db.execute_one(
+            "select distinct x from (values (1,1),(1,2),(2,3)) t(x,y)
+                         order by -y"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(2)], vec![Int(1)]]
+    );
+}
+
+#[test]
 fn null_order_is_session_local_and_resolved_when_each_statement_runs() {
     let mut db = Session::default();
     let query = "values (1),(null) order by all desc limit 1";

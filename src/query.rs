@@ -190,8 +190,14 @@ pub(super) struct Query {
     membership: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
+    sort_exprs: Vec<Expr>,
     limit: Option<RowCount>,
     offset: Option<RowCount>,
+}
+
+struct SelectContext<'a> {
+    prior_rows: usize,
+    sort_exprs: &'a mut [Expr],
 }
 
 enum RowCount {
@@ -261,6 +267,7 @@ impl NullOrder {
 
 enum SortColumn {
     All,
+    Expression(usize),
     Name(String),
     Position(usize),
 }
@@ -269,6 +276,7 @@ impl SortKey {
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
+            SortColumn::Expression(i) => branches[0].len() + i,
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
             SortColumn::Name(name) => {
@@ -1131,15 +1139,26 @@ impl Parser {
             self.require("all")?;
         }
         let mut order = vec![];
+        let mut sort_exprs = vec![];
         if self.keyword("order") {
             self.require("by")?;
             loop {
                 let column = if order.is_empty() && self.keyword("all") {
                     SortColumn::All
-                } else if matches!(self.peek(), Token::Number(..)) {
-                    SortColumn::Position(self.nonnegative_integer()?)
                 } else {
-                    SortColumn::Name(self.ident()?)
+                    match self.expr(0, 0)? {
+                        Expr::Column(None, name) => SortColumn::Name(name),
+                        Expr::Literal(value) => SortColumn::Position(
+                            value
+                                .integer()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or("expected nonnegative ORDER BY position")?,
+                        ),
+                        expr => {
+                            sort_exprs.push(expr);
+                            SortColumn::Expression(sort_exprs.len() - 1)
+                        }
+                    }
                 };
                 let all = matches!(column, SortColumn::All);
                 order.push(self.sort_key(column)?);
@@ -1165,6 +1184,7 @@ impl Parser {
             membership: self.outer_depth > 0,
             terms,
             order,
+            sort_exprs,
             limit,
             offset,
         })
@@ -1706,7 +1726,11 @@ impl Catalog {
             .offset
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
-        if !self.schema_only
+        if !q.sort_exprs.is_empty() && !matches!(q.terms.as_slice(), [Term::Select { .. }]) {
+            return Err("ORDER BY expressions require a single SELECT".into());
+        }
+        if q.sort_exprs.is_empty()
+            && !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
             && let Some(page) = self.projected_page(&q, offset, n)
@@ -1717,7 +1741,8 @@ impl Catalog {
         let prefix = limit.map(|n| if n == 0 { 0 } else { n.saturating_add(offset) });
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
-        if !self.schema_only
+        if q.sort_exprs.is_empty()
+            && !self.schema_only
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
             && let Some(name) = q.direct_scan()
@@ -1805,13 +1830,19 @@ impl Catalog {
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
-                    let mut table = self.select(items, sources, filter, group, qualify, prior)?;
+                    let context = SelectContext {
+                        prior_rows: prior,
+                        sort_exprs: &mut q.sort_exprs,
+                    };
+                    let mut table = self.select(items, sources, filter, group, qualify, context)?;
                     if distinct {
                         has_distinct = true;
                         let mut seen = HashSet::new();
+                        let width = table.data.names.len();
                         table.data.rows.retain(|row| {
                             seen.insert(
                                 row.iter()
+                                    .take(width)
                                     .zip(&table.types)
                                     .map(|(value, &ty)| GroupKey::typed(value, ty))
                                     .collect::<Vec<_>>(),
@@ -1873,6 +1904,12 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        if !q.sort_exprs.is_empty() {
+            types.truncate(result.names.len());
+            for row in &mut result.rows {
+                row.truncate(result.names.len());
+            }
+        }
         if let Some(aliases) = outer_aliases {
             aliases.extend(branches);
         }
@@ -1995,7 +2032,10 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        prior_rows: usize,
+        SelectContext {
+            prior_rows,
+            sort_exprs,
+        }: SelectContext<'_>,
     ) -> Result<Table> {
         let mut types = vec![];
         for item in &items {
@@ -2045,12 +2085,12 @@ impl Catalog {
         let mut windows = vec![];
         let mut aliases = vec![];
         for item in items {
-            if qualify.is_some()
+            if (qualify.is_some() || !sort_exprs.is_empty())
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
             {
                 aliases.push(SelectAlias {
                     slot: exprs.len(),
-                    name: alias.clone(),
+                    name: alias.to_ascii_lowercase(),
                     used: false,
                 });
             }
@@ -2135,13 +2175,33 @@ impl Catalog {
                 }
             }
         }
+        // Inside an expression, input names take precedence over SELECT aliases.
+        // Bare ORDER BY names still resolve against the visible output.
+        if !sort_exprs.is_empty() {
+            if group.is_some() || !aggregates.is_empty() || !windows.is_empty() || qualify.is_some()
+            {
+                return Err(
+                    "ORDER BY expressions require an ungrouped, non-windowed SELECT".into(),
+                );
+            }
+            let scope = [columns.as_slice(), &types].concat();
+            for expr in sort_exprs.iter_mut() {
+                expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;
+                types.push(expr.ty(&scope));
+            }
+        }
+        let needs_aliases = aliases.iter().any(|alias| alias.used);
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
-                .try_reserve_exact(exprs.len())
+                .try_reserve_exact(exprs.len() + sort_exprs.len())
                 .map_err(|_| "not enough memory for projection")?;
             for expr in &exprs {
                 values.push(expr.eval(row)?);
+            }
+            let scope = needs_aliases.then(|| [row, &values].concat());
+            for expr in sort_exprs.iter() {
+                values.push(expr.eval(scope.as_deref().unwrap_or(row))?);
             }
             Ok(values)
         };
@@ -2212,6 +2272,7 @@ impl Catalog {
         }
         // Identity projections can reuse the scan, unless grouping must widen the key.
         if filter.is_none()
+            && sort_exprs.is_empty()
             && exprs.len() == columns.len()
             && exprs
                 .iter()
