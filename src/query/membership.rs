@@ -457,8 +457,8 @@ impl Prepared {
             }
         }
         let width = columns.len();
-        let probe = Probe {
-            rows: Arc::new(rows.into_owned()),
+        let mut probe = Probe {
+            rows: Arc::default(),
             width,
             filter,
             projection,
@@ -471,8 +471,12 @@ impl Prepared {
         // Release a self-contained scan before materializing sibling inputs.
         // A failed local bind is retried with the enclosing scope at bind time.
         if let Ok(local) = probe.bound(&names, &columns) {
-            return Ok(Self::Constant(!catalog.schema_only && local.materialize()?));
+            return Ok(Self::Constant(
+                !catalog.schema_only && local.materialize(&rows)?,
+            ));
         }
+        // Only correlated probes need a snapshot that outlives this scan.
+        probe.rows = Arc::new(rows.into_owned());
         Ok(Self::Select {
             names,
             columns,
@@ -544,9 +548,9 @@ impl Probe {
     }
 
     // Preserve eager projection errors for uncorrelated inputs.
-    fn materialize(&self) -> Result<bool> {
+    fn materialize(&self, rows: &[crate::Row]) -> Result<bool> {
         let mut found = false;
-        for row in self.rows.iter() {
+        for row in rows {
             if self.matches(row)? {
                 for expr in &self.projection {
                     expr.eval(row)?;
