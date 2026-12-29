@@ -211,3 +211,16 @@ fn direct_values_preserve_integer_tags_in_reordered_targets() {
         [vec![Text("INT8".into())], vec![Text("INT16".into())]]
     );
 }
+
+#[test]
+fn mixed_comparisons_canonicalize_objects() {
+    let out = Session::default()
+        .execute_one(
+            "select case v when {'b':2,'a':1} then 1 else 0 end,
+                nullif({'b':2,'a':1}, v) is null,
+                v between {'b':2,'a':1} and {'b':2,'a':1}
+        from (select {'b':2,'a':1}::variant v)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1), Bool(true), Bool(true)]]);
+}

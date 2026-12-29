@@ -668,7 +668,11 @@ impl Value {
     }
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
         if matches!(self, Self::Variant(_)) || matches!(other, Self::Variant(_)) {
-            return self.variant_compare(other);
+            return match (self, other) {
+                (Self::Variant(_), Self::Variant(_)) => self.variant_compare(other),
+                (Self::Variant(_), v) => self.variant_compare(&v.clone().cast(Type::Variant)?),
+                (v, _) => v.clone().cast(Type::Variant)?.variant_compare(other),
+            };
         }
         if let (Some(a), Some(b)) = (self.integer(), other.integer()) {
             return Ok(a.cmp(&b));
