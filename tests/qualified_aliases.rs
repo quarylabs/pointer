@@ -133,3 +133,22 @@ fn filter_alias_keeps_short_circuiting() {
     let result = Session::default().execute_one("select s!='bad' and cast(s as int)>0 as keep from (values ('bad'),('2')) t(s) where alias.keep").unwrap();
     assert_eq!(result.rows, [vec![Bool(true)]]);
 }
+
+#[test]
+fn alias_preserves_literal_coercion() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select '1' as x, 1 in [alias.x,2] from range(1) where alias.x in (select 1)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Text("1".into()), Bool(true)]]
+    );
+    db.execute_one("select '0.42' as x, setseed(alias.x)")
+        .unwrap();
+    assert!(
+        db.execute_one("select cast('0.42' as varchar) as x, setseed(alias.x)")
+            .is_err()
+    );
+}

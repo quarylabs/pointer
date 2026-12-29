@@ -362,6 +362,13 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
+    fn unaliased(&self) -> &Self {
+        match self {
+            Self::Alias(expr) => expr,
+            _ => self,
+        }
+    }
+
     fn references_alias(&self) -> bool {
         !self.all_nodes(&|node| !matches!(node, Self::Column(Some(q), _) if q == "alias"))
     }
@@ -449,7 +456,7 @@ impl Expr {
                 let ty = seed.ty(columns);
                 if !(ty.integer()
                     || matches!(ty, Type::Null | Type::Double | Type::Float)
-                    || matches!(**seed, Self::Literal(Value::Text(_))))
+                    || matches!(seed.unaliased(), Self::Literal(Value::Text(_))))
                 {
                     return Err("setseed expects a DOUBLE".into());
                 }
