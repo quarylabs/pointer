@@ -1,6 +1,24 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn joined_selectors_bind_before_disambiguating_output_names() {
+    let mut s = Session::default();
+    let mut run = |selector: &str| {
+        s.execute_one(&format!(
+            "UNPIVOT (SELECT 1 AS id, 3 AS Ab) lhs CROSS JOIN (SELECT 2 AS id) rhs ON {selector}"
+        ))
+    };
+    assert!(run("id").unwrap_err().to_string().contains("ambiguous"));
+    assert_eq!(
+        run("rhs.id").unwrap().rows,
+        [vec![Int(3), Int(2), Text("id".into()), Int(2)]]
+    );
+    let out = run("COLUMNS('A')").unwrap();
+    assert_eq!(out.names, ["id", "id_1", "name", "value"]);
+    assert_eq!(out.rows, [vec![Int(1), Int(2), Text("Ab".into()), Int(3)]]);
+}
+
+#[test]
 fn casts_can_be_grouped_in_both_forms() {
     for sql in [
         "UNPIVOT (SELECT 1 a, 'x' b) ON (a::VARCHAR), b",

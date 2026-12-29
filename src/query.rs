@@ -1366,7 +1366,7 @@ impl Parser {
         loop {
             if self.keyword("unpivot") {
                 item = FromItem {
-                    first: self.standard_unpivot(item.into_source(), &mut nesting)?,
+                    first: self.standard_unpivot(item, &mut nesting)?,
                     joins: vec![],
                 };
                 continue;
@@ -1376,7 +1376,13 @@ impl Parser {
             // CROSS JOIN is complete immediately; other joins still need ON/USING.
             if kind != Join::Cross {
                 while self.keyword("unpivot") {
-                    right = self.standard_unpivot(right, &mut nesting)?;
+                    right = self.standard_unpivot(
+                        FromItem {
+                            first: right,
+                            joins: vec![],
+                        },
+                        &mut nesting,
+                    )?;
                 }
             }
             let condition = self.join_condition(kind)?;
