@@ -242,7 +242,11 @@ impl Session {
         schema_db: Option<String>,
         write: bool,
     ) -> Result<Option<(SharedCatalog, Scope)>> {
-        if prefixes.is_empty() && schema_db.is_none() && (!write || self.transaction.is_none()) {
+        if prefixes.is_empty()
+            && schema_db.is_none()
+            && self.selected_schema() == "main"
+            && (!write || self.transaction.is_none())
+        {
             return Ok(None);
         }
         let selected = self.current_database().to_ascii_lowercase();
@@ -275,7 +279,11 @@ impl Session {
         }
         let mut dest = schema_db.map_or_else(|| selected.clone(), |db| db.to_ascii_lowercase());
         if let Some(name) = target {
-            let (db, key) = name.resolve(|prefix| catalogs.contains_key(prefix));
+            let (db, key) = name.resolve(
+                |prefix| catalogs.contains_key(prefix),
+                &selected,
+                self.selected_schema(),
+            );
             if let Some(db) = db {
                 dest = db.to_owned();
                 *name = key.into_owned();
@@ -311,6 +319,7 @@ impl Session {
             Scope {
                 target: dest,
                 selected,
+                schema: self.selected_schema().to_owned(),
                 others,
             },
         )))

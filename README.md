@@ -204,8 +204,11 @@ Use `schema.table` for table creation, reads, writes, ALTER, DROP and DESCRIBE.
 Use `catalog.table` for another database’s main schema or `catalog.schema.table`
 for an explicit path. If a schema and database share a name, the three-part
 form is required. Qualifying a target does not switch unqualified sources.
-Unqualified names and SHOW TABLES use `main`. Nested schemas, schema switching,
-search paths and DROP SCHEMA are unsupported.
+`USE catalog.schema` selects a schema case-insensitively. Unqualified creation
+uses that schema; unqualified lookups search it before `main`. SHOW TABLES lists
+both, including duplicate names. `catalog.table` uses the selected schema for
+the active catalog without fallback. `USE catalog` resets the selection to
+`main`. Nested schemas, custom search paths and DROP SCHEMA are unsupported.
 
 Prepared statements are private to each connection. For example:
 `PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.

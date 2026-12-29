@@ -168,7 +168,8 @@ pub(super) struct TableName {
     // Resolved before storage; catalog-local keys never carry a database.
     #[serde(skip)]
     catalog: Option<Box<str>>,
-    schema: Box<str>,
+    // None only for unqualified names before statement execution.
+    schema: Option<Box<str>>,
     table: Box<str>,
 }
 
@@ -177,8 +178,10 @@ impl std::fmt::Display for TableName {
         if let Some(db) = &self.catalog {
             write!(f, "{db}.")?;
         }
-        if self.schema.as_ref() != "main" || self.catalog.is_some() {
-            write!(f, "{}.", self.schema)?;
+        if let Some(schema) = &self.schema
+            && (schema.as_ref() != "main" || self.catalog.is_some())
+        {
+            write!(f, "{schema}.")?;
         }
         f.write_str(&self.table)
     }
@@ -190,14 +193,16 @@ impl TableName {
     pub(super) fn resolve<'a>(
         &'a self,
         is_catalog: impl FnOnce(&str) -> bool,
+        selected: &str,
+        schema: &str,
     ) -> (Option<&'a str>, Cow<'a, Self>) {
         let mut key = Cow::Borrowed(self);
         let db = if let Some(db) = &self.catalog {
             key.to_mut().catalog = None;
             Some(db.as_ref())
-        } else if is_catalog(&self.schema) {
-            key.to_mut().schema = "main".into();
-            Some(self.schema.as_ref())
+        } else if let Some(db) = self.schema.as_deref().filter(|prefix| is_catalog(prefix)) {
+            key.to_mut().schema = Some(if db == selected { schema } else { "main" }.into());
+            Some(db)
         } else {
             None
         };
@@ -207,7 +212,7 @@ impl TableName {
     fn qualifier(&self, db: &str) -> crate::Qualifier {
         crate::Qualifier {
             catalog: Some(db.to_ascii_lowercase().into()),
-            schema: Some(self.schema.clone()),
+            schema: self.schema.clone(),
             table: self.table.clone(),
         }
     }
@@ -226,12 +231,35 @@ impl Statement {
 }
 
 impl Catalog {
+    fn selected_schema(&self) -> &str {
+        self.scope.as_ref().map_or("main", |s| &s.schema)
+    }
+
+    fn bind_schema(&self, name: &mut TableName, create: bool) {
+        if name.schema.is_some() {
+            return;
+        }
+        let schema = self.selected_schema();
+        name.schema = Some(schema.into());
+        if !create && schema != "main" && !self.selected_catalog().tables.contains_key(name) {
+            name.schema = Some("main".into());
+        }
+    }
+
     fn source<'a, 'n>(&'a self, name: &'n TableName) -> (&'a Self, Cow<'n, TableName>) {
+        if name.schema.is_none() {
+            let mut key = name.clone();
+            self.bind_schema(&mut key, false);
+            return (self.selected_catalog(), Cow::Owned(key));
+        }
         let Some(scope) = &self.scope else {
             return (self, Cow::Borrowed(name));
         };
-        let (db, key) =
-            name.resolve(|prefix| scope.others.contains_key(prefix) || scope.target == prefix);
+        let (db, key) = name.resolve(
+            |prefix| scope.others.contains_key(prefix) || scope.target == prefix,
+            &scope.selected,
+            &scope.schema,
+        );
         (
             scope
                 .others
@@ -258,10 +286,11 @@ impl Catalog {
     }
 
     fn creation_key(&self, mut name: TableName) -> Result<(TableName, String)> {
-        if !self.has_schema(&name.schema) {
+        let schema = name.schema.as_deref().expect("resolved creation target");
+        if !self.has_schema(schema) {
             return Err(format!(
                 "Catalog Error: Schema with name {} does not exist!",
-                name.schema
+                schema
             ));
         }
         let folded = name.table.to_ascii_lowercase();
@@ -1034,16 +1063,16 @@ impl Parser {
                     .push(crate::attachment::Prefix::Catalog(prefix.clone()));
                 (
                     Some(prefix.into()),
-                    second.to_ascii_lowercase().into(),
+                    Some(second.to_ascii_lowercase().into()),
                     self.declared_name()?,
                 )
             } else {
                 self.prefixes
                     .push(crate::attachment::Prefix::Either(prefix.clone()));
-                (None, prefix.into(), second)
+                (None, Some(prefix.into()), second)
             }
         } else {
-            (None, "main".into(), first)
+            (None, None, first)
         };
         Ok(TableName {
             catalog,
@@ -1699,9 +1728,13 @@ impl Catalog {
     }
     pub(super) fn run(
         &mut self,
-        stmt: Statement,
+        mut stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
+        let create = matches!(stmt, Statement::Create(..) | Statement::CreateAs(..));
+        if let Some(name) = stmt.target() {
+            self.bind_schema(name, create);
+        }
         if let Some(slot) = &mut pending
             && let Some(mut batch) = slot.take()
         {
