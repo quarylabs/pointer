@@ -3,6 +3,7 @@ use super::{Catalog, HashSet, Output, Parser, Result, Table, Token, Type, Value}
 #[derive(Clone, Default)]
 pub(super) struct Scan {
     path: String,
+    auto_detect: bool,
     header: Option<bool>,
     delimiter: Option<char>,
     skip: usize,
@@ -33,11 +34,11 @@ impl Parser {
     pub(super) fn csv_scan(&mut self) -> Result<Scan> {
         let mut scan = Scan {
             path: self.csv_string()?,
+            auto_detect: true,
             quoted_nulls: true,
             ..Scan::default()
         };
         let mut seen = HashSet::new();
-        let mut detect = true;
         while self.eat(Token::Comma) {
             let mut key = self.ident()?;
             if matches!(key.as_str(), "sep" | "delimiter") {
@@ -49,7 +50,7 @@ impl Parser {
             self.expect(Token::Eq)?;
             match key.as_str() {
                 "header" => scan.header = Some(self.csv_bool()?),
-                "auto_detect" => detect = self.csv_bool()?,
+                "auto_detect" => scan.auto_detect = self.csv_bool()?,
                 "all_varchar" => scan.all_varchar = self.csv_bool()?,
                 "allow_quoted_nulls" => scan.quoted_nulls = self.csv_bool()?,
                 "nullstr" => scan.null = self.csv_string()?,
@@ -85,7 +86,7 @@ impl Parser {
             }
         }
         self.expect(Token::RParen)?;
-        if !detect {
+        if !scan.auto_detect {
             if scan.columns.is_empty() {
                 return Err("CSV columns required without detection".into());
             }
@@ -116,10 +117,8 @@ impl Scan {
                     return Err("CSV field limit".into());
                 }
                 let mut value = String::new();
-                if delim != ' ' {
-                    while chars.next_if_eq(&' ').is_some() {
-                        value.push(' ');
-                    }
+                if delim != ' ' && chars.next_if_eq(&' ').is_some() {
+                    value.push(' ');
                 }
                 let quoted = chars.next_if_eq(&'"').is_some();
                 if quoted {
@@ -168,9 +167,23 @@ impl Scan {
         Ok((leading_blanks, records))
     }
 
+    fn declared_schema(&self) -> Table {
+        let (names, types) = self.columns.iter().cloned().unzip();
+        Table {
+            types,
+            data: Output {
+                names,
+                rows: vec![],
+            },
+        }
+    }
+
     pub(super) fn read(&self, catalog: &Catalog) -> Result<Table> {
         let reader = catalog.csv.as_ref().ok_or("CSV fixtures disabled")?;
         let input = reader(&self.path)?;
+        if catalog.schema_only && !self.auto_detect {
+            return Ok(self.declared_schema());
+        }
         let input = input.strip_prefix('\u{feff}').unwrap_or(&input);
         if input.contains('\0') {
             return Err("invalid CSV text".into());
@@ -187,14 +200,7 @@ impl Scan {
         let delim = self.delimiter.unwrap_or_else(|| detect_delimiter(input));
         let (leading_blanks, records) = self.records(input, delim)?;
         if records.is_empty() && !self.columns.is_empty() && self.header != Some(true) {
-            let (names, types) = self.columns.iter().cloned().unzip();
-            return Ok(Table {
-                types,
-                data: Output {
-                    names,
-                    rows: vec![],
-                },
-            });
+            return Ok(self.declared_schema());
         }
         // Leading empty lines in a one-column file are data only without a header.
         let first = records
@@ -262,6 +268,15 @@ impl Scan {
             }
             (names, types)
         };
+        if catalog.schema_only {
+            return Ok(Table {
+                types,
+                data: Output {
+                    names,
+                    rows: vec![],
+                },
+            });
+        }
         let mut rows = vec![];
         for record in records.into_iter().skip(start) {
             let mut row = vec![];
@@ -305,12 +320,19 @@ fn infer(s: &str) -> Type {
 }
 
 fn detect_delimiter(input: &str) -> char {
-    let mut quoted = false;
-    for c in input.trim_start_matches(['\r', '\n']).chars() {
+    let mut chars = input.trim_start_matches(['\r', '\n']).chars().peekable();
+    chars.next_if_eq(&' ');
+    if chars.next_if_eq(&'"').is_some() {
+        while let Some(c) = chars.next() {
+            if c == '"' && chars.next_if_eq(&'"').is_none() {
+                break;
+            }
+        }
+    }
+    for c in chars {
         match c {
-            '"' => quoted = !quoted,
-            '\r' | '\n' if !quoted => break,
-            ',' | ';' | '|' | '\t' if !quoted => return c,
+            '\r' | '\n' => break,
+            ',' | ';' | '|' | '\t' => return c,
             _ => {}
         }
     }

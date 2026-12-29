@@ -399,6 +399,67 @@ select count(label) from parquet_scan('data/parquet-testing/x.parquet') where id
     }
 
     #[test]
+    fn parquet_load_and_restart_keep_reader_and_completed_scans() {
+        let db = Session::with_fixture_readers(None, Some(Arc::new(|_| Ok(sample(&[1])))));
+        let mut loaded = db.connect().load_temporary().unwrap();
+        loaded
+            .execute_one("create table t as from 'x.parquet'")
+            .unwrap();
+        let mut reopened = loaded.restart().unwrap();
+        assert_eq!(reopened.parquet_scans(), Some(1));
+        let stored = reopened.execute_one("from t").unwrap();
+        let fresh = reopened.execute_one("from 'x.parquet'").unwrap();
+        assert_eq!(stored.rows, fresh.rows);
+        assert_eq!(db.parquet_scans(), Some(2));
+    }
+
+    #[test]
+    fn skipped_parquet_ctas_does_not_apply_the_materialization_limit() {
+        use parquet::{
+            data_type::BoolType, file::writer::SerializedFileWriter,
+            schema::parser::parse_message_type,
+        };
+        let schema = parse_message_type("message sample { REQUIRED BOOLEAN b; }").unwrap();
+        let mut file =
+            SerializedFileWriter::new(Vec::new(), Arc::new(schema), Default::default()).unwrap();
+        let mut group = file.next_row_group().unwrap();
+        let mut col = group.next_column().unwrap().unwrap();
+        col.typed::<BoolType>()
+            .write_batch(&vec![true; 1_000_001], None, None)
+            .unwrap();
+        col.close().unwrap();
+        group.close().unwrap();
+        let data = file.into_inner().unwrap();
+        let mut db = Session::with_fixture_readers(None, Some(Arc::new(move |_| Ok(data.clone()))));
+        db.execute_one("create table t(i int)").unwrap();
+        db.execute_one("create table if not exists t as select b from 'large.parquet'")
+            .unwrap();
+        assert_eq!(
+            db.execute_one("from 'large.parquet'").unwrap_err(),
+            "Parquet fixture limit"
+        );
+        assert_eq!(db.parquet_scans(), Some(0));
+    }
+
+    #[test]
+    fn skipped_parquet_ctas_binds_schema_without_completing_a_scan() {
+        let mut db = Session::with_fixture_readers(
+            None,
+            Some(Arc::new(|_| Ok(sample(&[i64::from(i32::MAX)])))),
+        );
+        db.execute_one("create table t(i int)").unwrap();
+        let skipped = "create table if not exists t as select";
+        db.execute_one(&format!("{skipped} id from 'x.parquet'"))
+            .unwrap();
+        assert!(
+            db.execute_one(&format!("{skipped} missing from 'x.parquet'"))
+                .is_err()
+        );
+        assert!(db.execute_one("from 'x.parquet'").is_err());
+        assert_eq!(db.parquet_scans(), Some(0));
+    }
+
+    #[test]
     fn parquet_setup_never_verifies_an_execution_error() {
         for data in [
             Err("integer overflow".to_string()),

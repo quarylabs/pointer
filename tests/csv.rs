@@ -5,6 +5,49 @@ fn csv(text: &'static str) -> Session {
 }
 
 #[test]
+fn skipped_ctas_still_checks_auto_detected_width() {
+    let mut db = csv("1\n2\n");
+    db.execute_one("create table t(i int)").unwrap();
+    let sql = "create table if not exists t as from read_csv('test', columns={'i':'int','j':'int'}, header=false";
+    assert!(db.execute_one(&format!("{sql})")).is_err());
+    db.execute_one(&format!("{sql}, auto_detect=false)"))
+        .unwrap();
+}
+
+#[test]
+fn skipped_ctas_binds_declared_columns_without_converting_csv_rows() {
+    let mut db = csv("bad\n");
+    db.execute_one("create table t(i int)").unwrap();
+    let source = "read_csv('test', columns={'i':'int'}, auto_detect=false)";
+    let skipped = "create table if not exists t as select";
+    db.execute_one(&format!("{skipped} i from {source}"))
+        .unwrap();
+    assert!(
+        db.execute_one(&format!("{skipped} missing from {source}"))
+            .is_err()
+    );
+    assert!(db.execute_one(&format!("from {source}")).is_err());
+}
+
+#[test]
+fn temporary_databases_keep_the_host_reader_across_restart() {
+    let sql = "from read_csv('test') select distinct id where id > 1";
+    let mut db = csv("id\n1\n2\n2").load_temporary().unwrap();
+    assert_eq!(db.execute_one(sql).unwrap().rows, vec![vec![Int(2)]]);
+    let mut reopened = db.restart().unwrap();
+    assert_eq!(reopened.execute_one(sql).unwrap().rows, vec![vec![Int(2)]]);
+    assert!(
+        Session::default()
+            .load_temporary()
+            .unwrap()
+            .restart()
+            .unwrap()
+            .execute_one(sql)
+            .is_err()
+    );
+}
+
+#[test]
 fn matching_varchar_names_override_castability() {
     let sql = "from read_csv('test', columns={'name':'varchar'})";
     for input in ["Name\nAlice", "Alice"] {
@@ -54,6 +97,30 @@ fn empty_csv_can_use_a_declared_schema() {
     assert_eq!(result.names, ["id"]);
     assert!(result.rows.is_empty());
     assert!(csv("").execute_one("from read_csv('test')").is_err());
+}
+
+#[test]
+fn delimiter_detection_distinguishes_literal_and_opening_quotes() {
+    for (input, expected) in [("  \"x|1\ny|2", "  \"x"), (" \"x\"\";z\"|1\ny|2", "x\";z")] {
+        let out = csv(input)
+            .execute_one("from read_csv('test', header=false)")
+            .unwrap();
+        assert_eq!(out.rows[0], vec![Text(expected.into()), Int(1)]);
+    }
+}
+
+#[test]
+fn only_one_space_can_precede_an_opening_quote() {
+    let out = csv("1, \"x\"\n2,  \"x\"\n")
+        .execute_one("from read_csv('test', columns={'i':'int','s':'varchar'}, auto_detect=false)")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![
+            vec![Int(1), Text("x".into())],
+            vec![Int(2), Text("  \"x\"".into())]
+        ]
+    );
 }
 
 #[test]
