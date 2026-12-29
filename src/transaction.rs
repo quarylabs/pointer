@@ -8,7 +8,12 @@ pub(super) enum Command {
     Checkpoint,
     Commit,
     Rollback,
-    Sql(Action, Option<Arc<std::sync::OnceLock<i32>>>, Vec<Lookup>),
+    Sql(
+        Action,
+        Option<Arc<std::sync::OnceLock<i32>>>,
+        Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
+        Vec<Lookup>,
+    ),
 }
 
 impl Parser {
@@ -36,6 +41,7 @@ impl Parser {
         Ok(Command::Sql(
             self.action()?,
             self.current_threads.take(),
+            self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
         ))
     }
@@ -92,6 +98,7 @@ impl Session {
             transaction: None,
             variables: Default::default(),
             prepared: Default::default(),
+            default_null_order: Default::default(),
         }
     }
 
@@ -145,11 +152,14 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(action, current_threads, lookups) => {
+            Command::Sql(action, current_threads, current_null_order, lookups) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
                 }
                 // Batches parse up front, but settings are stable only within a statement.
+                if let Some(value) = current_null_order {
+                    value.get_or_init(|| self.default_null_order);
+                }
                 if let Some(value) = current_threads {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());
                 }
