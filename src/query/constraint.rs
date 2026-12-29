@@ -84,6 +84,8 @@ impl Parser {
                     }
                     tokens.push(token);
                 }
+                // Reject malformed batches before any statement executes.
+                parse_check(&tokens)?;
                 checks.push(tokens);
                 continue;
             }
@@ -123,6 +125,21 @@ pub(super) struct Checks {
     predicates: Vec<Expr>,
 }
 
+fn parse_check(tokens: &[Token]) -> Result<Expr> {
+    let mut parser = Parser {
+        tokens: tokens.to_vec().into_iter(),
+        ..Default::default()
+    };
+    let expr = parser.expr(0, 0)?;
+    if parser.peek() != &Token::EOF
+        || !parser.lookups.is_empty()
+        || parser.current_threads.is_some()
+    {
+        return Err("expected a row-local CHECK expression".into());
+    }
+    Ok(expr)
+}
+
 impl CheckSource {
     pub(super) fn bind(self, types: &[crate::Type]) -> Result<Checks> {
         let bindings: Vec<_> = self
@@ -133,17 +150,7 @@ impl CheckSource {
             .collect();
         let mut predicates = vec![];
         for tokens in &self.expressions {
-            let mut parser = Parser {
-                tokens: tokens.clone().into_iter(),
-                ..Default::default()
-            };
-            let mut expr = parser.expr(0, 0)?;
-            if parser.peek() != &Token::EOF
-                || !parser.lookups.is_empty()
-                || parser.current_threads.is_some()
-            {
-                return Err("expected a row-local CHECK expression".into());
-            }
+            let mut expr = parse_check(tokens)?;
             expr.bind(&bindings, types)?;
             predicates.push(expr);
         }

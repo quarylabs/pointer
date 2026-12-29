@@ -298,3 +298,14 @@ fn check_evaluation_errors_roll_back_all_updated_rows() {
         vec![vec![Value::Int(1)], vec![Value::Int(2)]]
     );
 }
+
+#[test]
+fn malformed_check_prevents_earlier_batch_writes() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    assert!(
+        db.execute("insert into t values(1); create table u(x int check(x >))")
+            .is_err()
+    );
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
+}
