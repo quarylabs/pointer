@@ -262,9 +262,15 @@ impl StoredTable {
         projection.set_count(affected)?;
         if affected != 0 {
             // Replace the entire snapshot, including its dense ID space.
-            self.schema = Arc::new(());
-            self.next_id = remaining as u64;
-            self.batch = batch;
+            let mut next = self.clone();
+            next.schema = Arc::new(());
+            next.next_id = remaining as u64;
+            next.batch = batch;
+            if remaining <= super::MAX_PRODUCT_ROWS {
+                next.table = next.page(0, remaining)?;
+                next.batch = None;
+            }
+            *self = next;
         }
         Ok(projection.result)
     }

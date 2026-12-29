@@ -156,6 +156,21 @@ fn bulk_delete_replaces_only_the_writers_snapshot() {
 }
 
 #[test]
+fn small_delete_survivors_resume_ordinary_table_operations() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select * from range(1000001) r(i);
+                delete from t where i>0;
+                insert into t values (2)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select min(i),max(i) from t").unwrap().rows,
+        [vec![BigInt(0), BigInt(2)]]
+    );
+}
+
+#[test]
 fn compact_deletes_preserve_stride_and_checkpoint() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute_one("create table t as select * from range(2200000) r(i)")
