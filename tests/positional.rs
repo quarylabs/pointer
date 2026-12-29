@@ -101,3 +101,12 @@ fn positional_demand_does_not_cross_blocking_operations_or_post_filters() {
         assert_eq!(db.execute_one(&query).unwrap().rows, [vec![expected]]);
     }
 }
+
+#[test]
+fn streaming_wrapper_passes_demand_to_its_child() {
+    let mut db = Session::default();
+    let sql = "select x from (select * from
+        (select case when i>=4096 then cast('bad' as bigint) else i end x from range(6000) r(i)) s
+        ) a positional join range(1) b limit 1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [vec![BigInt(0)]]);
+}

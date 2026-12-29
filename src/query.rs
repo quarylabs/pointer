@@ -1955,7 +1955,8 @@ impl Catalog {
                     .table,
             ),
             Relation::Derived(q) => {
-                let mut table = self.query_for_destination(q, false, None, demand)?;
+                let child_demand = demand.filter(|_| filter.is_none());
+                let mut table = self.query_for_destination(q, false, None, child_demand)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
@@ -2120,7 +2121,7 @@ impl Catalog {
         } = if let Some(prefix) = positional_prefix {
             self.scan_positional_prefix(sources.pop().unwrap(), prefix)?
         } else if sources.len() == 1 && sources[0].joins.is_empty() {
-            self.scan(sources.pop().unwrap().first, &mut filter, None)?
+            self.scan(sources.pop().unwrap().first, &mut filter, projection_demand)?
         } else {
             let input = self.scan_sources(sources)?;
             if let Some(x) = &mut filter {
