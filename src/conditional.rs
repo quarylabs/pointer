@@ -126,6 +126,19 @@ pub(super) fn result_type<'a>(
 }
 
 impl Case {
+    pub(super) fn for_each_expr(&self, mut visit: impl FnMut(&Expr)) {
+        if let Some(operand) = &self.operand {
+            visit(operand);
+        }
+        for arm in &self.arms {
+            for (_, test) in &arm.tests {
+                visit(test);
+            }
+            visit(&arm.result);
+        }
+        visit(&self.fallback);
+    }
+
     pub(super) fn default_sql(&self) -> Result<String> {
         let mut sql = String::from("CASE");
         if let Some(operand) = &self.operand {

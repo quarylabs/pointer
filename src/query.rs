@@ -201,9 +201,8 @@ impl Query {
                 std::iter::once(&from.first)
                     .chain(from.joins.iter().map(|(_, source, _)| source))
                     .any(|source| match &source.relation {
-                        Relation::Table(_) => true,
                         Relation::Derived(query) => query.reads_table(),
-                        Relation::DatabaseSize | Relation::Range(..) => false,
+                        other => matches!(other, Relation::Table(_)),
                     })
             })
         })
@@ -224,15 +223,13 @@ impl Query {
             .collect();
         let mut types = vec![];
         let mut record = |index, expr: &Expr, values| {
-            let (slot, ty) = match expr {
-                Expr::Parameter(slot) if values => (slot, None),
-                Expr::Cast(arg, ty) => match arg.as_ref() {
-                    Expr::Parameter(slot) => (slot, Some(*ty)),
-                    _ => return,
-                },
-                _ => return,
-            };
-            types.push((names[&Arc::as_ptr(slot)].clone(), index, ty));
+            if values && let Expr::Parameter(slot) = expr {
+                types.push((names[&Arc::as_ptr(slot)].clone(), index, None));
+            } else {
+                expr.visit_cast_parameters(&mut |slot, ty| {
+                    types.push((names[&Arc::as_ptr(slot)].clone(), index, Some(ty)));
+                });
+            }
         };
         match self.terms.as_slice() {
             [Term::Values(rows)] => {

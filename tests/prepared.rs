@@ -313,3 +313,18 @@ fn returning_rebinds_for_table_scans_but_not_constant_sources() {
     assert_eq!(db.execute_one("execute q").unwrap().rows, [[Int(7)]]);
     assert_eq!(db.execute_one("execute r").unwrap().rows, [[Null]]);
 }
+
+#[test]
+fn nested_parameter_casts_determine_the_bound_source_type() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i integer);
+         prepare a as insert into t values (?::integer+1) returning getvariable('x');
+         prepare b as insert into t select case when true then abs(?::integer) else 0 end returning getvariable('x');
+         prepare c as insert into t values ((?+1)::integer) returning getvariable('x');
+         set variable x=7",
+    ).unwrap();
+    assert_eq!(db.execute_one("execute a(3)").unwrap().rows, [[Null]]);
+    assert_eq!(db.execute_one("execute b(3)").unwrap().rows, [[Null]]);
+    assert_eq!(db.execute_one("execute c(3)").unwrap().rows, [[Int(7)]]);
+}
