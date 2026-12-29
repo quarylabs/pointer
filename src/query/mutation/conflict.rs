@@ -192,8 +192,9 @@ impl StoredTable {
                 if versions[i].0 >= pending.first_private_id {
                     continue;
                 }
-                let changed =
-                    (0..row.len()).filter(|&slot| row[slot] != self.table.data.rows[i][slot]);
+                let changed = (0..row.len()).filter(|&slot| {
+                    super::PendingUpdates::changed(&self.table.data.rows[i][slot], &row[slot])
+                });
                 if !changed.clone().any(|slot| self.indexed(slot)) {
                     for slot in changed {
                         pending.record(self, slot);

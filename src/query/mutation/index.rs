@@ -549,6 +549,26 @@ mod tests {
     }
 
     #[test]
+    fn untouched_nan_does_not_change_outstanding_upsert_columns() {
+        for ty in ["float", "double"] {
+            let mut a = Session::default();
+            a.execute(&format!(
+                "create table t(i int primary key,k int,f {ty});
+                insert into t values (1,1,cast('NaN' as {ty}))"
+            ))
+            .unwrap();
+            let mut b = a.connect();
+            let write =
+                "begin; insert into t values (1,2,0) on conflict(i) do update set k=excluded.k";
+            b.execute(write).unwrap();
+            a.execute("create index idx on t(f)").unwrap();
+            b.execute("rollback").unwrap();
+            b.execute(write).unwrap();
+            assert!(a.execute("create index other on t(k)").is_err());
+        }
+    }
+
+    #[test]
     fn upsert_blocks_index_build_on_updated_column_until_commit() {
         let mut a = Session::default();
         a.execute("create table t(i int primary key,k int); insert into t values (1,1)")
