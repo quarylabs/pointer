@@ -1,6 +1,17 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn mixed_boolean_integer_inserts_cast_directly_to_text() {
+    let mut db = Session::default();
+    db.execute("create table t(s varchar); insert into t values (true), (2)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by s").unwrap().rows,
+        [[Text("2".into())], [Text("true".into())]]
+    );
+}
+
+#[test]
 fn wide_keys_survive_series_constraints_and_distinct_aggregates() {
     let mut db = Session::default();
     db.execute(

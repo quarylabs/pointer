@@ -2010,8 +2010,7 @@ impl Catalog {
                 result.rows.extend(data.rows);
             }
         }
-        // Direct inserts cast to the destination without an intermediate
-        // BIGNUM or DOUBLE cast, which can be lossy or unsupported.
+        // Direct inserts cast to the destination, preserving e.g. TRUE in a text column.
         if union || has_values {
             for (i, input) in inputs.iter().enumerate() {
                 if !inserting && input.bignum && types[i] == Type::Mixed {
@@ -2027,12 +2026,12 @@ impl Catalog {
                     }
                 }
                 let ty = types[i].clone();
-                if ty.integer()
-                    || ((!inserting || union)
-                        && matches!(
+                if ((!inserting || union)
+                    && (ty.integer()
+                        || matches!(
                             ty,
                             Type::Date | Type::Timestamp | Type::List(..) | Type::Struct(_)
-                        ))
+                        )))
                     || (!inserting && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!inserting
                         && ty == Type::Double
