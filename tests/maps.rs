@@ -134,6 +134,17 @@ fn empty_ctas_preserves_shared_schema_to_depth_limit() {
 }
 
 #[test]
+fn typed_null_map_default_keeps_schema() {
+    let mut db = Session::default();
+    db.execute("set variable n=null::map(int,varchar); create table t(m map(int,varchar) default getvariable('n'))").unwrap();
+    let sql = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(
+        row(&format!("select {sql}, typeof({sql})")),
+        ["NULL", "MAP(INTEGER, VARCHAR)"]
+    );
+}
+
+#[test]
 fn map_defaults_survive_restart_and_render_as_sql() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(

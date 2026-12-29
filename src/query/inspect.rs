@@ -296,7 +296,7 @@ impl Expr {
                     keys.push(Self::Literal(key.clone()).default_sql()?);
                     values.push(Self::Literal(value.clone()).default_sql()?);
                 }
-                let ty = Type::Map(map.types.clone()).stored().sql_name()?;
+                let ty = Type::Map(map.types.clone()).sql_name()?;
                 format!(
                     "CAST(map([{}], [{}]) AS {ty})",
                     keys.join(", "),
@@ -400,7 +400,9 @@ impl Expr {
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
                 let (ty, value) = slot.get().ok_or("invalid column default")?;
-                if matches!(value, Value::Null) && matches!(ty, Type::Struct(_) | Type::List(_)) {
+                if matches!(value, Value::Null)
+                    && matches!(ty, Type::Struct(_) | Type::List(_) | Type::Map(_))
+                {
                     return Ok(format!("CAST(NULL AS {})", ty.sql_name()?));
                 }
                 Self::Literal(value.clone()).default_sql()?
