@@ -8,6 +8,8 @@ fn overlay_counts_unicode_scalars_and_clamps_each_boundary() {
         ("'a日本éz', '🌍ø', 2, -7", "a🌍øéz"),
         ("'éx' placing '!' from 2 for 1", "e!x"),
         ("'日🌍', 'é', 2, 0", "日é🌍"),
+        ("'a日本' placing 'é' from '2' for '1'", "aé本"),
+        ("'abc', 'x', '2', '1'", "axc"),
         ("'abc' placing 'XY' from 0 for 2", "XYbc"),
         ("'abc', 'XY', -1, 2", "XYabc"),
         ("'abc', '', 2, 9223372036854775807", "a"),
@@ -43,9 +45,22 @@ fn overlay_binds_all_arguments_and_propagates_nulls() {
         "select overlay('abc','x',1,2,3)",
         "select overlay('abc' placing 'x', 1)",
         "select overlay(s,r,p,r) from t where false",
+        "select overlay('abc','x',2::hugeint)",
+        "select overlay('abc','x',1,'2'::varchar)",
         "select overlay(s,r,p,missing) from t",
         "select overlay(repeat('x',16777216),'!',1,0)",
     ] {
         assert!(db.execute_one(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn overlay_default_preserves_duckdb_expression() {
+    let mut db = Session::default();
+    db.execute("create table t(s varchar default overlay('abc' placing 'x' from 2))")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("describe t").unwrap().rows[0][4],
+        Text("\"overlay\"('abc', 'x', 2)".into())
+    );
 }
