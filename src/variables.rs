@@ -163,13 +163,11 @@ impl Parser {
 }
 
 impl Session {
-    pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
+    pub(super) fn resolve_variables(&mut self, lookups: Vec<Lookup>) -> Result<()> {
         for lookup in lookups {
             let (mut name, required, slot) = match lookup {
                 Lookup::CurrentDatabase(slot) => {
-                    if !self.has_snapshot() {
-                        self.active_catalog()?;
-                    }
+                    self.bind_active_catalog()?;
                     slot.get_or_init(|| (Type::Text, Value::Text(self.current_database())));
                     continue;
                 }

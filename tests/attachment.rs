@@ -220,6 +220,24 @@ fn begin_after_peer_detach_needs_no_catalog_until_access() {
 }
 
 #[test]
+fn current_database_pins_the_first_reattachment() {
+    let mut db = Session::default();
+    let mut peer = db.connect();
+    peer.execute("ATTACH ':memory:' AS x; USE x").unwrap();
+    db.execute_one("DETACH x").unwrap();
+    peer.execute_one("BEGIN").unwrap();
+    db.execute("ATTACH ':memory:' AS x; USE x; CREATE TABLE t AS SELECT 7 AS i; USE memory")
+        .unwrap();
+    peer.execute_one("SET VARIABLE saved = current_database()")
+        .unwrap();
+    db.execute("DETACH x; ATTACH ':memory:' AS x; USE x; CREATE TABLE t AS SELECT 99 AS i")
+        .unwrap();
+    assert_eq!(peer.execute_one("FROM t").unwrap().rows, [[Int(7)]]);
+    peer.execute_one("COMMIT").unwrap();
+    assert_eq!(peer.execute_one("FROM t").unwrap().rows, [[Int(99)]]);
+}
+
+#[test]
 fn pending_writes_never_publish_into_a_replacement_attachment() {
     let mut db = Session::default();
     let mut peer = db.connect();

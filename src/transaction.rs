@@ -201,10 +201,19 @@ impl Session {
         Ok(Output::default())
     }
 
-    pub(super) fn has_snapshot(&self) -> bool {
-        self.transaction
+    pub(super) fn bind_active_catalog(&mut self) -> Result<()> {
+        if self
+            .transaction
             .as_ref()
             .is_some_and(|tx| tx.snapshot.is_some())
+        {
+            return Ok(());
+        }
+        let active = self.active_catalog()?;
+        if let Some(tx) = &mut self.transaction {
+            tx.snapshot = Some(Snapshot::new(active));
+        }
+        Ok(())
     }
 
     pub(super) fn with_catalog<T>(
@@ -213,13 +222,14 @@ impl Session {
         catalog_optional: bool,
         run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
     ) -> Result<T> {
-        let tx = if let Some(snapshot) = self
+        if self.transaction.is_some() && !catalog_optional {
+            self.bind_active_catalog()?;
+        }
+        let Some(tx) = self
             .transaction
             .as_mut()
             .and_then(|tx| tx.snapshot.as_mut())
-        {
-            snapshot
-        } else {
+        else {
             if catalog_optional && self.transaction.is_some() {
                 return run(&mut Catalog::default(), None);
             }
@@ -228,9 +238,7 @@ impl Session {
                 Err(_) if catalog_optional => return run(&mut Catalog::default(), None),
                 Err(err) => return Err(err),
             };
-            if let Some(tx) = &mut self.transaction {
-                tx.snapshot.insert(Snapshot::new(active))
-            } else if read_only && Arc::strong_count(&active) > 2 {
+            if read_only && Arc::strong_count(&active) > 2 {
                 // Keep a consistent view without locking out other connections during evaluation.
                 let mut snapshot = active.lock().unwrap().clone();
                 return run(&mut snapshot, None);
