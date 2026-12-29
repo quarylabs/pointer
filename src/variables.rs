@@ -22,6 +22,15 @@ pub(super) struct Lookup {
 
 impl Parser {
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
+        // Identical lookups within one statement have the same binding, even
+        // when other variables happen to hold the same value.
+        if let Some(lookup) = self
+            .lookups
+            .iter()
+            .find(|lookup| lookup.required == required && lookup.name.same_group_expr(&name))
+        {
+            return Expr::Variable(lookup.value.clone());
+        }
         let value = Arc::new(OnceLock::new());
         self.lookups.push(Lookup {
             name,

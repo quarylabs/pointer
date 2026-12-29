@@ -78,3 +78,14 @@ fn binding_rejects_near_matches_even_without_rows() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn matching_variable_keys_use_names_not_values() {
+    let mut db = Session::default();
+    db.execute("set variable x=2; set variable y=2; create table t(i integer); insert into t values (2),(1)").unwrap();
+    assert_eq!(db.execute_one("select i*getvariable('x') from t group by i*getvariable('x') order by i*getvariable('x')").unwrap().rows,[vec![Int(2)],vec![Int(4)]]);
+    assert!(
+        db.execute_one("select i*getvariable('x') from t group by i*getvariable('y')")
+            .is_err()
+    );
+}
