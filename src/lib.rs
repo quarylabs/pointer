@@ -275,6 +275,63 @@ impl Parser {
         Ok(left)
     }
 }
+#[derive(Clone)]
+struct Binding {
+    table: Option<String>,
+    name: String,
+    slot: usize,
+    // USING keeps the qualified slot, but redirects or hides the bare name and *.
+    visible: Option<usize>,
+}
+
+impl Binding {
+    fn new(table: Option<String>, name: String, slot: usize) -> Self {
+        Self {
+            table,
+            name,
+            slot,
+            visible: Some(slot),
+        }
+    }
+
+    fn offset(mut self, width: usize) -> Self {
+        self.slot += width;
+        self.visible = self.visible.map(|slot| slot + width);
+        self
+    }
+
+    fn lookup(
+        names: &[Self],
+        qualifier: &Option<String>,
+        name: &str,
+    ) -> Result<Option<(usize, usize)>> {
+        let mut matches = names
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.name == name)
+            .filter_map(|(i, b)| b.resolve(qualifier).map(|slot| (i, slot)));
+        let found = matches.next();
+        if matches.next().is_some() {
+            return Err(format!("ambiguous column {name}"));
+        }
+        Ok(found)
+    }
+
+    fn using_key(names: &[Self], name: &str) -> Result<(usize, usize)> {
+        Self::lookup(names, &None, name)?.ok_or_else(|| format!("unknown column {name}"))
+    }
+
+    fn resolve(&self, qualifier: &Option<String>) -> Option<usize> {
+        if qualifier.is_none() {
+            self.visible
+        } else if qualifier == &self.table {
+            Some(self.slot)
+        } else {
+            None
+        }
+    }
+}
+
 enum Expr {
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
@@ -356,36 +413,25 @@ impl Expr {
             }
         }
     }
-    fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0, columns)
+    fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
+        self.bind_scope(names, &mut [], 0, columns.len(), columns)
     }
     fn bind_scope(
         &mut self,
-        names: &[(Option<String>, String)],
+        names: &[Binding],
         aliases: &mut [query::SelectAlias],
         offset: usize,
-        columns: &[Type],
-    ) -> Result<()> {
-        self.bind_visible(names, aliases, offset, names.len(), columns)
-    }
-
-    // Qualified references can also access slots hidden from bare names.
-    fn bind_visible(
-        &mut self,
-        names: &[(Option<String>, String)],
-        aliases: &mut [query::SelectAlias],
-        offset: usize,
-        visible: usize,
+        input_width: usize,
         columns: &[Type],
     ) -> Result<()> {
         match self {
             Self::Case(case) => case.bind(
-                |x| x.bind_visible(names, aliases, offset, visible, columns),
+                |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
             )?,
             Self::TextCall(function, args) => {
                 for (i, arg) in args.iter_mut().enumerate() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                     function.check_type(i, arg.ty(columns))?;
                 }
                 if matches!(function, TextFn::Contains)
@@ -396,26 +442,18 @@ impl Expr {
             }
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
             Self::Regex(call) => {
                 call.bind_pattern()?;
                 for arg in &mut call.args {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
             Self::Column(qualifier, name) => {
-                let mut slots = names.iter().enumerate().filter(|(i, (q, n))| {
-                    n == name
-                        && if qualifier.is_none() {
-                            *i < visible
-                        } else {
-                            q == qualifier
-                        }
-                });
-                let slot = if let Some((i, _)) = slots.next() {
+                let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
                     let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
@@ -426,22 +464,19 @@ impl Expr {
                         return Err(format!("ambiguous alias {name}"));
                     }
                     alias.used = true;
-                    names.len() + alias.slot
+                    input_width + alias.slot
                 } else {
                     return Err(format!("unknown column {name}"));
                 };
-                if slots.next().is_some() {
-                    return Err(format!("ambiguous column {name}"));
-                }
                 *self = Self::Slot(offset + slot);
             }
             Self::Concat(args) | Self::Like(_, args) => {
                 for arg in args {
-                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
             Self::Neg(x) => {
-                x.bind_visible(names, aliases, offset, visible, columns)?;
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Only a constant minimum can change the result width at bind time.
                 if x.depends_only_on(None)
                     && let Ok(value) = x.eval(&[])
@@ -456,17 +491,29 @@ impl Expr {
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.bind_visible(names, aliases, offset, visible, columns)?
+            Self::Cast(x, ty) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                // Keep explicit INT casts distinct from untyped integer literals.
+                if ty.integer()
+                    && *ty != Type::Int
+                    && let Self::Literal(v) = x.as_ref()
+                    && v.ty().integer()
+                    && let Ok(value) = v.clone().cast(*ty)
+                {
+                    *self = Self::Literal(value);
+                }
+            }
+            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_visible(names, aliases, offset, visible, columns)?;
+                    x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
             Self::Binary(l, op, r) => {
-                l.bind_visible(names, aliases, offset, visible, columns)?;
-                r.bind_visible(names, aliases, offset, visible, columns)?;
+                l.bind_scope(names, aliases, offset, input_width, columns)?;
+                r.bind_scope(names, aliases, offset, input_width, columns)?;
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
@@ -477,8 +524,8 @@ impl Expr {
                 }
             }
             Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.bind_visible(names, aliases, offset, visible, columns)?;
-                r.bind_visible(names, aliases, offset, visible, columns)?;
+                l.bind_scope(names, aliases, offset, input_width, columns)?;
+                r.bind_scope(names, aliases, offset, input_width, columns)?;
             }
             _ => {}
         }
