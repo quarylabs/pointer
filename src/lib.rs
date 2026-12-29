@@ -127,6 +127,8 @@ impl Parser {
             )
         {
             self.conditional_call(depth + 1)?
+        } else if self.function("duckdb_format_sql") {
+            self.format_sql_expr(depth + 1)?
         } else if self.function("concat") {
             let mut args = vec![self.expr(0, depth + 1)?];
             while self.eat(Token::Comma) {
@@ -323,6 +325,7 @@ enum Expr {
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
     Concat(Vec<Expr>),
+    FormatSql(Box<Expr>, Box<query::FormatConfig>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
@@ -343,9 +346,12 @@ impl Expr {
             Self::Slot(i) => *i == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(slot)
-            }
+            Self::FormatSql(x, _)
+            | Self::Not(x)
+            | Self::IsNull(x, _)
+            | Self::Neg(x)
+            | Self::Abs(x)
+            | Self::Cast(x, _) => x.depends_only_on(slot),
             Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
@@ -408,6 +414,12 @@ impl Expr {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
+            Self::FormatSql(x, _) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                if !matches!(x.ty(columns), Type::Null | Type::Text) {
+                    return Err("duckdb_format_sql expects VARCHAR".into());
+                }
+            }
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
@@ -435,7 +447,7 @@ impl Expr {
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::In(_) | Self::Like(..) => Type::Bool,
-            Self::Concat(_) => Type::Text,
+            Self::Concat(_) | Self::FormatSql(..) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
@@ -552,6 +564,11 @@ impl Expr {
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::FormatSql(x, config) => match x.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Text(sql) => config.format(&sql),
+                _ => Err("duckdb_format_sql expects VARCHAR".into()),
+            },
             Self::Concat(args) => {
                 use std::fmt::Write;
                 let mut text = String::with_capacity(24);

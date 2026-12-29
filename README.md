@@ -36,6 +36,16 @@ Quote "all" to sort by a column of that name.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
+`duckdb_format_sql(sql)` pretty-prints even incomplete SQL without executing it.
+The optional constant MAP literal takes `indent_size` (4), `inline_threshold`
+(100 display columns; 0 disables inlining), and `keyword_case` (upper,
+lower, preserve). The formatter uses the highlighting lexer and keeps quoted
+contents opaque during wrapping. Limits include 16 MiB of formatted SQL,
+one million tokens, 65,536 spaces per level and 128 expansion passes.
+`FROM query(constant_sql)` parses one read query as a derived table;
+prepared parameters in it must already appear in the outer statement.
+Dynamic SQL arguments, including variables, are not supported.
+
 `sql_auto_complete('select strp')` is a table function returning ranked
 `suggestion`, byte offset `suggestion_start`, `suggestion_type`, edit score
 `suggestion_score` (BIGINT here), and nullable `extra_char`. It recognizes

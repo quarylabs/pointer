@@ -1,5 +1,6 @@
 mod autocomplete;
 pub(crate) use autocomplete::execution_tokens;
+pub(crate) use autocomplete::formatter::FormatConfig;
 mod constraint;
 mod inspect;
 pub(super) mod membership;
@@ -1295,11 +1296,46 @@ impl Parser {
         }
         Ok(sources)
     }
+    // Parse the constant argument separately so it cannot read an unbound
+    // outer parameter or window slot. Only a single read query can become a source.
+    fn query_source(&mut self, depth: u8) -> Result<Query> {
+        let mut argument = Parser {
+            tokens: std::mem::take(&mut self.tokens),
+            query_depth: depth,
+            ..Default::default()
+        };
+        let mut expr = argument.expr(0, 0)?;
+        argument.expect(Token::RParen)?;
+        if !argument.lookups.is_empty()
+            || argument.current_threads.is_some()
+            || !argument.inputs.is_empty()
+        {
+            return Err("query() requires constant SQL".into());
+        }
+        let Value::Text(sql) = expr.eval_constant()? else {
+            return Err("query() requires a SQL string".into());
+        };
+        self.tokens = execution_tokens(&sql)?.into_iter();
+        let nested = self
+            .parameters
+            .as_mut()
+            .is_some_and(|params| std::mem::replace(&mut params.inside_query, true));
+        let query = self.query(depth + 1)?;
+        self.eat(Token::SemiColon);
+        self.expect(Token::EOF)?;
+        if let Some(params) = &mut self.parameters {
+            params.inside_query = nested
+        }
+        self.tokens = argument.tokens;
+        Ok(query)
+    }
     fn source(&mut self, depth: u8) -> Result<Source> {
         let relation = if self.eat(Token::LParen) {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("query") {
+            Relation::Derived(self.query_source(depth)?)
         } else if self.function("sql_tokenize") {
             let sql = self.expr(0, 0)?;
             self.expect(Token::RParen)?;

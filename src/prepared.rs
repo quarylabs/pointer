@@ -10,6 +10,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 #[derive(Default)]
 pub(super) struct Parameters {
     highest_position: usize,
+    pub(super) inside_query: bool,
     slots: HashMap<String, Slot>,
 }
 
@@ -49,8 +50,15 @@ impl Template {
 
 impl Parser {
     pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
-        let suffix = &key[1..];
-        let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
+        let quoted = key == "$" && matches!(self.peek(),Token::Word(w) if w.quote_style==Some('"'));
+        let name;
+        let suffix = if quoted {
+            name = self.ident()?;
+            &name
+        } else {
+            &key[1..]
+        };
+        let named = quoted || suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
         if named && self.parameters.is_none() {
             return Ok(self.lookup(Expr::Literal(Value::Text(suffix.to_owned())), true));
         }
@@ -58,6 +66,13 @@ impl Parser {
             .parameters
             .as_mut()
             .ok_or("parameter outside PREPARE")?;
+        if params.inside_query {
+            let slot = params
+                .slots
+                .get(&suffix.to_ascii_lowercase())
+                .ok_or("declare query() parameter in outer statement")?;
+            return Ok(Expr::Parameter(slot.clone()));
+        }
         if !params.slots.is_empty() && params.named() != named {
             return Err("cannot mix named and positional parameters".into());
         }

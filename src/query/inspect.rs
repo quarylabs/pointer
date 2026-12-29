@@ -153,6 +153,7 @@ impl Expr {
         Ok(match self {
             Self::In(p) => p.default_sql()?,
             Self::Case(case) => case.default_sql()?,
+            Self::FormatSql(x, config) => config.default_sql(x)?,
             Self::Concat(args) | Self::Coalesce(args, _) => {
                 let name = if matches!(self, Self::Concat(_)) {
                     "concat"
