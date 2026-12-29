@@ -180,3 +180,17 @@ fn distinct_decimal_aggregates_use_promoted_scale() {
         ["1.20"]
     );
 }
+
+#[test]
+fn described_defaults_preserve_decimal_literal_precision() {
+    let mut db = Session::default();
+    db.execute_one("create table t(x decimal default decimal_division(1, 3.), y decimal default 002.30, z decimal default .5)").unwrap();
+    let columns = db.execute_one("describe t").unwrap();
+    let defaults = columns
+        .rows
+        .iter()
+        .map(|r| r[4].to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(defaults, ["decimal_division(1, 3.)", "002.30", ".5"]);
+    assert_eq!(row(&format!("select {}", defaults[0])), ["0.333333"]);
+}
