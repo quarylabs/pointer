@@ -203,6 +203,10 @@ enum RowCount {
 }
 
 impl RowCount {
+    fn may_advance_sequence(&self) -> bool {
+        matches!(self, Self::Expression(count) if count.0.has_sequence() || !count.1.is_empty())
+    }
+
     fn count(self, null_value: usize, catalog: &Catalog) -> Result<usize> {
         let expression = match self {
             Self::Literal(n) => return Ok(n),
@@ -1744,15 +1748,19 @@ impl Catalog {
         defaults: Option<&[&Expr]>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
-        // Resolve QUALIFY against the real input schema before a derived
-        // source can advance a counter for a rejected volatile alias.
+        // Bind before a row count (including its subqueries) can change
+        // sequence state, or a derived source can run before QUALIFY fails.
         if !self.schema_only
-            && q.terms.iter().any(|term| {
-                matches!(term,
-                    Term::Select { items, qualify: Some(_), .. } if items.iter().any(|item|
-                        matches!(item, Item::Expression(expr, Some(_)) if expr.has_sequence()))
-                )
-            })
+            && (q.limit.as_ref().is_some_and(RowCount::may_advance_sequence)
+                || q.offset
+                    .as_ref()
+                    .is_some_and(RowCount::may_advance_sequence)
+                || q.terms.iter().any(|term| {
+                    matches!(term,
+                        Term::Select { items, qualify: Some(_), .. } if items.iter().any(|item|
+                            matches!(item, Item::Expression(expr, Some(_)) if expr.has_sequence()))
+                    )
+                }))
         {
             let mut scope = self.clone();
             scope.schema_only = true;

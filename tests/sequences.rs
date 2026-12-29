@@ -378,3 +378,16 @@ fn zero_limit_binds_in_subqueries_without_advancing() {
     );
     scalar(&mut s, "select nextval('s')", 1);
 }
+
+#[test]
+fn bind_before_resetting_sequence_in_row_count() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    scalar(&mut s, "select nextval('s')", 1);
+    for clause in ["limit", "offset"] {
+        let sql = format!("select 1 in (select missing) {clause} setval('s', 10)");
+        assert!(s.execute_one(&sql).unwrap_err().contains("missing"));
+        scalar(&mut s, "select currval('s')", 1);
+    }
+    scalar(&mut s, "select nextval('s')", 2);
+}
