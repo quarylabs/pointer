@@ -1825,14 +1825,18 @@ impl Catalog {
                         for expr in &mut row {
                             expr.bind(&[], &[])?;
                         }
+                        if self.mode == QueryMode::PreparedMetadata {
+                            for (ty, expr) in types.iter_mut().zip(row) {
+                                *ty = ty.common(expr.infer_type(&[], true));
+                            }
+                            continue;
+                        }
                         if self.mode == QueryMode::Execute {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(
-                                expr.infer_type(&[], self.mode == QueryMode::PreparedMetadata),
-                            );
+                            *ty = ty.common(expr.ty(&[]));
                         }
                     }
                     Table { types, data }
@@ -2129,17 +2133,17 @@ impl Catalog {
                     {
                         key.bind(&names, &columns)?;
                     }
-                    let preserves_width = matches!(
-                        agg.kind,
-                        AggregateKind::Min
-                            | AggregateKind::Max
-                            | AggregateKind::Reduce(
-                                Reduction::First(_)
-                                    | Reduction::Last
-                                    | Reduction::AnyValue
-                                    | Reduction::ArgExtreme { .. }
-                            )
-                    );
+                    let preserves_width = match agg.kind {
+                        AggregateKind::Min | AggregateKind::Max => true,
+                        AggregateKind::Reduce(ref kind) => !matches!(
+                            kind,
+                            Reduction::Avg { .. }
+                                | Reduction::BoolAnd
+                                | Reduction::BoolOr
+                                | Reduction::StringAgg { .. }
+                        ),
+                        _ => false,
+                    };
                     types.push(agg.bind_type(agg.arg.infer_type(
                         &columns,
                         self.mode == QueryMode::PreparedMetadata && preserves_width,

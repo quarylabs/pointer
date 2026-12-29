@@ -598,6 +598,20 @@ fn rendered_select_sources_and_window_aliases_replay() {
 }
 
 #[test]
+fn conflict_updates_render_as_keywords_in_both_views() {
+    let mut db = Session::default();
+    db.execute("create table t(i int primary key);
+        prepare p as insert into t as a values (?) on conflict (i) do update set i = excluded.i returning a.i").unwrap();
+    for view in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        assert_eq!(db.execute_one(&format!("select statement from {view}")).unwrap().rows,
+            [[Text("INSERT INTO t AS a (VALUES ($1)) ON CONFLICT (i) DO UPDATE SET i = excluded.i RETURNING a.i".into())]]);
+    }
+}
+
+#[test]
 fn rendered_source_stops_before_conflict_and_returning() {
     let mut db = Session::default();
     db.execute(r#"create table t("a""b" int primary key);

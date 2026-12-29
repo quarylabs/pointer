@@ -390,12 +390,13 @@ impl Entry {
             Statement::Mutate(
                 _,
                 Mutation::Update { returning, .. } | Mutation::Delete(_, returning),
+                ..,
             ) if returning.is_empty() => Some(vec!["BIGINT".into()]),
             Statement::Read(query) if params.slots.is_empty() && !depends_on_threads => {
                 // A scan of mutable database state must rebind on EXECUTE.
                 // Bind against an empty catalog: no stored rows or external readers.
                 let schema = super::Catalog {
-                    mode: super::QueryMode::PreparedMetadata,
+                    mode: super::query::QueryMode::PreparedMetadata,
                     ..Default::default()
                 };
                 schema.prepared_types(query)
@@ -453,6 +454,9 @@ fn render(
         "on",
         "conflict",
         "do",
+        "update",
+        "set",
+        "delete",
         "nothing",
         "returning",
         "from",

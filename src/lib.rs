@@ -8,7 +8,7 @@ mod threads;
 mod transaction;
 mod value;
 mod variables;
-use query::{QueryMode, StoredTable};
+use query::StoredTable;
 use sqlparser::{
     dialect::DuckDbDialect,
     tokenizer::{Token, Tokenizer},
@@ -43,18 +43,18 @@ pub struct Session {
 #[derive(Clone, Default)]
 struct Catalog {
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
-    mode: QueryMode,
+    mode: query::QueryMode,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }
 
 #[derive(Default)]
 struct Parser {
-    prepared_snapshot: Option<prepared::Snapshot>,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
+    prepared_snapshot: Option<prepared::Snapshot>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
 }
