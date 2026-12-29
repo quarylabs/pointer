@@ -115,3 +115,15 @@ fn descending_series_and_failed_expansions() {
         [vec![BigInt(2)], vec![BigInt(0)]]
     );
 }
+
+#[test]
+fn membership_masks_bind_subqueries_once() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select case when i in (select 1) then null else i end as i from range(1000001) r(i)").unwrap();
+    assert_eq!(
+        db.execute_one("select count(i), sum(i) from t")
+            .unwrap()
+            .rows,
+        [vec![BigInt(1_000_000), HugeInt(500_000_499_999)]]
+    );
+}

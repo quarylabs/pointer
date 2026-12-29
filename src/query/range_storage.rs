@@ -81,12 +81,7 @@ impl StoredTable {
 
 impl Catalog {
     pub(super) fn range_ctas(&self, display: &str, q: &mut Query) -> Result<Option<StoredTable>> {
-        if self.schema_only
-            || !q.inputs.is_empty()
-            || !q.order.is_empty()
-            || q.limit.is_some()
-            || q.offset.is_some()
-        {
+        if self.schema_only || !q.order.is_empty() || q.limit.is_some() || q.offset.is_some() {
             return Ok(None);
         }
         let [

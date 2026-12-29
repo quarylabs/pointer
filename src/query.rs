@@ -1599,6 +1599,9 @@ impl Catalog {
                     }
                     return Err(format!("table {name} already exists"));
                 }
+                for input in std::mem::take(&mut q.inputs) {
+                    input.materialize(self)?;
+                }
                 if let Some(stored) = self.range_ctas(&display_name, &mut q)? {
                     result.rows.push(vec![Value::BigInt(stored.len() as i64)]);
                     self.tables.insert(name, Arc::new(stored));
