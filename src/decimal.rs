@@ -6,7 +6,7 @@ use std::fmt;
 // Bound both declared precision and powers of ten derived from untrusted SQL.
 const MAX_WIDTH: u32 = 65_535;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Decimal {
     pub(crate) coefficient: BigInt,
     pub(crate) width: u32,

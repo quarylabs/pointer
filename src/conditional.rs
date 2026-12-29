@@ -121,7 +121,19 @@ pub(super) fn result_type<'a>(
     // Only bare strings adopt temporal types. Cast the selected arm at evaluation time.
     let temporal = args.clone().any(|x| x.ty(columns).temporal());
     let args = args.filter(|x| !temporal || !matches!(x, Expr::Literal(Value::Text(_))));
-    let ty = args.fold(Type::Null, |ty, x| ty.common(x.ty(columns)));
+    // Preserve declared types unless a strict text call must fold to NULL to bind.
+    let infer = |fold_nulls: bool| {
+        args.clone()
+            .filter(|x| !fold_nulls || !x.can_fold_text_null())
+            .map(|x| super::InferredType::of(x, columns))
+            .reduce(super::InferredType::combine)
+            .unwrap_or(super::InferredType::Typed(Type::Null))
+            .resolve()
+    };
+    let mut ty = infer(false);
+    if ty == Type::Mixed {
+        ty = infer(true);
+    }
     if ty == Type::Mixed {
         return Err("incompatible conditional result types".into());
     }
@@ -129,32 +141,52 @@ pub(super) fn result_type<'a>(
 }
 
 impl Case {
+    pub(super) fn default_sql(&self) -> Result<String> {
+        let mut sql = String::from("CASE");
+        if let Some(operand) = &self.operand {
+            sql.push(' ');
+            sql.push_str(&operand.default_sql()?);
+        }
+        for arm in &self.arms {
+            sql.push_str(" WHEN ");
+            for (i, (op, test)) in arm.tests.iter().enumerate() {
+                if i != 0 {
+                    sql.push_str(", ");
+                }
+                if *op != Token::Eq {
+                    sql.push_str(&format!("{op} "));
+                }
+                sql.push_str(&test.default_sql()?);
+            }
+            sql.push_str(" THEN ");
+            sql.push_str(&arm.result.default_sql()?);
+        }
+        Ok(format!("{sql} ELSE {} END", self.fallback.default_sql()?))
+    }
+
     pub(super) fn bind(
         &mut self,
-        names: &[(Option<String>, String)],
+        mut bind: impl FnMut(&mut Expr) -> Result<()>,
         columns: &[Type],
     ) -> Result<()> {
         if let Some(x) = &mut self.operand {
-            x.bind(names, columns)?;
+            bind(x)?;
         }
         for arm in &mut self.arms {
             for (_, test) in &mut arm.tests {
-                test.bind(names, columns)?;
+                bind(test)?;
             }
-            arm.result.bind(names, columns)?;
+            bind(&mut arm.result)?;
         }
-        self.fallback.bind(names, columns)?;
-        let results = self.arms.iter().map(|a| &a.result);
-        // Nested field order starts with ELSE. Preserve scalar promotion order.
-        self.ty = if self.fallback.ty(columns).depth() > 0 {
-            result_type(std::iter::once(&self.fallback).chain(results), columns)?
-        } else {
-            result_type(results.chain([&self.fallback]), columns)?
-        };
+        bind(&mut self.fallback)?;
+        self.ty = result_type(
+            std::iter::once(&self.fallback).chain(self.arms.iter().map(|a| &a.result)),
+            columns,
+        )?;
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: usize) -> bool {
+    pub(super) fn depends_only_on(&self, slot: Option<usize>) -> bool {
         self.operand
             .as_ref()
             .is_none_or(|x| x.depends_only_on(slot))
