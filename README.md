@@ -108,12 +108,13 @@ additional functions accept DISTINCT.
 Range and generate_series values and counts use BIGINT. Integer and boolean
 sums use checked HUGEINT. Floating sums and all products use DOUBLE.
 
-Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
+Ungrouped SELECT items can use ROW_NUMBER(), RANK(), DENSE_RANK() and PERCENT_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
 runs after WHERE and before outer ordering and LIMIT. NULL keys group together
 and sort last by default in either direction. ROW_NUMBER breaks ties in input
-order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
-in this pilot. Use a derived table to rank grouped results. Named windows
+order; RANK leaves gaps after ties and DENSE_RANK does not. These return INT.
+PERCENT_RANK returns DOUBLE: (rank − 1) / (partition size − 1), or zero
+for a singleton. Use a derived table to rank grouped results. Named windows
 and frames are not supported.
 
 QUALIFY filters ranked rows before outer ordering and LIMIT. It can reference
