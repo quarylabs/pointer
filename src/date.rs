@@ -50,8 +50,8 @@ impl Date {
     }
 
     pub(crate) fn parse(s: &str) -> Result<Self> {
-        Self::parse_datetime(s, false)
-            .map(|(date, _)| date)
+        Self::parse_datetime(s, Type::Date)
+            .map(|(date, _, _)| date)
             .map_err(|e| match e {
                 Format => Error::Conversion("invalid date field format"),
                 Range => Error::Conversion("date field value out of range"),
@@ -59,14 +59,14 @@ impl Date {
             })
     }
 
-    fn parse_datetime(s: &str, timestamp: bool) -> std::result::Result<(Self, i64), ParseError> {
+    fn parse_datetime(s: &str, target: Type) -> std::result::Result<(Self, i64, i64), ParseError> {
         let s = s.trim_ascii();
         let (neg, s) = s.strip_prefix('-').map_or((false, s), |s| (true, s));
         if s.eq_ignore_ascii_case("epoch") {
-            return Ok((Self(0), 0));
+            return Ok((Self(0), 0, 0));
         }
         if s.eq_ignore_ascii_case("inf") || s.eq_ignore_ascii_case("infinity") {
-            return Ok((Self(if neg { -i32::MAX } else { i32::MAX }), 0));
+            return Ok((Self(if neg { -i32::MAX } else { i32::MAX }), 0, 0));
         }
         let sep = s.find(['-', '/', '\\', ' ']).ok_or(Format)?;
         let (year, rest) = s.split_at(sep);
@@ -76,14 +76,14 @@ impl Date {
             .get(..5)
             .is_some_and(|s| s.eq_ignore_ascii_case(" (bc)"));
         let suffix = if bc { &suffix[5..] } else { suffix };
-        let clock = if !suffix.is_empty() {
+        let (clock, offset) = if !suffix.is_empty() {
             let time = suffix
                 .strip_prefix([' ', 'T'])
                 .ok_or(Format)?
                 .trim_ascii_start();
-            parse_time(time, timestamp)?
+            parse_time(time, target)?
         } else {
-            0
+            (0, 0)
         };
         if year.is_empty()
             || month.len() > 2
@@ -110,7 +110,7 @@ impl Date {
             month.parse().map_err(|_| Format)?,
             day.parse().map_err(|_| Format)?,
         )
-        .map(|date| (date, clock))
+        .map(|date| (date, clock, offset))
         .ok_or(Range)
     }
 
@@ -162,31 +162,38 @@ const SECOND: i64 = 1_000_000;
 const DAY: i64 = 86_400 * SECOND;
 const TS_RANGE: Error = Error::Conversion("timestamp field value out of range");
 
-// TIMESTAMP validates numeric offsets but keeps the local wall clock.
-fn valid_offset(zone: &str) -> bool {
+fn parse_offset(zone: &str) -> Option<i64> {
     if zone == "Z" {
-        return true;
+        return Some(0);
     }
-    let Some(body) = zone.strip_prefix(['+', '-']) else {
-        return false;
+    let body = zone.strip_prefix(['+', '-'])?;
+    let field = |s: &str, max: i64| {
+        if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<i64>().ok().filter(|&n| n < max)
     };
-    if !body.is_ascii() {
-        return false;
-    }
-    let mut fields = body.split(':');
-    let first = fields.next().unwrap();
-    let valid = |s: &str, max: u8| {
-        s.len() == 2
-            && s.bytes().all(|c| c.is_ascii_digit())
-            && s.parse::<u8>().is_ok_and(|v| v < max)
+    let (h, m, s) = if body.len() == 4 && body.is_ascii() && !body.contains(':') {
+        (&body[..2], &body[2..], "00")
+    } else {
+        let mut fields = body.split(':');
+        let parts = (
+            fields.next()?,
+            fields.next().unwrap_or("00"),
+            fields.next().unwrap_or("00"),
+        );
+        if fields.next().is_some() {
+            return None;
+        }
+        parts
     };
-    if body.len() == 4 && !body.contains(':') {
-        return valid(&body[..2], 24) && valid(&body[2..], 60);
-    }
-    valid(first, 24) && fields.clone().count() <= 2 && fields.all(|s| valid(s, 60))
+    let seconds = (field(h, 24)? * 60 + field(m, 60)?) * 60 + field(s, 60)?;
+    let sign = if zone.starts_with('-') { -1 } else { 1 };
+    Some(sign * seconds * SECOND)
 }
 
-fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseError> {
+fn parse_time(time: &str, target: Type) -> std::result::Result<(i64, i64), ParseError> {
+    let timestamp = target != Type::Date;
     let (time, zone) = time.split_at(time.find(['+', '-', 'Z', ' ']).unwrap_or(time.len()));
     let field = |s: &str, width: usize| {
         if s.is_empty()
@@ -212,21 +219,26 @@ fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseErro
     if h > 24 || (!timestamp && h == 24 && fraction.contains(|c| c != '0')) {
         return Err(if timestamp { Range } else { Format });
     }
-    if !zone.is_empty() {
-        let named = timestamp
+    let offset = if zone.is_empty()
+        || (target == Type::TimestampTz && zone.eq_ignore_ascii_case(" UTC"))
+    {
+        0
+    } else {
+        let named = target == Type::Timestamp
             && zone.strip_prefix(' ').is_some_and(|s| {
                 !s.is_empty()
                     && s.bytes().all(|c| {
                         c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'+' | b'-' | b':')
                     })
             });
-        if !valid_offset(zone) && !named {
-            return Err(Format);
+        match parse_offset(zone) {
+            Some(offset) if target == Type::TimestampTz => offset,
+            Some(_) if timestamp => 0,
+            Some(_) => return Err(ParseError::Zone),
+            None if named => 0,
+            None => return Err(Format),
         }
-        if !timestamp {
-            return Err(ParseError::Zone);
-        }
-    }
+    };
     // Round decimal digits directly, including ties with arbitrarily long tails.
     let mut micros = 0;
     for digit in fraction.bytes().chain(std::iter::repeat(b'0')).take(6) {
@@ -242,7 +254,7 @@ fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseErro
     if clock > DAY {
         return Err(if timestamp { Range } else { Format });
     }
-    Ok(clock)
+    Ok((clock, offset))
 }
 
 /// Microseconds from the Unix epoch; ±i64::MAX represent infinity.
@@ -264,13 +276,18 @@ impl Timestamp {
             .map(Self)
             .ok_or(TS_RANGE)
     }
-    pub(crate) fn parse(s: &str) -> Result<Self> {
-        let (date, clock) = Date::parse_datetime(s, true).map_err(|e| match e {
+    pub(crate) fn parse_as(s: &str, target: Type) -> Result<Self> {
+        let (date, clock, offset) = Date::parse_datetime(s, target).map_err(|e| match e {
             Range => TS_RANGE,
             ParseError::Zone => "unsupported TIMESTAMP zone".into(),
             _ => Error::Conversion("invalid timestamp field format"),
         })?;
-        Self::new(date, clock)
+        // Both the local timestamp and the shifted instant must be representable.
+        let local = Self::new(date, clock)?;
+        if offset == 0 {
+            return Ok(local);
+        }
+        Self::new(date, clock - offset)
     }
     pub(crate) fn date(self) -> Date {
         if self.0.unsigned_abs() == i64::MAX as u64 {
@@ -620,7 +637,7 @@ impl Calendar {
         let parts = |value| -> Result<(Date, i64)> {
             match value {
                 Value::Date(d) => Ok((d, 0)),
-                Value::Timestamp(t) => Ok((t.date(), t.clock())),
+                Value::Timestamp(t) | Value::TimestampTz(t) => Ok((t.date(), t.clock())),
                 _ => Err("expected DATE or TIMESTAMP".into()),
             }
         };

@@ -22,7 +22,7 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
 UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), BIGNUM (VARINT), DECIMAL, FLOAT, DOUBLE,
-DATE, TIMESTAMP, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+DATE, TIMESTAMP, TIMESTAMPTZ, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (zero divisor errors for unsigned pairs, DECIMAL and BIGNUM integer arithmetic, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
@@ -166,8 +166,11 @@ units from days through microseconds. A text cast can include a local clock
 from the Unix epoch. Excess fractional digits round to nearest, ties to even.
 The local clock is preserved for accepted zone suffixes such as Z or +05:30.
 DATE converts to midnight; converting back drops the time. Calendar functions
-also accept TIMESTAMP. TIME, TIMESTAMPTZ, other timestamp precisions and
-INTERVAL arithmetic aren't supported.
+also accept TIMESTAMP. TIMESTAMPTZ (TIMESTAMP WITH TIME ZONE) instead subtracts
+a signed HH, HHMM, HH:MM or HH:MM:SS offset and stores the UTC instant.
+Offsetless input, Z and UTC use zero offset. Display, calendar functions and
+casts to and from unzoned types use UTC. No named zone lookup, session time
+zone changes, ICU, TIME, other timestamp precisions or INTERVAL arithmetic.
 
 In fixed-width integer arithmetic a
 literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,

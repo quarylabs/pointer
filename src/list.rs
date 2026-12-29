@@ -56,10 +56,10 @@ impl fmt::Display for List {
                     || s.contains([',', ':', '=', '{', '}', '[', ']', '\'', '"', '\\']))
             {
                 write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?;
-            } else if let Value::Timestamp(t) = v
+            } else if let Value::Timestamp(t) | Value::TimestampTz(t) = v
                 && t.date().finite()
             {
-                write!(f, "'{t}'")?;
+                write!(f, "'{v}'")?;
             } else {
                 write!(f, "{v}")?;
             }
