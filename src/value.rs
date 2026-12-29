@@ -222,8 +222,6 @@ impl Value {
         }
         match (self, other) {
             (Self::Bit(a), Self::Bit(b)) => Ok(a.cmp(b)),
-            (Self::Bit(a), Self::Text(_)) => Ok(a.cmp(&BitString::from_value(other.clone())?)),
-            (Self::Text(_), Self::Bit(b)) => Ok(BitString::from_value(self.clone())?.cmp(b)),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
@@ -240,7 +238,13 @@ impl Value {
             return Ok(Self::Null);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = self.compare(&r)?;
+            // Coercion is pairwise for predicates. Sorting needs a single
+            // comparison domain for the entire column.
+            let ord = match (self, r) {
+                (Self::Bit(a), text @ Self::Text(_)) => a.cmp(&BitString::from_value(text)?),
+                (text @ Self::Text(_), Self::Bit(b)) => BitString::from_value(text)?.cmp(&b),
+                (a, b) => a.compare(&b)?,
+            };
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),

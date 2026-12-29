@@ -128,3 +128,14 @@ fn repeated_restarts_preserve_bit_schema_defaults_and_long_values() {
         [vec![Bit(String::from("001").try_into().unwrap())]]
     );
 }
+
+#[test]
+fn mixed_sort_keys_are_rejected_before_sorting() {
+    let mut db = Session::default();
+    for sql in [
+        "values ('001'), ('100'::bit), ('bad') order by 1",
+        "select '001' union all select '100'::bit union all select 'bad' order by 1",
+    ] {
+        assert!(db.execute_one(sql).is_err());
+    }
+}
