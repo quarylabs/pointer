@@ -204,9 +204,14 @@ impl Query {
             }
         }
         self.inputs.is_empty()
-            && self.order.is_empty()
-            && self.limit.is_none()
-            && self.offset.is_none()
+            && self
+                .limit
+                .iter()
+                .chain(&self.offset)
+                .all(|count| match count {
+                    RowCount::Literal(_) => true,
+                    RowCount::Expression(expr) => literal(expr),
+                })
             && self.terms.iter().all(|term| match term {
                 Term::Values(rows) => rows.iter().flatten().all(literal),
                 Term::Select {

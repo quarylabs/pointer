@@ -156,6 +156,13 @@ fn peer_selection_tracks_the_name_not_the_detached_tables() {
         assert!(peer.execute_one(sql).is_err(), "{sql}");
     }
     assert_eq!(peer.execute_one("SELECT 42").unwrap().rows, [[Int(42)]]);
+    assert_eq!(
+        peer.execute_one("VALUES (1), (2) ORDER BY 1 DESC LIMIT 1 OFFSET 1")
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+    assert!(peer.execute_one("SELECT 42 LIMIT 1+1").is_err());
     db.execute("ATTACH ':memory:' AS x; USE x; CREATE TABLE t(i INT); INSERT INTO t VALUES (2)")
         .unwrap();
     assert_eq!(
