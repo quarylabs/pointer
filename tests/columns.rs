@@ -125,3 +125,14 @@ fn partial_aliases_precede_duplicate_suffixes() {
         .unwrap();
     assert_eq!(out.rows, [vec![Value::Int(3)]]);
 }
+
+#[test]
+fn expand_comparison_keys_alongside_aggregate_arguments() {
+    let mut db = Session::default();
+    let out = db.execute_one("select arg_min(columns(*),columns(*)),arg_min(a,columns(*)) from (values(1,4),(2,3)) t(a,b)").unwrap();
+    assert_eq!(out.names, ["a", "b", "a", "b"]);
+    assert_eq!(
+        out.rows[0],
+        [Value::Int(1), Value::Int(3), Value::Int(1), Value::Int(2)]
+    );
+}

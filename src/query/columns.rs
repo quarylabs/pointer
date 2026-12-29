@@ -1,4 +1,4 @@
-use super::{Expr, HashMap, HashSet, Item, Parser, Result, Token, Value};
+use super::{AggregateKind, Expr, HashMap, HashSet, Item, Parser, Reduction, Result, Token, Value};
 use crate::Binding;
 use regex::Regex;
 
@@ -146,12 +146,27 @@ fn output_name(alias: Option<&str>, name: &str, regex: Option<&Regex>) -> Result
 }
 
 impl Item {
-    fn projection(&mut self) -> Option<(&mut Expr, &mut Option<String>)> {
+    fn visit_projection(&mut self, mut f: impl FnMut(&mut Expr) -> Result<()>) -> Result<()> {
         match self {
-            Item::Expression(x, alias) => Some((x, alias)),
-            Item::Aggregate(agg, alias) => Some((&mut agg.arg, alias)),
-            _ => None,
+            Item::Expression(x, _) => visit(x, &mut f)?,
+            Item::Aggregate(agg, _) => {
+                visit(&mut agg.arg, &mut f)?;
+                match &mut agg.kind {
+                    AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => visit(key, &mut f)?,
+                    AggregateKind::Reduce(Reduction::Positional(position)) => {
+                        if let Some(filter) = &mut position.filter {
+                            visit(filter, &mut f)?;
+                        }
+                        for key in &mut position.keys {
+                            visit(&mut key.column.0, &mut f)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
+        Ok(())
     }
 
     fn at_slot(&self, slot: usize, name: String) -> Result<Self> {
@@ -160,8 +175,7 @@ impl Item {
             Item::Aggregate(agg, _) => Item::Aggregate(agg.clone(), Some(name)),
             _ => unreachable!(),
         };
-        let (arg, _) = item.projection().unwrap();
-        visit(arg, &mut |x| {
+        item.visit_projection(|x| {
             if matches!(x, Expr::Columns(_)) {
                 *x = Expr::Slot(slot);
             }
@@ -177,13 +191,9 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
     let mut remaining = 16_384usize;
     let mut bytes = 16 * 1024 * 1024usize;
     for mut item in items {
-        let Some((expr, alias)) = item.projection() else {
-            expanded.push(item);
-            continue;
-        };
         let mut selector = None;
         let mut cost = 0usize;
-        visit(expr, &mut |x| {
+        item.visit_projection(|x| {
             cost += size_of::<Expr>();
             match x {
                 Expr::Literal(Value::Text(s)) => cost += s.len(),
@@ -205,7 +215,10 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
             expanded.push(item);
             continue;
         };
-        let alias = alias.take();
+        let alias = match &mut item {
+            Item::Expression(_, alias) | Item::Aggregate(_, alias) => alias.take(),
+            _ => unreachable!(),
+        };
         let (qualifier, mut required, include, regex) = match selector {
             Selector::Star { qualifier, exclude } => (qualifier, exclude, false, None),
             Selector::Names(set) => (None, set, true, None),
