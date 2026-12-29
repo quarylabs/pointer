@@ -1,4 +1,5 @@
 mod list;
+mod reduce;
 pub use list::List;
 use list::ListFn;
 mod date;
@@ -63,6 +64,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    lambda_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
@@ -440,7 +442,9 @@ impl Binding {
     }
 }
 
+#[derive(Clone)]
 enum Expr {
+    Reduce(Box<reduce::Reduce>),
     ListCall(ListFn, Vec<Expr>, Type),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
@@ -506,8 +510,9 @@ impl InferredType {
 }
 
 impl Expr {
-    fn depends_only_on(&self, slot: Option<usize>) -> bool {
+    fn depends_only_on(&self, slot: &dyn Fn(usize) -> bool) -> bool {
         match self {
+            Self::Reduce(call) => call.depends_only_on(slot),
             Self::Case(case) => case.depends_only_on(slot),
             Self::ListCall(_, args, _)
             | Self::Calendar(_, args)
@@ -517,7 +522,7 @@ impl Expr {
                 args.iter().all(|arg| arg.depends_only_on(slot))
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
-            Self::Slot(i) => Some(*i) == slot,
+            Self::Slot(i) => slot(*i),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::TypeOf(x, _) => x.depends_only_on(slot),
             Self::Column(..) => false,
@@ -542,6 +547,7 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::Reduce(call) => call.bind(names, aliases, offset, input_width, columns)?,
             Self::Case(case) => case.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -645,7 +651,7 @@ impl Expr {
             Self::Neg(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Only a constant minimum can change the result width at bind time.
-                if x.depends_only_on(None)
+                if x.depends_only_on(&|_| false)
                     && let Ok(value) = x.eval(&[])
                 {
                     let wider = match value {
@@ -810,6 +816,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
+            Self::Reduce(call) => call.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::TypeOf(..) => Type::Text,
             Self::ListCall(_, _, ty) | Self::Numeric(_, _, ty) => *ty,
@@ -948,6 +955,7 @@ impl Expr {
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
             Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?)),
+            Self::Reduce(call) => call.eval(row),
             Self::ListCall(function, args, ty) => function.eval(args, *ty, row),
             Self::Numeric(function, args, ty) => function.eval(args, *ty, row),
             Self::Calendar(function, args) => function.eval(args, row),

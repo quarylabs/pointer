@@ -1,5 +1,6 @@
 use super::{Expr, Parser, Result, Token, Type, Value};
 
+#[derive(Clone)]
 pub(super) struct Case {
     operand: Option<Expr>,
     arms: Vec<Arm>,
@@ -7,6 +8,7 @@ pub(super) struct Case {
     pub ty: Type,
 }
 
+#[derive(Clone)]
 struct Arm {
     tests: Vec<(Token, Expr)>,
     result: Expr,
@@ -186,7 +188,7 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: Option<usize>) -> bool {
+    pub(super) fn depends_only_on(&self, slot: &dyn Fn(usize) -> bool) -> bool {
         self.operand
             .as_ref()
             .is_none_or(|x| x.depends_only_on(slot))

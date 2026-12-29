@@ -100,6 +100,11 @@ impl Parser {
                 ("array", Token::LBracket) => (ListFn::Pack, Token::RBracket),
                 (_, Token::LParen) => {
                     let op = match name.as_str() {
+                        "list_reduce" | "array_reduce" | "reduce" => {
+                            self.tokens.next();
+                            self.tokens.next();
+                            return self.reduce(depth + 1).map(Some);
+                        }
                         "list_value" | "list_pack" => ListFn::Pack,
                         "list_extract" | "list_element" | "array_extract" | "array_element" => {
                             ListFn::Extract
