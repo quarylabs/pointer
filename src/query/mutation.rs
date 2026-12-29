@@ -718,6 +718,7 @@ impl Catalog {
             if self.tables.remove(&name).is_none() && !if_exists {
                 return Err(missing());
             }
+            self.pending_updates.remove(&name);
             return Ok(Output::default());
         }
         if matches!(
@@ -745,6 +746,9 @@ impl Catalog {
             let stored = Arc::make_mut(&mut table);
             stored.display_name = display_name;
             stored.schema = Arc::new(());
+            if let Some(updates) = self.pending_updates.remove(&name) {
+                self.pending_updates.insert(new.clone(), updates);
+            }
             self.tables.insert(new, table);
             return Ok(Output::default());
         }
