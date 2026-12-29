@@ -76,7 +76,11 @@ LATERAL. Series bounds and their ON predicates resolve names within the
 current join chain before earlier comma sources. USING keys stay local to
 the chain. RIGHT and FULL joins after cross-chain correlation are unsupported.
 The product cap counts all generated candidates before ON filtering.
-No other lateral references, hash joins or filter pushdown.
+Explicit LATERAL (VALUES ...) and LATERAL (SELECT ... without FROM) use
+the same join scope and candidate cap. SELECT supports expressions, WHERE,
+ranking windows and QUALIFY per left row, but not stars, grouping, DISTINCT,
+ORDER BY, LIMIT or OFFSET. No implicit derived correlation, hash joins or
+filter pushdown.
 
 String filters support NOT, regexp_matches (search) and regexp_full_match.
 regexp_extract returns one capture (default 0, constant index 0–9);

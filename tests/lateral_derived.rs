@@ -1,0 +1,153 @@
+use pointer::Session;
+
+fn check(sql: &str, expected: &[&str]) {
+    let out = Session::default().execute_one(sql).unwrap();
+    let rows: Vec<_> = out
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn values_bind_comma_prefix_and_join_input() {
+    check(
+        "select a.i,b.i,s.x from (values(1),(2)) a(i),
+        (values(2),(3)) b(i) left join lateral (values(a.i),(a.i+b.i),(a.i)) s(x)
+        on s.x=b.i order by all",
+        &["1,2,NULL", "1,3,NULL", "2,2,2", "2,2,2", "2,3,NULL"],
+    );
+}
+
+#[test]
+fn projection_chains_and_nulls() {
+    check(
+        "select i,y,z from (values (1),(1),(null)) t(i),
+        lateral (select t.i+1 as y) u, lateral (values(y*2),(i)) v(z)
+        order by all nulls last",
+        &[
+            "1,2,1",
+            "1,2,1",
+            "1,2,4",
+            "1,2,4",
+            "NULL,NULL,NULL",
+            "NULL,NULL,NULL",
+        ],
+    );
+}
+
+#[test]
+fn local_chain_shadows_prefix_only_inside_join() {
+    check(
+        "select a.i,b.i,x from (values(1)) a(i), (values(2)) b(i)
+         join lateral (select i+a.i as x) s on x=i+1",
+        &["1,2,3"],
+    );
+    check(
+        "select x from (values(9)) a(i), (values(1)) b(i)
+         cross join lateral (values(i)) s(x)",
+        &["1"],
+    );
+    assert_eq!(
+        Session::default()
+            .execute_one(
+                "select i from (values(9)) a(i), (values(1)) b(i)
+                 cross join lateral (values(i)) s(x)"
+            )
+            .unwrap_err(),
+        "ambiguous column i"
+    );
+}
+
+#[test]
+fn filters_use_the_same_local_scope_and_reject_local_ambiguity() {
+    check(
+        "select x from (values(7)) a(i), (values(2)) b(i)
+         left join lateral (select i as x where i=2
+         qualify row_number() over ()=1 and i=2) s on i=x",
+        &["2"],
+    );
+    assert_eq!(
+        Session::default()
+            .execute_one(
+                "select x from (values(7)) a(i), (values(2)) b(i)
+                 cross join (values(3)) c(i) cross join lateral (values(i)) s(x)"
+            )
+            .unwrap_err(),
+        "ambiguous column i"
+    );
+}
+
+#[test]
+fn combines_with_lateral_series_in_both_directions() {
+    check(
+        "select i,x,y from (values(1),(2)) t(i), lateral range(i) r(x),
+         lateral (values (x+i)) s(y) order by i,x",
+        &["1,0,1", "2,0,2", "2,1,3"],
+    );
+    check(
+        "select i,j from range(2) t(i), lateral (select i+1 as n) u,
+         lateral range(n) r(j) order by i,j",
+        &["0,0", "1,0", "1,1"],
+    );
+}
+
+#[test]
+fn qualify_runs_per_left_row() {
+    check(
+        "select * from (values (1),(2),(3)) t(i) left join lateral
+        (select i*2 as y,row_number() over () as rn where i>1 qualify rn=1)
+        u on y<6 order by i",
+        &["1,NULL,NULL", "2,4,1", "3,NULL,NULL"],
+    );
+    check(
+        "from (values(1),(2)) t(i), lateral (select i+1 qualify row_number() over ()=1) order by i",
+        &["1,2", "2,3"],
+    );
+    check(
+        "from (select 42) t(i), lateral (select i,row_number() over () qualify null)",
+        &[],
+    );
+}
+
+#[test]
+fn schema_checks_do_not_depend_on_left_cardinality() {
+    check(
+        "select count(*) from range(0) t(i), lateral (values(i),(i+1)) u(x)",
+        &["0"],
+    );
+    for sql in [
+        "from range(0) t(i), lateral (values (missing))",
+        "from range(0) t(i), lateral (select i) u(a,b)",
+        "from range(0) t(i), lateral (values(i),(1,2))",
+        "from range(0) t(i), lateral (select i qualify true)",
+        "from range(0) t(i), lateral (select i from range(1))",
+        "from range(0) t(i) full join lateral (values(i)) u(x) on true",
+        "from range(0) t(i), lateral (select i limit 1)",
+        "from range(0) t(i), lateral (select j), range(1) s(j)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn product_budget_precedes_on_filter() {
+    let values = vec!["(i)"; 1000].join(",");
+    let sql = format!(
+        "select count(*) from range(1001) t(i) join lateral (values {values}) r(x) on false"
+    );
+    let result = Session::default().execute_one(&sql);
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("cross product limit")
+    );
+}

@@ -1,5 +1,6 @@
 mod constraint;
 mod inspect;
+mod lateral;
 pub(super) mod membership;
 mod mutation;
 mod reduction;
@@ -615,7 +616,7 @@ impl Input<'_> {
         kind: Join,
         mut right: Input<'_>,
         condition: Condition,
-        lateral: Option<(RangeKind, Vec<Expr>)>,
+        lateral: Option<Lateral<'_>>,
     ) -> Result<()> {
         if outer > 0 && matches!(kind, Join::Right | Join::Full) {
             return Err("unsupported outer join after correlated source".into());
@@ -665,25 +666,39 @@ impl Input<'_> {
             self.names.truncate(left_names);
             self.columns.truncate(left_width);
         }
-        if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
+        let (plan, range) = match lateral {
+            Some(Lateral::Range(kind, args)) => (None, Some((kind, args))),
+            Some(Lateral::Projection(plan)) => (Some(plan), None),
+            None => (None, None),
+        };
+        if self
+            .rows
+            .len()
+            .saturating_mul(plan.map_or(right.rows.len(), lateral::Projection::len))
+            > MAX_PRODUCT_ROWS
+        {
             return Err("cross product limit".into());
         }
         let mut rows = vec![];
         let mut remaining = MAX_PRODUCT_ROWS;
         let mut matched_right = vec![false; right.rows.len()];
         for mut left in std::mem::take(&mut self.rows).into_owned() {
+            let projected = plan
+                .map(|p| p.evaluate(&left, &self.columns[..left_width]))
+                .transpose()?;
+            let candidates = projected.as_deref().unwrap_or(&right.rows);
             let mut matched = false;
-            let series = lateral
+            let series = range
                 .as_ref()
                 .map(|(kind, args)| range_bounds(*kind, args, &left))
                 .transpose()?;
-            let count = series.as_ref().map_or(right.rows.len(), |s| s.len);
+            let count = series.as_ref().map_or(candidates.len(), |s| s.len);
             remaining = remaining.checked_sub(count).ok_or("cross product limit")?;
             for i in 0..count {
                 if let Some(series) = &series {
                     left.push(series.value(i));
                 } else {
-                    left.extend_from_slice(&right.rows[i]);
+                    left.extend_from_slice(&candidates[i]);
                 }
                 let mut hit = true;
                 for expr in &predicates {
@@ -742,6 +757,11 @@ impl Input<'_> {
     }
 }
 
+enum Lateral<'a> {
+    Range(RangeKind, Vec<Expr>),
+    Projection(&'a lateral::Projection),
+}
+
 struct Source {
     relation: Relation,
     alias: Option<String>,
@@ -769,7 +789,7 @@ impl Source {
     }
 
     fn needs_prefix(&self, local: &[super::Binding], condition: &Condition) -> bool {
-        if self.range_needs_outer(local) {
+        if matches!(self.relation, Relation::Lateral(_)) || self.range_needs_outer(local) {
             return true;
         }
         if let Condition::On(expr) = condition
@@ -787,13 +807,14 @@ impl Source {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
-            Relation::Derived(_) => None,
+            Relation::Lateral(_) | Relation::Derived(_) => None,
         })
     }
 }
 enum Relation {
     Table(String),
     Derived(Query),
+    Lateral(Query),
     DatabaseSize,
     Range(RangeKind, Vec<Expr>),
 }
@@ -1400,10 +1421,15 @@ impl Parser {
         {
             self.keyword("lateral");
         }
-        let relation = if self.eat(Token::LParen) {
+        let lateral = self.function("lateral");
+        let relation = if lateral || self.eat(Token::LParen) {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
-            Relation::Derived(q)
+            if lateral {
+                Relation::Lateral(q)
+            } else {
+                Relation::Derived(q)
+            }
         } else if self.function("pragma_database_size") {
             self.expect(Token::RParen)?;
             Relation::DatabaseSize
@@ -1896,7 +1922,7 @@ impl Catalog {
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
                             *ty = if q.membership {
-                                membership::values_type(*ty, &expr)
+                                membership::values_type(*ty, &expr, &[])
                             } else {
                                 ty.common(expr.ty(&[]))
                             };
@@ -2009,7 +2035,7 @@ impl Catalog {
                     .ok_or_else(|| format!("unknown table {n}"))?
                     .table,
             ),
-            Relation::Derived(q) => {
+            Relation::Derived(q) | Relation::Lateral(q) => {
                 let mut table = self.query(q)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
@@ -2090,6 +2116,9 @@ impl Catalog {
         source: Source,
         condition: Condition,
     ) -> Result<()> {
+        if matches!(source.relation, Relation::Lateral(_)) {
+            return left.join_lateral(outer, join, source, condition);
+        }
         if !source.lateral_range() {
             return left.join(outer, join, self.scan(source, &mut None)?, condition, None);
         }
@@ -2112,14 +2141,21 @@ impl Catalog {
             columns: vec![Type::BigInt],
             rows: Cow::Owned(vec![]),
         };
-        left.join(outer, join, right, condition, Some((kind, args)))
+        left.join(
+            outer,
+            join,
+            right,
+            condition,
+            Some(Lateral::Range(kind, args)),
+        )
     }
 
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
             let mut outer = 0;
-            let mut chain = if source.first.lateral_range()
+            let mut chain = if (source.first.lateral_range()
+                || matches!(source.first.relation, Relation::Lateral(_)))
                 && let Some(mut left) = input.take()
             {
                 outer = left.names.len();
@@ -2129,7 +2165,7 @@ impl Catalog {
                 self.scan(source.first, &mut None)?
             };
             for (kind, right, condition) in source.joins {
-                // Defer the comma product until the series actually needs it.
+                // Defer the comma product until a lateral source needs it.
                 if let Some(mut left) =
                     input.take_if(|_| right.needs_prefix(&chain.names, &condition))
                 {

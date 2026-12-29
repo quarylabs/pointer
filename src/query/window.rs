@@ -106,7 +106,7 @@ impl Qualify {
     }
 
     pub(super) fn filter(
-        self,
+        &self,
         input: &[&Row],
         output: &mut Vec<Row>,
         exprs: &[Expr],
@@ -206,7 +206,7 @@ impl Parser {
 
 impl Window {
     pub(super) fn apply(
-        self,
+        &self,
         rows: &[&Row],
         output: &mut [Row],
         slot: usize,
@@ -214,7 +214,7 @@ impl Window {
     ) -> Result<()> {
         // Evaluate keys once, after WHERE. Validate before infallible sorting.
         let mut keys = Vec::new();
-        for key in self.keys {
+        for key in &self.keys {
             let values = rows
                 .iter()
                 .map(|row| key.column.eval(row))
