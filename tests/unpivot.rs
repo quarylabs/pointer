@@ -1,6 +1,24 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn duplicate_join_labels_depend_on_selector_form_not_value_slot() {
+    let out = Session::default()
+        .execute_one(
+            r#"UNPIVOT (SELECT 1 AS id) lhs CROSS JOIN (SELECT 2 AS "ID") rhs
+           ON rhs.id, COLUMNS('ID'), rhs.id AS other"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(2), Text("id".into()), Int(2)],
+            vec![Int(2), Text("ID".into()), Int(2)],
+            vec![Int(2), Text("other".into()), Int(2)],
+        ]
+    );
+}
+
+#[test]
 fn joined_selectors_bind_before_disambiguating_output_names() {
     let mut s = Session::default();
     let mut run = |selector: &str| {

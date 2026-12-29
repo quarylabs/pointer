@@ -13,6 +13,7 @@ pub(super) struct Unpivot {
 
 struct Selector {
     columns: Columns,
+    wrapped: bool,
     label: Option<String>,
     cast: Option<Type>,
 }
@@ -172,6 +173,7 @@ impl Parser {
             };
             selectors.push(Selector {
                 columns,
+                wrapped,
                 label,
                 cast,
             });
@@ -314,6 +316,12 @@ impl Catalog {
                 names.extend(labels);
             }
         }
+        // COLUMNS preserves each expansion's spelling. Bare selectors use the
+        // first spelling of a joined name, even when a qualifier picks its slot.
+        let mut first_spelling = HashMap::new();
+        for (binding, name) in input.names.iter().zip(&names) {
+            first_spelling.entry(&binding.name).or_insert(name);
+        }
         let mut selected = HashSet::new();
         let mut fields = vec![];
         let mut value_type = Type::Null;
@@ -324,9 +332,14 @@ impl Catalog {
                 }
                 selected.insert(&input.names[index].name);
                 value_type = common(value_type, selector.cast.unwrap_or(input.columns[slot]))?;
+                let default = if selector.wrapped {
+                    &names[index]
+                } else {
+                    first_spelling[&input.names[index].name]
+                };
                 fields.push((
                     slot,
-                    selector.label.as_ref().unwrap_or(&names[index]).clone(),
+                    selector.label.as_ref().unwrap_or(default).clone(),
                     selector.cast,
                 ));
             }
