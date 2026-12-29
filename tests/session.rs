@@ -7,7 +7,7 @@ fn null_order_is_session_local_and_resolved_when_each_statement_runs() {
     let batch = db
         .execute(&format!(
             "{query}; set session DEFAULT_NULL_ORDER to 'NuLlS FiRsT'; {query};
-        reset null_order; {query}; pragma null_order = first"
+        reset session null_order; {query}; pragma null_order = first"
         ))
         .unwrap();
     assert_eq!(batch[0].rows, [vec![Int(1)]]);
