@@ -100,6 +100,20 @@ fn empty_csv_can_use_a_declared_schema() {
 }
 
 #[test]
+fn only_one_space_can_precede_an_opening_quote() {
+    let out = csv("1, \"x\"\n2,  \"x\"\n")
+        .execute_one("from read_csv('test', columns={'i':'int','s':'varchar'}, auto_detect=false)")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![
+            vec![Int(1), Text("x".into())],
+            vec![Int(2), Text("  \"x\"".into())]
+        ]
+    );
+}
+
+#[test]
 fn handles_quotes_newlines_and_inferred_types() {
     let mut db = csv(
         "\u{feff}ID;Price;ok;Note;Note\r\n2;2.5;true;\"a;\"\"b\"\"\r\nc\";\"\"\r\n1;1;false;;x",

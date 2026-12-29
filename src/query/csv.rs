@@ -117,10 +117,8 @@ impl Scan {
                     return Err("CSV field limit".into());
                 }
                 let mut value = String::new();
-                if delim != ' ' {
-                    while chars.next_if_eq(&' ').is_some() {
-                        value.push(' ');
-                    }
+                if delim != ' ' && chars.next_if_eq(&' ').is_some() {
+                    value.push(' ');
                 }
                 let quoted = chars.next_if_eq(&'"').is_some();
                 if quoted {
