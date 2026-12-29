@@ -184,6 +184,87 @@ fn invalid_insert_destinations_do_not_replace_a_prepared_statement() {
 }
 
 #[test]
+fn invalid_insert_targets_preserve_the_original_returning_binding() {
+    for body in [
+        "t(i,j) values (?)",
+        "t(i) values (?,?)",
+        "t values (?)",
+        "t(i) values (?), (?,?)",
+        "t(i) select 1, ?::int",
+        "t(i) values (?) on conflict do nothing",
+        "t(i) values (?) on conflict (i) do nothing",
+        "missing values (?)",
+    ] {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(i int, j int default 12); set variable x=1;
+             prepare p as insert into t(i) values (?) returning getvariable('x')::bigint;
+             set variable x=2",
+        )
+        .unwrap();
+        assert!(
+            db.execute_one(&format!("prepare p as insert into {body}"))
+                .is_err(),
+            "{body}"
+        );
+        assert_eq!(
+            db.execute_one("execute p(3)").unwrap().rows,
+            [[BigInt(1)]],
+            "{body}"
+        );
+        assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(3), Int(12)]]);
+    }
+}
+
+#[test]
+fn unresolved_select_width_and_returning_conversion_wait_for_execute() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int, j int);
+                prepare p as insert into t select ?;
+                prepare q as insert into t(i) values (?) returning 'bad'::int",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p(3)").unwrap_err(),
+        "wrong insert width"
+    );
+    assert!(db.execute_one("execute q(3)").is_err());
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
+    db.execute("prepare p as insert into t(i) select ?; execute p(3)")
+        .unwrap();
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(3), Null]]);
+}
+
+#[test]
+fn prepared_conflict_targets_require_a_matching_key() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int primary key, j int unique, k int not null);
+                prepare p as insert into t values (?,2,3) on conflict do nothing",
+    )
+    .unwrap();
+    for clause in [
+        "(k) do nothing",
+        "(missing) do nothing",
+        "do update set k=4",
+    ] {
+        let sql = format!("prepare p as insert into t values (?,2,3) on conflict {clause}");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+    db.execute(
+        "execute p(1); execute p(2);
+                prepare p as insert into t values (?,4,5) on conflict(i,i) do nothing;
+                execute p(1)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from t").unwrap().rows,
+        [[Int(1), Int(2), Int(3)]]
+    );
+}
+
+#[test]
 fn insert_destinations_use_the_visible_schema_without_freezing_slots_or_source() {
     let mut db = Session::default();
     db.execute(

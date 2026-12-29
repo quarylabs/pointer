@@ -6,7 +6,7 @@ mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::{PendingAppend, Returning, StoredTable};
+pub(super) use mutation::{ConflictClause, PendingAppend, Returning, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -192,6 +192,29 @@ pub(super) struct Query {
 }
 
 impl Query {
+    // VALUES has a fixed arity even with untyped parameters. DuckDB defers
+    // unresolved SELECT projections until the arguments are available.
+    pub(super) fn insert_width(&self, resolved: bool) -> Result<Option<usize>> {
+        match self.terms.as_slice() {
+            [Term::Values(rows)] => {
+                let width = rows[0].len();
+                if rows.iter().any(|row| row.len() != width) {
+                    return Err("inconsistent VALUES width".into());
+                }
+                Ok(Some(width))
+            }
+            [Term::Select { items, .. }]
+                if resolved
+                    && !items
+                        .iter()
+                        .any(|i| matches!(i, Item::Star | Item::QualifiedStar(_))) =>
+            {
+                Ok(Some(items.len()))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn reads_table(&self) -> bool {
         self.terms.iter().any(|term| {
             let Term::Select { sources, .. } = term else {

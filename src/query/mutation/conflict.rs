@@ -69,6 +69,21 @@ impl Parser {
 }
 
 impl StoredTable {
+    pub(crate) fn conflict_target(&self, clause: &ConflictClause) -> Result<&super::Constraint> {
+        let mut slots = vec![];
+        for col in &clause.target {
+            let slot = self.slot(col)?;
+            if !slots.contains(&slot) {
+                slots.push(slot);
+            }
+        }
+        crate::query::constraint::conflict_target(
+            &self.constraints,
+            &slots,
+            clause.ignore_all_keys(),
+        )
+    }
+
     pub(super) fn upsert(
         &self,
         name: &str,
@@ -76,15 +91,7 @@ impl StoredTable {
         rows: Vec<Row>,
         mut projection: Projection,
     ) -> Result<PreparedInsert> {
-        let mut slots = vec![];
-        for col in clause.target {
-            let slot = self.slot(&col)?;
-            if slots.contains(&slot) {
-                return Err(format!("duplicate conflict column {col}"));
-            }
-            slots.push(slot);
-        }
-        let target = crate::query::constraint::conflict_target(&self.constraints, &slots)?;
+        let target = self.conflict_target(&clause)?;
         if clause.update.is_none() {
             crate::query::constraint::check_required(&self.constraints, &rows)?;
         }

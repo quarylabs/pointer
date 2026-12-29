@@ -182,8 +182,9 @@ SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:
 `?` in occurrence order, one-based `$1` or `?1`, or named `$x` with
 `EXECUTE p(x := 42)`. Do not mix named and positional parameters.
 PREPARE validates syntax and stores tokens, not a cached query plan.
-For INSERT it checks explicit destination names for missing or duplicate
-columns and binds RETURNING against the current target schema;
+For INSERT it checks the target table, explicit column names, conflict keys
+and known widths (VALUES and resolved non-star SELECT lists). It also
+binds RETURNING against the current target schema;
 parameters are not allowed in that projection. Qualify columns with the
 table name, or with the target alias when using ON CONFLICT with an alias.
 For plain INSERTs with a known source signature (including literal and

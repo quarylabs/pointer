@@ -1,4 +1,4 @@
-use super::query::{Returning, Statement};
+use super::query::{ConflictClause, Returning, Statement};
 use super::variables::{Action as SqlAction, Lookup};
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
@@ -22,6 +22,8 @@ pub(super) struct InsertBinding {
     items: Vec<Returning>,
     has_parameter: bool,
     columns: Option<Vec<String>>,
+    width: Option<usize>,
+    conflict: Option<Box<ConflictClause>>,
     source_types: Option<Vec<(String, usize, Option<Type>)>>,
     threads: Option<Arc<OnceLock<i32>>>,
     lookups: Vec<Lookup>,
@@ -139,18 +141,22 @@ impl Parser {
                     threads,
                     _,
                     mut lookups,
-                ) if columns.is_some() || !items.is_empty() => {
+                ) => {
+                    let signature = source.insert_parameter_types(&params.slots);
+                    let width = source.insert_width(signature.is_some())?;
                     let source_types = if !items.is_empty()
                         && conflict.is_none()
                         && !source.reads_table()
                         && params.returning_lookup_start == 0
                     {
-                        source.insert_parameter_types(&params.slots)
+                        signature
                     } else {
                         None
                     };
                     Some(Box::new(InsertBinding {
                         columns,
+                        width,
+                        conflict,
                         source_types,
                         threads,
                         // Source and conflict lookups can still depend on EXECUTE arguments.
@@ -224,11 +230,10 @@ impl Session {
                 .tables
                 .get(&insert.table)
                 .ok_or_else(|| format!("unknown table {}", insert.table))?;
-            let slots = insert
-                .columns
-                .as_deref()
-                .map(|cols| table.insert_slots(cols))
-                .transpose()?;
+            let slots = table.insert_slots(insert.columns.as_deref(), insert.width)?;
+            if let Some(clause) = insert.conflict {
+                table.conflict_target(&clause)?;
+            }
             if insert.items.is_empty() {
                 return Ok(None);
             }
