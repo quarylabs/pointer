@@ -81,6 +81,7 @@ impl Type {
             }
             (Self::List(..), _) | (_, Self::List(..)) => Self::Mixed,
             (a, b) if a.temporal() && b.temporal() => Self::Timestamp,
+            (Self::BigNum, Self::Decimal(..)) | (Self::Decimal(..), Self::BigNum) => Self::Double,
             (Self::Decimal(..), _) | (_, Self::Decimal(..)) => self.decimal_result(other, None),
             (Self::BigNum, t) | (t, Self::BigNum) if t.integer() => Self::BigNum,
             (Self::BigNum, Self::Float | Self::Double)

@@ -25,18 +25,19 @@ impl Predicate {
 
     fn bind(
         &mut self,
-        names: &[(Option<String>, String)],
+        names: &[crate::Binding],
         aliases: &mut [super::SelectAlias],
         offset: usize,
+        input_width: usize,
         columns: &[crate::Type],
     ) -> Result<()> {
         match self {
             Self::And(l, r) | Self::Or(l, r) => {
-                l.bind(names, aliases, offset, columns)?;
-                r.bind(names, aliases, offset, columns)
+                l.bind(names, aliases, offset, input_width, columns)?;
+                r.bind(names, aliases, offset, input_width, columns)
             }
             Self::Leaf(expr, slots) => {
-                expr.bind_scope(names, aliases, offset, columns)?;
+                expr.bind_scope(names, aliases, offset, input_width, columns)?;
                 for alias in aliases {
                     if std::mem::take(&mut alias.used) {
                         slots.push(alias.slot);
@@ -87,7 +88,7 @@ impl Parser {
 impl Qualify {
     pub(super) fn bind(
         &mut self,
-        names: &[(Option<String>, String)],
+        names: &[crate::Binding],
         aliases: &mut [super::SelectAlias],
         columns: &[crate::Type],
         types: &[crate::Type],
@@ -101,7 +102,7 @@ impl Qualify {
         scope.extend_from_slice(columns);
         scope.extend_from_slice(types);
         self.predicate
-            .bind(names, aliases, self.windows.len(), &scope)
+            .bind(names, aliases, self.windows.len(), columns.len(), &scope)
     }
 
     pub(super) fn filter(
