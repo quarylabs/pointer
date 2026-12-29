@@ -24,7 +24,7 @@ impl Input {
                 .set(Prepared::new(catalog, self.query)?)
                 .map_err(|_| "repeated EXISTS input".into());
         }
-        let table = catalog.query_input(self.query, true)?;
+        let table = catalog.query(self.query)?;
         let column = match self.target {
             Target::Exists(_) => unreachable!(),
             Target::Scalar(cell) => {
@@ -81,12 +81,16 @@ pub(crate) struct Predicate {
 
 impl Parser {
     pub(crate) fn starts_query(&self, offset: usize) -> bool {
-        self.at_keyword(offset, "select") || self.at_keyword(offset, "values")
+        self.at_keyword(offset, "select")
+            || self.at_keyword(offset, "from")
+            || self.at_keyword(offset, "values")
     }
 
     fn nested_input(&mut self, depth: u8) -> Result<Query> {
         self.outer_depth += depth + 1;
+        let windows = self.qualify_windows.take();
         let query = self.query(self.query_depth + 1)?;
+        self.qualify_windows = windows;
         self.outer_depth -= depth + 1;
         self.expect(Token::RParen)?;
         Ok(query)
@@ -126,7 +130,7 @@ impl Parser {
         } else {
             let end = if list { Token::RBracket } else { Token::RParen };
             let mut items = vec![];
-            if !list || self.peek() != &end {
+            if self.peek() != &end {
                 loop {
                     items.push(self.expr(0, depth + 1)?);
                     if !self.eat(Token::Comma) || self.peek() == &end {
@@ -150,11 +154,28 @@ impl Parser {
     }
 }
 
-pub(super) fn input_type(left: Type, right: Type) -> Type {
+// VALUES combines rows in order, unlike the more permissive UNION and comparison casts.
+pub(super) fn values_type(left: Type, right: Type) -> Type {
     use Type::*;
     match (left, right) {
-        (Bool, t) | (t, Bool) if matches!(t, Int | Float | Double) => t,
-        (Float, Int) | (Int, Float) => Float,
+        (Bool, Float | Double) | (Float | Double, Bool) => Mixed,
+        _ => input_type(left, right),
+    }
+}
+
+pub(super) fn union_type(left: Type, right: Type) -> Type {
+    use Type::*;
+    match (left, right) {
+        (Text, t) | (t, Text) if !matches!(t, Mixed | TextList) => Text,
+        _ => input_type(left, right),
+    }
+}
+
+fn input_type(left: Type, right: Type) -> Type {
+    use Type::*;
+    match (left, right) {
+        (Bool, t) | (t, Bool) if t.integer() || matches!(t, Float | Double) => t,
+        (Float, t) | (t, Float) if t.integer() => Float,
         (a, b) => a.common(b),
     }
 }
@@ -174,7 +195,9 @@ fn comparison_type(left: Type, right: Type) -> Result<Type> {
 
 pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
     match value {
-        Value::Bool(b) if ty != Type::Bool => Value::Int(i32::from(b)).cast(ty),
+        Value::Bool(b) if ty.integer() || matches!(ty, Type::Float | Type::Double) => {
+            Value::Int(i32::from(b)).cast(ty)
+        }
         Value::Text(s) if ty == Type::Bool => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "t" | "yes" | "y" | "1" => Ok(Value::Bool(true)),
             "false" | "f" | "no" | "n" | "0" => Ok(Value::Bool(false)),
@@ -185,6 +208,24 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
 }
 
 impl Predicate {
+    pub(super) fn default_sql(&self) -> Result<String> {
+        let (items, open, close) = match &self.candidates {
+            Candidates::Expressions(xs) => (xs, "(", ")"),
+            Candidates::List(xs, _) => (xs, "[", "]"),
+            _ => return Err("subquery in DEFAULT".into()),
+        };
+        let args = items
+            .iter()
+            .map(Expr::default_sql)
+            .collect::<Result<Vec<_>>>()?
+            .join(", ");
+        let op = if self.negated { "NOT IN" } else { "IN" };
+        Ok(format!(
+            "({} {op} {open}{args}{close})",
+            self.probe.default_sql()?
+        ))
+    }
+
     pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
         self.probe.slots_match(allowed)
             && match &self.candidates {
@@ -195,8 +236,12 @@ impl Predicate {
             }
     }
 
-    pub(crate) fn bind(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<()> {
-        self.probe.bind(names, columns)?;
+    pub(crate) fn bind(
+        &mut self,
+        mut bind: impl FnMut(&mut Expr) -> Result<()>,
+        columns: &[Type],
+    ) -> Result<()> {
+        bind(&mut self.probe)?;
         let mut ty = self.probe.ty(columns);
         match &mut self.candidates {
             Candidates::Query(column) => {
@@ -222,7 +267,7 @@ impl Predicate {
                 // List construction coerces literals before list_contains sees the probe.
                 let mut has_strings = false;
                 for x in xs {
-                    x.bind(names, columns)?;
+                    bind(x)?;
                     if matches!(x, Expr::Literal(Value::Text(_))) {
                         has_strings = true;
                         continue;
@@ -243,7 +288,7 @@ impl Predicate {
             }
             Candidates::Expressions(xs) => {
                 for x in xs {
-                    x.bind(names, columns)?;
+                    bind(x)?;
                     ty = comparison_type(ty, x.ty(columns))?;
                 }
             }
@@ -262,7 +307,8 @@ impl Predicate {
             ),
             Candidates::Expressions(xs) | Candidates::List(xs, _) => {
                 let mut matched = false;
-                let mut unknown = !xs.is_empty() && probe == Value::Null;
+                let mut unknown = probe == Value::Null
+                    && (!xs.is_empty() || matches!(self.candidates, Candidates::Expressions(_)));
                 for x in xs {
                     let mut value = x.eval(row)?;
                     if let Candidates::List(_, element) = &self.candidates {
@@ -274,8 +320,8 @@ impl Predicate {
                         unknown |= matches!(self.candidates, Candidates::Expressions(_));
                     } else if probe != Value::Null {
                         matched |= probe.compare(&value)?.is_eq();
-                        // In a filter, a matching disjunct settles the row.
-                        if filter
+                        // Constant probes and filters can stop at the first match.
+                        if (filter || matches!(self.probe, Expr::Literal(_)))
                             && matched
                             && matches!(self.candidates, Candidates::Expressions(_))
                         {
@@ -322,15 +368,19 @@ impl Prepared {
         let plain_select = match query.terms.as_slice() {
             [
                 Term::Select {
-                    items, group: None, ..
+                    items,
+                    group: None,
+                    qualify: None,
+                    distinct: false,
+                    ..
                 },
             ] => items
                 .iter()
                 .all(|item| matches!(item, Item::Expression(..) | Item::Star)),
             _ => false,
         };
-        if !plain_select || !query.order.is_empty() {
-            let table = catalog.query_input(query, true)?;
+        if !plain_select || !query.order.is_empty() || query.offset.is_some() {
+            let table = catalog.query(query)?;
             return Ok(Self::Constant(!table.data.rows.is_empty()));
         }
         for input in query.inputs {
@@ -349,7 +399,7 @@ impl Prepared {
             names,
             columns,
             rows,
-        } = catalog.scan_sources(sources, true)?;
+        } = catalog.scan_sources(sources)?;
         let mut projection = vec![];
         for item in items {
             match item {
@@ -360,11 +410,15 @@ impl Prepared {
         }
         let width = columns.len();
         let probe = Probe {
-            rows: Arc::new(rows),
+            rows: Arc::new(rows.into_owned()),
             width,
             filter,
             projection,
-            limit_zero: query.limit == Some(0),
+            limit_zero: query
+                .limit
+                .map(|n| n.count(usize::MAX, catalog.schema_only))
+                .transpose()?
+                == Some(0),
         };
         // Release a self-contained scan before materializing sibling inputs.
         // A failed local bind is retried with the enclosing scope at bind time.
@@ -378,7 +432,13 @@ impl Prepared {
         })
     }
 
-    pub(crate) fn bind(&self, outer: &[crate::Binding], types: &[Type]) -> Result<Expr> {
+    pub(crate) fn bind(
+        &self,
+        outer: &[crate::Binding],
+        types: &[Type],
+        offset: usize,
+        visible: usize,
+    ) -> Result<Expr> {
         let (names, columns, probe) = match self {
             Self::Constant(found) => return Ok(Expr::Literal(Value::Bool(*found))),
             Self::Select {
@@ -390,7 +450,14 @@ impl Prepared {
         // Bare names and table aliases shadow independently. Keep every slot
         // in row order even when its name is hidden by a nearer scope.
         let mut scope = names.clone();
-        for mut b in outer.iter().cloned() {
+        // QUALIFY reserves the leading slots for unprojected window ranks.
+        scope.resize_with(scope.len() + offset, || crate::Binding {
+            table: None,
+            name: String::new(),
+            bare: false,
+        });
+        for (i, mut b) in outer.iter().cloned().enumerate() {
+            b.bare &= i < visible;
             if names.iter().any(|local| local.name == b.name && local.bare) {
                 b.bare = false;
             }
@@ -423,7 +490,7 @@ impl Probe {
 
     fn matches(&self, row: &[Value]) -> Result<bool> {
         match &self.filter {
-            Some(filter) => filter.matches_filter(row),
+            Some(filter) => filter.matches_filter(row, true),
             None => Ok(true),
         }
     }
@@ -467,7 +534,10 @@ fn uncorrelated_exists_releases_scan_before_outer_binding() {
             items: vec![Item::Expression(Expr::Column(None, "i".into()), None)],
             sources: vec![FromItem {
                 first: Source {
-                    relation: Relation::Range(vec![Expr::Literal(Value::Int(2))]),
+                    relation: Relation::Range(
+                        super::RangeKind::Range,
+                        vec![Expr::Literal(Value::Int(2))],
+                    ),
                     alias: Some("t".into()),
                     columns: vec!["i".into()],
                 },
@@ -475,6 +545,8 @@ fn uncorrelated_exists_releases_scan_before_outer_binding() {
             }],
             filter: None,
             group: None,
+            distinct: false,
+            qualify: None,
         }],
         ..Query::default()
     };

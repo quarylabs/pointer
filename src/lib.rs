@@ -1,7 +1,13 @@
+mod conditional;
+use conditional::Case;
+mod like;
+mod prepared;
 mod query;
+mod regexp;
 mod threads;
 mod transaction;
 mod value;
+mod variables;
 use query::{StoredTable, membership};
 use sqlparser::{
     dialect::DuckDbDialect,
@@ -26,20 +32,29 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    temporary_owner: bool,
+    variables: HashMap<String, (Type, Value)>,
+    prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
 }
 
 #[derive(Clone, Default)]
 struct Catalog {
+    checkpoint: Option<Arc<Mutex<std::fs::File>>>,
+    schema_only: bool,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }
 
+#[derive(Default)]
 struct Parser {
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
+    lookups: Vec<variables::Lookup>,
+    qualify_windows: Option<Vec<query::Window>>,
+    parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
 }
@@ -83,7 +98,9 @@ impl Parser {
         if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if self.keyword("not") {
+        let mut left = if let Some(slot) = self.qualify_window()? {
+            Expr::Slot(slot)
+        } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
         } else if self.function("exists") {
             self.scalar_input(depth, true)?
@@ -95,7 +112,45 @@ impl Parser {
             self.expect(Token::RParen)?;
             x
         } else if self.eat(Token::Minus) {
-            Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+            // Include the sign when sizing a literal, but postfix casts bind first.
+            if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
+                && !matches!(rest.first(), Some(Token::DoubleColon))
+            {
+                let value = Value::number(&format!("-{n}"))?;
+                self.tokens.next();
+                Expr::Literal(value)
+            } else {
+                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+            }
+        } else if self.keyword("case") {
+            self.case_expr(depth + 1)?
+        } else if matches!(self.tokens.as_slice().get(1), Some(Token::LParen))
+            && let Token::Word(w) = self.peek()
+            && w.quote_style.is_none()
+            && matches!(
+                w.value.to_ascii_lowercase().as_str(),
+                "if" | "ifnull" | "coalesce" | "nullif"
+            )
+        {
+            self.conditional_call(depth + 1)?
+        } else if self.function("concat") {
+            let mut args = vec![self.expr(0, depth + 1)?];
+            while self.eat(Token::Comma) {
+                args.push(self.expr(0, depth + 1)?);
+            }
+            self.expect(Token::RParen)?;
+            Expr::Concat(args)
+        } else if self.function("getvariable") {
+            // Resolve names before rows exist, never against QUALIFY window slots.
+            let windows = self.qualify_windows.take();
+            let name = self.expr(0, depth + 1)?;
+            self.qualify_windows = windows;
+            self.expect(Token::RParen)?;
+            self.lookup(name, false)
+        } else if let Some(expr) = self.like_function(depth)? {
+            expr
+        } else if let Some(call) = self.regexp(depth)? {
+            call
         } else if self.function("current_setting") {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
@@ -103,8 +158,7 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
-        } else if self.keyword("abs") {
-            self.expect(Token::LParen)?;
+        } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))
@@ -125,6 +179,7 @@ impl Parser {
             Expr::Literal(Value::Null)
         } else {
             match self.tokens.next() {
+                Some(Token::Placeholder(key)) => self.placeholder(&key)?,
                 Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
@@ -142,6 +197,8 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if min <= 1 && self.keyword("or") {
+                left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
             } else if min <= 4
@@ -149,6 +206,28 @@ impl Parser {
                     || self.at_keyword(0, "not") && self.at_keyword(1, "in"))
             {
                 left = self.membership(left, depth)?;
+            } else if min <= 4
+                && let Some(op) = self.like_operator()?
+            {
+                let mut args = vec![left, self.expr(5, depth + 1)?];
+                if self.keyword("escape") {
+                    args.push(self.expr(5, depth + 1)?);
+                }
+                left = Expr::Like(op, args);
+            } else if min <= 4
+                && (self.at_keyword(0, "between")
+                    || self.at_keyword(0, "not") && self.at_keyword(1, "between"))
+            {
+                let negated = self.keyword("not");
+                self.require("between")?;
+                self.keyword("asymmetric");
+                let lower = self.expr(5, depth + 1)?;
+                self.require("and")?;
+                let upper = self.expr(5, depth + 1)?;
+                left = Expr::Between(Box::new([left, lower, upper]));
+                if negated {
+                    left = Expr::Not(Box::new(left));
+                }
             } else if min <= 3 && self.keyword("is") {
                 let negated = self.keyword("not");
                 self.require("null")?;
@@ -193,75 +272,157 @@ impl Binding {
 
 #[derive(Clone)]
 enum Expr {
+    Case(Box<Case>),
+    Coalesce(Vec<Expr>, Type),
+    NullIf(Box<Expr>, Box<Expr>),
+    Like(like::Like, Vec<Expr>),
+    Parameter(prepared::Slot),
+    Variable(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
+
+    Literal(Value),
+    Neg(Box<Expr>),
+    Regex(Box<regexp::Call>),
+    Abs(Box<Expr>),
+    Concat(Vec<Expr>),
+    Cast(Box<Expr>, Type),
+    Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
     Scalar(membership::Scalar),
     Exists(membership::Exists),
     Probe(Box<membership::Probe>),
-
-    Literal(Value),
-    Neg(Box<Expr>),
+    Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
-    Abs(Box<Expr>),
-    Cast(Box<Expr>, Type),
-    Binary(Box<Expr>, Token, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
     fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
         match self {
+            Self::Case(case) => case.slots_match(allowed),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.slots_match(allowed)),
+            Self::Concat(args) | Self::Like(_, args) => {
+                args.iter().all(|arg| arg.slots_match(allowed))
+            }
+            Self::Regex(call) => call.args.iter().all(|arg| arg.slots_match(allowed)),
             Self::Slot(i) => allowed(*i),
-            Self::Literal(_) | Self::Threads(_) | Self::Scalar(_) => true,
+            Self::Scalar(_)
+            | Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::Threads(_) => true,
             Self::Column(..) | Self::Exists(_) => false,
             Self::Probe(p) => p.slots_match(allowed),
-            Self::In(p) => p.slots_match(allowed),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.slots_match(allowed)
             }
-            Self::Binary(l, _, r) | Self::And(l, r) => {
+            Self::In(p) => p.slots_match(allowed),
+            Self::Between(args) => args.iter().all(|x| x.slots_match(allowed)),
+            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.slots_match(allowed) && r.slots_match(allowed)
             }
         }
     }
     fn bind(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<()> {
+        self.bind_scope(names, &mut [], 0, columns)
+    }
+    fn bind_scope(
+        &mut self,
+        names: &[crate::Binding],
+        aliases: &mut [query::SelectAlias],
+        offset: usize,
+        columns: &[Type],
+    ) -> Result<()> {
+        self.bind_visible(names, aliases, offset, names.len(), columns)
+    }
+
+    // Qualified references can also access slots hidden from bare names.
+    fn bind_visible(
+        &mut self,
+        names: &[crate::Binding],
+        aliases: &mut [query::SelectAlias],
+        offset: usize,
+        visible: usize,
+        columns: &[Type],
+    ) -> Result<()> {
         match self {
-            Self::Column(qualifier, name) => {
-                let mut slots = names.iter().enumerate().filter(|(_, b)| {
-                    &b.name == name
-                        && if qualifier.is_none() {
-                            b.bare
-                        } else {
-                            &b.table == qualifier
-                        }
-                });
-                let slot = slots
-                    .next()
-                    .ok_or_else(|| format!("unknown column {name}"))?
-                    .0;
-                if slots.next().is_some() {
-                    return Err(format!("ambiguous column {name}"));
-                }
-                *self = Self::Slot(slot);
-            }
             Self::Exists(cell) => {
                 *self = cell
                     .get()
                     .ok_or("unresolved EXISTS")?
-                    .bind(names, columns)?
+                    .bind(names, columns, offset, visible)?;
             }
             Self::Scalar(cell) if cell.get().is_none() => {
                 return Err("unresolved scalar subquery".into());
             }
-            Self::In(p) => p.bind(names, columns)?,
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.bind(names, columns)?
+            Self::In(p) => p.bind(
+                |x| x.bind_visible(names, aliases, offset, visible, columns),
+                columns,
+            )?,
+            Self::Case(case) => case.bind(
+                |x| x.bind_visible(names, aliases, offset, visible, columns),
+                columns,
+            )?,
+            Self::Coalesce(args, ty) => {
+                for arg in args.iter_mut() {
+                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                }
+                *ty = conditional::result_type(args.iter(), columns)?;
             }
-            Self::Binary(l, _, r) | Self::And(l, r) => {
-                l.bind(names, columns)?;
-                r.bind(names, columns)?;
+            Self::Regex(call) => {
+                call.bind_pattern()?;
+                for arg in &mut call.args {
+                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                }
+            }
+            Self::Column(qualifier, name) => {
+                let mut slots = names.iter().enumerate().filter(|(i, b)| {
+                    &b.name == name
+                        && if qualifier.is_none() {
+                            *i < visible && b.bare
+                        } else {
+                            &b.table == qualifier
+                        }
+                });
+                let slot = if let Some((i, _)) = slots.next() {
+                    i
+                } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
+                    let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
+                    let alias = matches
+                        .next()
+                        .ok_or_else(|| format!("unknown column {name}"))?;
+                    if matches.next().is_some() {
+                        return Err(format!("ambiguous alias {name}"));
+                    }
+                    alias.used = true;
+                    names.len() + alias.slot
+                } else {
+                    return Err(format!("unknown column {name}"));
+                };
+                if slots.next().is_some() {
+                    return Err(format!("ambiguous column {name}"));
+                }
+                *self = Self::Slot(offset + slot);
+            }
+            Self::Concat(args) | Self::Like(_, args) => {
+                for arg in args {
+                    arg.bind_visible(names, aliases, offset, visible, columns)?;
+                }
+            }
+            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+                x.bind_visible(names, aliases, offset, visible, columns)?
+            }
+            Self::Between(args) => {
+                for x in args.iter_mut() {
+                    x.bind_visible(names, aliases, offset, visible, columns)?;
+                }
+            }
+            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+                l.bind_visible(names, aliases, offset, visible, columns)?;
+                r.bind_visible(names, aliases, offset, visible, columns)?;
             }
             _ => {}
         }
@@ -270,17 +431,21 @@ impl Expr {
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
+            Self::Case(case) => case.ty,
+            Self::Coalesce(_, ty) => *ty,
+            Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
+            Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
-            Self::Exists(_)
-            | Self::Probe(_)
-            | Self::Not(_)
-            | Self::In(_)
-            | Self::IsNull(..)
-            | Self::And(..) => Type::Bool,
+            Self::Exists(_) | Self::Probe(_) | Self::In(_) | Self::Like(..) => Type::Bool,
+            Self::Concat(_) => Type::Text,
+            Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
+                Type::Bool
+            }
             Self::Cast(_, t) => *t,
+            Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -289,7 +454,7 @@ impl Expr {
                 _ => match (l.ty(columns), r.ty(columns)) {
                     (Type::Float, Type::Float) => Type::Float,
                     _ if *op == Token::Div => Type::Double,
-                    (Type::Int, Type::Int) => Type::Int,
+                    (a, b) if a.integer() && b.integer() => a.common(b),
                     (Type::Null, t) | (t, Type::Null) => t,
                     (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
                     _ => Type::Double,
@@ -297,49 +462,197 @@ impl Expr {
             },
         }
     }
-    fn matches_filter(&self, row: &[Value]) -> Result<bool> {
+    fn integer_equality(&self) -> Option<(usize, i32)> {
+        if let Self::Binary(l, Token::Eq, r) = self
+            && let (Self::Slot(i), Self::Literal(Value::Int(key)))
+            | (Self::Literal(Value::Int(key)), Self::Slot(i)) = (&**l, &**r)
+        {
+            Some((*i, *key))
+        } else {
+            None
+        }
+    }
+    // A comparison or formatting operation needs only the integer, not a
+    // materialized Value for every intermediate expression. Only BIGINT
+    // arithmetic can use this width; narrower results must check their own
+    // bounds. Leave errors and NULLs to the normal typed evaluator.
+    fn bigint(&self, row: &[Value]) -> Option<i64> {
+        match self {
+            Self::Slot(i) => match row[*i] {
+                Value::BigInt(n) => Some(n),
+                _ => None,
+            },
+            Self::Literal(Value::BigInt(n)) => Some(*n),
+            Self::Binary(left, op, right) => {
+                let a = left.bigint(row)?;
+                let b = right.integer_operand(row)?;
+                match op {
+                    Token::Plus => a.checked_add(b),
+                    Token::Minus => a.checked_sub(b),
+                    Token::Mul => a.checked_mul(b),
+                    Token::Mod if b != 0 => Some(a.wrapping_rem(b)),
+                    Token::DuckIntDiv => a.checked_div(b),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn integer_operand(&self, row: &[Value]) -> Option<i64> {
+        match self {
+            Self::Literal(Value::Int(n)) => Some(i64::from(*n)),
+            Self::Slot(i) => match row[*i] {
+                Value::Int(n) => Some(i64::from(n)),
+                Value::BigInt(n) => Some(n),
+                _ => None,
+            },
+            _ => self.bigint(row),
+        }
+    }
+
+    fn matches_filter(&self, row: &[Value], allow_numeric: bool) -> Result<bool> {
         if let Self::In(p) = self {
             return Ok(p.eval(row, true)? == Value::Bool(true));
         }
+        if let Some((slot, key)) = self.integer_equality()
+            && let Value::Int(value) = row[slot]
+        {
+            return Ok(value == key);
+        }
+        if let Self::Or(l, r) = self {
+            return Ok(
+                l.matches_filter(row, allow_numeric)? || r.matches_filter(row, allow_numeric)?
+            );
+        }
         if let Self::And(l, r) = self {
-            return Ok(l.matches_filter(row)? && r.matches_filter(row)?);
+            return Ok(
+                l.matches_filter(row, allow_numeric)? && r.matches_filter(row, allow_numeric)?
+            );
+        }
+        if let Self::Binary(left, op, right) = self
+            && let Some(a) = left.integer_operand(row)
+            && let Some(b) = right.integer_operand(row)
+        {
+            match op {
+                Token::Eq => return Ok(a == b),
+                Token::Neq => return Ok(a != b),
+                Token::Lt => return Ok(a < b),
+                Token::LtEq => return Ok(a <= b),
+                Token::Gt => return Ok(a > b),
+                Token::GtEq => return Ok(a >= b),
+                _ => {}
+            }
         }
         match self.eval(row)? {
             Value::Bool(b) => Ok(b),
             Value::Null => Ok(false),
+            v if allow_numeric => Ok(v.real().map_err(|_| "expected boolean filter")? != 0.0),
             _ => Err("expected boolean filter".into()),
         }
     }
+    fn eval_constant(&mut self) -> Result<Value> {
+        self.bind(&[], &[])?;
+        self.eval(&[])
+    }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::Concat(args) => {
+                use std::fmt::Write;
+                let mut text = String::with_capacity(24);
+                for arg in args {
+                    let value = match arg {
+                        Self::Literal(v) => v,
+                        Self::Slot(i) => &row[*i],
+                        _ => {
+                            if let Some(n) = arg.bigint(row) {
+                                write!(text, "{n}").unwrap();
+                                continue;
+                            }
+                            &arg.eval(row)?
+                        }
+                    };
+                    match value {
+                        Value::Null => {}
+                        Value::Text(s) => text.push_str(s),
+                        v => write!(text, "{v}").unwrap(),
+                    }
+                }
+                Ok(Value::Text(text))
+            }
+            Self::Case(case) => case.eval(row),
+            Self::Coalesce(args, ty) => {
+                for arg in args {
+                    let value = arg.eval(row)?;
+                    if value != Value::Null {
+                        return value.cast(*ty);
+                    }
+                }
+                Ok(Value::Null)
+            }
+            Self::NullIf(x, y) => {
+                let value = x.eval(row)?;
+                let other = y.eval(row)?;
+                if value != Value::Null && other != Value::Null && value.compare(&other)?.is_eq() {
+                    Ok(Value::Null)
+                } else {
+                    Ok(value)
+                }
+            }
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
+            Self::Exists(_) => Err("unresolved EXISTS".into()),
+            Self::Probe(p) => p.eval(row),
             Self::Scalar(cell) => Ok(cell.get().ok_or("unresolved scalar subquery")?.1.clone()),
+            Self::Like(op, args) => op.eval(args, row),
+            Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
+            Self::Variable(slot) | Self::Parameter(slot) => {
+                Ok(slot.get().expect("parameter bound").1.clone())
+            }
+            Self::Literal(v) => Ok(v.clone()),
+            Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
+            Self::Neg(x) => x.eval(row)?.unary(false),
+            Self::Regex(call) => call.eval(row),
+            Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
+            Self::Between(args) => {
+                let [input, lower, upper] = args.as_ref();
+                let value = input.eval(row)?;
+                let ge = value.clone().binary(&Token::GtEq, lower.eval(row)?)?;
+                let le = value.binary(&Token::LtEq, upper.eval(row)?)?;
+                and(ge, le)
+            }
             Self::Not(x) => match x.eval(row)? {
                 Value::Null => Ok(Value::Null),
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 _ => Err("expected boolean NOT operand".into()),
             },
-            Self::Exists(_) => Err("unresolved EXISTS".into()),
-            Self::Probe(p) => p.eval(row),
-            Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
-            Self::Literal(v) => Ok(v.clone()),
-            Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
-            Self::Neg(x) => x.eval(row)?.unary(false),
-            Self::Abs(x) => x.eval(row)?.unary(true),
-            Self::Cast(x, t) => x.eval(row)?.cast(*t),
-            Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
-            Self::And(l, r) => match (l.eval(row)?, r.eval(row)?) {
-                (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
-                (Value::Null, Value::Bool(false)) | (Value::Bool(false), Value::Null) => {
-                    Ok(Value::Bool(false))
+            Self::Or(l, r) => match (l.eval(row)?, r.eval(row)?) {
+                (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a || b)),
+                (Value::Null, Value::Bool(true)) | (Value::Bool(true), Value::Null) => {
+                    Ok(Value::Bool(true))
                 }
-                (Value::Null, Value::Null | Value::Bool(true))
-                | (Value::Bool(true), Value::Null) => Ok(Value::Null),
-                _ => Err("expected boolean AND operands".into()),
+                (Value::Null, Value::Null | Value::Bool(false))
+                | (Value::Bool(false), Value::Null) => Ok(Value::Null),
+                _ => Err("expected boolean OR operands".into()),
             },
+            Self::And(l, r) => and(l.eval(row)?, r.eval(row)?),
         }
+    }
+}
+
+fn and(left: Value, right: Value) -> Result<Value> {
+    match (left, right) {
+        (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
+        (Value::Null, Value::Bool(false)) | (Value::Bool(false), Value::Null) => {
+            Ok(Value::Bool(false))
+        }
+        (Value::Null, Value::Null | Value::Bool(true)) | (Value::Bool(true), Value::Null) => {
+            Ok(Value::Null)
+        }
+        _ => Err("expected boolean AND operands".into()),
     }
 }
 impl Session {
@@ -364,11 +677,8 @@ impl Session {
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
-            current_threads: None,
-            inputs: vec![],
-            query_depth: 0,
-            outer_depth: 0,
             tokens: tokens.into_iter(),
+            ..Default::default()
         };
         let mut results = vec![];
         while parser.peek() != &Token::EOF {
@@ -377,7 +687,7 @@ impl Session {
             }
             let stmt = parser.command()?;
             if !parser.inputs.is_empty() {
-                return Err("subqueries require a query context".into());
+                return Err("subqueries require a query or mutation".into());
             }
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?

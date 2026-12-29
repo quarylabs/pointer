@@ -260,5 +260,37 @@ fn exists_preserves_outer_duplicates_but_not_inner_multiplicity() {
         )
         .unwrap()
         .rows;
-    assert_eq!(rows, [vec![Int(1), Int(2)]]);
+    assert_eq!(rows, [vec![Int(1), BigInt(2)]]);
+}
+
+#[test]
+fn exists_keeps_window_and_source_slots_separate() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select i from range(3) t(i)
+             qualify row_number() over(order by i)>0 and exists(select 1 where t.i=1)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(1)]]);
+    let rows = db
+        .execute_one(
+            "select exists(select 1 from range(2) offset 2),
+                    exists(select 1 from range(2) t(i) qualify row_number() over(order by i)>2)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Bool(false), Bool(false)]]);
+}
+
+#[test]
+fn from_first_scalar_keeps_qualify_windows_local() {
+    let result = Session::default()
+        .execute_one(
+            "select row_number() over(order by i) as rn from range(3) t(i)
+             qualify rn = (from range(3) u(j) select j qualify row_number() over(order by j)=2)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(1)]]);
 }
