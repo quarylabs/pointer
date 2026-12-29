@@ -15,7 +15,7 @@ impl Query {
             {
                 for item in items {
                     match item {
-                        Item::Star => {
+                        Item::Star | Item::QualifiedStar(_) => {
                             for column in table.column_names.iter().skip(source.first.columns.len())
                             {
                                 aliases.insert(column.to_ascii_lowercase(), column.clone());
@@ -136,6 +136,7 @@ impl Type {
             Self::Bool => "BOOLEAN",
             Self::Int => "INTEGER",
             Self::BigInt => "BIGINT",
+            Self::HugeInt => "HUGEINT",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Blob => "BLOB",
@@ -150,8 +151,22 @@ impl Type {
 
 impl Expr {
     // Store the expression, not its evaluated insert value (including DEFAULT NULL).
-    pub(super) fn default_sql(&self) -> Result<String> {
+    pub(crate) fn default_sql(&self) -> Result<String> {
         Ok(match self {
+            Self::Case(case) => case.default_sql()?,
+            Self::Concat(args) | Self::Coalesce(args, _) => {
+                let name = if matches!(self, Self::Concat(_)) {
+                    "concat"
+                } else {
+                    "COALESCE"
+                };
+                let args = args
+                    .iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?;
+                format!("{name}({})", args.join(", "))
+            }
+            Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(v @ Value::Blob(_)) => format!("BLOB '{v}'"),
@@ -182,13 +197,6 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
-            Self::Concat(args) => format!(
-                "concat({})",
-                args.iter()
-                    .map(Self::default_sql)
-                    .collect::<Result<Vec<_>>>()?
-                    .join(", ")
-            ),
             Self::OctetLength(x) => format!("octet_length({})", x.default_sql()?),
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
@@ -218,11 +226,7 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
-            Self::Scalar(_)
-            | Self::TypeOf(_)
-            | Self::Column(..)
-            | Self::Slot(_)
-            | Self::Parameter(_) => {
+            Self::TypeOf(_) | Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
                 return Err("invalid column default".into());
             }
         })

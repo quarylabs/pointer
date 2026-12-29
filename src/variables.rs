@@ -1,11 +1,12 @@
 use super::{
     Expr, Output, Parser, Result, Session, Token, Type, Value,
-    query::{Query, Statement},
+    query::{NullOrder, Query, Statement},
 };
 use std::sync::{Arc, OnceLock};
 
 pub(super) enum Action {
     Statement(Statement),
+    NullOrder(NullOrder),
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
@@ -74,6 +75,45 @@ impl Parser {
             if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(keyword))
     }
 
+    fn setting(&mut self, reset: bool, pragma: bool) -> Result<Action> {
+        let global = !pragma && self.keyword("global");
+        let session = !pragma && !global && self.keyword("session");
+        let name = self.ident()?;
+        let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
+        if null_order {
+            if global {
+                return Err("global null order is not supported".into());
+            }
+        } else {
+            super::threads::check_name(&name)?;
+            if session {
+                return Err("threads is a global setting".into());
+            }
+        }
+        if !reset && (pragma || !self.keyword("to")) {
+            self.expect(Token::Eq)?;
+        }
+        let default = reset || (!pragma && self.keyword("default"));
+        if null_order {
+            let order = if default {
+                NullOrder::default()
+            } else {
+                match self.tokens.next() {
+                    Some(Token::SingleQuotedString(s)) => NullOrder::parse(&s)?,
+                    Some(Token::Word(w)) => NullOrder::parse(&w.value)?,
+                    _ => return Err("expected null order".into()),
+                }
+            };
+            return Ok(Action::NullOrder(order));
+        }
+        let value = if default {
+            None
+        } else {
+            Some(self.expr(0, 0)?)
+        };
+        Ok(Action::Statement(Statement::Threads(value)))
+    }
+
     pub(super) fn action(&mut self) -> Result<Action> {
         let variable = self.keyword_at(1, "variable");
         let name = if let Some(name) = self.parameter() {
@@ -95,6 +135,12 @@ impl Parser {
                 return Ok(Action::Set(name, Expr::Literal(Value::Text(text))));
             }
             name
+        } else if self.keyword("set") {
+            return self.setting(false, false);
+        } else if self.keyword("reset") {
+            return self.setting(true, false);
+        } else if self.keyword("pragma") {
+            return self.setting(false, true);
         } else {
             return self.statement().map(Action::Statement);
         };
@@ -115,8 +161,7 @@ impl Parser {
 impl Session {
     pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
         for mut lookup in lookups {
-            lookup.name.bind(&[], &[], None)?;
-            let value = match lookup.name.eval(&[])? {
+            let value = match lookup.name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
                     None if lookup.required => {
@@ -139,6 +184,7 @@ impl Session {
     ) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
                 return self
                     .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
@@ -149,8 +195,7 @@ impl Session {
                 self.variables.remove(&name);
             }
             Action::Set(name, mut expr) => {
-                expr.bind(&[], &[], None)?;
-                let value = expr.eval(&[])?;
+                let value = expr.eval_constant()?;
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
