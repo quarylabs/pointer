@@ -1,3 +1,5 @@
+mod decimal;
+pub use decimal::Decimal;
 mod conditional;
 use conditional::Case;
 mod numeric;
@@ -98,6 +100,14 @@ impl Parser {
     }
     fn ty(&mut self) -> Result<Type> {
         match self.tokens.next() {
+            Some(Token::Word(w))
+                if matches!(
+                    w.value.to_ascii_lowercase().as_str(),
+                    "decimal" | "numeric" | "dec"
+                ) =>
+            {
+                self.decimal_type()
+            }
             Some(Token::Word(w)) => Type::parse(&w.value),
             _ => Err("expected type".into()),
         }
@@ -174,6 +184,9 @@ impl Parser {
                 self.expect(Token::Comma)?;
                 args.push(self.expr(0, depth + 1)?);
             }
+            if matches!(function, NumericFn::DecimalDivision) && self.eat(Token::Comma) {
+                args.push(self.expr(0, depth + 1)?);
+            }
             self.expect(Token::RParen)?;
             Expr::Numeric(function, args, Type::Null)
         } else if self.function("position") {
@@ -244,6 +257,17 @@ impl Parser {
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
             Expr::Cast(Box::new(x), ty, fallible)
+        } else if let [Token::Word(w), Token::SingleQuotedString(_), ..] = self.tokens.as_slice()
+            && matches!(
+                w.value.to_ascii_lowercase().as_str(),
+                "decimal" | "numeric" | "dec"
+            )
+        {
+            let ty = self.ty()?;
+            let Some(Token::SingleQuotedString(text)) = self.tokens.next() else {
+                unreachable!()
+            };
+            Expr::Cast(Box::new(Expr::Literal(Value::Text(text))), ty, false)
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -602,14 +626,26 @@ impl Expr {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 let types = args.each_ref().map(|arg| arg.ty(columns));
-                if types.contains(&Type::BigNum)
+                if types
+                    .iter()
+                    .any(|ty| matches!(ty, Type::BigNum | Type::Decimal(..)))
                     && types
                         .iter()
                         .any(|ty| matches!(ty, Type::Float | Type::Double))
                 {
+                    let target = if types.contains(&Type::Double) || types.contains(&Type::BigNum) {
+                        Type::Double
+                    } else {
+                        Type::Float
+                    };
                     for (arg, ty) in args.iter_mut().zip(types) {
-                        if ty.integer() || matches!(ty, Type::BigNum | Type::Float | Type::Double) {
-                            arg.bind_as_double();
+                        if ty.integer()
+                            || matches!(
+                                ty,
+                                Type::BigNum | Type::Decimal(..) | Type::Float | Type::Double
+                            )
+                        {
+                            arg.bind_as_float(target);
                         }
                     }
                 }
@@ -621,14 +657,18 @@ impl Expr {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
                 // A DOUBLE derived column can still contain integer rows.
-                // Resolve BIGNUM operations by the bound type, not each row.
+                // Resolve exact numeric operations by the bound type, not each row.
                 let floating = match (l.ty(columns), r.ty(columns)) {
-                    (Type::BigNum, Type::Float | Type::Double) => Some(r.as_mut()),
-                    (Type::Float | Type::Double, Type::BigNum) => Some(l.as_mut()),
+                    (Type::BigNum | Type::Decimal(..), Type::Float | Type::Double) => {
+                        Some(r.as_mut())
+                    }
+                    (Type::Float | Type::Double, Type::BigNum | Type::Decimal(..)) => {
+                        Some(l.as_mut())
+                    }
                     _ => None,
                 };
                 if let Some(expr) = floating {
-                    expr.bind_as_double();
+                    expr.bind_as_float(Type::Double);
                     return Ok(());
                 }
                 // A fitting integer literal takes the other operand's narrow width.
@@ -652,9 +692,9 @@ impl Expr {
         }
         Ok(())
     }
-    fn bind_as_double(&mut self) {
+    fn bind_as_float(&mut self, target: Type) {
         let input = std::mem::replace(self, Self::Literal(Value::Null));
-        *self = Self::Cast(Box::new(input), Type::Double, false);
+        *self = Self::Cast(Box::new(input), target, false);
     }
     fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
         let ty = other.ty(columns);
@@ -699,6 +739,9 @@ impl Expr {
                 _ => match (l.ty(columns), r.ty(columns)) {
                     (Type::Float, Type::Float) => Type::Float,
                     _ if *op == Token::Div => Type::Double,
+                    (a @ Type::Decimal(..), b) | (a, b @ Type::Decimal(..)) => {
+                        a.decimal_result(b, Some(op))
+                    }
                     (Type::BigNum, t) | (t, Type::BigNum) => Type::BigNum.common(t),
                     (a, b) if a.integer() && b.integer() => a.common(b),
                     (Type::Null, t) | (t, Type::Null) => t,
@@ -865,6 +908,7 @@ impl Expr {
                 Err(
                     Error::Conversion(_)
                     | Error::IntegerConversion(_)
+                    | Error::DecimalConversion(_)
                     | Error::BigNumConversion(_)
                     | Error::InvalidNumericText,
                 ) if *try_cast => Ok(Value::Null),

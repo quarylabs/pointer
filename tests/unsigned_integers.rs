@@ -55,7 +55,7 @@ fn unsigned_casts_check_both_ends_and_preserve_exact_integers() {
     let mut db = Session::default();
     assert_eq!(
         db.execute_one(
-            "select 254.5::utinyint, '253.5'::utinyint, true::usmallint,
+            "select 254.5::double::utinyint, '253.5'::utinyint, true::usmallint,
         2::utinyint::boolean, 18446744073709551615::ubigint::hugeint,
         340282366920938463463374607431768211455::varchar,
         1.7014118346046923e38::uhugeint"

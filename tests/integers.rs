@@ -201,7 +201,7 @@ fn mixed_columns_preserve_integer_writes_and_compare_at_one_width() {
     assert_eq!(
         db.execute_one(
             "select k,count(*) from
-        (select x+1::bigint as k from (values (1),(1.0)) t(x)) q group by k"
+        (select x+1::bigint as k from (values (1),(1.0::double)) t(x)) q group by k"
         )
         .unwrap()
         .rows,
@@ -210,7 +210,7 @@ fn mixed_columns_preserve_integer_writes_and_compare_at_one_width() {
     assert_eq!(
         db.execute_one(
             "select x+9007199254740992 as k,i from
-        (values (1,1),(0,2),(0.0,3)) t(x,i) order by k"
+        (values (1,1),(0,2),(0.0::double,3)) t(x,i) order by k"
         )
         .unwrap()
         .rows,
@@ -253,7 +253,7 @@ fn derived_double_filters_use_the_group_key_width() {
     let mut db = Session::default();
     assert_eq!(
         db.execute_one(
-            "select x,count(*) from (values (9007199254740993),(9007199254740992.0),
+            "select x,count(*) from (values (9007199254740993),(9007199254740992e0),
          (9007199254740993::hugeint)) t(x) where x=9007199254740992 group by x"
         )
         .unwrap()

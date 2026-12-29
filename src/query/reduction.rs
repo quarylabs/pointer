@@ -17,7 +17,7 @@ pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
 pub(crate) enum Reduction {
     Avg {
         counts: Vec<usize>,
-        integer: bool,
+        sum_type: Type,
     },
     Positional(Box<Position>),
     BoolAnd,
@@ -141,7 +141,7 @@ impl Parser {
         let kind = if self.function("avg") || self.function("mean") {
             Reduction::Avg {
                 counts: vec![],
-                integer: false,
+                sum_type: Type::Double,
             }
         } else if self.function("first") || self.function("arbitrary") {
             return self.positional(Endpoint::First);
@@ -204,13 +204,14 @@ impl Parser {
 impl Reduction {
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
-            Self::Avg { integer, .. } => {
-                *integer = input.integer() && input != Type::UHugeInt;
-                if input.integer() || matches!(input, Type::Float | Type::Double | Type::Null) {
-                    Ok(Type::Double)
-                } else {
-                    Err("expected numeric argument".into())
-                }
+            Self::Avg { sum_type, .. } => {
+                *sum_type = match input {
+                    Type::Decimal(..) => input,
+                    Type::UHugeInt | Type::Float | Type::Double | Type::Null => Type::Double,
+                    ty if ty.integer() => Type::HugeInt,
+                    _ => return Err("expected numeric argument".into()),
+                };
+                Ok(Type::Double)
             }
             Self::BoolAnd | Self::BoolOr => match input {
                 Type::Bool | Type::Null => Ok(Type::Bool),
@@ -250,16 +251,16 @@ impl Reduction {
                 }
             }
             _ if value == Value::Null => (),
-            Self::Avg { counts, integer } => {
+            Self::Avg { counts, sum_type } => {
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);
                 }
                 counts[group] += 1;
-                let n = value.cast(if *integer {
-                    Type::HugeInt
-                } else {
-                    Type::Double
-                })?;
+                if let Value::Decimal(total) = state {
+                    total.coefficient += value.scaled(total.scale)?;
+                    return Ok(());
+                }
+                let n = value.cast(*sum_type)?;
                 *state = if *state == Value::Null {
                     n
                 } else {

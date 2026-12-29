@@ -30,6 +30,7 @@ enum GroupKey {
     Number(u64),
     Integer([u8; 16]),
     BigNum(Box<num_bigint::BigInt>),
+    Decimal(Box<num_bigint::BigInt>, u32),
 }
 
 impl GroupKey {
@@ -41,8 +42,12 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
+            Value::Decimal(d) if ty != Type::Double => {
+                return Self::Decimal(Box::new(d.coefficient.clone()), d.scale);
+            }
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
+            Value::Decimal(_) => value.real().expect("validated DOUBLE key"),
             Value::BigNum(n) => return Self::BigNum(n.clone()),
             Value::TinyInt(_)
             | Value::SmallInt(_)
@@ -324,8 +329,9 @@ impl<C> SortKey<C> {
             };
         }
         // Compare mixed numeric keys at a single width without rounding stored values.
-        let integral = |v: &Value| v.ty().integer() || matches!(v, Value::BigNum(_));
-        let order = if ty == Type::Double && integral(a) && integral(b) {
+        let exact =
+            |v: &Value| v.ty().integer() || matches!(v, Value::BigNum(_) | Value::Decimal(_));
+        let order = if ty == Type::Double && exact(a) && exact(b) {
             a.real().unwrap().partial_cmp(&b.real().unwrap()).unwrap()
         } else {
             a.compare(b).expect("validated sort column")
@@ -408,7 +414,56 @@ impl Distinct {
     }
 }
 
+fn same_numeric_input(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Slot(x), Expr::Slot(y)) => x == y,
+        (Expr::Coalesce(xs, t), Expr::Coalesce(ys, u)) => {
+            t == u
+                && xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| same_numeric_input(x, y))
+        }
+        (Expr::NullIf(l, r), Expr::NullIf(x, y)) => {
+            same_numeric_input(l, x) && same_numeric_input(r, y)
+        }
+        (Expr::Literal(x), Expr::Literal(y)) => x == y,
+        (Expr::Abs(x), Expr::Abs(y)) | (Expr::Neg(x), Expr::Neg(y)) => same_numeric_input(x, y),
+        (Expr::Cast(x, t, f), Expr::Cast(y, u, g)) => t == u && f == g && same_numeric_input(x, y),
+        (Expr::Binary(l, op, r), Expr::Binary(x, other, y)) => {
+            op == other && same_numeric_input(l, x) && same_numeric_input(r, y)
+        }
+        _ => false,
+    }
+}
+
+fn excludes_null(filter: &Expr, slot: usize) -> bool {
+    let column = |x: &Expr| matches!(x, Expr::Slot(i) if *i == slot);
+    match filter {
+        Expr::IsNull(x, true) => column(x),
+        Expr::And(l, r) => excludes_null(l, slot) || excludes_null(r, slot),
+        Expr::Binary(
+            l,
+            Token::Eq | Token::Neq | Token::Gt | Token::GtEq | Token::Lt | Token::LtEq,
+            r,
+        ) => column(l) || column(r),
+        _ => false,
+    }
+}
+
 impl Aggregate {
+    fn shares_average_input(&self, arg: &Expr, filter: Option<&Expr>) -> bool {
+        // COUNT(column) becomes COUNT(*) if the filter guarantees a non-null column.
+        if let (AggregateKind::Count, Expr::Literal(value), Expr::Slot(slot)) =
+            (&self.kind, &self.arg, arg)
+        {
+            return !self.distinct
+                && *value != Value::Null
+                && filter.is_some_and(|f| excludes_null(f, *slot));
+        }
+        !self.distinct
+            && matches!(self.kind, AggregateKind::Sum | AggregateKind::Count)
+            && same_numeric_input(&self.arg, arg)
+    }
+
     // Direct column reductions can borrow values instead of evaluating and
     // cloning a scalar for each input row.
     fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
@@ -510,6 +565,7 @@ impl Aggregate {
             Reduce(kind) => kind.bind_type(input),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
+            Sum if let Type::Decimal(w, s) = input => Type::decimal_sum(w, s),
             Sum if input == Type::BigNum => Ok(Type::BigNum),
             Sum if input == Type::UHugeInt => Ok(Type::UHugeInt),
             Sum if input.integer() || matches!(input, Type::Bool | Type::Null) => Ok(Type::HugeInt),
@@ -517,7 +573,7 @@ impl Aggregate {
                 if input.integer()
                     || matches!(
                         input,
-                        Type::BigNum | Type::Null | Type::Float | Type::Double
+                        Type::Decimal(..) | Type::BigNum | Type::Null | Type::Float | Type::Double
                     ) =>
             {
                 Ok(Type::Double)
@@ -543,6 +599,11 @@ impl Aggregate {
                 };
                 *n = n.checked_add(1).ok_or("integer overflow")?;
             }
+            Sum if matches!(result_type, Type::Decimal(..)) => match state {
+                Value::Null => *state = value.cast(result_type)?,
+                Value::Decimal(total) => total.coefficient += value.scaled(total.scale)?,
+                _ => unreachable!(),
+            },
             Sum if result_type == Type::BigNum => {
                 let Value::BigNum(n) = value else {
                     return Err("expected BIGNUM in SUM".into());
@@ -1464,9 +1525,9 @@ fn order_by<'a>(
                 .map(|row| &row[slot])
                 .filter(|v| **v != Value::Null)
             {
-                if matches!(value, Value::BigNum(_)) {
+                if matches!(value, Value::BigNum(_) | Value::Decimal(_)) {
                     match types[slot] {
-                        Type::Mixed => return Err("incompatible BIGNUM sort types".into()),
+                        Type::Mixed => return Err("incompatible numeric sort types".into()),
                         Type::Double => {
                             value.real()?;
                         }
@@ -1539,12 +1600,16 @@ impl Query {
 struct Inputs {
     unsigned: bool,
     bignum: bool,
+    decimal: Option<Type>,
     floating: bool,
 }
 impl Inputs {
     fn include(&mut self, ty: Type) {
         self.unsigned |= ty.unsigned();
         self.bignum |= ty == Type::BigNum;
+        if matches!(ty, Type::Decimal(..)) {
+            self.decimal = Some(ty);
+        }
         self.floating |= matches!(ty, Type::Float | Type::Double);
     }
 }
@@ -1564,8 +1629,11 @@ fn coerce_input_rows(
         if membership
             || ty.integer()
             || inputs.is_some_and(|columns| {
-                ty == Type::BigNum
-                    || (ty == Type::Double && (columns[i].unsigned || columns[i].bignum))
+                matches!(ty, Type::BigNum | Type::Decimal(..))
+                    || (ty == Type::Double
+                        && (columns[i].unsigned
+                            || columns[i].bignum
+                            || columns[i].decimal.is_some()))
             })
         {
             for row in rows.iter_mut() {
@@ -1998,11 +2066,15 @@ impl Catalog {
                 }
                 // Direct inserts sort the original values before the destination cast.
                 // A signed/UHUGEINT pair alone can infer DOUBLE without any floats.
-                if inserting && *ty == Type::Double && input.bignum && !input.floating {
-                    *ty = Type::BigNum;
+                if inserting && *ty == Type::Double && !input.floating {
+                    if input.bignum {
+                        *ty = Type::BigNum;
+                    } else if let Some(decimal) = input.decimal {
+                        *ty = decimal.common(Type::UHugeInt);
+                    }
                 }
             }
-            // Direct inserts avoid intermediate DOUBLE and BIGNUM casts.
+            // Direct inserts avoid intermediate DOUBLE, DECIMAL and BIGNUM casts.
             coerce_input_rows(
                 &types,
                 &mut result.rows,
@@ -2486,15 +2558,38 @@ impl Catalog {
             Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
-        for (i, agg, _) in aggregates {
-            if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
+        for &(i, ref agg, _) in &aggregates {
+            if matches!(agg.kind, AggregateKind::Sum) && matches!(types[i], Type::Decimal(..)) {
+                for row in &out.rows {
+                    if let Value::Decimal(d) = &row[i]
+                        && d.coefficient.magnitude().to_str_radix(10).len() > d.width as usize
+                    {
+                        return Err(super::Error::Overflow("Overflow in SUM of DECIMAL".into()));
+                    }
+                }
+            }
+            if let AggregateKind::Reduce(Reduction::Avg { counts, sum_type }) = &agg.kind {
+                // DuckDB rewrites fixed-width AVG as DOUBLE(sum) / count globally,
+                // but only when it can share a SUM or COUNT in a grouped query.
+                let shared = || {
+                    aggregates
+                        .iter()
+                        .any(|(_, other, _)| other.shares_average_input(&agg.arg, filter.as_ref()))
+                };
+                let native_decimal = matches!(sum_type, Type::Decimal(width, _)
+                    if *width > 38 || (group.is_some() && !shared()));
                 for (group, row) in out.rows.iter_mut().enumerate() {
                     row[i] = match row[i] {
                         Value::Null => continue,
                         Value::HugeInt(sum) => {
                             Value::Real(reduction::integer_average(sum, counts[group]))
                         }
-                        Value::Real(sum) => Value::Real(sum / counts[group] as f64),
+                        Value::Decimal(ref sum) if native_decimal => {
+                            Value::Real(sum.average(counts[group])?)
+                        }
+                        Value::Real(_) | Value::Decimal(_) => {
+                            Value::Real(row[i].real()? / counts[group] as f64)
+                        }
                         _ => unreachable!(),
                     };
                 }

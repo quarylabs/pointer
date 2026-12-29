@@ -5,7 +5,7 @@ fn numeric_calls_preserve_integer_width_and_bind_on_empty_inputs() {
     let mut db = Session::default();
     let out = db.execute_one(
         "select bit_count(-1::tinyint), bit_count(-1::hugeint), typeof(bit_count(null::hugeint)),
-                sign(-0.0), floor(9007199254740993), ceil(0.1::float), trunc(-1.5), +2").unwrap();
+                sign(-0.0), floor(9007199254740993), ceil(0.1::float), trunc(-1.5::double), +2").unwrap();
     assert_eq!(
         out.rows,
         [vec![

@@ -878,7 +878,7 @@ fn identity_grouping_keeps_first_occurrence_without_mutating_source() {
     assert_eq!(grouped.rows, [vec![Int(2)], vec![Null], vec![Int(1)]]);
     assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 5);
     let widened = db
-        .execute_one("select * from (values (1),(1.0),(2)) v(x) group by x")
+        .execute_one("select * from (values (1),(1.0::double),(2)) v(x) group by x")
         .unwrap();
     assert_eq!(widened.rows, [vec![Real(1.0)], vec![Real(2.0)]]);
 }
@@ -962,7 +962,7 @@ fn distinct_aggregates_use_input_equality_and_declared_types() {
         .execute_one(
             "select count(distinct x), min(distinct x), max(distinct x),
          sum(distinct x), product(distinct x), min(distinct s), max(distinct s)
-         from (values (2,'b'),(2.0,'a'),(3,'b'),(null,null)) t(x,s)",
+         from (values (2,'b'),(2e0,'a'),(3,'b'),(null,null)) t(x,s)",
         )
         .unwrap();
     assert_eq!(
@@ -980,7 +980,7 @@ fn distinct_aggregates_use_input_equality_and_declared_types() {
     assert_eq!(
         db.execute_one(
             "select count(distinct x), sum(distinct x), product(distinct x)
-         from (values (0),(-0.0),(3),(null)) t(x)"
+         from (values (0),(-0e0),(3),(null)) t(x)"
         )
         .unwrap()
         .rows,
@@ -1028,7 +1028,7 @@ fn distinct_keys_span_small_integers_and_other_values() {
     assert_eq!(
         db.execute_one(
             "select count(distinct x),sum(distinct x),product(distinct x)
-         from (values (-1),(63),(64),(63.0),(64.0),(-1.0),(0.5),(0.5)) t(x)"
+         from (values (-1),(63),(64),(63e0),(64.0),(-1.0),(0.5),(0.5)) t(x)"
         )
         .unwrap()
         .rows,

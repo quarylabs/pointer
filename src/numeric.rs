@@ -19,6 +19,8 @@ pub(super) enum NumericFn {
     Gcd,
     Lcm,
     Sign,
+    SignBit,
+    DecimalDivision,
     Floor,
     Ceil,
     Trunc,
@@ -44,6 +46,8 @@ impl NumericFn {
             "gcd" | "greatest_common_divisor" => Self::Gcd,
             "lcm" | "least_common_multiple" => Self::Lcm,
             "sign" => Self::Sign,
+            "signbit" => Self::SignBit,
+            "decimal_division" => Self::DecimalDivision,
             "floor" => Self::Floor,
             "ceil" | "ceiling" => Self::Ceil,
             "trunc" => Self::Trunc,
@@ -64,11 +68,25 @@ impl NumericFn {
     pub fn binary(self) -> bool {
         matches!(
             self,
-            Self::Binom | Self::Gcd | Self::Lcm | Self::Pow | Self::Atan2
+            Self::Binom | Self::Gcd | Self::Lcm | Self::Pow | Self::Atan2 | Self::DecimalDivision
         )
     }
 
     pub fn bind(self, args: &[Expr], columns: &[Type]) -> Result<Type> {
+        if matches!(self, Self::DecimalDivision) {
+            let scale = match args.get(2) {
+                None => None,
+                Some(Expr::Literal(Value::Int(n))) if *n >= 0 => Some(*n as u32),
+                _ => {
+                    return Err(
+                        "decimal_division scale must be a nonnegative integer literal".into(),
+                    );
+                }
+            };
+            return args[0]
+                .ty(columns)
+                .division_type(args[1].ty(columns), scale);
+        }
         let mut ty = Type::Null;
         for arg in args {
             let t = arg.ty(columns);
@@ -78,7 +96,7 @@ impl NumericFn {
             let valid = match self {
                 Self::Binom | Self::Factorial => t.integer() && t.common(Type::Int) == Type::Int,
                 Self::BitCount | Self::Gcd | Self::Lcm => t.integer() && t != Type::UHugeInt,
-                _ => t.integer() || matches!(t, Type::Float | Type::Double),
+                _ => t.integer() || matches!(t, Type::Float | Type::Double | Type::Decimal(..)),
             };
             if !valid {
                 return Err(format!("invalid argument to {self:?}").into());
@@ -87,9 +105,16 @@ impl NumericFn {
         }
         Ok(match self {
             Self::BitCount if matches!(ty, Type::HugeInt | Type::UBigInt) => Type::SmallInt,
+            Self::SignBit => Type::Bool,
             Self::BitCount | Self::Sign => Type::TinyInt,
             Self::Gcd | Self::Lcm => ty.common(Type::BigInt),
             Self::Binom | Self::Factorial => Type::HugeInt,
+            Self::Floor | Self::Ceil | Self::Trunc if matches!(ty, Type::Decimal(..)) => {
+                let Type::Decimal(w, _) = ty else {
+                    unreachable!()
+                };
+                Type::Decimal(w, 0)
+            }
             Self::Floor | Self::Ceil if ty.integer() => Type::Double,
             Self::Floor | Self::Ceil | Self::Trunc | Self::Positive => ty,
             _ => Type::Double,
@@ -100,6 +125,19 @@ impl NumericFn {
         let x = args[0].eval(row)?;
         if x == Value::Null {
             return Ok(Value::Null);
+        }
+        if let Value::Decimal(d) = &x {
+            match self {
+                Self::Floor | Self::Ceil | Self::Trunc => return Ok(d.integral(self)),
+                Self::Sign => {
+                    return Ok(Value::TinyInt(match d.coefficient.sign() {
+                        num_bigint::Sign::Minus => -1,
+                        num_bigint::Sign::NoSign => 0,
+                        num_bigint::Sign::Plus => 1,
+                    }));
+                }
+                _ => {}
+            }
         }
         let y = if self.binary() {
             let y = args[1].eval(row)?;
@@ -113,6 +151,8 @@ impl NumericFn {
         let integer = |v: &Value| v.integer().ok_or("expected integer");
         Ok(match self {
             Self::Positive => x.cast(ty)?,
+            Self::SignBit => Value::Bool(x.real()?.is_sign_negative()),
+            Self::DecimalDivision => super::Decimal::divide(x, y, ty)?,
             Self::BitCount => {
                 let bits = match x {
                     Value::TinyInt(n) => n.count_ones(),
