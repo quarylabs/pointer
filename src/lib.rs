@@ -42,6 +42,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    pending_updates: HashMap<String, query::PendingUpdates>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,

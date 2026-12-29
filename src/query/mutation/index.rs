@@ -81,6 +81,11 @@ impl Catalog {
                 Err(format!("index {name} already exists"))
             };
         }
+        if Arc::weak_count(&stored.column_updates[slot]) != 0 {
+            return Err(
+                "TransactionContext Error: Cannot create index with outstanding updates".into(),
+            );
+        }
         let stored = Arc::make_mut(self.tables.get_mut(&table).unwrap());
         if let Some(index) = stored.indexes.iter_mut().find(|i| i.slot == slot) {
             index.names.insert(name);
@@ -104,7 +109,7 @@ impl Catalog {
                 postings: Arc::new(postings),
             });
         }
-        stored.schema = Arc::new(());
+        stored.index_schema = Arc::new(());
         Ok(())
     }
 
@@ -119,7 +124,7 @@ impl Catalog {
                 i.names.remove(&name);
                 !i.names.is_empty()
             });
-            stored.schema = Arc::new(());
+            stored.index_schema = Arc::new(());
         } else if !optional {
             return Err(format!("unknown index {name}"));
         }
@@ -468,8 +473,8 @@ mod tests {
             assert!(db.execute(ddl).is_err());
         }
         db.execute(
-            "create index i on t(s); create index if not exists i on t(b); create index j on t(b);
-                    alter table t rename column s to label; alter table t rename to u",
+            "alter table t rename column s to label; alter table t rename to u;
+                    create index i on u(label); create index if not exists i on u(b); create index j on u(b)",
         )
         .unwrap();
         assert_eq!(
@@ -509,6 +514,83 @@ mod tests {
     }
 
     #[test]
+    fn index_ddl_merges_with_pending_writes_in_either_commit_order() {
+        for existing in [false, true] {
+            for (write, key, count) in [
+                ("insert into t values (1)", 1, 2),
+                ("delete from t where k=1", 1, 0),
+                ("update t set k=4 where k=1", 4, 1),
+            ] {
+                let mut a = Session::default();
+                a.execute("create table t(k int); insert into t values (1),(2)")
+                    .unwrap();
+                if existing {
+                    a.execute("create index h on t(k)").unwrap();
+                }
+                let mut b = a.connect();
+                b.execute("begin").unwrap();
+                b.execute(write).unwrap();
+                let ddl = "create index idx on t(k)";
+                let blocked = !existing && write.starts_with("update");
+                assert_eq!(a.execute(ddl).is_err(), blocked);
+                b.execute("commit").unwrap();
+                if blocked {
+                    a.execute(ddl).unwrap();
+                }
+                compare(&mut a, key, count);
+                compare(&mut b, key, count);
+                a.execute("begin; drop index idx; create index other on t(k)")
+                    .unwrap();
+                b.execute("insert into t values (5)").unwrap();
+                a.execute("commit").unwrap();
+                compare(&mut b, 5, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn outstanding_updates_are_column_and_transaction_scoped() {
+        let mut a = Session::default();
+        a.execute("create table t(k int, v int); insert into t values (1,2)")
+            .unwrap();
+        let mut b = a.connect();
+        b.execute("begin; insert into t values (2,3); update t set k=3 where k=1")
+            .unwrap();
+        assert!(a.execute("create index idx on t(k)").is_err());
+        a.execute("create index other on t(v)").unwrap();
+        b.execute("rollback; begin; update t set k=5").unwrap();
+        assert!(a.execute("create index idx on t(k)").is_err());
+        drop(b);
+        a.execute("create index idx on t(k)").unwrap();
+        compare(&mut a, 1, 1);
+    }
+
+    #[test]
+    fn indexed_table_dependencies_abort_structural_alter() {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(k int,v int); create index idx on t(k);
+            alter table t add column x int; alter table t alter k set default 1",
+        )
+        .unwrap();
+        for ddl in [
+            "rename to T",
+            "rename column k to K",
+            "rename column v to w",
+            "drop column v",
+            "alter v type bigint",
+            "add primary key(v)",
+        ] {
+            db.execute("begin").unwrap();
+            assert!(db.execute(&format!("alter table t {ddl}")).is_err());
+            assert!(db.execute("select * from t").is_err());
+            db.execute("rollback").unwrap();
+        }
+        db.execute("drop index idx; alter table t drop v; alter table t rename to u")
+            .unwrap();
+    }
+
+    #[test]
     fn names_schema_and_transactional_ddl() {
         let mut a = Session::default();
         a.execute("create table t(x int,k int); create table u(k int); insert into t values (1,2)")
@@ -520,7 +602,8 @@ mod tests {
         b.execute("create index idx on u(k)").unwrap();
         assert!(a.execute("commit").is_err());
         assert!(a.execute("create index idx on t(k)").is_err());
-        a.execute("drop index idx; create index idx on t(k); alter table t drop x; begin; drop index idx; rollback").unwrap();
+        a.execute("drop index idx; create index idx on t(k); begin; drop index idx; rollback")
+            .unwrap();
         compare(&mut a, 2, 1);
         assert!(a.execute("alter table t drop k").is_err());
         a.execute("drop table t; create index idx on u(k); drop index idx")
