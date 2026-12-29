@@ -556,17 +556,17 @@ pub(super) struct FromItem {
 }
 
 impl FromItem {
-    fn qualifiers<'a>(&'a self, names: &mut Vec<&'a str>, visible_only: bool) {
+    fn visible_qualifiers<'a>(&'a self, names: &mut Vec<&'a str>) {
         let mut collect = |source: &'a Source| {
             if let Some(name) = source.qualifier() {
                 names.push(name);
             } else if let Relation::Group(group) = &source.relation {
-                group.qualifiers(names, visible_only);
+                group.visible_qualifiers(names);
             }
         };
         collect(&self.first);
         for (kind, right, _) in &self.joins {
-            if !visible_only || !matches!(kind, Join::Semi | Join::Anti) {
+            if !matches!(kind, Join::Semi | Join::Anti) {
                 collect(right);
             }
         }
@@ -1049,7 +1049,7 @@ impl Parser {
                 let mut names = HashSet::from([alias.as_deref().unwrap_or(&name)]);
                 let mut qualifiers = vec![];
                 for item in &sources {
-                    item.qualifiers(&mut qualifiers, false);
+                    item.visible_qualifiers(&mut qualifiers);
                 }
                 for q in qualifiers {
                     if !names.insert(q) {
@@ -2103,7 +2103,7 @@ impl Catalog {
             if let Item::QualifiedStar(table) = item {
                 let mut qualifiers = vec![];
                 for source in &sources {
-                    source.qualifiers(&mut qualifiers, true);
+                    source.visible_qualifiers(&mut qualifiers);
                 }
                 let mut matches = qualifiers.into_iter().filter(|q| *q == table);
                 if matches.nth(1).is_some() {

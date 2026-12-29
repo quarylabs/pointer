@@ -236,6 +236,21 @@ fn group_aliases_expose_only_the_visible_projection() {
 }
 
 #[test]
+fn update_target_is_not_shadowed_by_hidden_group_inputs() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (1)")
+        .unwrap();
+    for (kind, size) in [("semi", 1), ("anti", 0)] {
+        db.execute_one(&format!(
+            "update t set i=t.i+1 from range(1) d cross join
+             (range(1) b {kind} join range({size}) t using(range))"
+        ))
+        .unwrap();
+    }
+    assert_eq!(db.execute_one("from t").unwrap().rows, [vec![Int(3)]]);
+}
+
+#[test]
 fn right_groups_share_the_query_depth_limit() {
     let mut db = Session::default();
     let mut source = "range(1) a".to_string();
