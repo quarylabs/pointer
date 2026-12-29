@@ -238,3 +238,18 @@ fn restart_preserves_timestamp_list_defaults() {
     );
     assert_eq!(out.rows[0][1].to_string(), "2");
 }
+
+#[test]
+fn described_variable_list_default_is_reusable_sql() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = [[timestamp 'infinity', timestamp 'epoch'],[]];
+        create table t(x timestamp[][] default getvariable('v'))",
+    )
+    .unwrap();
+    let default = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(
+        row(&format!("select {default}, typeof({default})")),
+        ["[[infinity, '1970-01-01 00:00:00'], []]", "TIMESTAMP[][]"]
+    );
+}
