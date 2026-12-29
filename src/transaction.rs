@@ -242,11 +242,7 @@ impl Session {
         schema_db: Option<String>,
         write: bool,
     ) -> Result<Option<(SharedCatalog, Scope)>> {
-        if prefixes.is_empty()
-            && schema_db.is_none()
-            && self.selected_schema() == "main"
-            && (!write || self.transaction.is_none())
-        {
+        if prefixes.is_empty() && schema_db.is_none() && (!write || self.transaction.is_none()) {
             return Ok(None);
         }
         let selected = self.current_database().to_ascii_lowercase();
@@ -335,6 +331,20 @@ impl Session {
             Some((target, scope)) => (target, Some(Box::new(scope))),
             None => (self.active_catalog().clone(), None),
         };
+        // A schema selection alone must not route local statements through
+        // the path for explicitly qualified databases.
+        let scope = scope.or_else(|| {
+            let schema = self.selected_schema();
+            (schema != "main").then(|| {
+                let selected = self.current_database().to_ascii_lowercase();
+                Box::new(Scope {
+                    target: selected.clone(),
+                    selected,
+                    schema: schema.to_owned(),
+                    others: HashMap::new(),
+                })
+            })
+        });
         let other = scope
             .as_ref()
             .filter(|s| s.target != s.selected)
