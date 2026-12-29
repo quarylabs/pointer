@@ -447,7 +447,19 @@ impl Expr {
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::Cast(x, ty) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                // Keep explicit INT casts distinct from untyped integer literals.
+                if ty.integer()
+                    && *ty != Type::Int
+                    && let Self::Literal(v) = x.as_ref()
+                    && v.ty().integer()
+                    && let Ok(value) = v.clone().cast(*ty)
+                {
+                    *self = Self::Literal(value);
+                }
+            }
+            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Between(args) => {

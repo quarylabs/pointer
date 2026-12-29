@@ -408,12 +408,7 @@ impl Aggregate {
                 AggregateKind::Sum | AggregateKind::Reduce(Reduction::Avg { .. }),
                 Expr::Slot(i),
                 false,
-            ) if matches!(
-                columns[*i],
-                Type::TinyInt | Type::SmallInt | Type::Int | Type::BigInt | Type::Null
-            ) =>
-            {
-                // Even a million i64 values fit in i128.
+            ) if columns[*i].integer() || columns[*i] == Type::Null => {
                 let mut sum = 0i128;
                 let mut count = 0;
                 for row in rows {
@@ -423,6 +418,7 @@ impl Aggregate {
                         Value::SmallInt(n) => sum += i128::from(n),
                         Value::Int(n) => sum += i128::from(n),
                         Value::BigInt(n) => sum += i128::from(n),
+                        Value::HugeInt(n) => sum = sum.checked_add(n)?,
                         _ => return None,
                     }
                     count += 1;
@@ -810,6 +806,11 @@ impl Table {
     }
 
     fn cast_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
+        if let [ty] = types
+            && rows.iter().all(|row| row[0].ty() == *ty)
+        {
+            return Ok(());
+        }
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
                 if v.ty() != *t {
@@ -1903,22 +1904,27 @@ impl Catalog {
         let (columns, rows) = match table {
             Cow::Owned(table) => (table.types, Cow::Owned(table.data.rows)),
             Cow::Borrowed(table) => {
-                let rows = if let Some((slot, key)) =
-                    filter.as_ref().and_then(Expr::integer_equality)
-                    && table.types[slot] == Type::Int
+                let data = table.data.rows.as_slice();
+                let mut rows = Cow::Borrowed(data);
+                if let Some((slot, key)) = filter.as_ref().and_then(Expr::integer_equality)
+                    && table.types[slot].integer()
                 {
-                    *filter = None;
-                    table
-                        .data
-                        .rows
+                    // A fully matching column can still use borrowed reductions.
+                    if data
                         .iter()
-                        .filter(|row| row[slot] == Value::Int(key))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .into()
-                } else {
-                    Cow::Borrowed(table.data.rows.as_slice())
-                };
+                        .all(|row| row[slot].integer() == Some(i128::from(key)))
+                    {
+                        *filter = None;
+                    } else if table.types[slot] == Type::Int {
+                        *filter = None;
+                        rows = Cow::Owned(
+                            data.iter()
+                                .filter(|row| row[slot] == Value::Int(key))
+                                .cloned()
+                                .collect(),
+                        );
+                    }
+                }
                 (table.types.clone(), rows)
             }
         };
