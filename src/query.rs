@@ -1345,6 +1345,9 @@ impl Parser {
                 ..Query::default()
             })
         } else {
+            if let Some(params) = &mut self.parameters {
+                params.rebind_on_execute = true;
+            }
             Relation::Table(self.ident()?)
         };
         let alias = self.table_alias()?;

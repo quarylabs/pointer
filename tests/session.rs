@@ -1172,3 +1172,19 @@ fn integer_scan_filters_keep_aliases_duplicates_nulls_and_join_scope() {
         [vec![Int(2)], vec![Int(4)]]
     );
 }
+
+#[test]
+fn prepared_tables_and_variable_lookups_rebind_order() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "create table t(i int); insert into t values (1),(2);
+         set variable x=7;
+         prepare p as select i from t order by i limit 1;
+         prepare v as select getvariable('x'),i from (values (1),(2)) t(i) order by i limit 1;
+         set default_order='desc'; execute p; execute v",
+        )
+        .unwrap();
+    assert_eq!(batch[6].rows, [[Int(2)]]);
+    assert_eq!(batch[7].rows, [[Int(7), Int(2)]]);
+}

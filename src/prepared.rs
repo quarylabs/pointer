@@ -9,7 +9,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
-    pub(super) uses_current_setting: bool,
+    pub(super) rebind_on_execute: bool,
     highest_position: usize,
     slots: HashMap<String, Slot>,
 }
@@ -109,9 +109,9 @@ impl Parser {
                 order: None,
             };
             let (command, params) = template.instantiate()?;
-            // Parameters and current_setting force a rebind at EXECUTE.
+            // Only freeze defaults for queries without dynamic bindings.
             if params.slots.is_empty()
-                && !params.uses_current_setting
+                && !params.rebind_on_execute
                 && let Command::Sql(_, _, order, _) = command
             {
                 template.order = order;

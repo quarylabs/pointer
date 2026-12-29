@@ -50,6 +50,9 @@ pub(super) struct Lookup {
 
 impl Parser {
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
+        if let Some(params) = &mut self.parameters {
+            params.rebind_on_execute = true;
+        }
         let value = Arc::new(OnceLock::new());
         self.lookups.push(Lookup {
             name,

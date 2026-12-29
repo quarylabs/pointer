@@ -151,7 +151,7 @@ impl Parser {
             call
         } else if self.function("current_setting") {
             if let Some(params) = &mut self.parameters {
-                params.uses_current_setting = true;
+                params.rebind_on_execute = true;
             }
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
