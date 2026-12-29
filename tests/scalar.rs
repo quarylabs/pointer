@@ -941,3 +941,18 @@ fn first_rank_preserves_membership_filters_without_evaluating_unused_keys() {
         );
     }
 }
+
+#[test]
+fn deferred_coalesce_keeps_selective_integer_filters() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values(1),(2),(3)")
+        .unwrap();
+    let sql = "select i,coalesce(1,(select 2147483647+1),i) from t where i=2";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(2), Int(1)]]);
+    assert!(
+        db.execute_one(&sql.replace("i=2", "i=4"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
