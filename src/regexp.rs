@@ -85,27 +85,17 @@ impl Parser {
                 }
             }
         }
-        let group = if kind == Kind::Extract && args.len() - usize::from(has_flags) == 3 {
-            let arg = &args[2];
-            if !constant_group(arg) {
-                return Err("Group index must be a constant integer".into());
-            }
-            match arg.eval(&[])? {
-                Value::Null => None,
-                Value::Int(n @ 0..=9) => Some(n as usize),
-                Value::Int(_) => {
-                    return Err("Group index must be between 0 and 9!".into());
-                }
-                _ => return Err("Group index must be a constant integer".into()),
-            }
-        } else {
-            Some(0)
-        };
+        if kind == Kind::Extract
+            && args.len() - usize::from(has_flags) == 3
+            && !constant_group(&args[2])
+        {
+            return Err("Group index must be a constant integer".into());
+        }
         let call = Call {
             kind,
             args,
             options,
-            group,
+            group: Some(0),
             compiled: None,
         };
         Ok(Some(Expr::Regex(Box::new(call))))
@@ -116,7 +106,7 @@ fn constant_group(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) => true,
         Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => constant_group(x),
-        Expr::Binary(l, _, r) => constant_group(l) && constant_group(r),
+        Expr::Slash(l, _, r) | Expr::Binary(l, _, r) => constant_group(l) && constant_group(r),
         _ => false,
     }
 }
@@ -134,6 +124,20 @@ impl Call {
     }
 
     pub(super) fn bind_pattern(&mut self) -> Result<()> {
+        // A constant capture index can contain a statement-dependent division.
+        if self.kind == Kind::Extract
+            && !matches!(self.args.as_slice(), [_, _, Expr::Literal(Value::Text(_))])
+            && let Some(arg) = self.args.get_mut(2)
+        {
+            self.group = match arg.eval_constant()? {
+                Value::Null => None,
+                Value::Int(n @ 0..=9) => Some(n as usize),
+                Value::Int(_) => {
+                    return Err("Group index must be between 0 and 9!".into());
+                }
+                _ => return Err("Group index must be a constant integer".into()),
+            };
+        }
         self.compiled = self.literal_pattern()?;
         Ok(())
     }

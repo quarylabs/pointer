@@ -109,3 +109,18 @@ fn local_overrides_shadow_the_shared_default_until_reset() {
         [vec![Bool(false), Real(1.5)]]
     );
 }
+
+#[test]
+fn regex_group_indexes_resolve_after_the_statement_mode() {
+    let mut db = Session::default();
+    let query = "select regexp_extract('ab','(a)(b)',cast(3/2 as int))";
+    assert_eq!(
+        db.execute_one(query).unwrap().rows,
+        [vec![Text("b".into())]]
+    );
+    db.execute_one("set integer_division=true").unwrap();
+    assert_eq!(
+        db.execute_one(query).unwrap().rows,
+        [vec![Text("a".into())]]
+    );
+}
