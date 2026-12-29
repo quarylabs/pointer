@@ -50,6 +50,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -347,7 +348,7 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    fn depends_only_on(&self, slot: usize) -> bool {
+    fn depends_only_on(&self, slot: Option<usize>) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
             Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
@@ -355,12 +356,10 @@ impl Expr {
                 args.iter().all(|arg| arg.depends_only_on(slot))
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
-            Self::Slot(i) => *i == slot,
-            Self::Scalar(_)
-            | Self::Variable(_)
-            | Self::Parameter(_)
-            | Self::Literal(_)
-            | Self::Threads(_) => true,
+            Self::Slot(i) => Some(*i) == slot,
+            // Scalars are independent of the group key but not foldable constants.
+            Self::Scalar(_) => slot.is_some(),
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -430,7 +429,21 @@ impl Expr {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::Neg(x) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                // Only a constant minimum can change the result width at bind time.
+                if x.depends_only_on(None)
+                    && let Ok(value) = x.eval(&[])
+                {
+                    let wider = match value {
+                        Value::Int(i32::MIN) => Type::BigInt,
+                        Value::BigInt(i64::MIN) => Type::HugeInt,
+                        _ => return Ok(()),
+                    };
+                    **x = Self::Literal(value.cast(wider)?);
+                }
+            }
+            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Between(args) => {
@@ -465,18 +478,21 @@ impl Expr {
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
-            Self::Binary(l, op, r) => match op {
-                Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
-                    Type::Bool
-                }
-                _ => match (l.ty(columns), r.ty(columns)) {
-                    (Type::Float, Type::Float) => Type::Float,
-                    _ if *op == Token::Div => Type::Double,
-                    (a, b) if a.integer() && b.integer() => a.common(b),
-                    (Type::Null, t) | (t, Type::Null) => t,
-                    (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
-                    _ => Type::Double,
-                },
+            Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
+        }
+    }
+    fn binary_type(left: Type, op: &Token, right: Type) -> Type {
+        match op {
+            Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                Type::Bool
+            }
+            _ => match (left, right) {
+                (Type::Float, Type::Float) => Type::Float,
+                _ if *op == Token::Div => Type::Double,
+                (a, b) if a.integer() && b.integer() => a.common(b),
+                (Type::Null, t) | (t, Type::Null) => t,
+                (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
+                _ => Type::Double,
             },
         }
     }
@@ -708,7 +724,7 @@ impl Session {
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }
-            results.push(stmt);
+            results.push(parser.bind_error.take().map_or(stmt, Command::BindError));
         }
         Ok(results)
     }

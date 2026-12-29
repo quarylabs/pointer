@@ -12,17 +12,39 @@ struct Arm {
     result: Expr,
 }
 
-fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
-    match (operand, test) {
-        (None, Expr::Literal(_)) => test.matches_filter(&[], true).ok(),
-        (None, Expr::Binary(l, _, r))
-            if matches!((&**l, &**r), (Expr::Literal(_), Expr::Literal(_))) =>
-        {
-            test.matches_filter(&[], true).ok()
+impl Expr {
+    // Only evaluate expressions that need neither binding nor a row.
+    pub(super) fn literal_expression(&self) -> bool {
+        match self {
+            Self::Literal(_) => true,
+            Self::Cast(x, _) | Self::Abs(x) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
+                x.literal_expression()
+            }
+            Self::Binary(l, _, r) | Self::NullIf(l, r) => {
+                l.literal_expression() && r.literal_expression()
+            }
+            _ => false,
         }
-        (Some(Expr::Literal(l)), Expr::Literal(r)) => l
-            .clone()
-            .binary(op, r.clone())
+    }
+
+    fn known_non_null(&self) -> bool {
+        self.literal_expression() && self.eval(&[]).is_ok_and(|v| v != Value::Null)
+    }
+
+    pub(super) fn constant_filter(&self) -> Option<bool> {
+        self.literal_expression()
+            .then(|| self.matches_filter(&[], true).ok())
+            .flatten()
+    }
+}
+
+fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
+    match operand {
+        None => test.constant_filter(),
+        Some(left) if left.literal_expression() && test.literal_expression() => left
+            .eval(&[])
+            .ok()?
+            .binary(op, test.eval(&[]).ok()?)
             .ok()
             .map(|v| v == Value::Bool(true)),
         _ => None,
@@ -107,6 +129,31 @@ impl Parser {
         })))
     }
 
+    fn coalesce(&mut self, first: Expr, depth: u8, pair: bool) -> Result<Expr> {
+        let mut args = vec![first];
+        let mut pending = vec![];
+        let mut unused = args[0].known_non_null();
+        while self.eat(Token::Comma) {
+            let start = self.inputs.len();
+            let arg = self.expr(0, depth)?;
+            if unused && start < self.inputs.len() {
+                pending.push((args.len(), start..self.inputs.len()));
+            }
+            unused |= arg.known_non_null();
+            args.push(arg);
+            if pair {
+                break;
+            }
+        }
+        if pair && args.len() != 2 {
+            return Err("expected two arguments to ifnull".into());
+        }
+        for (index, inputs) in pending {
+            super::membership::Input::prune_coalesce(&mut self.inputs, inputs, &args, index);
+        }
+        Ok(Expr::Coalesce(args, Type::Null))
+    }
+
     pub(super) fn conditional_call(&mut self, depth: u8) -> Result<Expr> {
         let name = self.ident()?;
         self.expect(Token::LParen)?;
@@ -128,22 +175,11 @@ impl Parser {
                     ty: Type::Null,
                 }))
             }
-            "nullif" | "ifnull" => {
+            "nullif" => {
                 self.expect(Token::Comma)?;
-                let second = self.expr(0, depth)?;
-                if name == "nullif" {
-                    Expr::NullIf(Box::new(first), Box::new(second))
-                } else {
-                    Expr::Coalesce(vec![first, second], Type::Null)
-                }
+                Expr::NullIf(Box::new(first), Box::new(self.expr(0, depth)?))
             }
-            "coalesce" => {
-                let mut args = vec![first];
-                while self.eat(Token::Comma) {
-                    args.push(self.expr(0, depth)?);
-                }
-                Expr::Coalesce(args, Type::Null)
-            }
+            "coalesce" | "ifnull" => self.coalesce(first, depth, name == "ifnull")?,
             _ => unreachable!(),
         };
         self.expect(Token::RParen)?;
@@ -208,7 +244,7 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: usize) -> bool {
+    pub(super) fn depends_only_on(&self, slot: Option<usize>) -> bool {
         self.operand
             .as_ref()
             .is_none_or(|x| x.depends_only_on(slot))
