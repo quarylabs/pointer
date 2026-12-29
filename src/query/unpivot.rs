@@ -1,6 +1,6 @@
 use super::{
-    Catalog, HashMap, HashSet, MAX_PRODUCT_ROWS, Output, Parser, Relation, Result, Source, Table,
-    Token, Type, Value,
+    Catalog, Condition, FromItem, HashMap, HashSet, Item, Join, MAX_PRODUCT_ROWS, Output, Parser,
+    Relation, Result, Source, Table, Term, Token, Type, Value,
 };
 
 pub(super) struct Unpivot {
@@ -22,6 +22,19 @@ enum Columns {
     AllExcept(HashSet<String>),
     Matching(String),
     Listed(HashSet<String>),
+}
+
+impl Term {
+    pub(super) fn all_from(first: Source, joins: Vec<(Join, Source, Condition)>) -> Self {
+        Self::Select {
+            distinct: false,
+            items: vec![Item::Star],
+            sources: vec![FromItem { first, joins }],
+            filter: None,
+            group: None,
+            qualify: None,
+        }
+    }
 }
 
 impl Parser {
@@ -52,7 +65,11 @@ impl Parser {
         })
     }
 
-    pub(super) fn standard_unpivot(&mut self, source: Source) -> Result<Source> {
+    pub(super) fn standard_unpivot(&mut self, source: Source, nesting: &mut u8) -> Result<Source> {
+        *nesting += 1;
+        if *nesting > 24 {
+            return Err("query depth limit".into());
+        }
         let include_nulls = self.keyword("include");
         if include_nulls || self.keyword("exclude") {
             self.require("nulls")?;

@@ -1141,17 +1141,7 @@ impl Parser {
             if self.keyword("values") {
                 terms.push(self.values()?)
             } else if self.keyword("unpivot") {
-                terms.push(Term::Select {
-                    distinct: false,
-                    items: vec![Item::Star],
-                    sources: vec![FromItem {
-                        first: self.simple_unpivot(depth)?,
-                        joins: vec![],
-                    }],
-                    filter: None,
-                    group: None,
-                    qualify: None,
-                });
+                terms.push(Term::all_from(self.simple_unpivot(depth)?, vec![]));
             } else {
                 let leading = self.parse_from_clause(depth)?;
                 let implicit_star = if leading.is_empty() {
@@ -1359,10 +1349,32 @@ impl Parser {
         let mut sources = vec![];
         if self.keyword("from") {
             loop {
-                let first = self.source(depth)?;
+                let mut first = self.source(depth)?;
                 let mut joins = vec![];
-                while let Some(kind) = self.join_kind()? {
-                    let right = self.source(depth)?;
+                let mut nesting = depth;
+                loop {
+                    if self.keyword("unpivot") {
+                        if !joins.is_empty() {
+                            first = Source {
+                                relation: Relation::Derived(Query {
+                                    terms: vec![Term::all_from(first, std::mem::take(&mut joins))],
+                                    ..Query::default()
+                                }),
+                                alias: None,
+                                columns: vec![],
+                            };
+                        }
+                        first = self.standard_unpivot(first, &mut nesting)?;
+                        continue;
+                    }
+                    let Some(kind) = self.join_kind()? else { break };
+                    let mut right = self.source(depth)?;
+                    // CROSS JOIN is complete immediately; other joins still need ON/USING.
+                    if kind != Join::Cross {
+                        while self.keyword("unpivot") {
+                            right = self.standard_unpivot(right, &mut nesting)?;
+                        }
+                    }
                     let condition = self.join_condition(kind)?;
                     joins.push((kind, right, condition));
                 }
@@ -1400,12 +1412,7 @@ impl Parser {
         } else {
             Relation::Table(self.ident()?)
         };
-        let source = self.source_alias(relation)?;
-        if self.keyword("unpivot") {
-            self.standard_unpivot(source)
-        } else {
-            Ok(source)
-        }
+        self.source_alias(relation)
     }
     fn source_alias(&mut self, relation: Relation) -> Result<Source> {
         let alias = self.table_alias()?;

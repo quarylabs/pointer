@@ -1,6 +1,35 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn postfix_unpivot_uses_the_completed_join_or_prior_unpivot() {
+    let mut s = Session::default();
+    for join in ["cross join (select 2 b) u", "join (select 2 b) u on true"] {
+        let out = s
+            .execute_one(&format!(
+                "from (select 1 a) t {join} unpivot (v for n in (*))"
+            ))
+            .unwrap();
+        assert_eq!(
+            out.rows,
+            [
+                vec![Text("a".into()), Int(1)],
+                vec![Text("b".into()), Int(2)]
+            ]
+        );
+    }
+    let out = s
+        .execute_one("from (select 1 a,2 b) t unpivot (v for n in (a)) unpivot (x for k in (b,v))")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Text("a".into()), Text("b".into()), Int(2)],
+            vec![Text("a".into()), Text("v".into()), Int(1)]
+        ]
+    );
+}
+
+#[test]
 fn explicit_order_and_repeated_slots_are_per_input_row() {
     let out = Session::default()
         .execute_one(
