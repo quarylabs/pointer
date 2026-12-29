@@ -188,7 +188,12 @@ fn field_order() {
 
 #[test]
 fn alias_order() {
-    for key in ["s.x", "s['x']", "struct_extract_at(s,1)"] {
+    assert!(
+        Session::default()
+            .execute_one("select {x:1} as s order by s.x")
+            .is_err()
+    );
+    for key in ["(s).x", "s['x']", "struct_extract_at(s,1)"] {
         let result = Session::default()
             .execute_one(&format!(
                 "select i, {{x:i}} as s from (values (2),(1)) t(i) order by {key}, i desc"
@@ -197,4 +202,41 @@ fn alias_order() {
         assert_eq!(result.rows[0][0], Value::Int(1));
         assert_eq!(result.rows[0].len(), 2);
     }
+}
+
+#[test]
+fn restart_preserves_nested_timestamp_defaults() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute("create table events(id int, s struct(times timestamp[]) default {times:[timestamp 'epoch',timestamp 'infinity']});
+        insert into events(id) values (1)").unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute_one("insert into events(id) values (2)").unwrap();
+    let out = db
+        .execute_one("select s, count(*) from events group by s")
+        .unwrap();
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(
+        out.rows[0][0].to_string(),
+        "{'times': ['1970-01-01 00:00:00', infinity]}"
+    );
+    assert_eq!(out.rows[0][1], Value::BigInt(2));
+}
+
+#[test]
+fn described_struct_defaults_are_reusable_sql() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = {label:'a''b', times:[timestamp 'epoch']};
+        create table t(s struct(label varchar, times timestamp[]) default getvariable('v'),
+        m struct(x int) default struct_update({x:1}, x:=2))",
+    )
+    .unwrap();
+    let columns = db.execute_one("describe t").unwrap().rows;
+    assert_eq!(
+        row(&format!("select {}, {}", columns[0][4], columns[1][4])),
+        [
+            "{'label': 'a\\'b', 'times': ['1970-01-01 00:00:00']}",
+            "{'x': 2}"
+        ]
+    );
 }

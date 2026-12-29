@@ -1,13 +1,13 @@
 use super::{Expr, Parser, Result, Token, Type, Value};
 use std::{cmp::Ordering, fmt, sync::Arc};
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Schema {
     pub depth: usize,
     named: bool,
     fields: Vec<(Option<String>, Type)>,
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Struct {
     pub(crate) schema: Arc<Schema>,
     pub(crate) values: Vec<Value>,
@@ -27,6 +27,9 @@ impl Schema {
             named,
             fields,
         }))
+    }
+    pub(crate) fn field_names(&self) -> impl Iterator<Item = &str> {
+        self.fields.iter().filter_map(|(name, _)| name.as_deref())
     }
     fn find(&self, name: &str) -> Option<usize> {
         self.fields
@@ -73,13 +76,7 @@ impl Schema {
         for (name, t) in &self.fields {
             let mut field = String::new();
             if let Some(n) = name {
-                if n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    field.push_str(n)
-                } else {
-                    field.push_str(&format!("\"{}\"", n.replace('"', "\"\"")))
-                }
+                field.push_str(&field_sql(n));
                 field.push(' ');
             }
             field.push_str(&t.sql_name()?);
@@ -278,7 +275,66 @@ impl Schema {
     }
 }
 
+fn field_sql(name: &str) -> String {
+    if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        name.to_owned()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
 impl StructFn {
+    pub(super) fn default_sql(&self, args: &[Expr]) -> Result<String> {
+        let named_fields = |keys: &[Option<String>], fields: &[Expr]| {
+            keys.iter()
+                .zip(fields)
+                .map(|(name, expr)| {
+                    let key = name.as_deref().ok_or("missing struct field name")?;
+                    Ok(format!("{} := {}", field_sql(key), expr.default_sql()?))
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(|fields| fields.join(", "))
+        };
+        match self {
+            Self::Pack(true, keys) => Ok(format!("struct_pack({})", named_fields(keys, args)?)),
+            Self::Modify { replace, .. } => {
+                let [base, Expr::StructCall(Self::Pack(true, keys), changes, _)] = args else {
+                    return Err("invalid struct modification".into());
+                };
+                let name = if *replace {
+                    "struct_update"
+                } else {
+                    "struct_insert"
+                };
+                Ok(format!(
+                    "{name}({}, {})",
+                    base.default_sql()?,
+                    named_fields(keys, changes)?
+                ))
+            }
+            Self::Field(index) => Ok(format!(
+                "struct_extract_at({}, {})",
+                args[0].default_sql()?,
+                index + 1
+            )),
+            Self::Pack(false, _) | Self::Concat(_) => {
+                let name = if matches!(self, Self::Concat(_)) {
+                    "struct_concat"
+                } else {
+                    "row"
+                };
+                let parts = args
+                    .iter()
+                    .map(Expr::default_sql)
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!("{name}({})", parts.join(", ")))
+            }
+            _ => Err("unbound struct default".into()),
+        }
+    }
+
     pub(super) fn bind(&mut self, args: &[Expr], columns: &[Type]) -> Result<Type> {
         match self {
             Self::Modify { replace, slots } => {
