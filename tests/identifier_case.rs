@@ -110,3 +110,28 @@ fn prepared_names_survive_later_settings_and_batches_validate_first() {
     assert_eq!(result[4].names, ["MIX"]);
     assert_eq!(result[4].rows, [vec![Value::Text("lowercase".into())]]);
 }
+
+#[test]
+fn derived_ctas_keeps_declarations_for_later_case_sensitive_selectors() {
+    let mut db = Session::default();
+    db.execute(
+        r#"set preserve_identifier_case='uppercase';
+        create table t as select * from (select 1 as MiX, 2 as "Quoted");
+        reset preserve_identifier_case"#,
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().names,
+        ["MIX", "Quoted"]
+    );
+    assert_eq!(
+        db.execute_one("select columns('^MIX$') from t")
+            .unwrap()
+            .rows,
+        [vec![Value::Int(1)]]
+    );
+    assert!(
+        db.execute_one("create table bad as select 1 as a, 2 as A from (select 1)")
+            .is_err()
+    );
+}
