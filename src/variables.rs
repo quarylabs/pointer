@@ -199,12 +199,7 @@ impl Session {
         self.resolve_variables(lookups)?;
         match action {
             Action::NullOrder(order) => self.default_null_order = order,
-            Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
-                    });
-            }
+            Action::Statement(stmt) => return self.run_statement(stmt),
             Action::Reset(name) => {
                 self.variables.remove(&name);
             }

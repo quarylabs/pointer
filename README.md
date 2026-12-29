@@ -197,7 +197,9 @@ options, catalog-qualified table names and DETACH are unsupported. Database size
 reports only the active catalog. Restart retains only the original temporary
 database.
 
-`CREATE SCHEMA [IF NOT EXISTS] name` creates a schema in the active catalog.
+`CREATE SCHEMA [IF NOT EXISTS] [catalog.]name` defaults to the active catalog.
+Naming another catalog does not change the selection. A transaction can write
+to only one catalog; it snapshots a non-active target at first write.
 Use `schema.table` for table creation, reads, writes, ALTER, DROP and DESCRIBE.
 Unqualified names and SHOW TABLES use `main`. Nested schemas, schema switching,
 search paths and DROP SCHEMA are unsupported.

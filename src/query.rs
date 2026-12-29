@@ -197,7 +197,7 @@ impl Catalog {
 }
 
 pub(super) enum Statement {
-    CreateSchema(String, bool),
+    CreateSchema(Option<String>, String, bool),
     Threads(Option<Expr>),
     Create(
         TableName,
@@ -979,7 +979,13 @@ impl Parser {
                 self.require("exists")?;
             }
             if schema {
-                return Ok(Statement::CreateSchema(self.ident()?, if_missing));
+                let first = self.declared_name()?;
+                let (catalog, name) = if self.eat(Token::Period) {
+                    (Some(first), self.declared_name()?)
+                } else {
+                    (None, first)
+                };
+                return Ok(Statement::CreateSchema(catalog, name, if_missing));
             }
             let name = self.declared_table()?;
             if self.keyword("as") {
@@ -1637,12 +1643,14 @@ impl Catalog {
             }
         }
         match stmt {
-            Statement::CreateSchema(name, if_missing) => {
-                if matches!(name.as_str(), "information_schema" | "pg_catalog") {
+            Statement::CreateSchema(catalog, name, if_missing) => {
+                let key = name.to_ascii_lowercase();
+                let system = matches!(key.as_str(), "information_schema" | "pg_catalog");
+                if system && catalog.is_none() {
                     return Err("Binder Error: Cannot create schema in system catalog".into());
                 }
-                if !self.has_schema(&name) {
-                    self.schemas.insert(name);
+                if !system && !self.has_schema(&key) {
+                    self.schemas.insert(key);
                 } else if !if_missing {
                     return Err(format!(
                         "Catalog Error: Schema with name \"{name}\" already exists!"
