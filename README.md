@@ -62,7 +62,10 @@ or UPDATE/DELETE. Correlated and multi-column membership are unsupported.
 Parenthesized SELECT, FROM and VALUES expressions require one column. Zero rows
 produce a typed NULL, one returns its value, and more than one raises an error
 after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.
-Both are eager and uncorrelated; EXISTS also evaluates the projection.
+Both are uncorrelated. EXISTS skips unused SELECT expressions but retains
+predicates, sort keys, DISTINCT and UNION ALL projections. Simple constant
+CASE and IF conditions can discard scalar results in unreachable branches
+without skipping binding or predicate checks.
 CONCAT accepts one or more arguments and skips NULLs, returning an empty string if all are NULL.
 Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
 and optional ESCAPE. Patterns match the entire value: `_` consumes one
