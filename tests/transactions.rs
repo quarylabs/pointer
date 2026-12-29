@@ -146,3 +146,161 @@ fn deleted_row_identity_is_not_reused_across_overlapping_snapshots() {
     assert!(c.execute_one("commit").is_err());
     assert_eq!(rows(&mut b), [vec![Value::Int(10)]]);
 }
+
+fn share(db: &mut Session) -> String {
+    db.execute("begin; set variable txid = share_transaction()")
+        .unwrap();
+    let Value::Text(id) = &db.execute_one("select getvariable('txid')").unwrap().rows[0][0] else {
+        panic!("expected a string transaction identifier")
+    };
+    assert!(!id.is_empty());
+    id.clone()
+}
+
+#[test]
+fn shared_catalog_survives_creator_commit_until_last_vote() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    let mut observer = a.connect();
+    a.execute("create table t(i int)").unwrap();
+    let id = share(&mut a);
+    let join = format!("join transaction '{id}'");
+    assert!(Session::default().execute_one(&join).is_err());
+    b.execute_one(&join).unwrap();
+    assert_eq!(
+        b.execute_one("select share_transaction(), getvariable('txid')")
+            .unwrap()
+            .rows,
+        [vec![Value::Text(id.clone()), Value::Null]]
+    );
+    a.execute("insert into t values (1)").unwrap();
+    assert_eq!(rows(&mut b), [vec![Value::Int(1)]]);
+    b.execute("create table u as select * from t").unwrap();
+    assert_eq!(a.execute_one("select * from u").unwrap().rows, rows(&mut b));
+    a.execute("commit").unwrap();
+    assert!(rows(&mut a).is_empty());
+    a.execute(&format!("{join}; insert into t values (2); commit"))
+        .unwrap();
+    assert!(rows(&mut observer).is_empty());
+    b.execute("commit").unwrap();
+    assert_eq!(
+        rows(&mut observer),
+        [vec![Value::Int(1)], vec![Value::Int(2)]]
+    );
+    assert!(
+        observer
+            .execute_one(&join)
+            .unwrap_err()
+            .contains("invalid transaction identifier")
+    );
+    assert_ne!(share(&mut a), id);
+}
+
+#[test]
+fn rollback_and_disconnect_veto_publication_without_ending_other_participants() {
+    for disconnect in [true, false] {
+        let mut a = Session::default();
+        a.execute("create table t(i int)").unwrap();
+        let join = format!("join transaction '{}'", share(&mut a));
+        let mut b = a.connect();
+        b.execute(&format!("{join}; insert into t values(3)"))
+            .unwrap();
+        if disconnect {
+            drop(b)
+        } else {
+            b.execute("rollback").unwrap();
+        }
+        let mut c = a.connect();
+        c.execute_one(&join).unwrap();
+        assert_eq!(rows(&mut c), [vec![Value::Int(3)]]);
+        c.execute("commit").unwrap();
+        assert!(
+            a.execute_one("commit")
+                .unwrap_err()
+                .contains("sharing the transaction rolled it back")
+        );
+        assert!(rows(&mut a).is_empty());
+        assert!(c.execute_one(&join).is_err());
+    }
+}
+
+#[test]
+fn sharing_requires_an_active_healthy_transaction_and_literal_identifier() {
+    let mut a = Session::default();
+    for sql in [
+        "select share_transaction()",
+        "join transaction ''",
+        "join transaction 'unknown'",
+        "join transaction 1",
+        "join transaction (select 'id')",
+        "join transaction 'x' 'y'",
+    ] {
+        assert!(a.execute_one(sql).is_err(), "{sql}");
+    }
+    let id = share(&mut a);
+    let join = format!("join transaction $${id}$$");
+    assert!(a.execute_one(&join).is_err());
+    let mut b = a.connect();
+    b.execute_one(&join).unwrap();
+    assert!(b.execute_one("select * from missing").is_err());
+    assert!(a.execute_one("select 1").unwrap_err().contains("aborted"));
+    assert!(
+        a.connect()
+            .execute_one(&join)
+            .unwrap_err()
+            .contains("aborted")
+    );
+}
+
+#[test]
+fn concurrent_rejoins_append_once_and_survive_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute("create table t(i int)").unwrap();
+    let join = format!("join transaction '{}'", share(&mut db));
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let mut worker = db.connect();
+            let sql = format!("{join}; insert into t values ({i}); select * from t; commit");
+            scope.spawn(move || {
+                for _ in 0..10 {
+                    worker.execute(&sql).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(rows(&mut db).len(), 80);
+    assert!(rows(&mut db.connect()).is_empty());
+    db.execute("commit").unwrap();
+    let mut db = db.restart().unwrap();
+    let data = rows(&mut db);
+    for i in 0..8 {
+        assert_eq!(
+            data.iter().filter(|row| row[0] == Value::Int(i)).count(),
+            10
+        );
+    }
+    assert!(db.execute_one(&join).is_err());
+}
+
+#[test]
+fn racing_final_commits_publish_exactly_once() {
+    let mut owner = Session::default();
+    owner.execute("create table t(i int)").unwrap();
+    let join = format!("join transaction '{}'", share(&mut owner));
+    let mut peer = owner.connect();
+    let mut observer = owner.connect();
+    peer.execute(&format!("{join}; insert into t values (1)"))
+        .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for mut participant in [owner, peer] {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                participant.execute_one("commit").unwrap();
+            });
+        }
+    });
+    assert_eq!(rows(&mut observer), [vec![Value::Int(1)]]);
+    assert!(observer.execute_one(&join).is_err());
+}

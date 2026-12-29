@@ -188,6 +188,15 @@ or ROLLBACK (each optionally followed by TRANSACTION). BEGIN snapshots the
 catalog and rows. Writes copy affected tables on demand. Parse and execution
 errors abort the transaction; COMMIT then rolls back, as does disconnecting.
 
+Inside BEGIN, `SELECT share_transaction()` returns a stable random identifier.
+Another connection from `Session::connect` can use `JOIN TRANSACTION 'identifier'`
+to share that snapshot and its pending changes. Treat the identifier as private.
+Catalog operations within a shared transaction serialize; variables and prepared
+statements stay connection-local. COMMIT leaves the transaction and publishes
+only when the last participant commits. A rollback or disconnect votes against
+publication, but remaining participants can still work and others can join
+until the last participant leaves. The identifier then expires.
+
 Prepared statements are private to each connection. For example:
 `PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.
 SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:

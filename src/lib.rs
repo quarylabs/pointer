@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
 };
-use transaction::{Command, Transaction};
+use transaction::{Command, Participant};
 use value::Type;
 pub use value::Value;
 
@@ -37,11 +37,12 @@ pub struct Session {
     variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
-    transaction: Option<Transaction>,
+    transaction: Option<Participant>,
 }
 
 #[derive(Clone, Default)]
 struct Catalog {
+    shared_transactions: transaction::Registry,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -137,6 +138,9 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Expr::Concat(args)
+        } else if self.function("share_transaction") {
+            self.expect(Token::RParen)?;
+            self.share_lookup()
         } else if self.function("getvariable") {
             // Resolve names before rows exist, never against QUALIFY window slots.
             let windows = self.qualify_windows.take();
