@@ -172,3 +172,28 @@ fn invalid_setting_expression_cannot_mutate_threads() {
     assert!(db.execute_one("SET threads=4 COLLATE nocase").is_err());
     assert_eq!(rows(&mut db, "SELECT current_setting('threads')"), [["1"]]);
 }
+
+#[test]
+fn collated_keys_work_with_conditionals_using_and_arg_extremes() {
+    let mut db = Session::default();
+    db.execute("CREATE TABLE t(s VARCHAR COLLATE nocase); INSERT INTO t VALUES ('Z'),('a'),('A')")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s, CASE s WHEN 'a' THEN 1 ELSE 0 END, NULLIF(s,'a') FROM t ORDER BY s COLLATE C"
+        ),
+        [["A", "1", "NULL"], ["Z", "0", "Z"], ["a", "1", "NULL"]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT arg_min(s,s),arg_max(s,s),count(distinct s) FROM t"
+        ),
+        [["a", "Z", "2"]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT count(*) FROM t a JOIN t b USING(s)"),
+        [["5"]]
+    );
+}

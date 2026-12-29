@@ -1,7 +1,7 @@
 use crate::{Expr, Parser, Result, Token, Type, Value};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Collation {
     Binary,
     NoCase,
@@ -68,17 +68,22 @@ impl Collation {
         }
     }
 
-    pub(super) fn bind_keys<const N: usize>(args: [&mut Expr; N], columns: &[Type]) -> Result<()> {
+    pub(super) fn resolve(types: impl IntoIterator<Item = Type>) -> Result<Self> {
         let mut selected = None;
-        for arg in &args {
-            if let Some(c) = arg.ty(columns).collation() {
+        for ty in types {
+            if let Some(c) = ty.collation() {
                 if selected.is_some_and(|prev| prev != c) {
                     return Err("incompatible collations".into());
                 }
                 selected = Some(c);
             }
         }
-        if let Some(c) = selected.filter(|c| *c != Self::Binary) {
+        Ok(selected.unwrap_or(Self::Binary))
+    }
+
+    pub(super) fn bind_keys<const N: usize>(args: [&mut Expr; N], columns: &[Type]) -> Result<()> {
+        let c = Self::resolve(args.iter().map(|arg| arg.ty(columns)))?;
+        if c != Self::Binary {
             for arg in args {
                 let input = std::mem::replace(arg, Expr::Literal(Value::Null));
                 *arg = Expr::ComparisonKey(Box::new(input), c);
