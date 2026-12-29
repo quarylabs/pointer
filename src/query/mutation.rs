@@ -63,14 +63,22 @@ struct Projection {
 }
 
 impl Projection {
-    fn bind(table: &StoredTable, name: &str, items: Vec<Returning>) -> Result<Self> {
+    fn bind(
+        table: &StoredTable,
+        name: &TableName,
+        target_alias: Option<&str>,
+        items: Vec<Returning>,
+    ) -> Result<Self> {
         let mut result = Output::default();
         let mut exprs = vec![];
         let mut bindings = None;
         for item in items {
             match item {
                 Returning::Star(qualifier) => {
-                    if qualifier.as_deref().is_some_and(|q| q != name) {
+                    if qualifier
+                        .as_deref()
+                        .is_some_and(|q| q != target_alias.unwrap_or(&name.table))
+                    {
                         return Err("unknown table in RETURNING".into());
                     }
                     result.names.extend_from_slice(&table.column_names);
@@ -82,7 +90,7 @@ impl Projection {
                         _ => format!("expr{}", exprs.len()),
                     }));
                     expr.bind(
-                        bindings.get_or_insert_with(|| table.bindings(name)),
+                        bindings.get_or_insert_with(|| table.target_bindings(name, target_alias)),
                         &table.table.types,
                     )?;
                     exprs.push(expr);
@@ -347,7 +355,8 @@ impl StoredTable {
 
     pub(super) fn prepare_insert(
         &self,
-        name: &str,
+        name: &TableName,
+        alias: Option<&str>,
         columns: Option<Vec<String>>,
         mut data: Output,
         conflict: Option<Box<ConflictClause>>,
@@ -377,8 +386,8 @@ impl StoredTable {
         Table::cast_rows(&self.table.types, &mut data.rows)?;
         if let Some(clause) = conflict {
             if !clause.ignore_all_keys() {
-                let projection = Projection::bind(self, name, returning)?;
-                return self.upsert(name, *clause, data.rows, projection);
+                let projection = Projection::bind(self, name, alias, returning)?;
+                return self.upsert(name, alias, *clause, data.rows, projection);
             }
             super::constraint::skip_conflicts(
                 &self.constraints,
@@ -390,7 +399,7 @@ impl StoredTable {
                 key.check_insert(&self.table.data.rows, &data.rows)?;
             }
         }
-        let mut projection = Projection::bind(self, name, returning)?;
+        let mut projection = Projection::bind(self, name, alias, returning)?;
         if !projection.exprs.is_empty() {
             for row in &data.rows {
                 projection.push(row)?;
@@ -624,7 +633,7 @@ impl PendingAppend {
     pub(super) fn stage(&mut self, catalog: &Catalog, change: Mutation) -> Result<Output> {
         let table = &catalog.tables[&self.name];
         let edit = table.prepare_edit(&self.name, change, &self.rows)?;
-        let mut projection = Projection::bind(table, &self.name.table, vec![])?;
+        let mut projection = Projection::bind(table, &self.name, None, vec![])?;
         match &edit {
             Edit::Delete(indices) | Edit::Update { indices, .. } => {
                 projection.set_count(indices.len())?
@@ -679,7 +688,7 @@ impl Catalog {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
-                let mut projection = Projection::bind(stored, &name.table, returning)?;
+                let mut projection = Projection::bind(stored, &name, None, returning)?;
                 let indices =
                     stored.matching_rows(&stored.target_bindings(&name, None), filter, &[])?;
                 projection.set_count(indices.len())?;
@@ -698,8 +707,7 @@ impl Catalog {
                 returning,
                 ..
             } => {
-                let target = alias.as_deref().unwrap_or(&name.table);
-                let mut projection = Projection::bind(stored, target, returning)?;
+                let mut projection = Projection::bind(stored, &name, alias.as_deref(), returning)?;
                 let mut bindings = stored.target_bindings(&name, alias.as_deref());
                 let mut columns = stored.table.types.clone();
                 if let Some(input) = &source {

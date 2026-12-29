@@ -1738,7 +1738,8 @@ impl Catalog {
                     updates,
                     output,
                 } = table.prepare_insert(
-                    alias.as_deref().unwrap_or(&name.table),
+                    &name,
+                    alias.as_deref(),
                     columns,
                     data,
                     conflict,
