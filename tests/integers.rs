@@ -1,6 +1,32 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn ordered_values_use_insert_column_types_before_limiting() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(n int, s varchar);
+         insert into t(s, n) values (true, 2), (2, true) order by 1 limit 1;
+         insert into t(n) values (true), (2) order by 1 limit 1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by s").unwrap().rows,
+        [[Int(1), Text("2".into())], [Int(1), Null]]
+    );
+}
+
+#[test]
+fn mixed_boolean_integer_inserts_cast_directly_to_text() {
+    let mut db = Session::default();
+    db.execute("create table t(s varchar); insert into t values (true), (2)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by s").unwrap().rows,
+        [[Text("2".into())], [Text("true".into())]]
+    );
+}
+
+#[test]
 fn wide_keys_survive_series_constraints_and_distinct_aggregates() {
     let mut db = Session::default();
     db.execute(

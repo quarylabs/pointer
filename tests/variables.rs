@@ -4,6 +4,18 @@ use pointer::{
 };
 
 #[test]
+fn empty_mixed_query_allows_null_default() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = (select * from (values (1), ('x')) t(a) where false);
+         create table t(id int, n int default getvariable('v'));
+         insert into t(id) values (1)",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("select n from t").unwrap().rows, [[Null]]);
+}
+
+#[test]
 fn from_first_variable_pages_report_created_rows() {
     use pointer::Value::BigInt;
     let mut db = Session::default();

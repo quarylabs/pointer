@@ -205,6 +205,132 @@ fn alias_order() {
 }
 
 #[test]
+fn nested_boolean_needle_widens_through_integer_to_double() {
+    assert_eq!(
+        row(
+            "select struct_position(row([true], [2], [1::double]), [true]),
+            struct_position(row([null::bool], [2], [null::double]), [null::bool])"
+        ),
+        ["3", "3"]
+    );
+}
+
+#[test]
+fn tuple_search_widens_boolean_elements_recursively() {
+    assert_eq!(
+        row("select struct_position(row([true]), [1]),
+            struct_contains(row([0::bigint]), [false]),
+            struct_position(row(8, {x:[true]}), {x:[1]}),
+            struct_position(row([true]), [2]),
+            struct_position(row([true]), [1::double])"),
+        ["1", "true", "2", "NULL", "NULL"]
+    );
+}
+
+#[test]
+fn tuple_search_uses_logical_types_and_original_positions() {
+    assert_eq!(
+        row("select struct_contains((date '1970-01-02', 5), 1),
+            struct_position(('1', 1::bigint, 1::int), 1::tinyint),
+            struct_contains(row(1, true, 1.0), '1'),
+            struct_position((1.5, 2), 2),
+            struct_position(([1], 'a', [2, NULL]), [2::bigint, NULL]),
+            struct_contains(row(1, 2), true), struct_position(row('a'), 'b')"),
+        ["false", "2", "false", "2", "3", "true", "NULL"]
+    );
+}
+
+#[test]
+fn tuple_search_nulls_depend_on_operation_and_bound_type() {
+    assert_eq!(
+        row(
+            "select struct_position((NULL::date, NULL::int, NULL::int), NULL::bigint),
+            struct_contains(row(NULL::int), NULL::int),
+            struct_position(row(NULL::date), NULL::int),
+            struct_position(row(NULL), NULL), struct_contains(NULL, 1)"
+        ),
+        ["2", "NULL", "NULL", "1", "NULL"]
+    );
+    let result = Session::default()
+        .execute_one(
+            "select struct_contains(case when i=0 then NULL else row(i, i+1) end, i),
+                struct_position(row(3, i), i) from range(2) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Value::Null, Value::Int(2)],
+            vec![Value::Bool(true), Value::Int(2)]
+        ]
+    );
+}
+
+#[test]
+fn tuple_search_rejects_non_tuples_and_wrong_arity_at_bind_time() {
+    for expr in [
+        "struct_contains({a: 1}, 1)",
+        "struct_position(1, 1)",
+        "struct_position(row(1))",
+        "struct_contains(row(1), 1, 2)",
+    ] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select {expr} from range(0)"))
+                .is_err(),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn tuple_position_default_keeps_typed_null_needle() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = null::date;
+         create table t(p int default struct_position(row(null::int, null::date), getvariable('v')))",
+    )
+    .unwrap();
+    let sql = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(row(&format!("select {sql}")), ["2"]);
+}
+
+#[test]
+fn tuple_search_defaults_replay_after_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(id int,
+            hit boolean default struct_contains(row('a''b', 3), 'a''b'),
+            pos int default struct_position(row('a', 2, 2), 2));
+         insert into t(id) values (1)",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    let columns = db.execute_one("describe t").unwrap().rows;
+    assert_eq!(
+        row(&format!("select {}, {}", columns[1][4], columns[2][4])),
+        ["true", "2"]
+    );
+    db.execute_one("insert into t(id) values (2)").unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by id").unwrap().rows,
+        [
+            [Value::Int(1), Value::Bool(true), Value::Int(2)],
+            [Value::Int(2), Value::Bool(true), Value::Int(2)]
+        ]
+    );
+}
+
+#[test]
+fn boolean_needle_can_widen_through_integer_to_numeric() {
+    assert_eq!(
+        row("select struct_contains(row(1, 2::double), true),
+             struct_position(row(2, 0.0), false)"),
+        ["true", "2"]
+    );
+}
+
+#[test]
 fn restart_preserves_nested_timestamp_defaults() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute("create table events(id int, s struct(times timestamp[]) default {times:[timestamp 'epoch',timestamp 'infinity']});
