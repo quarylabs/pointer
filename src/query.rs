@@ -3,6 +3,7 @@ mod inspect;
 mod mutation;
 mod reduction;
 mod storage;
+mod unpivot;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -779,11 +780,12 @@ impl Source {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
-            Relation::Derived(_) => None,
+            Relation::Derived(_) | Relation::Unpivot(_) => None,
         })
     }
 }
 enum Relation {
+    Unpivot(Box<unpivot::Unpivot>),
     Table(String),
     Derived(Query),
     DatabaseSize,
@@ -1138,6 +1140,18 @@ impl Parser {
         loop {
             if self.keyword("values") {
                 terms.push(self.values()?)
+            } else if self.keyword("unpivot") {
+                terms.push(Term::Select {
+                    distinct: false,
+                    items: vec![Item::Star],
+                    sources: vec![FromItem {
+                        first: self.simple_unpivot(depth)?,
+                        joins: vec![],
+                    }],
+                    filter: None,
+                    group: None,
+                    qualify: None,
+                });
             } else {
                 let leading = self.parse_from_clause(depth)?;
                 let implicit_star = if leading.is_empty() {
@@ -1386,11 +1400,19 @@ impl Parser {
         } else {
             Relation::Table(self.ident()?)
         };
+        let source = self.source_alias(relation)?;
+        if self.keyword("unpivot") {
+            self.standard_unpivot(source)
+        } else {
+            Ok(source)
+        }
+    }
+    fn source_alias(&mut self, relation: Relation) -> Result<Source> {
         let alias = self.table_alias()?;
         let mut columns = vec![];
         if alias.is_some() && self.eat(Token::LParen) {
             loop {
-                columns.push(self.ident()?);
+                columns.push(self.declared_name()?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -2004,6 +2026,7 @@ impl Catalog {
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
+            Relation::Unpivot(spec) => Cow::Owned(self.unpivot(*spec)?),
             Relation::Table(n) => Cow::Borrowed(
                 &self
                     .tables
@@ -2039,7 +2062,10 @@ impl Catalog {
             .map(|(i, name)| {
                 super::Binding::new(
                     qualifier.clone(),
-                    source.columns.get(i).unwrap_or(name).clone(),
+                    source
+                        .columns
+                        .get(i)
+                        .map_or_else(|| name.clone(), |n| n.to_ascii_lowercase()),
                     i,
                 )
             })

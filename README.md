@@ -43,6 +43,15 @@ remaining rows. Both accept nonnegative integers, alone or in either order.
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
 
+Single-value `UNPIVOT t ON a, b INTO NAME k VALUE v` (default names
+`name`, `value`) and `FROM t UNPIVOT (v FOR k IN (a, b))` keep unselected
+columns first and emit values in selector order for each input row.
+The standard form accepts INCLUDE NULLS or EXCLUDE NULLS (default).
+Selectors support aliases, :: casts, star with optional EXCLUDE, and
+COLUMNS with a regex, name list or star. Expansion is limited to one
+million candidate rows before NULL filtering. Multi-value groups,
+arbitrary selector expressions and SELECT COLUMNS are not supported.
+
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
 `CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are

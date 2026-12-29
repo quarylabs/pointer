@@ -1,0 +1,126 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn explicit_order_and_repeated_slots_are_per_input_row() {
+    let out = Session::default()
+        .execute_one(
+            r#"UNPIVOT (VALUES (1,10,20),(2,30,40)) t(id,"Ab",b)
+           ON b AS "First", ab, b AS 'again' INTO NAME k VALUE v"#,
+        )
+        .unwrap();
+    assert_eq!(out.names, ["id", "k", "v"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), Text("First".into()), Int(20)],
+            vec![Int(1), Text("Ab".into()), Int(10)],
+            vec![Int(1), Text("again".into()), Int(20)],
+            vec![Int(2), Text("First".into()), Int(40)],
+            vec![Int(2), Text("Ab".into()), Int(30)],
+            vec![Int(2), Text("again".into()), Int(40)],
+        ]
+    );
+}
+
+#[test]
+fn selectors_search_declared_names_in_source_order() {
+    let mut s = Session::default();
+    s.execute(
+        r#"CREATE TABLE t("xCol3" INT, id INT, "Co" INT);
+                 INSERT INTO t VALUES (1,2,3);"#,
+    )
+    .unwrap();
+    for selector in [
+        "COLUMNS('Col*')",
+        "* EXCLUDE (id)",
+        "COLUMNS(* EXCLUDE id)",
+        "COLUMNS(['co','xcol3'])",
+    ] {
+        let out = s.execute_one(&format!("UNPIVOT t ON {selector}")).unwrap();
+        assert_eq!(out.names, ["id", "name", "value"]);
+        assert_eq!(
+            out.rows,
+            [
+                vec![Int(2), Text("xCol3".into()), Int(1)],
+                vec![Int(2), Text("Co".into()), Int(3)],
+            ]
+        );
+    }
+}
+
+#[test]
+fn filter_generated_slot_not_the_same_named_residual() {
+    let mut s = Session::default();
+    s.execute(
+        "CREATE TABLE w(id INT, a INT, b INT, g INT);
+               INSERT INTO w VALUES (1,10,NULL,NULL),(2,NULL,5,7);",
+    )
+    .unwrap();
+    let rows = [
+        vec![Int(1), Null, Text("a".into()), Int(10)],
+        vec![Int(2), Int(7), Text("b".into()), Int(5)],
+    ];
+    for query in [
+        "SELECT id,g,n,g_1 FROM (UNPIVOT w ON a,b INTO NAME n VALUE g)",
+        "SELECT * FROM w UNPIVOT EXCLUDE NULLS (g FOR n IN (a,b))",
+        "SELECT id,g,n,n_1 FROM (UNPIVOT w ON a,b INTO NAME n VALUE n)",
+    ] {
+        assert_eq!(s.execute_one(query).unwrap().rows, rows);
+    }
+    let out = s
+        .execute_one(
+            "SELECT u.n,u.g_1 FROM w UNPIVOT INCLUDE NULLS (g FOR n IN (b AS B1,a)) u WHERE u.id=1",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Text("B1".into()), Null],
+            vec![Text("a".into()), Int(10)]
+        ]
+    );
+}
+
+#[test]
+fn bind_before_expansion_and_promote_values() {
+    let mut s = Session::default();
+    for query in [
+        "UNPIVOT (SELECT 1 a, 'x' b WHERE false) ON *",
+        "UNPIVOT (SELECT 1 a) ON missing",
+        "UNPIVOT (SELECT 1 a) ON * EXCLUDE missing",
+        "UNPIVOT (SELECT 1 a) ON COLUMNS(* EXCLUDE (a))",
+        "UNPIVOT (SELECT 1 a) ON COLUMNS('z')",
+        "UNPIVOT (SELECT 1 a) ON COLUMNS('[')",
+    ] {
+        assert!(s.execute_one(query).is_err(), "{query}");
+    }
+    let out = s
+        .execute_one("UNPIVOT (SELECT 1 a, 'x' b) ON COLUMNS(*)::VARCHAR")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Text("a".into()), Text("1".into())],
+            vec![Text("b".into()), Text("x".into())]
+        ]
+    );
+    let out = s
+        .execute_one("UNPIVOT (SELECT 1 a, 2::BIGINT b) ON *")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Text("a".into()), BigInt(1)],
+            vec![Text("b".into()), BigInt(2)]
+        ]
+    );
+}
+
+#[test]
+fn expansion_is_bounded_before_materializing() {
+    let selectors = vec!["i"; 1001].join(",");
+    let err = Session::default()
+        .execute_one(&format!("UNPIVOT range(1000) t(i) ON {selectors}"))
+        .unwrap_err();
+    assert!(err.to_string().contains("UNPIVOT row limit"));
+}
