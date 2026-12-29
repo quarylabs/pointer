@@ -68,7 +68,7 @@ impl fmt::Display for List {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum ListFn {
     Pack,
     Extract,
@@ -81,11 +81,21 @@ pub(super) enum ListFn {
     Concat,
     Pipe,
     Reverse,
+    Sort(crate::query::ListSort),
     Flatten,
 }
 
 impl Parser {
     pub(super) fn list_expr(&mut self, depth: u8) -> Result<Option<Expr>> {
+        if let Some(reverse) = self.list_sort_start() {
+            let arg = self.expr(0, depth + 1)?;
+            let sort = self.list_sort_end(reverse)?;
+            return Ok(Some(Expr::ListCall(
+                ListFn::Sort(sort),
+                vec![arg],
+                Type::Null,
+            )));
+        }
         let mut push_front = false;
         let (op, end) = if self.eat(Token::LBracket) {
             (ListFn::Pack, Token::RBracket)
@@ -196,7 +206,7 @@ impl Expr {
 }
 
 impl ListFn {
-    pub(super) fn bind(self, args: &mut [Expr], columns: &[Type]) -> Result<Type> {
+    pub(super) fn bind(&self, args: &mut [Expr], columns: &[Type]) -> Result<Type> {
         use ListFn::*;
         let n = args.len();
         let valid = match self {
@@ -204,7 +214,7 @@ impl ListFn {
             Concat => n >= 1,
             Length => matches!(n, 1 | 2),
             Slice { .. } => matches!(n, 3 | 4),
-            Reverse | Flatten => n == 1,
+            Sort(_) | Reverse | Flatten => n == 1,
             _ => n == 2,
         };
         if !valid {
@@ -264,7 +274,7 @@ impl ListFn {
                 }
                 Ok(result)
             }
-            Reverse => Ok(list),
+            Sort(_) | Reverse => Ok(list),
             Flatten => {
                 if child != Type::Null {
                     child.child()?;
@@ -288,7 +298,7 @@ impl ListFn {
         }
     }
 
-    pub(super) fn eval(self, args: &[Expr], ty: Type, row: &[Value]) -> Result<Value> {
+    pub(super) fn eval(&self, args: &[Expr], ty: Type, row: &[Value]) -> Result<Value> {
         use ListFn::*;
         use Value::{BigInt, Bool, Null};
         let mut values = args
@@ -296,6 +306,11 @@ impl ListFn {
             .map(|a| a.eval(row))
             .collect::<Result<Vec<_>>>()?;
         match self {
+            Sort(sort) => {
+                let mut value = values.remove(0);
+                sort.apply(&mut value)?;
+                return Ok(value);
+            }
             Pack => return List::build(ty, values),
             Concat | Pipe => {
                 if ty == Type::Null || (matches!(self, Pipe) && values.contains(&Null)) {
@@ -383,12 +398,12 @@ impl ListFn {
                 if step == 0 {
                     return Err("slice step cannot be zero".into());
                 }
-                let start = if open_start && step < 0 {
+                let start = if *open_start && step < 0 {
                     len
                 } else {
                     index(&values[1], len)?
                 };
-                let end = if open_end && step < 0 {
+                let end = if *open_end && step < 0 {
                     1
                 } else {
                     index(&values[2], len)?

@@ -19,6 +19,7 @@ pub(super) enum Action {
         String,
         Vec<(Option<String>, Expr)>,
         Option<Arc<OnceLock<i32>>>,
+        Option<Arc<OnceLock<super::query::NullOrder>>>,
         Vec<Lookup>,
     ),
     Deallocate(String),
@@ -131,6 +132,7 @@ impl Parser {
             name,
             args,
             self.current_threads.take(),
+            self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
         )))
     }
@@ -145,7 +147,7 @@ impl Session {
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads, lookups) => {
+            Action::Execute(name, args, threads, null_order, lookups) => {
                 let template = self
                     .prepared
                     .get(&name)
@@ -153,6 +155,9 @@ impl Session {
                 let (command, mut params) = template.instantiate()?;
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
+                }
+                if let Some(value) = null_order {
+                    value.get_or_init(|| self.default_null_order);
                 }
                 if let Some(value) = threads {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());

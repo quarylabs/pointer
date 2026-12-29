@@ -251,3 +251,103 @@ fn nonfinite_variable_defaults_round_trip_as_sql() {
         assert_eq!(result, ["[NaN, inf, -inf]", "NaN", &ty.to_uppercase()]);
     }
 }
+
+#[test]
+fn list_sort_resolves_null_placement_per_direction_and_statement() {
+    let results = Session::default()
+        .execute(
+            "
+        create table t(i integer);
+        insert into t values (2),(null),(1);
+        select list_sort(list(i)), list_reverse_sort(list(i)) from t;
+        set default_null_order='nulls_first';
+        select list_sort(list(i)), list_reverse_sort(list(i)) from t;
+        set default_null_order='sqlite';
+        select list_sort(list(i)), list_reverse_sort(list(i)) from t;
+        set default_null_order='postgres';
+        select list_sort(list(i)), list_reverse_sort(list(i)) from t;
+    ",
+        )
+        .unwrap();
+    let pairs: Vec<_> = results
+        .iter()
+        .flat_map(|out| &out.rows)
+        .filter(|r| r.len() == 2)
+        .map(|r| [r[0].to_string(), r[1].to_string()])
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ["[1, 2, NULL]", "[2, 1, NULL]"],
+            ["[NULL, 1, 2]", "[NULL, 2, 1]"],
+            ["[NULL, 1, 2]", "[2, 1, NULL]"],
+            ["[1, 2, NULL]", "[NULL, 2, 1]"],
+        ]
+    );
+}
+
+#[test]
+fn sort_completed_lists_without_reordering_the_input() {
+    assert_eq!(
+        row(
+            "select list_sort(array_agg(distinct i),'DESC','NULLS LAST') as sorted,
+        list_reverse_sort(list(i),'NULLS_FIRST'), list(i)
+        from (values (1,2),(1,null),(1,2),(1,5)) t(g,i) group by g"
+        ),
+        ["[5, 2, NULL]", "[NULL, 5, 2, 2]", "[2, NULL, 2, 5]"]
+    );
+    assert_eq!(
+        row("select list_sort(list(i)) from (values (1)) t(i) where false"),
+        ["NULL"]
+    );
+    assert_eq!(
+        row("select list_sort([[2],[1,null],[1,2],null]), list_sort([]),
+        list_reverse_sort(NULL), list_sort([1,2],NULL), list_sort(['b','a'])"),
+        [
+            "[[1, 2], [1, NULL], [2], NULL]",
+            "[]",
+            "NULL",
+            "NULL",
+            "[a, b]"
+        ]
+    );
+    for sql in [
+        "select list_sort(1)",
+        "select list_sort([1], 'bad')",
+        "select list_reverse_sort(list(1), 'DESC')",
+        "select list_sort(list(1), 'ASC', 'bad')",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn list_sort_in_execute_arguments_uses_each_statements_null_order() {
+    let results = Session::default()
+        .execute(
+            "prepare q as select $1;
+             set default_null_order='sqlite';
+             execute q(list_sort([null,1]));
+             set default_null_order='postgres';
+             execute q(list_sort([null,1]));",
+        )
+        .unwrap();
+    assert_eq!(results[2].rows[0][0].to_string(), "[NULL, 1]");
+    assert_eq!(results[4].rows[0][0].to_string(), "[1, NULL]");
+}
+
+#[test]
+fn array_sort_aliases_share_list_options_and_subscripts() {
+    assert_eq!(
+        row("select array_sort([2,1],'DESC','NULLS LAST')[1],
+                    array_reverse_sort([1,null,2],'NULLS FIRST')"),
+        ["2", "[NULL, 2, 1]"]
+    );
+    assert_eq!(
+        row(
+            "select array_sort(list(i)), array_reverse_sort(array_agg(i))
+             from (values (1),(null),(2)) t(i)"
+        ),
+        ["[1, 2, NULL]", "[2, 1, NULL]"]
+    );
+}

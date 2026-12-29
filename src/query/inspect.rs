@@ -36,7 +36,7 @@ impl Query {
                 }
             }
             for item in items {
-                if let Item::Expression(_, Some(name)) | Item::Aggregate(_, Some(name)) = item {
+                if let Item::Expression(_, Some(name)) | Item::Aggregate(_, Some(name), _) = item {
                     aliases.insert(name.to_ascii_lowercase(), name.clone());
                 }
             }
@@ -198,6 +198,7 @@ impl Expr {
                     Concat => "list_concat",
                     Pipe => return Ok(format!("({})", args.join(" || "))),
                     Reverse => "list_reverse",
+                    Sort(sort) => return Ok(sort.sql(&args[0])),
                     Flatten => "flatten",
                 };
                 format!("{name}({})", args.join(", "))

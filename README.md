@@ -50,7 +50,12 @@ both endpoints (`a[2:4]`, `a[:-:-1]`). LENGTH, ARRAY_LENGTH, LIST_EXTRACT,
 LIST_SLICE, LIST_CONTAINS, LIST_POSITION, LIST_APPEND, LIST_PREPEND,
 LIST_REVERSE, FLATTEN and LIST_CONCAT are supported. CONCAT skips NULL
 lists while `||` propagates them. LIST and ARRAY_AGG collect rows in input
-order, including NULLs, and return NULL on empty input. Lists compare
+order, including NULLs, and return NULL on empty input. LIST_SORT and
+LIST_REVERSE_SORT (aliases ARRAY_SORT and ARRAY_REVERSE_SORT) sort scalar lists
+or a direct LIST/ARRAY_AGG result in the SELECT list. Both directions use
+the session NULL placement.
+LIST_SORT accepts optional literal direction and NULL order strings;
+LIST_REVERSE_SORT takes only the optional NULL order. Lists compare
 lexicographically with NULL children last. Nesting is limited to 64 levels;
 computed projections and individual LIST aggregates have a 32 MiB list
 payload budget. No fixed-size arrays, string-to-list parsing, UNNEST,
