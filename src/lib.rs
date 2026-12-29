@@ -246,8 +246,10 @@ impl Parser {
                 }
                 let op = self.tokens.next().unwrap();
                 if prec == 3
-                    && (self.at_keyword(0, "any") || self.at_keyword(0, "all"))
                     && self.tokens.as_slice().get(1) == Some(&Token::LParen)
+                    && (self.at_keyword(0, "any")
+                        || self.at_keyword(0, "some")
+                        || self.at_keyword(0, "all"))
                 {
                     left = self.quantified(left, op, depth)?;
                 } else {

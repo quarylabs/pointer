@@ -59,7 +59,7 @@ in the candidates. Otherwise a NULL makes the result unknown, except that
 bracketed lists ignore NULL elements and an empty list or subquery never matches,
 even for a NULL probe. Subqueries are materialized once per enclosing query
 or UPDATE/DELETE. Correlated and multi-column membership are unsupported.
-The six comparison operators (=, <>, <, <=, >, >=) also accept ANY or ALL
+The six comparison operators (=, <>, <, <=, >, >=) also accept ANY (or its synonym SOME) or ALL
 over these single-column subqueries. ANY returns true on the first true
 comparison and ALL returns false on the first false one. Otherwise a NULL
 comparison yields NULL. Empty inputs give false for ANY and true for ALL.
