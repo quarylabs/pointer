@@ -283,6 +283,24 @@ impl StoredTable {
         if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
             return Err("transaction conflict: schema changed".into());
         }
+        // Dense writers with the original physical prefix only appended
+        // whole periods. Publish the local delta, not a replay of the insert.
+        let period = base.table.data.rows.len();
+        if self.repeated()
+            && local.repeated()
+            && self.dense()
+            && local.dense()
+            && self.table.data.rows.len() == period
+            && local.table.data.rows.len() == period
+        {
+            let added = local.len() - base.len();
+            let len = self.len().checked_add(added).ok_or("cross product limit")?;
+            self.batch = Some(Arc::new(super::compact::Batch::Repeat {
+                len: len - period,
+            }));
+            self.next_id = len as u64;
+            return Ok(());
+        }
         self.expand(0)?;
         let mut deleted = vec![];
         for &(id, revision) in base.versions() {

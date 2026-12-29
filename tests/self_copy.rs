@@ -202,3 +202,26 @@ fn concurrent_copies_do_not_replay_against_a_newer_commit() {
         [1, 1, 2, 2, 2, 10].map(|i| vec![Int(i)])
     );
 }
+
+#[test]
+fn concurrent_doublings_keep_the_common_period() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (1)")
+        .unwrap();
+    for _ in 0..19 {
+        db.execute_one("insert into t select * from t").unwrap();
+    }
+    let mut a = db.connect();
+    let mut b = db.connect();
+    for writer in [&mut a, &mut b] {
+        writer
+            .execute("begin; insert into t select * from t")
+            .unwrap();
+    }
+    a.execute_one("commit").unwrap();
+    b.execute_one("commit").unwrap();
+    assert_eq!(
+        db.execute_one("select count(*) from t").unwrap().rows,
+        [vec![BigInt(3 * 524288)]]
+    );
+}
