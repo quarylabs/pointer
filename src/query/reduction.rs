@@ -147,9 +147,9 @@ impl Parser {
         } else if self.function("quantile_cont") {
             let arg = self.expr(0, 0)?;
             self.expect(Token::Comma)?;
-            let fraction = self.expr(0, 0)?.eval_constant()?.real()?;
+            let fraction = self.expr(0, 0)?;
             self.expect(Token::RParen)?;
-            let quantile = super::quantile::Quantile::new(fraction)?;
+            let quantile = super::quantile::Quantile::new(fraction);
             return Ok(Some(Aggregate::reduction(
                 arg,
                 Reduction::QuantileCont(quantile),

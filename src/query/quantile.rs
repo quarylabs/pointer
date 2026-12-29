@@ -1,29 +1,32 @@
-use super::{Result, Type, Value};
+use super::{Expr, Result, Type, Value};
 use crate::Decimal;
 use num_bigint::BigInt;
 use num_traits::{Float, FromPrimitive, ToPrimitive};
 
 pub(crate) struct Quantile {
+    argument: Box<Expr>,
     fraction: f64,
     input: Type,
     groups: Vec<Vec<BigInt>>,
 }
 
 impl Quantile {
-    pub(super) fn new(fraction: f64) -> Result<Self> {
-        if !(-1.0..=1.0).contains(&fraction) {
-            return Err("QUANTILE_CONT fraction must be between -1 and 1".into());
-        }
-        Ok(Self {
-            fraction,
+    pub(super) fn new(argument: Expr) -> Self {
+        Self {
+            argument: Box::new(argument),
+            fraction: 0.0,
             input: Type::Null,
             groups: vec![],
-        })
+        }
     }
 
     pub(super) fn bind(&mut self, input: Type) -> Result<Type> {
         if !matches!(input, Type::Decimal(..) | Type::Null) {
             return Err("QUANTILE_CONT requires DECIMAL input".into());
+        }
+        self.fraction = self.argument.eval_constant()?.real()?;
+        if !(-1.0..=1.0).contains(&self.fraction) {
+            return Err("QUANTILE_CONT fraction must be between -1 and 1".into());
         }
         self.input = input;
         Ok(input)

@@ -76,6 +76,23 @@ fn interpolation_truncates_the_sum_or_the_offset_by_storage_width() {
 }
 
 #[test]
+fn fraction_is_evaluated_after_statement_initialization() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "prepare q as select quantile_cont(x, ?) from (values (1.0),(3.0)) t(x);
+         execute q(.25); execute q(.75);
+         set variable p = .5;
+         select quantile_cont(x, getvariable('p')) from (values (1.0),(3.0)) t(x)",
+        )
+        .unwrap();
+    for (i, expected) in [(1, "1.5"), (2, "2.5"), (4, "2.0")] {
+        assert_eq!(batch[i].rows[0][0].to_string(), expected);
+    }
+    assert!(db.execute_one("execute q(2)").is_err());
+}
+
+#[test]
 fn empty_input_and_invalid_fractions() {
     let mut db = Session::default();
     for predicate in ["true", "false"] {
