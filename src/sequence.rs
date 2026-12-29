@@ -66,6 +66,13 @@ pub(super) struct Call {
 }
 
 impl Call {
+    pub(super) fn default_sql(&self, args: &[Expr]) -> Result<String> {
+        let mut values = vec![Expr::Literal(Value::Text(self.name.clone())).default_sql()?];
+        for arg in args {
+            values.push(arg.default_sql()?);
+        }
+        Ok(format!("{}({})", self.function, values.join(", ")))
+    }
     pub(super) fn eval(&self, args: &[Expr], row: &[Value]) -> Result<Value> {
         let set = if let [value, called] = args {
             match (value.eval(row)?, called.eval(row)?) {
@@ -120,7 +127,7 @@ impl Parser {
                 match x {
                     Expr::Literal(Value::Text(s)) => Some(s.clone()),
                     Expr::Cast(inner, super::Type::Text, ..) => static_text(inner),
-
+                    Expr::Concat(args) => args.iter().map(static_text).collect(),
                     _ => None,
                 }
             }
@@ -325,14 +332,27 @@ impl Expr {
         self.any_sequence(&|_| true)
     }
 
-    fn any_sequence(&self, test: &dyn Fn(&Call) -> bool) -> bool {
+    pub(super) fn any_sequence(&self, test: &dyn Fn(&Call) -> bool) -> bool {
         match self {
             Self::Sequence(call, args) => test(call) || args.iter().any(|x| x.any_sequence(test)),
-            Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
+            Self::Case(case) => case.any_sequence(test),
+            Self::Coalesce(args, _) | Self::Concat(args) | Self::Like(_, args) => {
+                args.iter().any(|x| x.any_sequence(test))
+            }
+            Self::Between(args) => args.iter().any(|x| x.any_sequence(test)),
+            Self::Regex(call) => call.args.iter().any(|x| x.any_sequence(test)),
+            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
                 x.any_sequence(test)
             }
-            Self::Binary(l, _, r) | Self::And(l, r) => l.any_sequence(test) || r.any_sequence(test),
-            Self::Column(..) | Self::Slot(_) | Self::Threads(_) | Self::Literal(_) => false,
+            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+                l.any_sequence(test) || r.any_sequence(test)
+            }
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Column(..)
+            | Self::Slot(_)
+            | Self::Threads(_)
+            | Self::Literal(_) => false,
         }
     }
 }

@@ -224,3 +224,42 @@ fn group_keys_use_common_numeric_type() {
         2
     );
 }
+
+#[test]
+fn prepared_calls_rebind_after_replacement() {
+    let mut s = Session::default();
+    s.execute(
+        "create sequence seq; prepare q as select currval(concat('se','q')); select nextval('seq')",
+    )
+    .unwrap();
+    scalar(&mut s, "execute q", 1);
+    s.execute("drop sequence seq").unwrap();
+    assert!(s.execute_one("execute q").is_err());
+    s.execute("create sequence seq start 10; select nextval('seq')")
+        .unwrap();
+    scalar(&mut s, "execute q", 10);
+}
+
+#[test]
+fn nested_defaults_remain_deferred_across_alter_and_conflict() {
+    let mut s = Session::default();
+    s.execute(
+        "create sequence s; create table t(k int primary key); insert into t values (1),(2);
+        alter table t add column id bigint default case when true then nextval('s') else 0 end",
+    )
+    .unwrap();
+    scalar(&mut s, "select currval('s')", 2);
+    assert!(s.execute_one("drop sequence s").is_err());
+    scalar(
+        &mut s,
+        "insert into t(id,k) values (99,1) on conflict(k) do update set id=default returning id",
+        3,
+    );
+    scalar(
+        &mut s,
+        "insert into t(id,k) values (default,3) returning id",
+        4,
+    );
+    s.execute("alter table t drop column id; drop sequence s")
+        .unwrap();
+}
