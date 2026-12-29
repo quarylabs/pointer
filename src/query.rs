@@ -1,5 +1,7 @@
 mod constraint;
+mod explain;
 mod inspect;
+pub(super) use explain::ExplainOutput;
 pub(super) mod membership;
 mod mutation;
 mod reduction;
@@ -1594,6 +1596,7 @@ impl Catalog {
     pub(super) fn run(
         &mut self,
         stmt: Statement,
+        explain_output: ExplainOutput,
         mut pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
         if let Some(slot) = &mut pending
@@ -1613,7 +1616,7 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::Explain(q) => return q.explain(),
+            Statement::Explain(q) => return q.explain(explain_output),
             Statement::CreateAs(display_name, q, if_missing) => {
                 let mut result = Output {
                     names: vec!["Count".into()],

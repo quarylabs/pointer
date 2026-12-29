@@ -32,6 +32,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    explain_output: query::ExplainOutput,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
