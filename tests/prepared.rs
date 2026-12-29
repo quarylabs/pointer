@@ -251,3 +251,50 @@ fn insert_returning_uses_fresh_variable_values_at_execute() {
         [[Int(7)]]
     );
 }
+
+#[test]
+fn insert_returning_keeps_bound_lookups_until_a_rebind_is_needed() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i integer);
+         prepare p as insert into t(i) values (?) returning getvariable('fallback');
+         prepare c as insert into t values (1) returning getvariable('fallback');
+         set variable fallback=7",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute p(3)").unwrap().rows, [[Null]]);
+    assert_eq!(db.execute_one("execute c").unwrap().rows, [[Null]]);
+    assert_eq!(
+        db.execute_one("execute p(4::bigint)").unwrap().rows,
+        [[Int(7)]]
+    );
+    assert_eq!(db.execute_one("execute p(5)").unwrap().rows, [[Null]]);
+
+    db.execute(
+        "prepare c as insert into t values (1) returning getvariable('fallback');
+                set variable fallback=8",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("prepare c as insert into t values (1) returning getvariable(missing)")
+            .is_err()
+    );
+    assert_eq!(db.execute_one("execute c").unwrap().rows, [[Int(7)]]);
+    db.execute_one("alter table t add column j integer")
+        .unwrap();
+    assert_eq!(db.execute_one("execute p(6)").unwrap().rows, [[Int(8)]]);
+}
+
+#[test]
+fn insert_returning_rebinds_for_unresolved_select_and_conflict() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i integer primary key);
+         prepare s as insert into t select ? returning getvariable('x');
+         prepare c as insert into t values (?) on conflict do nothing returning getvariable('x');
+         set variable x=7",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute s(1)").unwrap().rows, [[Int(7)]]);
+    assert_eq!(db.execute_one("execute c(2)").unwrap().rows, [[Int(7)]]);
+}

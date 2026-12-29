@@ -191,6 +191,54 @@ pub(super) struct Query {
     offset: Option<RowCount>,
 }
 
+impl Query {
+    // VALUES gets target types from INSERT. A bare SELECT parameter has no
+    // type until EXECUTE; an explicit cast supplies one in either form.
+    pub(super) fn insert_parameter_types(
+        &self,
+        slots: &HashMap<String, crate::prepared::Slot>,
+    ) -> Option<Vec<(String, usize, Option<Type>)>> {
+        if slots.is_empty() {
+            return Some(vec![]);
+        }
+        let names: HashMap<_, _> = slots
+            .iter()
+            .map(|(name, slot)| (Arc::as_ptr(slot), name))
+            .collect();
+        let mut types = vec![];
+        let mut record = |index, expr: &Expr, values| {
+            let (slot, ty) = match expr {
+                Expr::Parameter(slot) if values => (slot, None),
+                Expr::Cast(arg, ty) => match arg.as_ref() {
+                    Expr::Parameter(slot) => (slot, Some(*ty)),
+                    _ => return,
+                },
+                _ => return,
+            };
+            types.push((names[&Arc::as_ptr(slot)].clone(), index, ty));
+        };
+        match self.terms.as_slice() {
+            [Term::Values(rows)] => {
+                for row in rows {
+                    for (i, expr) in row.iter().enumerate() {
+                        record(i, expr, true);
+                    }
+                }
+            }
+            [Term::Select { items, .. }] => {
+                for (i, item) in items.iter().enumerate() {
+                    if let Item::Expression(expr, _) = item {
+                        record(i, expr, false);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        let seen: HashSet<_> = types.iter().map(|(name, _, _)| name).collect();
+        (seen.len() == slots.len()).then_some(types)
+    }
+}
+
 enum RowCount {
     Literal(usize),
     Expression(Box<Expr>),

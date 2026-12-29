@@ -21,6 +21,8 @@ pub(super) struct InsertReturning {
     alias: Option<String>,
     items: Vec<Returning>,
     has_parameter: bool,
+    columns: Option<Vec<String>>,
+    source_types: Option<Vec<(String, usize, Option<Type>)>>,
     threads: Option<Arc<OnceLock<i32>>>,
     lookups: Vec<Lookup>,
 }
@@ -36,7 +38,16 @@ pub(super) enum Action {
     Deallocate(String),
 }
 
-pub(super) struct Template(Vec<Token>);
+struct BoundReturning {
+    schema: Arc<()>,
+    types: HashMap<String, Type>,
+    values: Vec<Slot>,
+}
+
+pub(super) struct Template {
+    tokens: Vec<Token>,
+    returning: Option<Arc<BoundReturning>>,
+}
 
 impl Parameters {
     fn named(&self) -> bool {
@@ -49,7 +60,7 @@ impl Template {
     // parameter slots and statement-local settings, never from argument text.
     fn instantiate(&self) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
-            tokens: self.0.clone().into_iter(),
+            tokens: self.tokens.clone().into_iter(),
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -110,16 +121,33 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
-            let template = Template(self.tokens.by_ref().take(len).collect());
+            let template = Template {
+                tokens: self.tokens.by_ref().take(len).collect(),
+                returning: None,
+            };
             let (command, params) = template.instantiate()?;
             let returning = match command {
                 Command::Sql(
-                    SqlAction::Statement(Statement::Insert(table, _, _, alias, _, items)),
+                    SqlAction::Statement(Statement::Insert(
+                        table,
+                        columns,
+                        source,
+                        alias,
+                        conflict,
+                        items,
+                    )),
                     threads,
                     _,
                     mut lookups,
                 ) if !items.is_empty() => {
+                    let source_types = if conflict.is_none() && params.returning_lookup_start == 0 {
+                        source.insert_parameter_types(&params.slots)
+                    } else {
+                        None
+                    };
                     Some(Box::new(InsertReturning {
+                        columns,
+                        source_types,
                         threads,
                         // Source and conflict lookups can still depend on EXECUTE arguments.
                         lookups: lookups.split_off(params.returning_lookup_start),
@@ -168,28 +196,63 @@ impl Parser {
 }
 
 impl Session {
+    fn bind_insert_returning(
+        &mut self,
+        insert: InsertReturning,
+    ) -> Result<Option<Arc<BoundReturning>>> {
+        if insert.has_parameter {
+            return Err(
+                "Unexpected prepared parameter. This type of statement can't be prepared!".into(),
+            );
+        }
+        if let Some(value) = insert.threads {
+            value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+        }
+        let values: Vec<_> = insert
+            .lookups
+            .iter()
+            .map(|lookup| lookup.value.clone())
+            .collect();
+        self.resolve_variables(insert.lookups)?;
+        self.with_catalog(true, |catalog, _| {
+            let table = catalog
+                .tables
+                .get(&insert.table)
+                .ok_or_else(|| format!("unknown table {}", insert.table))?;
+            table.bind_returning(
+                insert.alias.as_deref().unwrap_or(&insert.table),
+                insert.items,
+            )?;
+            let Some(source) = insert.source_types.filter(|_| !values.is_empty()) else {
+                return Ok(None);
+            };
+            let mut types = HashMap::new();
+            for (key, index, cast) in source {
+                let slot = match &insert.columns {
+                    Some(columns) => table.slot(columns.get(index).ok_or("wrong insert width")?)?,
+                    None => index,
+                };
+                let ty = cast
+                    .or_else(|| table.column_type(slot))
+                    .ok_or("wrong insert width")?;
+                if types.insert(key, ty).is_some_and(|prev| prev != ty) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(Arc::new(BoundReturning {
+                schema: table.schema.clone(),
+                types,
+                values,
+            })))
+        })
+    }
+
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template, returning) => {
+            Action::Prepare(name, mut template, returning) => {
                 if let Some(insert) = returning {
                     let insert = *insert;
-                    if insert.has_parameter {
-                        return Err("Unexpected prepared parameter. This type of statement can't be prepared!".into());
-                    }
-                    if let Some(value) = insert.threads {
-                        value.get_or_init(|| self.committed.lock().unwrap().threads.count());
-                    }
-                    self.resolve_variables(insert.lookups)?;
-                    self.with_catalog(true, |catalog, _| {
-                        let table = catalog
-                            .tables
-                            .get(&insert.table)
-                            .ok_or_else(|| format!("unknown table {}", insert.table))?;
-                        table.bind_returning(
-                            insert.alias.as_deref().unwrap_or(&insert.table),
-                            insert.items,
-                        )
-                    })?;
+                    template.returning = self.bind_insert_returning(insert)?;
                 }
                 self.prepared.insert(name, template);
             }
@@ -201,7 +264,8 @@ impl Session {
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate()?;
+                let (mut command, mut params) = template.instantiate()?;
+                let mut bound = template.returning.clone();
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
@@ -219,14 +283,41 @@ impl Session {
                         .remove(&key)
                         .ok_or("unknown or duplicate parameter")?;
                     let value = expr.eval_constant()?;
-                    slot.get_or_init(|| (expr.ty(&[]), value));
+                    let ty = expr.ty(&[]);
+                    bound = bound.filter(|b| b.types.get(&key) == Some(&ty));
+                    slot.get_or_init(|| (ty, value));
                 }
                 for (name, slot) in params.slots {
                     let value = self
                         .variables
                         .get(&name)
                         .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
+                    bound = bound.filter(|b| b.types.get(&name) == Some(&value.0));
                     slot.get_or_init(|| value.clone());
+                }
+                // A changed argument type or target schema forces a fresh bind.
+                if let Some(bound) = bound
+                    && let Command::Sql(
+                        SqlAction::Statement(Statement::Insert(name, ..)),
+                        _,
+                        _,
+                        lookups,
+                    ) = &mut command
+                    && self.with_catalog(true, |catalog, _| {
+                        Ok(catalog
+                            .tables
+                            .get(name)
+                            .is_some_and(|table| Arc::ptr_eq(&table.schema, &bound.schema)))
+                    })?
+                {
+                    for (lookup, saved) in lookups
+                        .drain(params.returning_lookup_start..)
+                        .zip(&bound.values)
+                    {
+                        lookup.value.get_or_init(|| {
+                            saved.get().expect("resolved RETURNING lookup").clone()
+                        });
+                    }
                 }
                 return self.run(command);
             }
