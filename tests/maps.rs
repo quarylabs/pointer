@@ -297,3 +297,16 @@ fn histogram_rejects_null_incompatible_and_colliding_bounds() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn distinct_histogram_shares_repeated_boundaries() {
+    assert_eq!(
+        row(
+            "select histogram(distinct i, [19999,39999,59999,79999,99999,
+            119999,139999,159999,179999,199999]) from range(200000) t(i)"
+        ),
+        [
+            "{19999=20000, 39999=20000, 59999=20000, 79999=20000, 99999=20000, 119999=20000, 139999=20000, 159999=20000, 179999=20000, 199999=20000}"
+        ]
+    );
+}

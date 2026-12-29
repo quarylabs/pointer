@@ -1,6 +1,9 @@
 use super::{GroupKey, Histogram};
 use crate::{Map, Result, Type, Value, list::Budget};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    sync::Arc,
+};
 
 pub(super) fn key_type(input: Type, bounds: Type) -> Result<Type> {
     if bounds == Type::Null {
@@ -28,7 +31,7 @@ pub(super) fn cast(value: Value, ty: &Type) -> Result<Value> {
 pub(super) struct Bins {
     entries: Vec<(Value, u64)>,
     overflow: Option<(Value, u64)>,
-    seen: HashSet<(GroupKey, GroupKey)>,
+    seen: HashMap<GroupKey, HashSet<GroupKey>>,
 }
 
 impl Histogram {
@@ -59,14 +62,18 @@ impl Histogram {
             unreachable!()
         };
         if distinct {
-            if !bins
-                .seen
-                .insert((GroupKey::new(&key), GroupKey::new(&list)))
-            {
+            // DISTINCT applies to the pair, but fixed bounds only need storing once.
+            let values = match bins.seen.entry(GroupKey::new(&list)) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    budget.charge(&list)?;
+                    e.insert(HashSet::new())
+                }
+            };
+            if !values.insert(GroupKey::new(&key)) {
                 return Ok(());
             }
             budget.charge(&key)?;
-            budget.charge(&list)?;
         }
         bins.add(key, budget)
     }
@@ -86,7 +93,7 @@ impl Bins {
         Ok(Self {
             entries: keys.into_iter().map(|k| (k, 0)).collect(),
             overflow: None,
-            seen: HashSet::new(),
+            seen: HashMap::new(),
         })
     }
 
