@@ -327,3 +327,14 @@ fn native_decimal_average_keeps_scale_and_null_groups() {
         ["3002399751580331.0", "3"]
     );
 }
+
+#[test]
+fn native_average_rounds_through_extended_precision() {
+    // One unit past a DOUBLE midpoint, but still a tie at extended precision.
+    assert_eq!(
+        row(
+            "select avg(i),avg(-i) from (values (73786976294838214657::decimal(38,0),1)) t(i,g) group by g"
+        ),
+        ["7.378697629483821e19", "-7.378697629483821e19"]
+    );
+}
