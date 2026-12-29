@@ -288,3 +288,17 @@ fn temporary_tables_survive_rejected_sequence_ddl() {
     assert!(s.execute_one("create sequence s").is_err());
     scalar(&mut s.restart().unwrap(), "select i from t", 42);
 }
+
+#[test]
+fn qualify_rejects_volatile_aliases_without_advancing() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    assert!(
+        s.execute_one(
+            "select nextval('s') as n, row_number() over() as r from range(4) qualify n<3"
+        )
+        .unwrap_err()
+        .contains("side effects")
+    );
+    scalar(&mut s, "select nextval('s')", 1);
+}

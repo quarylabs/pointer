@@ -393,6 +393,11 @@ impl Expr {
                     if matches.next().is_some() {
                         return Err(format!("ambiguous alias {name}"));
                     }
+                    if alias.volatile {
+                        return Err(format!(
+                            "Alias {name} referenced - but the expression has side effects"
+                        ));
+                    }
                     alias.used = true;
                     input_width + alias.slot
                 } else {
