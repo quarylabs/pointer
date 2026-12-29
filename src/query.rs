@@ -319,7 +319,7 @@ impl<C> SortKey<C> {
     }
 }
 pub(super) struct GroupBy {
-    key: Expr,
+    key: Option<Expr>,
     having: Option<window::Predicate>,
     hidden: usize,
 }
@@ -1192,15 +1192,20 @@ impl Parser {
                     (false, true) => leading,
                     (false, false) => return Err("duplicate FROM clause".into()),
                 };
-                let group = if self.keyword("group") {
+                let key = if self.keyword("group") {
                     self.require("by")?;
-                    let key = self.expr(0, 0)?;
+                    Some(self.expr(0, 0)?)
+                } else {
+                    None
+                };
+                let has_having = self.keyword("having");
+                let group = if key.is_some() || has_having {
                     let mut group = GroupBy {
                         key,
                         having: None,
                         hidden: 0,
                     };
-                    if self.keyword("having") {
+                    if has_having {
                         self.having_aggregates = Some(vec![]);
                         group.having = Some(window::Predicate::new(self.expr(0, 0)?));
                         let aggregates = self.having_aggregates.take().unwrap();
@@ -2126,7 +2131,7 @@ impl Catalog {
             input
         };
         let (mut group, mut having, hidden_aggregates) = match group {
-            Some(group) => (Some(group.key), group.having, group.hidden),
+            Some(group) => (group.key, group.having, group.hidden),
             None => (None, None, 0),
         };
         let mut group_output = None;
@@ -2308,33 +2313,29 @@ impl Catalog {
                 windows.push((exprs.len() + i, window));
             }
         }
-        if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
+        let grouped = group.is_some() || having.is_some() || !aggregates.is_empty();
+        if !windows.is_empty() && grouped {
             return Err("ranking over grouped results requires a derived table".into());
         }
         let group_type = group.as_ref().map(|key| key.ty(&columns));
-        if let Some(ty) = group_type {
-            if ty == Type::Mixed {
+        if group.is_some() || having.is_some() {
+            if group_type == Some(Type::Mixed) {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            // No input slot is grouped for a computed key.
+            // Neither a computed key nor an implicit group exposes input slots.
             let slot = group_slot.unwrap_or(columns.len());
             if !exprs.iter().all(|x| x.depends_only_on(slot)) {
                 return Err("ungrouped column in projection".into());
             }
-        } else if !aggregates.is_empty() {
-            if aggregates.len() != exprs.len() {
-                return Err("mixed aggregate and scalar projections not supported".into());
-            }
-            if !self.schema_only {
-                out.rows.push(project(&[])?);
-            }
+        } else if grouped && aggregates.len() != exprs.len() {
+            return Err("mixed aggregate and scalar projections not supported".into());
         }
         if self.schema_only {
             types.truncate(width);
             return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.
-        if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
+        if filter.is_none() && !grouped && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
         }
         if !windows.is_empty() {
@@ -2384,7 +2385,7 @@ impl Catalog {
             };
             return Ok(Table { types, data: out });
         }
-        if group.is_none() && aggregates.is_empty() {
+        if !grouped {
             out.rows = rows.into_owned();
             self.threads.for_rows(&mut out.rows, |_, chunk| {
                 for row in chunk {
@@ -2404,7 +2405,12 @@ impl Catalog {
             }
             return Ok(Table { types, data: out });
         }
+        // The single global group exists even if no row survives WHERE.
+        if group.is_none() {
+            out.rows.push(project(&[])?);
+        }
         if group.is_none()
+            && having.is_none()
             && filter.is_none()
             && let Some(values) = aggregates
                 .iter()

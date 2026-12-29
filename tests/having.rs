@@ -1,6 +1,67 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn having_forms_one_group_even_without_aggregates() {
+    let results = Session::default()
+        .execute(
+            "select 42 having 42 > 20;
+             select 1 from (values (1),(3)) t(a) having true;
+             select 2 from range(0) having true;
+             select 3 from range(2) having false;
+             select 4 having null;
+             select sum(42) having avg(42) > min(20);
+             select count(*) from range(5) having count(*)=0;",
+        )
+        .unwrap();
+    assert_eq!(results[0].rows, [vec![Int(42)]]);
+    assert_eq!(results[1].rows, [vec![Int(1)]]);
+    assert_eq!(results[2].rows, [vec![Int(2)]]);
+    assert!(results[3].rows.is_empty());
+    assert!(results[4].rows.is_empty());
+    assert_eq!(results[5].rows, [vec![HugeInt(42)]]);
+    assert!(results[6].rows.is_empty());
+}
+
+#[test]
+fn implicit_having_uses_final_values_and_hides_predicate_aggregates() {
+    let results = Session::default()
+        .execute(
+            "select count(*), sum(i), avg(i), 2+3 as x from range(0) t(i)
+             having x=5 and count(*)=0 and sum(i) is null;
+             select count(*) from range(5) where false having avg(range)>0;
+             select count(i) as i from range(5) t(i) having i=5;
+             select 2+2 as n, sum(i) as s from range(5) t(i)
+             where i>0 having n=count(*) and s=10 and avg(i)=2.5;
+             select * from (select count(*) as n from range(5) having max(range)=4) q
+             union all select 3 order by all;",
+        )
+        .unwrap();
+    assert_eq!(results[0].rows, [vec![BigInt(0), Null, Null, Int(5)]]);
+    assert!(results[1].rows.is_empty());
+    assert_eq!(results[2].rows, [vec![BigInt(5)]]);
+    assert_eq!(results[3].rows, [vec![Int(4), HugeInt(10)]]);
+    assert_eq!(results[4].rows, [vec![BigInt(3)], vec![BigInt(5)]]);
+}
+
+#[test]
+fn implicit_group_exposes_no_input_columns_even_when_empty() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    for sql in [
+        "select i from t having true",
+        "select i+1 as i from t having i=5",
+        "select * from t having false",
+        "select count(*) from t having i>0",
+        "select count(i) as i from t having t.i=0",
+        "select 1 from t having sum(missing)=0",
+        "select 1 from t having sum(max(i))=0",
+        "select 1 from t having row_number() over ()=1",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn grouped_input_precedes_alias_but_ungrouped_input_does_not() {
     let mut db = Session::default();
     let results = db
