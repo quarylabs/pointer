@@ -130,7 +130,7 @@ fn qualified_schema_errors_do_not_fall_back_to_the_active_catalog() {
     ] {
         assert!(db.execute_one(sql).unwrap_err().contains(message), "{sql}");
     }
-    assert!(db.execute_one("create schema side.s.child").is_err());
+    db.execute_one("create schema side.s.child").unwrap();
     db.execute_one("create schema s").unwrap();
 }
 
@@ -238,4 +238,97 @@ fn schema_qualified_columns_disambiguate_join_inputs() {
     );
     assert!(db.execute_one("select a.t.id from b.t").is_err());
     assert!(db.execute_one("select a.t.id from a.t x").is_err());
+}
+
+#[test]
+fn nested_schema_identity_preserves_component_boundaries_across_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        r#"create schema A; create schema a.B;
+           create schema if not exists A.b;
+           create schema a.b.c; create schema "a.b"; create schema "a.b".c;
+           create schema a."b.c"; create schema main.b;
+           create schema a.main; create schema a.pg_catalog"#,
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    for path in ["a.b", "a.B.C", r#""A.B".C"#, r#"a."B.C""#, "main.b"] {
+        let sql = format!("create schema {path}");
+        assert!(
+            db.execute_one(&sql).unwrap_err().contains("already exists"),
+            "{sql}"
+        );
+    }
+    db.execute_one("create schema a.b.c.d").unwrap();
+    assert!(db.execute_one("create table b.t(i int)").is_err());
+}
+
+#[test]
+fn nested_schema_resolution_prefers_catalog_and_reports_first_missing_parent() {
+    let mut db = Session::default();
+    db.execute(
+        "create schema side; create schema side.s;
+         attach ':memory:' as side; create schema memory.side.s.child",
+    )
+    .unwrap();
+    for (sql, message) in [
+        (
+            r#"create schema side."".x"#,
+            "Parser Error: Empty schema name not supported",
+        ),
+        (
+            r#"create schema memory.side."""#,
+            "Catalog Error: Empty Schema name not supported",
+        ),
+        (
+            "create schema side.s.child",
+            r#"Catalog Error: "s" is not a catalog or schema"#,
+        ),
+        (
+            "create schema if not exists side.s.child",
+            r#"Catalog Error: "s" is not a catalog or schema"#,
+        ),
+        (
+            "create schema memory.side.Missing.next.x",
+            "Catalog Error: Schema with name Missing does not exist!",
+        ),
+        (
+            "create schema if not exists memory.side.s.Missing.x",
+            "Catalog Error: Schema with name Missing does not exist!",
+        ),
+        (
+            "create schema memory.side.s.CHILD",
+            r#"Catalog Error: Schema with name "CHILD" already exists!"#,
+        ),
+        (
+            "create schema information_schema.child",
+            "Binder Error: Cannot create schema in system catalog",
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap_err(), message, "{sql}");
+    }
+    db.execute("create schema side.s; create schema side.s.child; use side")
+        .unwrap();
+    assert!(
+        db.execute_one("create schema s.child")
+            .unwrap_err()
+            .contains("already exists")
+    );
+}
+
+#[test]
+fn nested_schema_writes_share_the_target_snapshot() {
+    let mut db = Session::default();
+    db.execute(
+        "attach ':memory:' as d; begin; create schema d.p;
+                create schema d.p.c; create schema d.p.c.g; rollback;
+                begin; create schema d.p; create schema d.p.c; commit",
+    )
+    .unwrap();
+    let mut peer = db.connect();
+    db.execute("begin; create schema d.p.c.g; create schema d.p.c.g.x")
+        .unwrap();
+    peer.execute("use d; create schema p.c.g").unwrap();
+    assert!(db.execute_one("commit").is_err());
+    peer.execute_one("create schema p.c.g.x").unwrap();
 }

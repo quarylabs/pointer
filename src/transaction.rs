@@ -212,24 +212,39 @@ impl Session {
         Ok(Output::default())
     }
 
-    pub(super) fn run_statement(&mut self, stmt: Statement) -> Result<Output> {
+    fn schema_target(&self, parents: &mut Vec<String>, name: &str) -> Result<SharedCatalog> {
+        let system = || "Binder Error: Cannot create schema in system catalog".to_string();
+        if let Some(root) = parents.first() {
+            if root.eq_ignore_ascii_case("system") {
+                return Err(system());
+            }
+            if root.eq_ignore_ascii_case("temp") {
+                Catalog::default().schema_parent(&parents[1..])?;
+                return Err(format!(
+                    r#"Invalid Input Error: Cannot create non-temporary entry "{name}" in temporary catalog"#
+                ));
+            }
+            // A matching catalog wins even when its parent path is missing.
+            if let Some(target) = self.lookup_catalog(root) {
+                parents.remove(0);
+                return Ok(target);
+            }
+        }
+        let root = parents.first().map_or(name, String::as_str);
+        if root.eq_ignore_ascii_case("pg_catalog")
+            || root.eq_ignore_ascii_case("information_schema")
+        {
+            return Err(system());
+        }
+        Ok(self.active_catalog().clone())
+    }
+
+    pub(super) fn run_statement(&mut self, mut stmt: Statement) -> Result<Output> {
         let read = matches!(stmt, Statement::Read(_));
         if !read && !matches!(stmt, Statement::Threads(_)) {
             let active = self.active_catalog();
-            let target = match &stmt {
-                Statement::CreateSchema(Some(db), name, _) => {
-                    if db.eq_ignore_ascii_case("system") {
-                        return Err("Binder Error: Cannot create schema in system catalog".into());
-                    }
-                    if db.eq_ignore_ascii_case("temp") {
-                        return Err(format!(
-                            r#"Invalid Input Error: Cannot create non-temporary entry "{name}" in temporary catalog"#
-                        ));
-                    }
-                    self.lookup_catalog(db).ok_or_else(|| {
-                        format!(r#"Catalog Error: "{db}" is not a catalog or schema"#)
-                    })?
-                }
+            let target = match &mut stmt {
+                Statement::CreateSchema(parents, name, _) => self.schema_target(parents, name)?,
                 _ => active.clone(),
             };
             let local = Arc::ptr_eq(active, &target);

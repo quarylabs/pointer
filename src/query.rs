@@ -179,12 +179,27 @@ impl std::fmt::Display for TableName {
 }
 
 impl Catalog {
-    fn has_schema(&self, schema: &str) -> bool {
-        schema == "main" || self.schemas.contains(schema)
+    fn has_schema(&self, path: &[String]) -> bool {
+        matches!(path, [root] if root == "main") || self.schemas.contains(path)
+    }
+
+    pub(super) fn schema_parent(&self, parents: &[String]) -> Result<Vec<String>> {
+        let mut path = Vec::with_capacity(parents.len() + 1);
+        for parent in parents {
+            path.push(parent.to_ascii_lowercase());
+            if !self.has_schema(&path) {
+                return Err(if path.len() == 1 {
+                    format!(r#"Catalog Error: "{parent}" is not a catalog or schema"#)
+                } else {
+                    format!("Catalog Error: Schema with name {parent} does not exist!")
+                });
+            }
+        }
+        Ok(path)
     }
 
     fn creation_key(&self, mut name: TableName) -> Result<(TableName, String)> {
-        if !self.has_schema(&name.schema) {
+        if !self.has_schema(&[name.schema.to_string()]) {
             return Err(format!(
                 "Catalog Error: Schema with name {} does not exist!",
                 name.schema
@@ -197,7 +212,7 @@ impl Catalog {
 }
 
 pub(super) enum Statement {
-    CreateSchema(Option<String>, String, bool),
+    CreateSchema(Vec<String>, String, bool),
     Threads(Option<Expr>),
     Create(
         TableName,
@@ -979,13 +994,16 @@ impl Parser {
                 self.require("exists")?;
             }
             if schema {
-                let first = self.declared_name()?;
-                let (catalog, name) = if self.eat(Token::Period) {
-                    (Some(first), self.declared_name()?)
-                } else {
-                    (None, first)
-                };
-                return Ok(Statement::CreateSchema(catalog, name, if_missing));
+                let mut parents = Vec::new();
+                let mut name = self.declared_name()?;
+                while self.eat(Token::Period) {
+                    if name.is_empty() {
+                        return Err("Parser Error: Empty schema name not supported".into());
+                    }
+                    parents.push(name);
+                    name = self.declared_name()?;
+                }
+                return Ok(Statement::CreateSchema(parents, name, if_missing));
             }
             let name = self.declared_table()?;
             if self.keyword("as") {
@@ -1643,14 +1661,17 @@ impl Catalog {
             }
         }
         match stmt {
-            Statement::CreateSchema(catalog, name, if_missing) => {
-                let key = name.to_ascii_lowercase();
-                let system = matches!(key.as_str(), "information_schema" | "pg_catalog");
-                if system && catalog.is_none() {
-                    return Err("Binder Error: Cannot create schema in system catalog".into());
+            Statement::CreateSchema(parents, name, if_missing) => {
+                let mut path = self.schema_parent(&parents)?;
+                if name.is_empty() {
+                    return Err("Catalog Error: Empty Schema name not supported".into());
                 }
-                if !system && !self.has_schema(&key) {
-                    self.schemas.insert(key);
+                let key = name.to_ascii_lowercase();
+                let system = parents.is_empty()
+                    && matches!(key.as_str(), "information_schema" | "pg_catalog");
+                path.push(key);
+                if !system && !self.has_schema(&path) {
+                    self.schemas.insert(path);
                 } else if !if_missing {
                     return Err(format!(
                         "Catalog Error: Schema with name \"{name}\" already exists!"
