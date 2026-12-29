@@ -243,6 +243,11 @@ fn date_cast_validates_unpadded_clocks_and_utc_suffixes() {
         "12:00:00Zx",
         "12:00:00z",
         "1:2:.3Z",
+        "1:02:03+01:60",
+        "1:02:03-24:00",
+        "1:02:03+01:02:60",
+        "1:02:03+0160",
+        "1:02:03+010203",
     ] {
         let text = format!("2000-01-01 {clock}");
         assert_eq!(

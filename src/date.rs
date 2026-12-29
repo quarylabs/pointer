@@ -141,6 +141,26 @@ impl Date {
     }
 }
 
+fn valid_offset(zone: &str) -> bool {
+    let Some(body) = zone.strip_prefix(['+', '-']) else {
+        return false;
+    };
+    if !body.is_ascii() {
+        return false;
+    }
+    let mut fields = body.split(':');
+    let first = fields.next().unwrap();
+    let valid = |s: &str, max: u8| {
+        s.len() == 2
+            && s.bytes().all(|c| c.is_ascii_digit())
+            && s.parse::<u8>().is_ok_and(|v| v < max)
+    };
+    if body.len() == 4 && !body.contains(':') {
+        return valid(&body[..2], 24) && valid(&body[2..], 60);
+    }
+    valid(first, 24) && fields.clone().count() <= 2 && fields.all(|s| valid(s, 60))
+}
+
 // A DATE cast validates the clock but retains the original calendar day,
 // even at 24:00:00. Do not treat unsupported zones as conversion faults.
 fn validate_time(time: &str) -> Result<()> {
@@ -175,14 +195,7 @@ fn validate_time(time: &str) -> Result<()> {
         return Err(FORMAT);
     }
     if !zone.is_empty() && zone != "Z" {
-        let offset = zone.strip_prefix(['+', '-']).unwrap_or("");
-        let digits = offset.replace(':', "");
-        if matches!(digits.len(), 2 | 4 | 6)
-            && digits.bytes().all(|b| b.is_ascii_digit())
-            && offset
-                .split(':')
-                .all(|part| part.len() == 2 || !offset.contains(':'))
-        {
+        if valid_offset(zone) {
             return Err("unsupported DATE time zone".into());
         }
         return Err(FORMAT);
