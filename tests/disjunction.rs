@@ -89,6 +89,6 @@ fn describe_preserves_or_in_boolean_defaults() {
     let rows = db.execute_one("describe t").unwrap().rows;
     assert_eq!(
         rows[0][4],
-        Text("(FALSE OR (NOT (4 BETWEEN 1 AND 3)))".into())
+        Text("(false OR (NOT (4 BETWEEN 1 AND 3)))".into())
     );
 }
