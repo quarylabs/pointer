@@ -77,6 +77,8 @@ pub(super) enum ListFn {
     Slice { open_start: bool, open_end: bool },
     Length,
     Contains,
+    HasAny,
+    HasAll,
     Position,
     Append,
     Prepend,
@@ -113,6 +115,8 @@ impl Parser {
                         "range" => ListFn::Range,
                         "generate_series" => ListFn::GenerateSeries,
                         "array_length" => ListFn::Length,
+                        "list_has_any" | "array_has_any" => ListFn::HasAny,
+                        "list_has_all" | "array_has_all" => ListFn::HasAll,
                         "list_contains" | "list_has" | "array_contains" | "array_has" => {
                             ListFn::Contains
                         }
@@ -199,6 +203,19 @@ impl Expr {
     }
 }
 
+fn membership_type(a: Type, b: Type) -> Type {
+    match (a, b) {
+        (Type::List(..), Type::List(..)) => {
+            membership_type(a.child().unwrap(), b.child().unwrap()).list()
+        }
+        (Type::Bool, t) | (t, Type::Bool) if t.integer() => t,
+        (Type::Float, t) | (t, Type::Float) if t.integer() || matches!(t, Type::Decimal(..)) => {
+            Type::Float
+        }
+        _ => a.common(b),
+    }
+}
+
 impl ListFn {
     pub(super) fn bind(self, args: &mut [Expr], columns: &[Type]) -> Result<Type> {
         use ListFn::*;
@@ -259,6 +276,23 @@ impl ListFn {
                 return Err("list depth limit".into());
             }
             return Ok(ty);
+        }
+        if matches!(self, HasAny | HasAll) {
+            use super::value::Leaf;
+            let ty = membership_type(types[0], types[1]);
+            if ty != Type::Null {
+                ty.child()?;
+            }
+            for (arg, input) in args.iter_mut().zip(types) {
+                if input != ty {
+                    // The existing BOOLEAN cast supports unsigned integers directly.
+                    if let Type::List(Leaf::Bool, depth) = input {
+                        arg.coerce(Type::List(Leaf::UTinyInt, depth));
+                    }
+                    arg.coerce(ty);
+                }
+            }
+            return Ok(Type::Bool);
         }
         if matches!(self, Concat | Pipe) {
             let ty = types.into_iter().fold(Type::Null, Type::common);
@@ -326,6 +360,29 @@ impl ListFn {
         match self {
             Range | GenerateSeries => return range(&values, matches!(self, GenerateSeries), ty),
             Pack => return List::build(ty, values),
+            HasAny | HasAll => {
+                use super::query::GroupKey;
+                use std::collections::HashSet;
+                if values.contains(&Null) {
+                    return Ok(Null);
+                }
+                let [Value::List(left), Value::List(right)] = values.as_slice() else {
+                    return Err("expected two lists".into());
+                };
+                let keys: HashSet<_> = left
+                    .values
+                    .iter()
+                    .filter(|v| **v != Null)
+                    .map(GroupKey::new)
+                    .collect();
+                let mut probes = right.values.iter().filter(|v| **v != Null);
+                let contains = |v: &Value| keys.contains(&GroupKey::new(v));
+                return Ok(Bool(if matches!(self, HasAll) {
+                    probes.all(contains)
+                } else {
+                    probes.any(contains)
+                }));
+            }
             Concat | Pipe => {
                 if ty == Type::Null || (matches!(self, Pipe) && values.contains(&Null)) {
                     return Ok(Null);

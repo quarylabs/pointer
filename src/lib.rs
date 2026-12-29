@@ -356,7 +356,11 @@ impl Parser {
                     | Token::Gt
                     | Token::LtEq
                     | Token::GtEq => 3,
-                    Token::StringConcat | Token::CaretAt => 4,
+                    Token::StringConcat
+                    | Token::CaretAt
+                    | Token::Overlap
+                    | Token::AtArrow
+                    | Token::ArrowAt => 4,
                     Token::Plus | Token::Minus => 5,
                     Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
                     Token::Caret => 7,
@@ -372,6 +376,9 @@ impl Parser {
                     Token::Caret => Expr::Numeric(NumericFn::Pow, vec![left, right], Type::Null),
                     Token::CaretAt => Expr::TextCall(TextFn::Prefix, vec![left, right]),
                     Token::StringConcat => Expr::TextCall(TextFn::Concat, vec![left, right]),
+                    Token::Overlap => Expr::ListCall(ListFn::HasAny, vec![left, right], Type::Null),
+                    Token::AtArrow => Expr::ListCall(ListFn::HasAll, vec![left, right], Type::Null),
+                    Token::ArrowAt => Expr::ListCall(ListFn::HasAll, vec![right, left], Type::Null),
                     _ => Expr::Binary(Box::new(left), op, Box::new(right)),
                 };
             }
