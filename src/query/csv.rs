@@ -102,8 +102,41 @@ impl Parser {
 
 type Record = Vec<Option<String>>;
 
+const DELIMITERS: [char; 4] = [',', ';', '|', '\t'];
+
 impl Scan {
-    fn records(&self, input: &str, delim: char) -> Result<(usize, Vec<Record>)> {
+    fn records(&self, input: &str) -> Result<(usize, Vec<Record>)> {
+        let delim = self.delimiter.unwrap_or_else(|| detect_delimiter(input));
+        let result = self.scan_records(input, delim, false);
+        if result.is_ok() || self.delimiter.is_some() {
+            return result;
+        }
+        // Prefer a consistent dialect that preserves every record over one
+        // that treats the first single-field record as a preamble.
+        for preamble in [false, true] {
+            if preamble && (self.header == Some(true) || self.skip != 0 || !self.columns.is_empty())
+            {
+                break;
+            }
+            for candidate in DELIMITERS {
+                if (preamble || candidate != delim)
+                    && let Ok((0, rows)) = self.scan_records(input, candidate, preamble)
+                    && rows.len() >= 2
+                    && rows[0].len() > 1
+                {
+                    return Ok((0, rows));
+                }
+            }
+        }
+        result
+    }
+
+    fn scan_records(
+        &self,
+        input: &str,
+        delim: char,
+        mut preamble: bool,
+    ) -> Result<(usize, Vec<Record>)> {
         let mut leading_blanks = 0;
         let mut chars = input.chars().peekable();
         let mut records: Vec<Record> = Vec::new();
@@ -151,6 +184,16 @@ impl Scan {
                 }
                 break;
             }
+            if preamble {
+                if blank {
+                    continue;
+                }
+                preamble = false;
+                if row.len() != 1 {
+                    return Err("expected single-field CSV preamble".into());
+                }
+                continue;
+            }
             if !blank || self.columns.len() == 1 || records.first().is_some_and(|r| r.len() == 1) {
                 if records
                     .first()
@@ -197,8 +240,7 @@ impl Scan {
                 rest
             };
         }
-        let delim = self.delimiter.unwrap_or_else(|| detect_delimiter(input));
-        let (leading_blanks, records) = self.records(input, delim)?;
+        let (leading_blanks, records) = self.records(input)?;
         if records.is_empty() && !self.columns.is_empty() && self.header != Some(true) {
             return Ok(self.declared_schema());
         }
@@ -332,7 +374,7 @@ fn detect_delimiter(input: &str) -> char {
     for c in chars {
         match c {
             '\r' | '\n' => break,
-            ',' | ';' | '|' | '\t' => return c,
+            c if DELIMITERS.contains(&c) => return c,
             _ => {}
         }
     }

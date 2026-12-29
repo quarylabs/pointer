@@ -246,9 +246,15 @@ columns. Invalid input and unsupported options are errors, not skipped rows.
 doubled escapes, embedded newlines, and the options `header`, `delim`
 (`sep`, `delimiter`), `skip` (physical lines), `nullstr`, `allow_quoted_nulls`,
 `all_varchar`, `columns={'id':'int','name':'varchar'}` and `auto_detect`.
-Detection is approximate: first unquoted comma, semicolon, pipe or tab
-on the first nonempty line, an all-text/null first row as header, then
-whole-column INT, DOUBLE, BOOLEAN or VARCHAR inference. Wider integers
+Detection starts with the first unquoted comma, semicolon, pipe or tab
+in the first nonempty record. At most one space can precede an opening
+quote. If scanning fails without a specified delimiter, detection retries
+other separators before skipping any records. Without a schema, positive
+skip or forced header, it can recognize a single-field preamble
+followed by at least two consistent multi-column records. This is not
+DuckDB's full dialect search. Header inference treats an all-text/null
+first row as a header, followed by whole-column INT, DOUBLE, BOOLEAN
+or VARCHAR inference. Wider integers
 and dates remain text. Use explicit options for ambiguous inputs.
 
 The scorer inventories every .test and .test_slow recursively and checks the
