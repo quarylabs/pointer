@@ -13,33 +13,26 @@ use parquet::{
 use std::io::Write;
 
 impl Parser {
-    fn parquet_copy(&mut self, destination: &str) -> Result<Command> {
+    fn parquet_copy(&mut self) -> Result<(Command, String, bool)> {
         self.require("copy")?;
         self.expect(Token::LParen)?;
-        let command = self.sql_command()?;
+        let command = self.command()?;
         self.expect(Token::RParen)?;
         self.require("to")?;
         let Some(Token::SingleQuotedString(target)) = self.tokens.next() else {
             return Err("expected a quoted COPY destination".into());
         };
-        if target.is_empty() || target != destination {
-            return Err("unbound COPY destination".into());
-        }
-        if self.eat(Token::LParen) {
+        let explicit_format = self.eat(Token::LParen);
+        if explicit_format {
             self.require("format")?;
             self.require("parquet")?;
             self.expect(Token::RParen)?;
-        } else if !target
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("parquet"))
-        {
-            return Err("expected FORMAT PARQUET or a .parquet destination".into());
         }
         self.eat(Token::SemiColon);
         if self.peek() != &Token::EOF {
             return Err("expected exactly one COPY statement".into());
         }
-        Ok(command)
+        Ok((command, target, explicit_format))
     }
 }
 
@@ -55,7 +48,19 @@ impl Session {
         if !sink.is_empty() {
             return Err("COPY requires an empty output buffer".into());
         }
-        let command = Parser::from_sql(sql)?.parquet_copy(destination)?;
+        let (command, target, explicit_format) = Parser::from_sql(sql)
+            .and_then(|mut parser| parser.parquet_copy())
+            .inspect_err(|_| self.abort())?;
+        if target.is_empty() || target != destination {
+            return Err("unbound COPY destination".into());
+        }
+        if !explicit_format
+            && !target
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("parquet"))
+        {
+            return Err("expected FORMAT PARQUET or a .parquet destination".into());
+        }
         let mut bytes = Vec::new();
         let count = self.write_parquet(command, &mut bytes)?;
         *sink = bytes;

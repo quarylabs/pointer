@@ -193,16 +193,28 @@ fn rejecting_non_queries_does_not_abort_pending_writes() {
 #[test]
 fn copy_query_failure_aborts_pending_writes_and_blocks_further_exports() {
     let mut db = Session::default();
-    db.execute("create table t(i int); begin; insert into t values (42)")
-        .unwrap();
-    let mut bytes = Vec::new();
-    for query in ["select i from missing", "select i from t"] {
+    db.execute_one("create table t(i int)").unwrap();
+    for query in [
+        "select i from missing",
+        "select 1 +",
+        "select 'unterminated",
+    ] {
+        db.execute("begin; insert into t values (42)").unwrap();
+        let mut bytes = Vec::new();
         let sql = format!("copy ({query}) to 'x.parquet'");
         assert!(db.copy_to_parquet(&sql, "x.parquet", &mut bytes).is_err());
+        assert!(
+            db.copy_to_parquet(
+                "copy (select i from t) to 'x.parquet'",
+                "x.parquet",
+                &mut bytes
+            )
+            .is_err()
+        );
         assert!(bytes.is_empty());
+        db.execute_one("commit").unwrap();
+        assert!(db.execute_one("from t").unwrap().rows.is_empty());
     }
-    db.execute_one("commit").unwrap();
-    assert!(db.execute_one("from t").unwrap().rows.is_empty());
 }
 
 #[test]
