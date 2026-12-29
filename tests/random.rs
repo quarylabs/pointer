@@ -1,0 +1,100 @@
+use pointer::{Session, Value::*};
+
+// Exact DOUBLE values from DuckDB 0a7e8df597, threads=1.
+#[test]
+fn one_stream_per_expression_not_per_row() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "set threads=1; select setseed(0.42);
+         select random(), random() from range(3);
+         select random();
+         select setseed(0.42);
+         select setseed(1), random();
+         select random()",
+        )
+        .unwrap();
+    assert_eq!(batch[1].rows, [vec![Null]]);
+    assert_eq!(
+        batch[2].rows,
+        [
+            vec![Real(0.747204143391125), Real(0.44176862017860546)],
+            vec![Real(0.6736244023239688), Real(0.329703331670152)],
+            vec![Real(0.6039073183711521), Real(0.4871374818343004)],
+        ]
+    );
+    assert_eq!(batch[3].rows, [vec![Real(0.18256470778688086)]]);
+    assert_eq!(batch[5].rows, [vec![Null, Real(0.747204143391125)]]);
+    assert_eq!(batch[6].rows, [vec![Real(0.3813766623476982)]]);
+}
+
+#[test]
+fn seed_belongs_to_the_connection_not_the_catalog_or_transaction() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("select setseed(0.42); prepare r as select random()")
+        .unwrap();
+    b.execute("prepare s as select setseed(?); execute s(-1)")
+        .unwrap();
+    a.execute_one("begin").unwrap();
+    assert_eq!(
+        a.execute_one("execute r").unwrap().rows,
+        [vec![Real(0.747204143391125)]]
+    );
+    a.execute_one("rollback").unwrap();
+    assert_eq!(
+        b.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.8060448097461073)]]
+    );
+    assert_eq!(
+        a.execute_one("execute r").unwrap().rows,
+        [vec![Real(0.44176862017860546)]]
+    );
+}
+
+#[test]
+fn last_seed_wins_and_null_does_not_reset() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "select setseed(a) from (values (-0.1),(0.0),(0.1)) t(a);
+         select setseed(null); select random()",
+        )
+        .unwrap();
+    assert_eq!(batch[0].rows, [vec![Null], vec![Null], vec![Null]]);
+    assert_eq!(batch[1].rows, [vec![Null]]);
+    assert_eq!(batch[2].rows, [vec![Real(0.2729035806672899)]]);
+}
+
+#[test]
+fn invalid_calls_do_not_reset_the_stream() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0)").unwrap();
+    for arg in [
+        "1.1",
+        "-1.1",
+        "'NaN'::double",
+        "'inf'::double",
+        "'-inf'::double",
+    ] {
+        let error = db
+            .execute_one(&format!("select setseed({arg})"))
+            .unwrap_err();
+        assert!(error.contains("between -1.0 and 1.0"), "{error}");
+    }
+    for sql in [
+        "select random(1)",
+        "select setseed()",
+        "select setseed(1,2)",
+        "select setseed(true)",
+        "select setseed('bad')",
+        "select setseed('0.42'::varchar)",
+        "create table t(a double default random())",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.31631418908424774)]]
+    );
+}

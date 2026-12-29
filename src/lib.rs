@@ -3,6 +3,7 @@ use conditional::Case;
 mod like;
 mod prepared;
 mod query;
+mod random;
 mod regexp;
 mod threads;
 mod transaction;
@@ -32,6 +33,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    random: random::Connection,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
@@ -50,6 +52,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    random: random::Connection,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -155,6 +158,13 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
+        } else if self.function("random") {
+            self.expect(Token::RParen)?;
+            Expr::Random(Box::new(random::Stream::new(self.random.clone())))
+        } else if self.function("setseed") {
+            let seed = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::SetSeed(self.random.clone(), Box::new(seed))
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -309,6 +319,8 @@ impl Binding {
 }
 
 enum Expr {
+    Random(Box<random::Stream>),
+    SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
@@ -345,6 +357,8 @@ impl Expr {
             Self::Slot(i) => *i == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
+            Self::Random(_) => true,
+            Self::SetSeed(_, seed) => seed.depends_only_on(slot),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
@@ -367,6 +381,17 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::Random(stream) => stream.bind(),
+            Self::SetSeed(_, seed) => {
+                seed.bind_scope(names, aliases, offset, input_width, columns)?;
+                let ty = seed.ty(columns);
+                if !(ty.integer()
+                    || matches!(ty, Type::Null | Type::Double | Type::Float)
+                    || matches!(**seed, Self::Literal(Value::Text(_))))
+                {
+                    return Err("setseed expects a DOUBLE".into());
+                }
+            }
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -436,6 +461,8 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
+            Self::Random(_) => Type::Double,
+            Self::SetSeed(..) => Type::Null,
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
@@ -609,6 +636,8 @@ impl Expr {
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::Random(stream) => Ok(stream.draw()),
+            Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
             Self::Between(args) => {
@@ -665,12 +694,13 @@ impl Session {
         }
         self.run(statements.remove(0))
     }
-    fn parse(sql: &str) -> Result<Vec<Command>> {
+    fn parse(&self, sql: &str) -> Result<Vec<Command>> {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
             .tokenize()
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
+            random: self.random.clone(),
             tokens: tokens.into_iter(),
             ..Default::default()
         };
