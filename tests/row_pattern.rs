@@ -236,3 +236,14 @@ fn bounded_text_and_repetition_guards() {
         assert_eq!(out.is_ok(), size == 64);
     }
 }
+
+#[test]
+fn end_only_pattern_has_no_scoped_measure_variables() {
+    let err = Session::default()
+        .execute_one("from range(1) t(i) match_recognize(order by i measures A.i as x pattern($))")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unknown pattern variable"),
+        "{err}"
+    );
+}

@@ -385,7 +385,11 @@ impl Pattern {
                 match m {
                     Measure::Scoped(s, n) => {
                         let j = slot(&input, n)?;
-                        if s.eq_ignore_ascii_case(&self.symbols[0]) {
+                        if self
+                            .symbols
+                            .first()
+                            .is_some_and(|v| v.eq_ignore_ascii_case(s))
+                        {
                             if self.definitions.len() == 1 {
                                 Field::Input(j)
                             } else {
