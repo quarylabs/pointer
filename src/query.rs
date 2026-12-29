@@ -1609,6 +1609,7 @@ impl Catalog {
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
+                    // VALUES starts from SQLNULL, so even the first literal resolves to a type.
                     let mut types = vec![super::InferredType::Typed(Type::Null); width];
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
@@ -1626,7 +1627,7 @@ impl Catalog {
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.include(&expr, &[]);
+                            *ty = ty.combine(super::InferredType::of(&expr, &[]));
                         }
                     }
                     Table {

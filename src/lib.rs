@@ -276,13 +276,15 @@ enum InferredType {
 }
 
 impl InferredType {
-    fn include(self, expr: &Expr, columns: &[Type]) -> Self {
-        let next = match expr {
+    fn of(expr: &Expr, columns: &[Type]) -> Self {
+        match expr {
             Expr::Literal(Value::Int(n)) => Self::Literal(*n),
             _ => Self::Typed(expr.ty(columns)),
-        };
+        }
+    }
+
+    fn combine(self, next: Self) -> Self {
         match (self, next) {
-            (Self::Typed(Type::Null), t) | (t, Self::Typed(Type::Null)) => t,
             (Self::Literal(n), Self::Typed(t)) | (Self::Typed(t), Self::Literal(n))
                 if matches!(t, Type::TinyInt | Type::SmallInt) && Value::Int(n).cast(t).is_ok() =>
             {

@@ -86,7 +86,8 @@ sums use checked HUGEINT. Floating sums and all products use DOUBLE.
 Integer literals start at INT and widen as needed. In integer arithmetic a
 literal that fits a TINYINT or SMALLINT operand adopts its width, unlike
 an explicit INT cast. CASE, COALESCE and VALUES also distinguish fitting
-literals from typed integers during type inference. BOOLEAN-to-integer
+literals from typed integers during type inference. In VALUES a leading
+integer literal resolves to INT before later rows are considered. BOOLEAN-to-integer
 and integer-to-BOOLEAN casts are not supported. Integer arithmetic checks overflow
 at the wider operand width; integer comparisons and grouping stay exact.
 

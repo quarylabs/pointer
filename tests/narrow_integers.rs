@@ -6,7 +6,7 @@ fn narrow_casts_check_bounds_after_rounding() {
     assert_eq!(
         db.execute_one(
             "select (-128)::int1, '126.5'::tinyint, (-32768)::int2, 32767::short,
-                    2.5::int16, 128::int8, null::tinyint, concat((-12)::tinyint, 3::smallint)"
+                    2.5::double::int16, 128::int8, null::tinyint, concat((-12)::tinyint, 3::smallint)"
         )
         .unwrap()
         .rows,
@@ -120,7 +120,7 @@ fn conditional_and_values_literals_adopt_narrow_widths() {
     for sql in [
         "select coalesce(127::tinyint, 0) + 1",
         "select if(true, 32767::smallint, 0) + 1",
-        "select x+1 from (values (0),(127::tinyint)) t(x)",
+        "select x+1 from (values (127::tinyint),(0)) t(x)",
     ] {
         assert_eq!(
             db.execute_one(sql).unwrap_err(),
@@ -132,10 +132,7 @@ fn conditional_and_values_literals_adopt_narrow_widths() {
         db.execute_one("values (0, 0, 0::int), (1::tinyint, 1::smallint, 1::tinyint)")
             .unwrap()
             .rows,
-        [
-            vec![TinyInt(0), SmallInt(0), Int(0)],
-            vec![TinyInt(1), SmallInt(1), Int(1)]
-        ]
+        [vec![Int(0), Int(0), Int(0)], vec![Int(1), Int(1), Int(1)]]
     );
     assert_eq!(
         db.execute_one("select coalesce(1::tinyint, 128), if(false, 2::smallint, 3)")
@@ -167,5 +164,28 @@ fn derived_columns_widen_before_arithmetic() {
         .unwrap()
         .rows,
         [vec![SmallInt(1)], vec![SmallInt(2)]]
+    );
+}
+
+#[test]
+fn leading_literals_in_values_resolve_before_later_narrow_rows() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select x+1 from (values (0),(127::tinyint)) t(x)")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(128)]]
+    );
+    assert_eq!(
+        db.execute_one("select x+1 from (values (null),(0),(32767::smallint)) t(x)")
+            .unwrap()
+            .rows,
+        [vec![Null], vec![Int(1)], vec![Int(32768)]]
+    );
+    assert_eq!(
+        db.execute_one("select coalesce(null,0,127::tinyint), coalesce(0,127::tinyint)")
+            .unwrap()
+            .rows,
+        [vec![Int(0), TinyInt(0)]]
     );
 }

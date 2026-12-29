@@ -119,9 +119,9 @@ pub(super) fn result_type<'a>(
     columns: &[Type],
 ) -> Result<Type> {
     let ty = args
-        .fold(super::InferredType::Typed(Type::Null), |ty, x| {
-            ty.include(x, columns)
-        })
+        .map(|x| super::InferredType::of(x, columns))
+        .reduce(super::InferredType::combine)
+        .unwrap_or(super::InferredType::Typed(Type::Null))
         .resolve();
     if ty == Type::Mixed {
         return Err("incompatible conditional result types".into());
