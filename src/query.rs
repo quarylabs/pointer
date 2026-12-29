@@ -168,14 +168,20 @@ pub(super) struct Table {
 
 #[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) struct TableName {
-    schema: Box<str>,
+    schema: Box<[String]>,
     table: Box<str>,
+}
+
+impl TableName {
+    fn in_main(&self) -> bool {
+        matches!(self.schema.as_ref(), [root] if root == "main")
+    }
 }
 
 impl std::fmt::Display for TableName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.schema.as_ref() != "main" {
-            write!(f, "{}.", self.schema)?;
+        if !self.in_main() {
+            write!(f, "{}.", self.schema.join("."))?;
         }
         f.write_str(&self.table)
     }
@@ -202,10 +208,10 @@ impl Catalog {
     }
 
     fn creation_key(&self, mut name: TableName) -> Result<(TableName, String)> {
-        if !self.has_schema(&[name.schema.to_string()]) {
+        if !self.has_schema(&name.schema) {
             return Err(format!(
                 "Catalog Error: Schema with name {} does not exist!",
-                name.schema
+                name.schema.join(".")
             ));
         }
         let folded = name.table.to_ascii_lowercase();
@@ -754,7 +760,7 @@ struct Source {
     columns: Vec<String>,
 }
 impl Source {
-    fn schema(&self) -> Option<&str> {
+    fn schema(&self) -> Option<&[String]> {
         match &self.relation {
             Relation::Table(name) if self.alias.is_none() => Some(&name.schema),
             _ => None,
@@ -965,15 +971,32 @@ impl Parser {
             Ok(None)
         }
     }
+    fn declared_path(&mut self) -> Result<(Vec<String>, String)> {
+        let mut parents = Vec::new();
+        let mut name = self.declared_name()?;
+        while self.eat(Token::Period) {
+            if name.is_empty() {
+                return Err("Parser Error: Empty schema name not supported".into());
+            }
+            parents.push(name);
+            name = self.declared_name()?;
+        }
+        Ok((parents, name))
+    }
+
     fn declared_table(&mut self) -> Result<TableName> {
-        let first = self.declared_name()?;
-        let (schema, table) = if self.eat(Token::Period) {
-            (first.to_ascii_lowercase().into(), self.declared_name()?)
-        } else {
-            ("main".into(), first)
-        };
+        let (mut schema, table) = self.declared_path()?;
+        if schema.is_empty() {
+            schema.push("main".into());
+        }
+        for part in &mut schema {
+            part.make_ascii_lowercase();
+        }
+        if schema.len() > 1 {
+            self.nested_table_roots.push(schema[0].clone());
+        }
         Ok(TableName {
-            schema,
+            schema: schema.into(),
             table: table.into(),
         })
     }
@@ -997,15 +1020,7 @@ impl Parser {
                 self.require("exists")?;
             }
             if schema {
-                let mut parents = Vec::new();
-                let mut name = self.declared_name()?;
-                while self.eat(Token::Period) {
-                    if name.is_empty() {
-                        return Err("Parser Error: Empty schema name not supported".into());
-                    }
-                    parents.push(name);
-                    name = self.declared_name()?;
-                }
+                let (parents, name) = self.declared_path()?;
                 return Ok(Statement::CreateSchema(parents, name, if_missing));
             }
             let name = self.declared_table()?;

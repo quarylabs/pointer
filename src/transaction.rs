@@ -11,10 +11,11 @@ pub(super) enum Command {
     Commit,
     Rollback,
     Sql(
-        Action,
+        Box<Action>,
         Option<Arc<std::sync::OnceLock<i32>>>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Vec<Lookup>,
+        Vec<String>,
     ),
 }
 
@@ -44,10 +45,11 @@ impl Parser {
 
     pub(super) fn sql_command(&mut self) -> Result<Command> {
         Ok(Command::Sql(
-            self.action()?,
+            Box::new(self.action()?),
             self.current_threads.take(),
             self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
+            std::mem::take(&mut self.nested_table_roots),
         ))
     }
 }
@@ -241,9 +243,19 @@ impl Session {
                     }
                 }
             }
-            Command::Sql(action, current_threads, current_null_order, lookups) => {
+            Command::Sql(action, current_threads, current_null_order, lookups, roots) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
+                }
+                // A catalog shadows a nested schema even when the target is missing.
+                // Never redirect unsupported catalog-qualified writes to a local table.
+                for root in roots {
+                    if self.lookup_catalog(&root).is_some() {
+                        self.abort();
+                        return Err(format!(
+                            "catalog-qualified table names are unsupported: {root}"
+                        ));
+                    }
                 }
                 // Batches parse up front, but settings are stable only within a statement.
                 if let Some(value) = current_null_order {
@@ -253,7 +265,7 @@ impl Session {
                     value.get_or_init(|| self.active_catalog().lock().unwrap().threads.count());
                 }
                 return self
-                    .execute_action(action, lookups)
+                    .execute_action(*action, lookups)
                     .inspect_err(|_| self.abort());
             }
         }
