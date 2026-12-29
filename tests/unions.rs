@@ -133,3 +133,20 @@ fn nested_casts_keep_null_member_types() {
         [["i", "i", "s"]]
     );
 }
+
+#[test]
+fn altering_to_union_rebinds_typed_and_bare_null_defaults() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(k int, a int default null::int, b int default null);
+        insert into t(k) values (1);
+        alter table t alter column a type union(i int,s varchar);
+        alter table t alter column b type union(i int,s varchar);
+        insert into t(k) values (2)",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut db, "select union_tag(a), union_tag(b) from t"),
+        [["i", "i"], ["i", "NULL"]]
+    );
+}

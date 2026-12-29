@@ -76,6 +76,17 @@ struct Parser {
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
+    fn from_sql(sql: &str) -> Result<Self> {
+        let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
+            .tokenize()
+            .map_err(|e| e.to_string())?;
+        tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+        Ok(Self {
+            tokens: tokens.into_iter(),
+            ..Default::default()
+        })
+    }
+
     fn peek(&self) -> &Token {
         self.tokens.as_slice().first().unwrap_or(&Token::EOF)
     }
@@ -1203,14 +1214,7 @@ impl Session {
         self.run(statements.remove(0))
     }
     fn parse(sql: &str) -> Result<Vec<Command>> {
-        let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
-            .tokenize()
-            .map_err(|e| e.to_string())?;
-        tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
-        let mut parser = Parser {
-            tokens: tokens.into_iter(),
-            ..Default::default()
-        };
+        let mut parser = Parser::from_sql(sql)?;
         let mut results = vec![];
         while parser.peek() != &Token::EOF {
             if parser.eat(Token::SemiColon) {

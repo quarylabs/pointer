@@ -822,7 +822,21 @@ impl Catalog {
                 if stored.constraints.iter().any(|key| key.indexes(i)) {
                     return Err("cannot change type of a key column".into());
                 }
-                stored.defaults[i].clone().cast(ty.clone())?;
+                // The stored value alone cannot distinguish DEFAULT NULL
+                // from DEFAULT NULL::INT when a new UNION needs a tag.
+                let rebound = if matches!(ty, Type::Union(_))
+                    && let Some(sql) = &stored.default_sql[i]
+                {
+                    let mut parser = Parser::from_sql(sql)?;
+                    let default = parser.expr(0, 0)?;
+                    if parser.peek() != &Token::EOF {
+                        return Err("invalid column default".into());
+                    }
+                    Some(default_value(Some(default), ty.clone())?.0)
+                } else {
+                    stored.defaults[i].clone().cast(ty.clone())?;
+                    None
+                };
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.assign_union(&ty);
                 expr.bind(&stored.bindings(&name), &stored.table.types)?;
@@ -841,6 +855,9 @@ impl Catalog {
                 }
                 for (row, value) in rows.iter_mut().zip(values) {
                     row[i] = value;
+                }
+                if let Some(default) = rebound {
+                    stored.defaults[i] = default;
                 }
                 stored.table.types[i] = ty;
             }
