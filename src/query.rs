@@ -173,6 +173,16 @@ pub(super) struct TableName {
 }
 
 impl TableName {
+    fn qualifier(&self, alias: Option<&str>) -> crate::Qualifier {
+        match alias {
+            Some(alias) => crate::Qualifier::local(alias),
+            None => crate::Qualifier {
+                schema: Some(self.schema.clone()),
+                table: self.table.clone(),
+            },
+        }
+    }
+
     fn in_main(&self) -> bool {
         matches!(self.schema.as_ref(), [root] if root == "main")
     }
@@ -1789,7 +1799,7 @@ impl Catalog {
                     updates,
                     output,
                 } = table.prepare_insert(
-                    alias.as_deref().unwrap_or(&name.table),
+                    &name.qualifier(alias.as_deref()),
                     columns,
                     data,
                     conflict,

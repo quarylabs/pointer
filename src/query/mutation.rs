@@ -63,14 +63,17 @@ struct Projection {
 }
 
 impl Projection {
-    fn bind(table: &StoredTable, name: &str, items: Vec<Returning>) -> Result<Self> {
+    fn bind(table: &StoredTable, name: &crate::Qualifier, items: Vec<Returning>) -> Result<Self> {
         let mut result = Output::default();
         let mut exprs = vec![];
         let mut bindings = None;
         for item in items {
             match item {
                 Returning::Star(qualifier) => {
-                    if qualifier.as_deref().is_some_and(|q| q != name) {
+                    if qualifier
+                        .as_deref()
+                        .is_some_and(|q| q != name.table.as_ref())
+                    {
                         return Err("unknown table in RETURNING".into());
                     }
                     result.names.extend_from_slice(&table.column_names);
@@ -82,7 +85,7 @@ impl Projection {
                         _ => format!("expr{}", exprs.len()),
                     }));
                     expr.bind(
-                        bindings.get_or_insert_with(|| table.bindings(name)),
+                        bindings.get_or_insert_with(|| table.qualified_bindings(name.clone())),
                         &table.table.types,
                     )?;
                     exprs.push(expr);
@@ -347,7 +350,7 @@ impl StoredTable {
 
     pub(super) fn prepare_insert(
         &self,
-        name: &str,
+        name: &crate::Qualifier,
         columns: Option<Vec<String>>,
         mut data: Output,
         conflict: Option<Box<ConflictClause>>,
@@ -406,16 +409,6 @@ impl StoredTable {
 
     fn bindings(&self, name: &str) -> Vec<crate::Binding> {
         self.qualified_bindings(crate::Qualifier::local(name))
-    }
-
-    fn target_bindings(&self, name: &TableName, alias: Option<&str>) -> Vec<crate::Binding> {
-        match alias {
-            Some(alias) => self.bindings(alias),
-            None => self.qualified_bindings(crate::Qualifier {
-                schema: Some(name.schema.clone()),
-                table: name.table.clone(),
-            }),
-        }
     }
 
     fn qualified_bindings(&self, qualifier: crate::Qualifier) -> Vec<crate::Binding> {
@@ -499,16 +492,18 @@ impl StoredTable {
         tail: &[crate::Row],
     ) -> Result<Edit> {
         Ok(match change {
-            Mutation::Delete(filter, _) => {
-                Edit::Delete(self.matching_rows(&self.target_bindings(name, None), filter, tail)?)
-            }
+            Mutation::Delete(filter, _) => Edit::Delete(self.matching_rows(
+                &self.qualified_bindings(name.qualifier(None)),
+                filter,
+                tail,
+            )?),
             Mutation::Update {
                 assignments,
                 alias,
                 filter,
                 ..
             } => {
-                let bindings = self.target_bindings(name, alias.as_deref());
+                let bindings = self.qualified_bindings(name.qualifier(alias.as_deref()));
                 let mut updates = vec![];
                 for (col, mut expr) in assignments {
                     let slot = self.slot(&col)?;
@@ -624,7 +619,7 @@ impl PendingAppend {
     pub(super) fn stage(&mut self, catalog: &Catalog, change: Mutation) -> Result<Output> {
         let table = &catalog.tables[&self.name];
         let edit = table.prepare_edit(&self.name, change, &self.rows)?;
-        let mut projection = Projection::bind(table, &self.name.table, vec![])?;
+        let mut projection = Projection::bind(table, &self.name.qualifier(None), vec![])?;
         match &edit {
             Edit::Delete(indices) | Edit::Update { indices, .. } => {
                 projection.set_count(indices.len())?
@@ -679,9 +674,10 @@ impl Catalog {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
-                let mut projection = Projection::bind(stored, &name.table, returning)?;
+                let target = name.qualifier(None);
+                let mut projection = Projection::bind(stored, &target, returning)?;
                 let indices =
-                    stored.matching_rows(&stored.target_bindings(&name, None), filter, &[])?;
+                    stored.matching_rows(&stored.qualified_bindings(target), filter, &[])?;
                 projection.set_count(indices.len())?;
                 if !projection.exprs.is_empty() {
                     for &i in &indices {
@@ -698,9 +694,9 @@ impl Catalog {
                 returning,
                 ..
             } => {
-                let target = alias.as_deref().unwrap_or(&name.table);
-                let mut projection = Projection::bind(stored, target, returning)?;
-                let mut bindings = stored.target_bindings(&name, alias.as_deref());
+                let target = name.qualifier(alias.as_deref());
+                let mut projection = Projection::bind(stored, &target, returning)?;
+                let mut bindings = stored.qualified_bindings(target);
                 let mut columns = stored.table.types.clone();
                 if let Some(input) = &source {
                     let width = bindings.len();

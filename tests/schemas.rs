@@ -471,3 +471,24 @@ fn reserved_catalog_roots_do_not_fall_back_to_nested_schemas() {
         );
     }
 }
+
+#[test]
+fn nested_mutation_targets_bind_in_returning_and_upsert() {
+    let mut db = Session::default();
+    db.execute(
+        "create schema a; create schema a.b;
+                create table a.b.t(i int primary key, v int)",
+    )
+    .unwrap();
+    for (sql, value) in [
+        ("insert into a.b.t values (1,3) returning a.b.t.v", 3),
+        (
+            "insert into a.b.t values (1,4) on conflict(i) do update set v=a.b.t.v+excluded.v returning a.b.t.v",
+            7,
+        ),
+        ("update a.b.t set v=v+1 returning a.b.t.v", 8),
+        ("delete from a.b.t returning a.b.t.v", 8),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(value)]]);
+    }
+}
