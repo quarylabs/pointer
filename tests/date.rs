@@ -69,6 +69,7 @@ fn truncation_distinguishes_constant_sources_from_dynamic_units() {
         "select date_trunc(p, date 'infinity') from (values ('era')) v(p)",
         "select datetrunc(lower(p), d) from (values ('TIMEZONE', timestamp '-infinity')) v(p,d)",
         "select date_trunc(p, date 'infinity') from (select 'era') v(p)",
+        "select date_trunc(p, date 'infinity') from (select p from (values ('era')) v(p)) t",
         "select p from (values ('era')) v(p) qualify row_number() over () = 1 and date_trunc(p,date 'infinity') = timestamp 'infinity'",
     ] {
         assert!(
@@ -86,6 +87,12 @@ fn truncation_distinguishes_constant_sources_from_dynamic_units() {
             format!("select date_trunc(p, date 'infinity') from (values ('era')) v(p) {clause}");
         assert!(db.execute_one(&sql).unwrap().rows.is_empty());
     }
+    assert_eq!(
+        row(
+            "select date_trunc(p,date 'infinity') from (select p from (values ('era'),('day')) v(p) limit 1) t"
+        ),
+        ["infinity"]
+    );
     assert!(db.execute_one("select * from (select date_trunc(p,date 'infinity') from (values ('era')) v(p)) t limit 0").unwrap().rows.is_empty());
     assert!(
         db.execute_one("select * from (select missing from (values ('era')) v(p)) t limit 0")

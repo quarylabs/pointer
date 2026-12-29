@@ -719,7 +719,17 @@ impl Source {
         };
         match query.terms.as_slice() {
             [Term::Values(rows)] => rows.len() == 1,
-            [Term::Select { sources, .. }] => sources.is_empty(),
+            [Term::Select { sources, items, .. }]
+                if items
+                    .iter()
+                    .all(|item| matches!(item, Item::Expression(..) | Item::Star)) =>
+            {
+                match sources.as_slice() {
+                    [] => true,
+                    [source] if source.joins.is_empty() => source.first.constant_row(),
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
