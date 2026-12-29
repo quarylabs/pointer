@@ -1,4 +1,5 @@
 use crate::{Expr, Parser, Result, Token, Type, Value};
+use std::{cell::RefCell, sync::Arc};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,6 +10,48 @@ pub(crate) enum Collation {
     Both,
 }
 
+pub(super) struct Setting {
+    pub name: String,
+    rules: Collation,
+}
+
+impl Default for Setting {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            rules: Collation::Binary,
+        }
+    }
+}
+
+impl Setting {
+    pub fn parse(name: String) -> Result<Self> {
+        let rules = Collation::parse(&name)?;
+        Ok(Self { name, rules })
+    }
+
+    pub fn current() -> Arc<Self> {
+        CURRENT.with(|s| s.borrow().clone())
+    }
+
+    // Binding and evaluation share a statement snapshot, including worker threads.
+    // Never bake the default into a stored type or leak it to the next connection.
+    pub fn scope<T>(self: Arc<Self>, run: impl FnOnce() -> T) -> T {
+        struct Restore(Arc<Setting>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT.set(self.0.clone());
+            }
+        }
+        let _restore = Restore(CURRENT.replace(self));
+        run()
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Arc<Setting>> = RefCell::default();
+}
+
 impl Parser {
     pub(super) fn collation(&mut self) -> Result<Collation> {
         Ok(self.named_collation()?.0)
@@ -16,33 +59,12 @@ impl Parser {
 
     // GROUP BY matches the spelling of the expression, not just the folding rules.
     pub(super) fn named_collation(&mut self) -> Result<(Collation, String)> {
-        let mut name = String::new();
-        let mut case = false;
-        let mut accent = false;
-        loop {
-            let part = self.declared_name()?;
-            name.push_str(&part);
-            match part.to_ascii_lowercase().as_str() {
-                "nocase" => case = true,
-                "noaccent" => accent = true,
-                "c" | "posix" | "binary" if !case && !accent => {
-                    return Ok((Collation::Binary, name));
-                }
-                other => return Err(format!("unsupported collation {other}")),
-            }
-            if !self.eat(Token::Period) {
-                break;
-            }
+        let mut name = self.declared_name()?;
+        while self.eat(Token::Period) {
             name.push('.');
+            name.push_str(&self.declared_name()?);
         }
-        Ok((
-            match (case, accent) {
-                (true, true) => Collation::Both,
-                (true, false) => Collation::NoCase,
-                _ => Collation::NoAccent,
-            },
-            name,
-        ))
+        Ok((Collation::parse(&name)?, name))
     }
 
     pub(super) fn column_type(&mut self) -> Result<Type> {
@@ -57,15 +79,47 @@ impl Parser {
 
 impl Type {
     pub(super) fn collation(&self) -> Option<Collation> {
-        if let Self::Collated(c) = self {
-            Some(*c)
-        } else {
-            None
+        match self {
+            Self::Collated(c) => Some(*c),
+            Self::Text => CURRENT.with(|s| Some(s.borrow().rules)),
+            _ => None,
         }
+    }
+
+    pub(super) fn binary_text(self) -> bool {
+        self.collation() == Some(Collation::Binary)
     }
 }
 
 impl Collation {
+    fn parse(name: &str) -> Result<Self> {
+        let name = name.to_ascii_lowercase();
+        if matches!(name.as_str(), "" | "c" | "posix" | "binary") {
+            return Ok(Self::Binary);
+        }
+        let mut case = false;
+        let mut accent = false;
+        for part in name.split('.').filter(|p| !p.is_empty()) {
+            match part {
+                "nocase" => case = true,
+                "noaccent" => accent = true,
+                other => {
+                    return Err(format!(
+                        "Catalog Error: Collation with name {other} does not exist!"
+                    ));
+                }
+            }
+        }
+        match (case, accent) {
+            (true, true) => Ok(Self::Both),
+            (true, false) => Ok(Self::NoCase),
+            (false, true) => Ok(Self::NoAccent),
+            _ => Err(format!(
+                "Catalog Error: Collation with name {name} does not exist!"
+            )),
+        }
+    }
+
     pub(super) fn apply(self, ty: Type) -> Result<Type> {
         match ty {
             Type::Text | Type::Collated(_) | Type::Null => Ok(Type::Collated(self)),
@@ -75,15 +129,25 @@ impl Collation {
 
     pub(super) fn resolve(types: impl IntoIterator<Item = Type>) -> Result<Self> {
         let mut selected = None;
+        let mut text = false;
+        let mut nontext = false;
         for ty in types {
-            if let Some(c) = ty.collation() {
+            if ty == Type::Text {
+                text = true;
+            } else if let Type::Collated(c) = ty {
                 if selected.is_some_and(|prev| prev != c) {
                     return Err("incompatible collations".into());
                 }
                 selected = Some(c);
+            } else if ty != Type::Null {
+                nontext = true;
             }
         }
-        Ok(selected.unwrap_or(Self::Binary))
+        Ok(match selected {
+            Some(c) => c,
+            None if text && !nontext => CURRENT.with(|s| s.borrow().rules),
+            None => Self::Binary,
+        })
     }
 
     pub(super) fn bind_keys<const N: usize>(args: [&mut Expr; N], columns: &[Type]) -> Result<()> {

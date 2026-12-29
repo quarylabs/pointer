@@ -33,6 +33,10 @@ enum GroupKey {
 
 impl GroupKey {
     fn new(value: &Value) -> Self {
+        // Constraint keys always compare the stored bytes.
+        if let Value::Text(s) = value {
+            return Self::Text(s.as_str().into());
+        }
         Self::typed(value, value.ty())
     }
 
@@ -41,8 +45,8 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => {
-                return Self::Text(match ty {
-                    Type::Collated(c) => c.fold(s).into(),
+                return Self::Text(match ty.collation() {
+                    Some(c) if c != Collation::Binary => c.fold(s).into(),
                     _ => s.as_str().into(),
                 });
             }
@@ -111,11 +115,11 @@ fn group_identity<'a>(
     let mut unique = Vec::with_capacity(rows.len());
     let mut emit = |row| unique.push(row);
     let ordered = match ty {
-        Type::Text => ordered_unique(&rows, slot, text_key, &mut emit),
+        ty if ty.binary_text() => ordered_unique(&rows, slot, text_key, &mut emit),
         ty if ty.integer() => ordered_unique(&rows, slot, Value::integer, &mut emit),
         _ => false,
     };
-    if !ordered && ty == Type::Text {
+    if !ordered && ty.binary_text() {
         unique.clear();
         let mut seen = HashSet::new();
         for (index, row) in rows.iter().enumerate() {
@@ -126,7 +130,7 @@ fn group_identity<'a>(
             }
         }
     }
-    if ordered || ty == Type::Text {
+    if ordered || ty.binary_text() {
         return Ok(match rows {
             Cow::Borrowed(input) => {
                 let mut output = Vec::with_capacity(unique.len());
@@ -462,7 +466,7 @@ impl Aggregate {
                 best.map_or(Value::Null, |(_, value)| value.clone())
             }
             (AggregateKind::Min | AggregateKind::Max, Expr::Slot(i), _)
-                if columns[*i] == Type::Text =>
+                if columns[*i].binary_text() =>
             {
                 let mut best: Option<&str> = None;
                 let less = matches!(self.kind, AggregateKind::Min);
@@ -476,7 +480,7 @@ impl Aggregate {
                 }
                 best.map_or(Value::Null, |s| Value::Text(s.to_owned()))
             }
-            (AggregateKind::Count, Expr::Slot(i), true) if columns[*i] == Type::Text => {
+            (AggregateKind::Count, Expr::Slot(i), true) if columns[*i].binary_text() => {
                 let mut n = 0;
                 if !ordered_unique(rows, *i, text_key, |index| {
                     n += i64::from(!matches!(rows[index][*i], Value::Null))

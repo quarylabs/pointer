@@ -331,6 +331,8 @@ impl Snapshot {
             temporary_owner: true,
             variables: Default::default(),
             prepared: Default::default(),
+            global_collation: Default::default(),
+            session_collation: None,
             default_null_order: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,

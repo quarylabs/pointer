@@ -98,6 +98,8 @@ impl Session {
             transaction: None,
             variables: Default::default(),
             prepared: Default::default(),
+            global_collation: self.global_collation.clone(),
+            session_collation: None,
             default_null_order: Default::default(),
         }
     }
@@ -113,6 +115,14 @@ impl Session {
     }
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
+        let setting = self
+            .session_collation
+            .clone()
+            .unwrap_or_else(|| self.global_collation.lock().unwrap().clone());
+        setting.scope(|| self.run_scoped(command))
+    }
+
+    fn run_scoped(&mut self, command: Command) -> Result<Output> {
         match command {
             Command::Checkpoint => {
                 if self.transaction.is_some() {

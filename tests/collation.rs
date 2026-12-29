@@ -295,3 +295,151 @@ fn grouping_checks_both_sides_of_membership_and_subquery_scopes() {
             .is_err()
     );
 }
+
+#[test]
+fn defaults_follow_database_and_session_scope_without_leaking() {
+    let mut db = Session::default();
+    let mut other = db.connect();
+    let probe = "SELECT current_setting('default_collation'), 'A'='a', 'É'='E'";
+    assert_eq!(rows(&mut db, probe), [["", "false", "false"]]);
+    db.execute("SET default_collation='NOCASE'; SET SESSION default_collation TO noaccent")
+        .unwrap();
+    assert_eq!(rows(&mut db, probe), [["noaccent", "false", "true"]]);
+    assert_eq!(rows(&mut other, probe), [["NOCASE", "true", "false"]]);
+    other
+        .execute_one("SET GLOBAL default_collation=nocase.noaccent")
+        .unwrap();
+    assert_eq!(rows(&mut db, probe), [["noaccent", "false", "true"]]);
+    db.execute_one("RESET SESSION default_collation").unwrap();
+    assert_eq!(rows(&mut db, probe), [["nocase.noaccent", "true", "true"]]);
+    db.execute_one("SET SESSION default_collation=''").unwrap();
+    assert_eq!(rows(&mut db, probe), [["", "false", "false"]]);
+    db.execute("SET SESSION default_collation=DEFAULT; RESET default_collation")
+        .unwrap();
+    assert_eq!(rows(&mut other, probe), [["", "false", "false"]]);
+    other
+        .execute_one("PRAGMA default_collation='NoCase'")
+        .unwrap();
+    assert_eq!(rows(&mut db, probe), [["NoCase", "true", "false"]]);
+    assert_eq!(
+        rows(&mut Session::default(), probe),
+        [["", "false", "false"]]
+    );
+}
+
+#[test]
+fn invalid_default_does_not_replace_prior_rules() {
+    let mut db = Session::default();
+    db.execute_one("SET default_collation='nocase'").unwrap();
+    for name in ["'unknown'", "'nocase.bad'", "'C.nocase'", "NULL"] {
+        let error = db
+            .execute_one(&format!("SET default_collation={name}"))
+            .unwrap_err();
+        assert!(
+            error.starts_with("Catalog Error: Collation") && error.contains("does not exist"),
+            "{error}"
+        );
+        assert_eq!(rows(&mut db, "SELECT 'A'='a'"), [["true"]]);
+    }
+}
+
+#[test]
+fn default_is_a_fallback_not_a_column_type() {
+    let mut db = Session::default();
+    db.execute(
+        "SET default_collation='NOCASE.NOACCENT';
+        CREATE TABLE t(s VARCHAR, b VARCHAR COLLATE C, a VARCHAR COLLATE noaccent);
+        INSERT INTO t VALUES ('É','É','É')",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s, s='e', b='e', a='e', a='E', s='e' COLLATE nocase,
+        s COLLATE POSIX='e', s LIKE 'e%', s LIKE 'e%' COLLATE C FROM t"
+        ),
+        [[
+            "É", "true", "false", "false", "true", "false", "false", "true", "false"
+        ]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s BETWEEN 'e' AND 'e', s IN ('e'), s IN (SELECT 'e'),
+        s IN ['e'], NULLIF(s,'e'), CASE s WHEN 'e' THEN 1 ELSE 0 END FROM t"
+        ),
+        [["true", "true", "true", "true", "NULL", "1"]]
+    );
+    db.execute_one("RESET GLOBAL default_collation").unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT s='e', a='E' FROM t"),
+        [["false", "true"]]
+    );
+}
+
+#[test]
+fn defaults_bypass_binary_fast_paths_but_not_constraints() {
+    let mut db = Session::default();
+    db.execute(
+        "CREATE TABLE t(s VARCHAR PRIMARY KEY); SET default_collation=nocase;
+        INSERT INTO t VALUES ('Z'),('a'),('A')",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT min(s), max(s), count(DISTINCT s) FROM t"),
+        [["a", "Z", "2"]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT DISTINCT s FROM t ORDER BY s"),
+        [["a"], ["Z"]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT s FROM t GROUP BY s ORDER BY s"),
+        [["a"], ["Z"]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT s FROM t ORDER BY s COLLATE C"),
+        [["A"], ["Z"], ["a"]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT rank() OVER (ORDER BY s) FROM t ORDER BY 1"),
+        [["1"], ["1"], ["3"]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT count(*) FROM t JOIN (VALUES ('A')) u(s) USING(s)"
+        ),
+        [["2"]]
+    );
+    let out = db
+        .execute_one("SELECT x FROM (VALUES (1),(1),(2)) t(x) GROUP BY x ORDER BY x")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(1)], vec![Value::Int(2)]]);
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT 2 < 10, true=false, NULL='a', 2 BETWEEN 1 AND 10"
+        ),
+        [["true", "false", "NULL", "true"]]
+    );
+}
+
+#[test]
+fn prepared_and_parallel_queries_read_the_statement_default() {
+    let mut db = Session::default();
+    db.execute("PREPARE eq AS SELECT ?='a'; SET SESSION default_collation='NOCASE'; SET threads=2")
+        .unwrap();
+    assert_eq!(rows(&mut db, "EXECUTE eq('A')"), [["true"]]);
+    let out = db
+        .execute_one("SELECT current_setting('default_collation') FROM range(32768)")
+        .unwrap();
+    assert_eq!(out.rows.len(), 32768);
+    assert!(
+        out.rows
+            .iter()
+            .all(|r| matches!(&r[0], Value::Text(name) if name == "NOCASE"))
+    );
+    db.execute_one("RESET SESSION default_collation").unwrap();
+    assert_eq!(rows(&mut db, "EXECUTE eq('A')"), [["false"]]);
+}
