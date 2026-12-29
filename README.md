@@ -138,8 +138,8 @@ returns the Count column with no rows. Plain column definitions emit no rows.
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,
 default and extra in declaration order. Use a parenthesized inspection as a
-source, e.g. SELECT column_name FROM (DESCRIBE items). Only named tables in
-the default schema are supported, not DESCRIBE SELECT or file paths.
+source, e.g. SELECT column_name FROM (DESCRIBE items). Only named tables
+are supported, not DESCRIBE SELECT or file paths.
 
 ALTER TABLE can rename tables or columns, add or drop columns, change a
 column type (optionally USING an expression), and set or drop constant
@@ -201,14 +201,19 @@ database.
 Naming another catalog does not change the selection. A transaction can write
 to only one catalog; it snapshots each non-active catalog at first access.
 Use `schema.table` for table creation, reads, writes, ALTER, DROP and DESCRIBE.
-Use `catalog.table` for another database’s main schema or `catalog.schema.table`
-for an explicit path. If a schema and database share a name, the three-part
-form is required. Qualifying a target does not switch unqualified sources.
-`USE catalog.schema` selects a schema case-insensitively. Unqualified creation
-uses that schema; unqualified lookups search it before `main`. SHOW TABLES lists
-both, including duplicate names. `catalog.table` uses the selected schema for
-the active catalog without fallback. `USE catalog` resets the selection to
-`main`. Nested schemas, custom search paths and DROP SCHEMA are unsupported.
+Use `catalog.schema.table` for an explicit path, required if a schema and
+database share a name. Qualifying a target does not switch unqualified sources.
+
+`SET search_path = '"sales,eu",archive'` searches two schemas in order,
+then the selected catalog's `main`. Quote dots and commas inside names with
+double quotes and double embedded quotes. Each entry may include a catalog.
+`current_schema()` and unqualified creation use the first entry. Existing
+tables bind to the first match; `catalog.table` uses that catalog's first
+schema (or `main` if absent) without fallback. SHOW TABLES lists each searched
+namespace once, including shadowed tables. `SET schema` accepts one entry.
+`USE` selects a schema, catalog or catalog.schema, replacing the path.
+`RESET search_path` and `RESET schema` restore the connection's original
+catalog and default path. Nested schemas and DROP SCHEMA are unsupported.
 
 Prepared statements are private to each connection. For example:
 `PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.

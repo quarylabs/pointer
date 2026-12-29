@@ -210,6 +210,26 @@ impl Session {
         Ok(Output::default())
     }
 
+    pub(super) fn check_switch(&self, catalog: &SharedCatalog) -> Result<()> {
+        if self.transaction.is_some() && !Arc::ptr_eq(self.active_catalog(), catalog) {
+            return Err("cannot switch catalogs inside a transaction".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn schema_exists(&self, catalog: &SharedCatalog, key: &str) -> bool {
+        if let Some(tx) = &self.transaction {
+            if Arc::ptr_eq(self.active_catalog(), catalog) {
+                return tx.active.working.has_schema(key);
+            }
+            if let Some((_, snapshot)) = tx.others.values().find(|(db, _)| Arc::ptr_eq(db, catalog))
+            {
+                return snapshot.working.has_schema(key);
+            }
+        }
+        catalog.lock().unwrap().has_schema(key)
+    }
+
     pub(super) fn run_statement(
         &mut self,
         mut stmt: Statement,
@@ -231,7 +251,8 @@ impl Session {
             _ => None,
         };
         let write = !read && !matches!(stmt, Statement::Threads(_));
-        let scope = self.resolve_catalogs(prefixes, stmt.target(), schema_db, write)?;
+        let create = matches!(stmt, Statement::Create(..) | Statement::CreateAs(..));
+        let scope = self.resolve_catalogs(prefixes, stmt.target(), schema_db, write, create)?;
         self.with_catalog(read, scope, |catalog, pending| catalog.run(stmt, pending))
     }
 
@@ -241,12 +262,32 @@ impl Session {
         target: Option<&mut super::query::TableName>,
         schema_db: Option<String>,
         write: bool,
+        create: bool,
     ) -> Result<Option<(SharedCatalog, Scope)>> {
-        if prefixes.is_empty() && schema_db.is_none() && (!write || self.transaction.is_none()) {
+        if self.selected.is_none()
+            && prefixes.is_empty()
+            && schema_db.is_none()
+            && (!write || self.transaction.is_none())
+        {
             return Ok(None);
         }
         let selected = self.current_database().to_ascii_lowercase();
         let mut catalogs = HashMap::from([(selected.clone(), self.active_catalog().clone())]);
+        let mut path = Vec::new();
+        if let Some(selection) = &self.selected {
+            for entry in &selection.entries {
+                let db = entry
+                    .database
+                    .as_deref()
+                    .unwrap_or(&selected)
+                    .to_ascii_lowercase();
+                catalogs
+                    .entry(db.clone())
+                    .or_insert_with(|| self.lookup_catalog(&db).unwrap());
+                path.push((db, entry.schema.to_ascii_lowercase()));
+            }
+        }
+        path.push((selected.clone(), "main".into()));
         for prefix in prefixes
             .into_iter()
             .chain(schema_db.clone().map(Prefix::Catalog))
@@ -273,24 +314,7 @@ impl Session {
             }
             catalogs.insert(db.to_ascii_lowercase(), catalog);
         }
-        let mut dest = schema_db.map_or_else(|| selected.clone(), |db| db.to_ascii_lowercase());
-        if let Some(name) = target {
-            let (db, key) = name.resolve(
-                |prefix| catalogs.contains_key(prefix),
-                &selected,
-                self.selected_schema(),
-            );
-            if let Some(db) = db {
-                dest = db.to_owned();
-                *name = key.into_owned();
-            }
-        }
         if let Some(tx) = &mut self.transaction {
-            if write && tx.writer.get_or_insert_with(|| dest.clone()) != &dest {
-                return Err(
-                    "a single transaction can only write to a single attached database".into(),
-                );
-            }
             for (db, catalog) in &catalogs {
                 if db != &selected {
                     tx.others
@@ -298,6 +322,30 @@ impl Session {
                         .or_insert_with(|| (catalog.clone(), Snapshot::new(catalog)));
                 }
             }
+        }
+        let mut dest = schema_db.map_or_else(|| selected.clone(), |db| db.to_ascii_lowercase());
+        if let Some(name) = target {
+            let (db, key) = name.resolve(|prefix| catalogs.contains_key(prefix), &path);
+            if let Some(db) = db {
+                dest = db.to_owned();
+                *name = key.into_owned();
+            } else if name.unqualified() && !create && path.iter().any(|(db, _)| db != &selected) {
+                // A write may target a later catalog. Route it before choosing
+                // the transaction writer, using the same order as reads.
+                dest = name
+                    .bind_path(&path, |db, key| match &self.transaction {
+                        Some(tx) if db == selected => tx.active.working.tables.contains_key(key),
+                        Some(tx) => tx.others[db].1.working.tables.contains_key(key),
+                        None => catalogs[db].lock().unwrap().tables.contains_key(key),
+                    })
+                    .to_owned();
+            }
+        }
+        if let Some(tx) = &mut self.transaction
+            && write
+            && tx.writer.get_or_insert_with(|| dest.clone()) != &dest
+        {
+            return Err("a single transaction can only write to a single attached database".into());
         }
         let target = catalogs.remove(&dest).unwrap();
         let mut others = HashMap::new();
@@ -315,7 +363,7 @@ impl Session {
             Scope {
                 target: dest,
                 selected,
-                schema: self.selected_schema().to_owned(),
+                path,
                 others,
             },
         )))
@@ -331,20 +379,6 @@ impl Session {
             Some((target, scope)) => (target, Some(Box::new(scope))),
             None => (self.active_catalog().clone(), None),
         };
-        // A schema selection alone must not route local statements through
-        // the path for explicitly qualified databases.
-        let scope = scope.or_else(|| {
-            let schema = self.selected_schema();
-            (schema != "main").then(|| {
-                let selected = self.current_database().to_ascii_lowercase();
-                Box::new(Scope {
-                    target: selected.clone(),
-                    selected,
-                    schema: schema.to_owned(),
-                    others: HashMap::new(),
-                })
-            })
-        });
         let other = scope
             .as_ref()
             .filter(|s| s.target != s.selected)
