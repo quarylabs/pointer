@@ -276,3 +276,11 @@ fn qualify_disjunction_skips_alias_behind_false_guard() {
         &["1", "3"],
     );
 }
+
+#[test]
+fn windows_compare_exact_mixed_numeric_keys() {
+    check(
+        "select i, row_number() over(order by x) from (values (2::bignum,1),(1::decimal(4,1),2)) t(x,i) order by i",
+        &["1,2", "2,1"],
+    );
+}
