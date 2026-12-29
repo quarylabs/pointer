@@ -369,13 +369,16 @@ impl ListFn {
                 let [Value::List(left), Value::List(right)] = values.as_slice() else {
                     return Err("expected two lists".into());
                 };
+                let mut probes = right.values.iter().filter(|v| **v != Null).peekable();
+                if probes.peek().is_none() {
+                    return Ok(Bool(matches!(self, HasAll)));
+                }
                 let keys: HashSet<_> = left
                     .values
                     .iter()
                     .filter(|v| **v != Null)
                     .map(GroupKey::new)
                     .collect();
-                let mut probes = right.values.iter().filter(|v| **v != Null);
                 let contains = |v: &Value| keys.contains(&GroupKey::new(v));
                 return Ok(Bool(if matches!(self, HasAll) {
                     probes.all(contains)

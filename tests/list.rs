@@ -101,6 +101,10 @@ fn membership_rejects_wrong_arity_and_incompatible_inputs_at_bind_time() {
 #[test]
 fn large_lists_can_be_disjoint_or_partially_contained() {
     assert_eq!(
+        row("select a @> [], a && [null], a @> [null] from (select range(100000) a) t"),
+        ["true", "false", "true"]
+    );
+    assert_eq!(
         row(
             "select list_has_any(a,b), list_has_all(a,b), a && range(3000,6000),
              a @> range(2000,3000), a <@ range(3001)
