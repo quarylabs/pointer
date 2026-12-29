@@ -232,36 +232,39 @@ impl Predicate {
     pub(super) fn infer_parameters(&self, binder: &mut super::SourceParameters) -> Option<Type> {
         let mut pending = Vec::new();
         let mut input = InputType::Native(Type::Null);
-        let mut operand = |expr: &Expr| {
+        let mut operand = |expr: &Expr, input: &mut InputType| {
             if let Expr::Parameter(slot) = expr {
                 binder.defer(slot);
                 pending.push(slot.clone());
                 Some(Type::Null)
             } else {
                 let ty = binder.infer(expr)?;
-                input = input.combine(InputType::of(expr, ty), None);
+                *input = input.combine(InputType::of(expr, ty), None);
                 Some(ty)
             }
         };
-        let probe = operand(&self.probe)?;
+        let probe = operand(&self.probe, &mut input)?;
         let ty = match &self.candidates {
             Candidates::Query(column) => comparison_type(probe, column.get()?.0).ok()?,
             Candidates::Expressions(xs) => {
                 let mut ty = probe;
                 for x in xs {
-                    ty = comparison_with(ty, operand(x)?, input_type).ok()?;
+                    ty = comparison_with(ty, operand(x, &mut input)?, input_type).ok()?;
                 }
                 ty
             }
             Candidates::List(xs, _) => {
+                // A list binds its elements before comparing them with the probe.
+                input = InputType::Native(Type::Null);
                 let mut element = Type::Null;
                 for x in xs {
-                    element = comparison_type(element, operand(x)?).ok()?;
+                    element = comparison_type(element, operand(x, &mut input)?).ok()?;
                 }
                 if element == Type::Null && !pending.is_empty() {
                     return None;
                 }
-                comparison_type(probe, element).ok()?
+                comparison_type(probe, element).ok()?;
+                element
             }
             Candidates::Bound(_) => return None,
         };

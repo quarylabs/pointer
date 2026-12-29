@@ -212,6 +212,7 @@ impl Session {
                 );
             }
             Action::SetQuery(name, query) => {
+                let signature = query.scalar_input();
                 let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
@@ -227,7 +228,10 @@ impl Session {
                     name,
                     Variable {
                         data: (ty, value),
-                        input: InputType::Native(ty),
+                        input: match (ty, signature) {
+                            (Type::Double, Some(input)) => input,
+                            _ => InputType::Native(ty),
+                        },
                     },
                 );
             }
