@@ -440,6 +440,7 @@ impl Parser {
 }
 #[derive(Clone)]
 struct Binding {
+    constant: bool,
     table: Option<String>,
     name: String,
     slot: usize,
@@ -454,6 +455,7 @@ impl Binding {
             name,
             slot,
             visible: Some(slot),
+            constant: false,
         }
     }
 
@@ -614,10 +616,11 @@ impl Expr {
                 ty.sql_name()?;
             }
             Self::Calendar(function, args) => {
-                for arg in args {
+                for (index, arg) in args.iter_mut().enumerate() {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
-                    function.check(arg.ty(columns))?;
+                    function.check(index, arg.ty(columns))?;
                 }
+                function.bind_trunc(args, names)?;
             }
             Self::StructCall(function, args, ty) => {
                 for arg in args.iter_mut() {

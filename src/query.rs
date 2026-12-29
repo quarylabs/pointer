@@ -226,7 +226,7 @@ impl RowCount {
     fn count(self, null_value: usize, schema_only: bool) -> Result<usize> {
         match self {
             Self::Literal(n) => Ok(n),
-            Self::Expression(mut expr) if schema_only => {
+            Self::Expression(mut expr) if schema_only && !matches!(*expr, Expr::Literal(_)) => {
                 expr.bind(&[], &[])?;
                 Ok(null_value)
             }
@@ -800,6 +800,21 @@ struct Source {
     columns: Vec<String>,
 }
 impl Source {
+    fn constant_row(&self) -> bool {
+        let Relation::Derived(query) = &self.relation else {
+            return false;
+        };
+        match query.terms.as_slice() {
+            [Term::Values(rows)] => rows.len() == 1,
+            [Term::Select { sources, .. }] => match sources.as_slice() {
+                [] => true,
+                [source] if source.joins.is_empty() => source.first.constant_row(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
@@ -1820,6 +1835,14 @@ impl Catalog {
             .offset
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
+        // Bind nested sources too, without evaluating their projections.
+        if !self.schema_only && limit == Some(0) {
+            let mut scope = self.clone();
+            scope.schema_only = true;
+            let mut table = scope.query_for_destination(q, inserting)?;
+            table.data.rows.clear();
+            return Ok(table);
+        }
         if !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
@@ -2088,6 +2111,7 @@ impl Catalog {
         Ok(table)
     }
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
+        let constant = source.constant_row();
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
@@ -2106,6 +2130,10 @@ impl Catalog {
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
+                    let ty = arg.ty(&[]);
+                    if ty != Type::Null && !ty.integer() {
+                        return Err("expected integer range bound".into());
+                    }
                 }
                 Cow::Owned(Table::range(kind, vec![]))
             }
@@ -2123,11 +2151,13 @@ impl Catalog {
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                super::Binding::new(
+                let mut binding = super::Binding::new(
                     qualifier.clone(),
                     source.columns.get(i).unwrap_or(name).clone(),
                     i,
-                )
+                );
+                binding.constant = constant;
+                binding
             })
             .collect();
         if let Some(predicate) = filter {

@@ -9,6 +9,7 @@ pub enum Error {
     Range(&'static str),
     Overflow(String),
     Conversion(&'static str),
+    DatePartConversion(String),
     IntegerConversion(String),
     BigNumConversion(String),
     DecimalConversion(String),
@@ -66,6 +67,7 @@ impl Error {
             Self::Range(s) => ("Out of Range Error", s),
             Self::Overflow(s) => ("Out of Range Error", s),
             Self::Conversion(s) => ("Conversion Error", s),
+            Self::DatePartConversion(s) => ("Conversion Error", s),
             Self::IntegerConversion(s) | Self::DecimalConversion(s) | Self::BigNumConversion(s) => {
                 ("Conversion Error", s)
             }
@@ -81,6 +83,7 @@ impl Error {
         match self {
             Self::Other(s) | Self::DecimalConversion(s) | Self::BigNumConversion(s) => s,
             Self::Range(s) | Self::Conversion(s) => s.into(),
+            Self::DatePartConversion(s) => s,
             Self::Overflow(_) => "integer overflow".into(),
             Self::IntegerConversion(_) => "integer out of range".into(),
             Self::DecimalDivisionByZero => "decimal_division: division by zero".into(),
