@@ -126,21 +126,44 @@ pub(super) fn result_type<'a>(
 }
 
 impl Case {
+    pub(super) fn default_sql(&self) -> Result<String> {
+        let mut sql = String::from("CASE");
+        if let Some(operand) = &self.operand {
+            sql.push(' ');
+            sql.push_str(&operand.default_sql()?);
+        }
+        for arm in &self.arms {
+            sql.push_str(" WHEN ");
+            for (i, (op, test)) in arm.tests.iter().enumerate() {
+                if i != 0 {
+                    sql.push_str(", ");
+                }
+                if *op != Token::Eq {
+                    sql.push_str(&format!("{op} "));
+                }
+                sql.push_str(&test.default_sql()?);
+            }
+            sql.push_str(" THEN ");
+            sql.push_str(&arm.result.default_sql()?);
+        }
+        Ok(format!("{sql} ELSE {} END", self.fallback.default_sql()?))
+    }
+
     pub(super) fn bind(
         &mut self,
-        names: &[(Option<String>, String)],
+        mut bind: impl FnMut(&mut Expr) -> Result<()>,
         columns: &[Type],
     ) -> Result<()> {
         if let Some(x) = &mut self.operand {
-            x.bind(names, columns)?;
+            bind(x)?;
         }
         for arm in &mut self.arms {
             for (_, test) in &mut arm.tests {
-                test.bind(names, columns)?;
+                bind(test)?;
             }
-            arm.result.bind(names, columns)?;
+            bind(&mut arm.result)?;
         }
-        self.fallback.bind(names, columns)?;
+        bind(&mut self.fallback)?;
         self.ty = result_type(
             self.arms.iter().map(|a| &a.result).chain([&self.fallback]),
             columns,

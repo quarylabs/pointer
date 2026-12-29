@@ -91,6 +91,24 @@ fn concat_skips_nulls_and_binds_arguments() {
 }
 
 #[test]
+fn concat_default_keeps_expression_and_evaluates_on_insert() {
+    let mut db = Session::default();
+    db.execute(
+        "create table labels(id int, v varchar default concat('a', null, 2));
+         insert into labels(id) values (1);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("describe labels").unwrap().rows[1][4],
+        Text("concat('a', NULL, 2)".into())
+    );
+    assert_eq!(
+        db.execute_one("select v from labels").unwrap().rows,
+        [vec![Text("a2".into())]]
+    );
+}
+
+#[test]
 fn distinct_compares_numeric_keys_at_the_bound_width() {
     let mut db = Session::default();
     assert_eq!(db.execute_one(
