@@ -1746,11 +1746,14 @@ impl Catalog {
         destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
-        // A grouped SELECT must retain sort keys from every enclosing level.
         let inserting = matches!(destination, Destination::Insert);
         let required = match destination {
             Destination::Exists(mut keys) if q.terms.len() == 1 => {
-                keys.extend(&q.order);
+                // Outer ordering supersedes an inner sort unless it selects a page.
+                // The inner ORDER BY still binds even if its keys are not evaluated.
+                if keys.is_empty() || q.limit.is_some() || q.offset.is_some() {
+                    keys.extend(&q.order);
+                }
                 Some(keys)
             }
             _ => None,

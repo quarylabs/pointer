@@ -274,7 +274,7 @@ fn ordered_exists_preserves_aggregate_slots() {
 }
 
 #[test]
-fn grouped_exists_keeps_inner_and_outer_sort_keys() {
+fn grouped_exists_keeps_required_sort_keys() {
     let mut db = Session::default();
     assert_eq!(
         db.execute_one("select exists((select 1 as n, cast('bad' as int) order by 1) order by n)")
@@ -282,8 +282,14 @@ fn grouped_exists_keeps_inner_and_outer_sort_keys() {
             .rows,
         [vec![Bool(true)]]
     );
+    assert_eq!(
+        db.execute_one("select exists((select 1, cast('bad' as int) order by 2) order by 1)")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
     for sql in [
-        "select exists((select 1, cast('bad' as int) order by 2) order by 1)",
+        "select exists((select 1, cast('bad' as int) order by 2 limit 1) order by 1)",
         "select exists((select 1, cast('bad' as int) order by 1) order by 2)",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
