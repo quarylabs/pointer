@@ -247,3 +247,16 @@ fn between_uses_bound_double_precision_for_bignum_limits() {
     ).unwrap();
     assert_eq!(result.rows, [vec![Bool(true)], vec![Null]]);
 }
+
+#[test]
+fn mixed_text_inserts_use_the_bignum_destination() {
+    let mut db = Session::default();
+    db.execute("create table t(x bignum); insert into t values (1::bignum),('2')")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select x::int from t order by x")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)]]
+    );
+}
