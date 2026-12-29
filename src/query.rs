@@ -643,7 +643,13 @@ impl Input<'_> {
         }
     }
 
-    fn join(&mut self, kind: Join, right: Input<'_>, mut on: Option<Expr>) -> Result<()> {
+    fn join(
+        &mut self,
+        kind: Join,
+        right: Input<'_>,
+        mut on: Option<Expr>,
+        lateral: Option<(RangeKind, Vec<Expr>)>,
+    ) -> Result<()> {
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
@@ -660,11 +666,22 @@ impl Input<'_> {
             return Err("cross product limit".into());
         }
         let mut rows = vec![];
+        let mut remaining = MAX_PRODUCT_ROWS;
         let mut matched_right = vec![false; right.rows.len()];
         for mut left in std::mem::take(&mut self.rows).into_owned() {
             let mut matched = false;
-            for (i, r) in right.rows.iter().enumerate() {
-                left.extend_from_slice(r);
+            let series = lateral
+                .as_ref()
+                .map(|(kind, args)| range_bounds(*kind, args, &left))
+                .transpose()?;
+            let count = series.as_ref().map_or(right.rows.len(), |s| s.len);
+            remaining = remaining.checked_sub(count).ok_or("cross product limit")?;
+            for i in 0..count {
+                if let Some(series) = &series {
+                    left.push(series.value(i));
+                } else {
+                    left.extend_from_slice(&right.rows[i]);
+                }
                 let hit = match &on {
                     Some(expr) => expr.matches_filter(&left, false)?,
                     None => true,
@@ -678,7 +695,9 @@ impl Input<'_> {
                     if existence {
                         break;
                     }
-                    matched_right[i] = true;
+                    if matches!(kind, Join::Right | Join::Full) {
+                        matched_right[i] = true;
+                    }
                 }
             }
             if existence && matched == (kind == Join::Semi) {
@@ -711,6 +730,10 @@ struct Source {
     columns: Vec<String>,
 }
 impl Source {
+    fn lateral_range(&self) -> bool {
+        matches!(&self.relation, Relation::Range(_, args) if args.iter().any(|arg| !arg.depends_only_on(None)))
+    }
+
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
@@ -743,11 +766,39 @@ impl RangeKind {
 }
 
 fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+    let mut args = args;
+    for arg in &mut args {
+        arg.bind(&[], &[])?;
+    }
+    let series = range_bounds(kind, &args, &[])?;
+    let mut rows = vec![vec![]; series.len];
+    threads.for_rows(&mut rows, |offset, chunk| {
+        for (i, row) in chunk.iter_mut().enumerate() {
+            *row = vec![series.value(offset + i)];
+        }
+        Ok(())
+    })?;
+    Ok(Table::range(kind, rows))
+}
+
+#[derive(Default)]
+struct Series {
+    start: i128,
+    step: i128,
+    len: usize,
+}
+
+impl Series {
+    fn value(&self, index: usize) -> Value {
+        Value::BigInt((self.start + index as i128 * self.step) as i64)
+    }
+}
+
+fn range_bounds(kind: RangeKind, args: &[Expr], row: &[Value]) -> Result<Series> {
     let mut bounds = vec![];
     let mut empty = false;
-    for mut arg in args {
-        arg.bind(&[], &[])?;
-        match arg.eval(&[])? {
+    for arg in args {
+        match arg.eval(row)? {
             Value::TinyInt(n) => bounds.push(i128::from(n)),
             Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),
@@ -760,7 +811,7 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
         }
     }
     if empty {
-        return Ok(Table::range(kind, vec![]));
+        return Ok(Series::default());
     }
     let (start, end, step) = match *bounds.as_slice() {
         [end] => (0, end, 1),
@@ -781,14 +832,11 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
     if len > MAX_PRODUCT_ROWS as i128 {
         return Err("range limit".into());
     }
-    let mut rows = vec![vec![]; len as usize];
-    threads.for_rows(&mut rows, |offset, chunk| {
-        for (i, row) in chunk.iter_mut().enumerate() {
-            *row = vec![Value::BigInt((start + (offset + i) as i128 * step) as i64)];
-        }
-        Ok(())
-    })?;
-    Ok(Table::range(kind, rows))
+    Ok(Series {
+        start,
+        step,
+        len: len as usize,
+    })
 }
 
 impl Table {
@@ -1270,6 +1318,11 @@ impl Parser {
         Ok(sources)
     }
     fn source(&mut self, depth: u8) -> Result<Source> {
+        if (self.at_keyword(1, "range") || self.at_keyword(1, "generate_series"))
+            && matches!(self.tokens.as_slice().get(2), Some(Token::LParen))
+        {
+            self.keyword("lateral");
+        }
         let relation = if self.eat(Token::LParen) {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
@@ -2052,15 +2105,74 @@ impl Catalog {
             rows,
         })
     }
+    fn join_source(
+        &self,
+        left: &mut Input<'_>,
+        join: Join,
+        source: Source,
+        condition: Option<Expr>,
+    ) -> Result<()> {
+        if !source.lateral_range() {
+            return left.join(join, self.scan(source, &mut None)?, condition, None);
+        }
+        if !matches!(join, Join::Cross | Join::Inner | Join::Left) {
+            return Err("unsupported lateral join type".into());
+        }
+        let qualifier = source.qualifier().map(str::to_owned);
+        let Relation::Range(kind, mut args) = source.relation else {
+            unreachable!()
+        };
+        if source.columns.len() > 1 {
+            return Err("too many column aliases".into());
+        }
+        for arg in &mut args {
+            arg.bind(&left.names, &left.columns)?;
+            if !matches!(
+                arg.ty(&left.columns),
+                Type::TinyInt
+                    | Type::SmallInt
+                    | Type::Int
+                    | Type::BigInt
+                    | Type::UTinyInt
+                    | Type::USmallInt
+                    | Type::UInt
+                    | Type::Null
+            ) {
+                return Err("expected integer range bound".into());
+            }
+        }
+        let name = source
+            .columns
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| kind.name().into());
+        let right = Input {
+            names: vec![(qualifier, name)],
+            columns: vec![Type::BigInt],
+            rows: Cow::Owned(vec![]),
+        };
+        left.join(join, right, condition, Some((kind, args)))
+    }
+
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None)?;
-            for (kind, right, on) in source.joins {
-                chain.join(kind, self.scan(right, &mut None)?, on)?;
+            let mut chain = if source.first.lateral_range()
+                && let Some(mut left) = input.take()
+            {
+                if source.joins.iter().any(|(kind, _, _)| *kind != Join::Cross) {
+                    return Err("unsupported join chain after lateral comma source".into());
+                }
+                self.join_source(&mut left, Join::Cross, source.first, None)?;
+                left
+            } else {
+                self.scan(source.first, &mut None)?
+            };
+            for (kind, right, condition) in source.joins {
+                self.join_source(&mut chain, kind, right, condition)?;
             }
             if let Some(left) = &mut input {
-                left.join(Join::Cross, chain, None)?;
+                left.join(Join::Cross, chain, None, None)?;
             } else {
                 input = Some(chain);
             }
