@@ -2028,7 +2028,12 @@ impl Catalog {
             rows,
         })
     }
-    fn scan_positional_prefix(&self, source: FromItem, prefix: usize) -> Result<Input<'_>> {
+    fn scan_positional_prefix(
+        &self,
+        source: FromItem,
+        prefix: usize,
+        projecting: bool,
+    ) -> Result<Input<'_>> {
         // The widest available input vector determines the output chunk.
         // Inspect direct scans first: a filtered projection may need to refill
         // to match them even when LIMIT falls inside that chunk.
@@ -2039,6 +2044,8 @@ impl Catalog {
         sources.sort_by_key(|(_, s)| matches!(s.relation, Relation::Derived(_)));
         let vector_end = prefix.saturating_add(POSITIONAL_VECTOR_SIZE - 1) / POSITIONAL_VECTOR_SIZE
             * POSITIONAL_VECTOR_SIZE;
+        // A nested projection must evaluate the complete final vector before clipping.
+        let keep = if projecting { vector_end } else { prefix };
         let mut demand = prefix;
         let mut inputs = Vec::with_capacity(sources.len());
         for (index, source) in sources {
@@ -2048,8 +2055,8 @@ impl Catalog {
                 demand = demand.max(input.rows.len().min(vector_end));
             }
             match &mut input.rows {
-                Cow::Borrowed(rows) => *rows = &rows[..prefix.min(rows.len())],
-                Cow::Owned(rows) => rows.truncate(prefix),
+                Cow::Borrowed(rows) => *rows = &rows[..keep.min(rows.len())],
+                Cow::Owned(rows) => rows.truncate(keep),
             }
             inputs.push((index, input));
         }
@@ -2119,7 +2126,11 @@ impl Catalog {
             columns,
             rows,
         } = if let Some(prefix) = positional_prefix {
-            self.scan_positional_prefix(sources.pop().unwrap(), prefix)?
+            self.scan_positional_prefix(
+                sources.pop().unwrap(),
+                prefix,
+                projection_demand.is_some(),
+            )?
         } else if sources.len() == 1 && sources[0].joins.is_empty() {
             self.scan(sources.pop().unwrap().first, &mut filter, projection_demand)?
         } else {

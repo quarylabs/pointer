@@ -110,3 +110,15 @@ fn streaming_wrapper_passes_demand_to_its_child() {
         ) a positional join range(1) b limit 1";
     assert_eq!(db.execute_one(sql).unwrap().rows, [vec![BigInt(0)]]);
 }
+
+#[test]
+fn nested_positional_projection_evaluates_the_rest_of_the_vector() {
+    let mut db = Session::default();
+    let sql = "select x from (select case when i>=1 then cast('bad' as bigint) else i end x
+        from range(3) a(i) positional join range(2) b(j)) c positional join range(1) d limit 1";
+    assert!(
+        db.execute_one(sql)
+            .unwrap_err()
+            .contains("invalid numeric cast")
+    );
+}
