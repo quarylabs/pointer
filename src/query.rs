@@ -4,7 +4,6 @@ mod mutation;
 mod reduction;
 mod storage;
 mod window;
-use super::conditional::BranchRole;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, Returning, StoredTable};
@@ -290,8 +289,9 @@ impl SourceParameters {
 
     fn conditional<'a>(
         &mut self,
-        children: impl Iterator<Item = (&'a Expr, BranchRole)>,
+        children: impl Iterator<Item = (&'a Expr, super::conditional::BranchRole)>,
     ) -> Option<Type> {
+        use super::conditional::BranchRole;
         // CASE and COALESCE bind children in order, then coerce bare result
         // parameters to the common type. Explicit casts bind immediately.
         let mut pending = Vec::new();
@@ -339,9 +339,10 @@ impl SourceParameters {
                 *ty
             }
             Expr::Case(case) => self.conditional(case.source_expressions())?,
-            Expr::Coalesce(args, _) => {
-                self.conditional(args.iter().map(|expr| (expr, BranchRole::Result)))?
-            }
+            Expr::Coalesce(args, _) => self.conditional(
+                args.iter()
+                    .map(|expr| (expr, super::conditional::BranchRole::Result)),
+            )?,
             Expr::Literal(value) => value.ty(),
             Expr::Neg(x) | Expr::Abs(x) => self.infer(x)?,
             Expr::NullIf(left, right) => {
@@ -360,7 +361,19 @@ impl SourceParameters {
                 ty
             }
             Expr::Binary(left, op, right) => {
-                Expr::binary_type(self.infer(left)?, op, self.infer(right)?)
+                let (l, r) = (self.infer(left)?, self.infer(right)?);
+                match op {
+                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                        Type::Bool
+                    }
+                    _ if l == Type::Float && (r.integer() || r == Type::Float)
+                        || r == Type::Float && l.integer() =>
+                    {
+                        Type::Float
+                    }
+                    Token::Div => Type::Double,
+                    _ => l.common(r),
+                }
             }
             Expr::And(l, r) | Expr::Or(l, r) => {
                 self.infer(l)?;
