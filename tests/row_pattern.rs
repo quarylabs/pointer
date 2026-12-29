@@ -147,3 +147,9 @@ fn shared_key() {
     let out = Session::default().execute_one("from range(1) t(i) match_recognize(partition by i order by i measures count(*) as n all rows per match pattern(A) define A as true)").unwrap();
     assert_eq!(out.rows, [vec![BigInt(0), BigInt(1)]]);
 }
+
+#[test]
+fn final_as_identifier() {
+    let out = Session::default().execute_one("from (values(1,9)) t(i,final) match_recognize(order by i measures final as x, final.i as y pattern(final) define final as true)").unwrap();
+    assert_eq!(out.rows, [vec![Int(9), Int(1)]]);
+}

@@ -63,7 +63,8 @@ impl Parser {
     }
 
     fn pattern_measure(&mut self) -> Result<Measure> {
-        let final_value = self.keyword("final");
+        let final_value =
+            (self.at_keyword(1, "first") || self.at_keyword(1, "last")) && self.keyword("final");
         let m = if !final_value && self.function("count") {
             self.expect(Token::Mul)?;
             Measure::Count
