@@ -168,7 +168,7 @@ TIMESTAMP_S (TIMESTAMP(0)) stores whole seconds and TIMESTAMP_MS (TIMESTAMP(1)
 through TIMESTAMP(3)) stores whole milliseconds. Both round to nearest, ties
 away from the epoch, reject results outside TIMESTAMP range and preserve
 infinity. For both, text first parses at TIMESTAMP precision (TIMESTAMP(4)
-through TIMESTAMP(6)). TIMESTAMP_NS (TIMESTAMP(7) through TIMESTAMP(9)) stores
+through TIMESTAMP(6)). TIMESTAMP_NS (TIMESTAMP(7) through TIMESTAMP(10)) stores
 signed nanoseconds, parsing directly at nine digits. Conversions to coarser
 types round once, ties away from the epoch. Mixed timestamp types
 promote to the finer precision.

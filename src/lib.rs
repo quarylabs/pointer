@@ -148,7 +148,9 @@ impl Parser {
                     Some(Token::Number(n, false)) if matches!(n.as_str(), "4" | "5" | "6") => {
                         Ok(Type::Timestamp)
                     }
-                    Some(Token::Number(n, false)) if matches!(n.as_str(), "7" | "8" | "9") => {
+                    Some(Token::Number(n, false))
+                        if matches!(n.as_str(), "7" | "8" | "9" | "10") =>
+                    {
                         Ok(Type::TimestampNs)
                     }
                     _ => return Err("unsupported timestamp precision".into()),

@@ -152,3 +152,29 @@ fn nanoseconds_survive_lists_and_snapshot_restart() {
         ["6"]
     );
 }
+
+#[test]
+fn precision_ten_uses_nanoseconds_but_eleven_is_invalid() {
+    // Use fresh tables: a duplicate table error can mask an accepted modifier.
+    for precision in [9, 10] {
+        let db = &mut Session::default();
+        db.execute_one(&format!("create table t(x timestamp({precision}))"))
+            .unwrap();
+        db.execute_one("insert into t values ('1970-01-01 00:00:00.1234567895')")
+            .unwrap();
+        assert_eq!(
+            rows(db, "select typeof(x),x from t"),
+            ["TIMESTAMP_NS|1970-01-01 00:00:00.12345679"]
+        );
+    }
+    let db = &mut Session::default();
+    assert!(db.execute_one("create table t(x timestamp(11))").is_err());
+    assert_eq!(
+        rows(
+            db,
+            "select timestamp(10) '1970-01-01 00:00:00.000000001',
+        try_cast(timestamp '2262-04-11 23:47:16.854776' as timestamp(10))"
+        ),
+        ["1970-01-01 00:00:00.000000001|NULL"]
+    );
+}
