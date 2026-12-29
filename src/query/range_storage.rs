@@ -380,16 +380,24 @@ impl RangeColumn {
         Some(parts)
     }
 
+    fn integer_literal(expr: &Expr) -> Option<i64> {
+        match expr {
+            Expr::Literal(Value::Int(n)) => Some(i64::from(*n)),
+            Expr::Literal(Value::BigInt(n)) => Some(*n),
+            _ => None,
+        }
+    }
+
     fn sample(&self, expr: &Expr) -> Option<(usize, usize)> {
         if let Expr::Binary(lhs, Token::Eq, rhs) = expr
             && matches!(**rhs, Expr::Literal(Value::Int(0)))
             && let Expr::Binary(column, Token::Mod, divisor) = &**lhs
             && matches!(**column, Expr::Slot(0) | Expr::Column(..))
-            && let Expr::Literal(Value::Int(n)) = **divisor
+            && let Some(n) = Self::integer_literal(divisor)
             && n != 0
             && self.step.unsigned_abs() == 1
         {
-            let stride = n.unsigned_abs() as usize;
+            let stride = usize::try_from(n.unsigned_abs()).ok()?;
             let first = (-i128::from(self.start) * i128::from(self.step)).rem_euclid(stride as i128)
                 as usize;
             Some((first, stride))
@@ -408,10 +416,10 @@ impl RangeColumn {
         let Expr::Binary(left, op, right) = expr else {
             return None;
         };
-        let (Expr::Column(..), Expr::Literal(Value::Int(n))) = (&**left, &**right) else {
+        let (Expr::Column(..), Some(n)) = (&**left, Self::integer_literal(right)) else {
             return None;
         };
-        let index = (i128::from(*n) - i128::from(self.start)) * i128::from(self.step);
+        let index = (i128::from(n) - i128::from(self.start)) * i128::from(self.step);
         let (prefix, inclusive) = match op {
             Token::Gt | Token::GtEq => (self.step < 0, *op == Token::GtEq),
             Token::Lt | Token::LtEq => (self.step > 0, *op == Token::LtEq),

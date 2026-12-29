@@ -340,3 +340,21 @@ fn segmented_ctas_binds_before_publish_and_rolls_back() {
     db.execute_one("rollback").unwrap();
     assert!(db.execute_one("select count(*) from u").is_err());
 }
+
+#[test]
+fn segmented_ctas_uses_bigint_bounds_and_divisors() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select * from range(3000000000,3002000000) r(i);
+        create table u as select * from t where i%3000000000=0 or i>=3000000010",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select count(*) from u").unwrap().rows,
+        [vec![BigInt(1999991)]]
+    );
+    assert_eq!(
+        db.execute_one("select * from u limit 2").unwrap().rows,
+        [vec![BigInt(3000000000)], vec![BigInt(3000000010)]]
+    );
+}
