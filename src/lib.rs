@@ -322,6 +322,7 @@ impl Binding {
 }
 
 enum Expr {
+    NewColumn(String, Box<(Type, Value)>),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
@@ -356,7 +357,11 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => Some(*i) == slot,
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::NewColumn(..)
+            | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -447,6 +452,7 @@ impl Expr {
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::NewColumn(_, field) => field.0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::In(_) | Self::Like(..) => Type::Bool,
@@ -617,6 +623,7 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
+            Self::NewColumn(_, field) => Ok(field.1.clone()),
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),

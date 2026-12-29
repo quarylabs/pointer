@@ -103,7 +103,7 @@ impl TriggerScope {
             .get(&column)
             .ok_or_else(|| format!("unknown NEW column {column}"))?;
         self.referenced_new = true;
-        Ok(Expr::Cast(Box::new(Expr::Literal(value.clone())), *ty))
+        Ok(Expr::NewColumn(column, Box::new((*ty, value.clone()))))
     }
 
     pub(in crate::query) fn record_source(

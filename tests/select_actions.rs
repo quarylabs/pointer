@@ -145,3 +145,15 @@ fn alphabetical_actions_see_preceding_writes_and_preserve_empty_row_batch() {
         [vec![Int(2)], vec![Int(2)], vec![Int(2)]]
     );
 }
+
+#[test]
+fn derived_new_projection_preserves_column_name() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); create table l(y int);
+        create trigger a after insert on t for each row insert into l select x from (select new.x) q;
+        insert into t values(42),(null)").unwrap();
+    assert_eq!(
+        db.execute_one("select y from l").unwrap().rows,
+        [vec![Int(42)], vec![Null]]
+    );
+}

@@ -2166,7 +2166,7 @@ impl Catalog {
                             alias
                                 .map(|a| a.to_ascii_lowercase())
                                 .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
+                                    Expr::Column(_, n) | Expr::NewColumn(n, _) => n.clone(),
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
