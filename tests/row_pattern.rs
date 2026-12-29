@@ -128,3 +128,9 @@ fn enforce_width_and_condition_caps_before_matching() {
         assert!(err.to_string().contains(reason), "{err}");
     }
 }
+
+#[test]
+fn case_insensitive_variables() {
+    let out = Session::default().execute_one("from range(2) t(i) match_recognize(order by i measures A.i as x,classifier() as c pattern(A B) define a as true,b as i>last(A.i))").unwrap();
+    assert_eq!(out.rows, [vec![BigInt(0), Text("b".into())]]);
+}

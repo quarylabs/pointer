@@ -43,7 +43,8 @@ impl Parser {
         } else if self.function("match_number") {
             Operand::Number
         } else if self.function("last") || self.function("first") {
-            if Some(self.declared_name()?.as_str()) != start {
+            let variable = self.declared_name()?;
+            if !start.is_some_and(|s| s.eq_ignore_ascii_case(&variable)) {
                 return Err("expected unique preceding pattern variable".into());
             }
             self.expect(Token::Period)?;
@@ -131,26 +132,23 @@ impl Parser {
         if symbols.iter().any(|s| s.is_empty() || s.len() > 64) {
             return Err("pattern symbol length".into());
         }
-        if symbols.len() == 2
-            && symbols[0] != symbols[1]
-            && symbols[0].eq_ignore_ascii_case(&symbols[1])
-        {
-            return Err("ambiguous pattern symbol".into());
-        }
         let repeat_last = self.eat(Token::Plus);
         self.expect(Token::RParen)?;
         self.require("define")?;
         let mut definitions = vec![];
-        for (index, symbol) in symbols.iter().enumerate() {
-            if index == 1 && symbol == &symbols[0] {
+        for index in 0..symbols.len() {
+            if index == 1 && symbols[1].eq_ignore_ascii_case(&symbols[0]) {
+                symbols[1] = symbols[0].clone();
                 break;
             }
             if index != 0 {
                 self.expect(Token::Comma)?;
             }
-            if self.declared_name()? != *symbol {
+            let variable = self.declared_name()?;
+            if !variable.eq_ignore_ascii_case(&symbols[index]) {
                 return Err("expected pattern definition in order".into());
             }
+            symbols[index] = variable;
             self.require("as")?;
             let start = (index == 1).then_some(symbols[0].as_str());
             let mut tests = vec![];
@@ -314,13 +312,17 @@ impl Pattern {
                 match m {
                     Measure::Scoped(s, n) => {
                         let j = slot(&input, n)?;
-                        if s == &self.symbols[0] {
+                        if s.eq_ignore_ascii_case(&self.symbols[0]) {
                             if self.definitions.len() == 1 {
                                 Field::Input(j)
                             } else {
                                 Field::First(j)
                             }
-                        } else if self.symbols.get(1) == Some(s) {
+                        } else if self
+                            .symbols
+                            .get(1)
+                            .is_some_and(|v| v.eq_ignore_ascii_case(s))
+                        {
                             Field::Tail(j)
                         } else {
                             return Err("unknown pattern variable".into());
