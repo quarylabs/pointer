@@ -8,9 +8,9 @@ use std::sync::Arc;
 // Keep bound types Copy: a list is a scalar leaf plus its nesting depth.
 macro_rules! sql_types {
     ($($name:ident),*) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
         pub(crate) enum Leaf { $($name,)* Decimal(u32, u32) }
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
         pub(crate) enum Type { $($name,)* Decimal(u32, u32), Mixed, List(Leaf, u8) }
 
         impl Type {
@@ -58,33 +58,6 @@ impl Type {
             Self::Double => "DOUBLE",
             _ => unreachable!(),
         }
-    }
-    pub fn sql_name(self) -> Result<String> {
-        Ok(match self {
-            Self::Null => r#""NULL""#,
-            Self::Mixed => return Err("no common type".into()),
-            Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
-            Self::Bool => "BOOLEAN",
-            Self::Date => "DATE",
-            Self::Timestamp => "TIMESTAMP",
-            Self::Interval => "INTERVAL",
-            Self::TinyInt => "TINYINT",
-            Self::SmallInt => "SMALLINT",
-            Self::Int => "INTEGER",
-            Self::BigInt => "BIGINT",
-            Self::HugeInt => "HUGEINT",
-            Self::UTinyInt => "UTINYINT",
-            Self::USmallInt => "USMALLINT",
-            Self::UInt => "UINTEGER",
-            Self::UBigInt => "UBIGINT",
-            Self::UHugeInt => "UHUGEINT",
-            Self::BigNum => "BIGNUM",
-            Self::Float => "FLOAT",
-            Self::Double => "DOUBLE",
-            Self::Decimal(w, s) => return Ok(format!("DECIMAL({w},{s})")),
-            Self::Text => "VARCHAR",
-        }
-        .into())
     }
     pub fn unsigned(self) -> bool {
         matches!(
@@ -159,7 +132,7 @@ impl Type {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
     Bool(bool),
     Date(super::Date),
@@ -250,6 +223,14 @@ impl Value {
                 .or_else(|_| n.parse().map(Self::UHugeInt))
                 .or_else(|_| parse_bignum(n).map(|v| Self::BigNum(Box::new(v))).ok_or(()))
                 .map_err(|_| "invalid or out of range integer".into())
+        }
+    }
+    pub(crate) fn implicit_int(&self) -> Option<i32> {
+        match self {
+            Self::TinyInt(n) => Some((*n).into()),
+            Self::SmallInt(n) => Some((*n).into()),
+            Self::Int(n) => Some(*n),
+            _ => None,
         }
     }
     pub(crate) fn integer(&self) -> Option<i128> {
