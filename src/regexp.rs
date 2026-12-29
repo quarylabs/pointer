@@ -9,6 +9,8 @@ enum Kind {
     All,
     Replace,
     Escape,
+    Split,
+    SplitRegex,
 }
 
 #[derive(Default)]
@@ -42,9 +44,28 @@ impl Parser {
             (Kind::Replace, 3, 4)
         } else if self.function("regexp_escape") {
             (Kind::Escape, 1, 1)
+        } else if self.function("string_split")
+            || self.function("str_split")
+            || self.function("string_to_array")
+            || self.function("split")
+        {
+            (Kind::Split, 2, 2)
+        } else if self.function("string_split_regex")
+            || self.function("str_split_regex")
+            || self.function("regexp_split_to_array")
+        {
+            (Kind::SplitRegex, 2, 3)
         } else {
             return Ok(None);
         };
+        self.regexp_args(depth, kind, min, max).map(Some)
+    }
+
+    pub(super) fn split_table(&mut self) -> Result<Expr> {
+        self.regexp_args(0, Kind::SplitRegex, 2, 2)
+    }
+
+    fn regexp_args(&mut self, depth: u8, kind: Kind, min: usize, max: usize) -> Result<Expr> {
         let mut args = vec![self.expr(0, depth + 1)?];
         while args.len() < max && self.eat(Token::Comma) {
             args.push(self.expr(0, depth + 1)?);
@@ -54,7 +75,7 @@ impl Parser {
             return Err("missing regex argument".into());
         }
         let mut options = Options::default();
-        let has_flags = (kind != Kind::Escape && args.len() == max)
+        let has_flags = (max > 2 && args.len() == max)
             || (kind == Kind::Extract
                 && matches!(args.get(2), Some(Expr::Literal(Value::Text(_)))));
         if has_flags {
@@ -108,7 +129,7 @@ impl Parser {
             group,
             compiled: None,
         };
-        Ok(Some(Expr::Regex(Box::new(call))))
+        Ok(Expr::Regex(Box::new(call)))
     }
 }
 
@@ -130,15 +151,36 @@ impl Call {
             Kind::All => "regexp_extract_all",
             Kind::Replace => "regexp_replace",
             Kind::Escape => "regexp_escape",
+            Kind::Split => "string_split",
+            Kind::SplitRegex => "string_split_regex",
         }
     }
 
+    pub(super) fn check_types(&self, columns: &[Type]) -> Result<()> {
+        if matches!(self.kind, Kind::Split | Kind::SplitRegex)
+            && self
+                .args
+                .iter()
+                .any(|arg| !matches!(arg.ty(columns), Type::Text | Type::Null))
+        {
+            return Err("expected string argument to split".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_pattern(&mut self) -> Result<()> {
-        self.compiled = self.literal_pattern()?;
+        self.compiled = match self.kind {
+            // Defer invalid split patterns until evaluation (e.g. skipped CASE arms).
+            Kind::SplitRegex => self.literal_pattern().unwrap_or(None),
+            _ => self.literal_pattern()?,
+        };
         Ok(())
     }
 
     fn literal_pattern(&self) -> Result<Option<Regex>> {
+        if self.kind == Kind::Split {
+            return Ok(None);
+        }
         match self.args.get(1) {
             Some(Expr::Literal(Value::Text(pattern))) => self.compile(pattern).map(Some),
             _ => Ok(None),
@@ -148,7 +190,7 @@ impl Call {
     pub(super) fn ty(&self) -> Type {
         match self.kind {
             Kind::Matches | Kind::Full => Type::Bool,
-            Kind::All => Type::Text.list(),
+            Kind::All | Kind::Split | Kind::SplitRegex => Type::Text.list(),
             _ => Type::Text,
         }
     }
@@ -189,6 +231,9 @@ impl Call {
             Value::Text(s) => s,
             _ => return Err("expected regex input string".into()),
         };
+        if matches!(self.kind, Kind::Split | Kind::SplitRegex) {
+            return self.split(input, row, self.compiled.as_ref().or(unbound.as_ref()));
+        }
         if self.kind == Kind::Escape {
             return Ok(Value::Text(quote_meta(&input)));
         }
@@ -237,8 +282,62 @@ impl Call {
                 Some(Value::Text(template)) => replace(re, &input, &template, self.options.global),
                 _ => Err("expected regex replacement string".into()),
             },
-            Kind::Escape => unreachable!(),
+            Kind::Escape | Kind::Split | Kind::SplitRegex => unreachable!(),
         }
+    }
+
+    fn split(&self, input: String, row: &[Value], compiled: Option<&Regex>) -> Result<Value> {
+        let ty = Type::Text.list();
+        let delimiter = match self.args[1].eval(row)? {
+            Value::Null => return super::List::build(ty, vec![Value::Text(input)]),
+            Value::Text(s) => s,
+            _ => return Err("expected string delimiter".into()),
+        };
+        let mut parts = Vec::new();
+        let mut budget = super::list::Budget::default();
+        let mut emit = |part: &str| -> Result<()> {
+            let value = Value::Text(part.to_owned());
+            budget.charge(&value)?;
+            parts.push(value);
+            Ok(())
+        };
+        if delimiter.is_empty() {
+            for (i, c) in input.char_indices() {
+                emit(&input[i..i + c.len_utf8()])?;
+            }
+        } else if self.kind == Kind::SplitRegex {
+            let dynamic;
+            let re = if let Some(re) = compiled {
+                re
+            } else {
+                dynamic = self.compile(&delimiter)?;
+                &dynamic
+            };
+            let mut start = 0;
+            // Keep anchors relative to the full input. An empty match at
+            // the cursor consumes one character as a field, not a separator.
+            while start < input.len()
+                && let Some(m) = re.find_at(&input, start)
+            {
+                if m.end() == start {
+                    let next = start + input[start..].chars().next().unwrap().len_utf8();
+                    if next == input.len() {
+                        break;
+                    }
+                    emit(&input[start..next])?;
+                    start = next;
+                } else {
+                    emit(&input[start..m.start()])?;
+                    start = m.end();
+                }
+            }
+            emit(&input[start..])?;
+        } else {
+            for part in input.split(&delimiter) {
+                emit(part)?;
+            }
+        }
+        super::List::build(ty, parts)
     }
 }
 

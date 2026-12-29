@@ -1184,6 +1184,9 @@ impl Parser {
                     }
                     if self.eat(Token::Mul) {
                         items.push(Item::Star)
+                    } else if self.function("regexp_split_to_table") {
+                        let arg = self.split_table()?;
+                        items.push(Item::Unnest(arg, self.alias()?))
                     } else if self.function("unnest") {
                         let arg = self.expr(0, 0)?;
                         self.expect(Token::RParen)?;
