@@ -6,6 +6,7 @@ mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 use window::Qualify;
@@ -55,23 +56,96 @@ impl GroupKey {
     }
 }
 
-// Ordered integer keys need only the previous non-NULL key and a NULL flag.
-// Check order before mutating so unsorted inputs can still use the hash set.
-fn group_ordered_integers(rows: &mut Vec<super::Row>, slot: usize) -> bool {
-    if !rows
-        .iter()
-        .filter_map(|row| row[slot].integer())
-        .is_sorted()
-    {
-        return false;
+// Grouping only needs a total order compatible with equality. Compare string
+// lengths first to avoid inspecting bytes for differently sized keys.
+fn text_key(value: &Value) -> Option<(usize, &str)> {
+    match value {
+        Value::Text(s) => Some((s.len(), s)),
+        _ => None,
     }
+}
+
+fn ordered_unique<'a, K: Ord>(
+    rows: &'a [super::Row],
+    slot: usize,
+    key: impl Fn(&'a Value) -> Option<K>,
+    mut emit: impl FnMut(usize),
+) -> bool {
     let mut last = None;
     let mut seen_null = false;
-    rows.retain(|row| match row[slot].integer() {
-        Some(key) => last.replace(key) != Some(key),
-        None => !std::mem::replace(&mut seen_null, true),
-    });
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(k) = key(&row[slot]) {
+            if let Some(prev) = &last {
+                match k.cmp(prev) {
+                    std::cmp::Ordering::Less => return false,
+                    std::cmp::Ordering::Equal => continue,
+                    std::cmp::Ordering::Greater => {}
+                }
+            }
+            last = Some(k);
+        } else if std::mem::replace(&mut seen_null, true) {
+            continue;
+        }
+        emit(index);
+    }
     true
+}
+
+fn group_identity<'a>(
+    rows: Cow<'a, [super::Row]>,
+    slot: usize,
+    ty: Type,
+) -> Result<Vec<super::Row>> {
+    let mut unique = Vec::with_capacity(rows.len());
+    let mut emit = |row| unique.push(row);
+    let ordered = match ty {
+        Type::Text => ordered_unique(&rows, slot, text_key, &mut emit),
+        ty if ty.integer() => ordered_unique(&rows, slot, Value::integer, &mut emit),
+        _ => false,
+    };
+    if !ordered && ty == Type::Text {
+        unique.clear();
+        let mut seen = HashSet::new();
+        for (index, row) in rows.iter().enumerate() {
+            seen.try_reserve(1)
+                .map_err(|_| "not enough memory for grouping")?;
+            if seen.insert(text_key(&row[slot])) {
+                unique.push(index);
+            }
+        }
+    }
+    if ordered || ty == Type::Text {
+        return Ok(match rows {
+            Cow::Borrowed(input) => {
+                let mut output = Vec::with_capacity(unique.len());
+                for index in unique {
+                    output.push(match input[index].as_slice() {
+                        [value] => vec![value.clone()],
+                        _ => input[index].clone(),
+                    });
+                }
+                output
+            }
+            Cow::Owned(input) if unique.len() == input.len() => input,
+            Cow::Owned(mut input) => {
+                let mut indices = unique.into_iter().peekable();
+                let mut i = 0;
+                input.retain(|_| {
+                    let keep = indices.next_if_eq(&i).is_some();
+                    i += 1;
+                    keep
+                });
+                input
+            }
+        });
+    }
+    drop(unique);
+    let mut rows = rows.into_owned();
+    let mut seen = HashSet::new();
+    seen.try_reserve(rows.len())
+        .map_err(|_| "not enough memory for grouping")?;
+    rows.retain(|row| seen.insert(GroupKey::new(&row[slot])));
+    Ok(rows)
 }
 
 const MAX_PRODUCT_ROWS: usize = 1_000_000;
@@ -263,6 +337,70 @@ impl Distinct {
 }
 
 impl Aggregate {
+    // Direct column reductions can borrow values instead of evaluating and
+    // cloning a scalar for each input row.
+    fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
+        let result = match (&self.kind, &self.arg, self.distinct) {
+            (AggregateKind::Count, Expr::Literal(Value::Int(1)), false) => {
+                Value::BigInt(rows.len() as i64)
+            }
+            (AggregateKind::Count, Expr::Slot(i), false) => {
+                let mut n = 0;
+                for row in rows {
+                    n += i64::from(!matches!(row[*i], Value::Null));
+                }
+                Value::BigInt(n)
+            }
+            (AggregateKind::Sum, Expr::Slot(i), false)
+                if matches!(columns[*i], Type::Int | Type::BigInt) =>
+            {
+                // Even a million i64 values fit in i128.
+                let mut sum = 0i128;
+                let mut any = false;
+                for row in rows {
+                    match row[*i] {
+                        Value::Null => continue,
+                        Value::Int(n) => sum += i128::from(n),
+                        Value::BigInt(n) => sum += i128::from(n),
+                        _ => return None,
+                    }
+                    any = true;
+                }
+                if any {
+                    Value::HugeInt(sum)
+                } else {
+                    Value::Null
+                }
+            }
+            (AggregateKind::Min | AggregateKind::Max, Expr::Slot(i), _)
+                if columns[*i] == Type::Text =>
+            {
+                let mut best: Option<&str> = None;
+                let less = self.kind == AggregateKind::Min;
+                for row in rows {
+                    if let Value::Text(text) = &row[*i] {
+                        let s = text.as_str();
+                        if best.is_none_or(|b| if less { s < b } else { s > b }) {
+                            best = Some(s);
+                        }
+                    }
+                }
+                best.map_or(Value::Null, |s| Value::Text(s.to_owned()))
+            }
+            (AggregateKind::Count, Expr::Slot(i), true) if columns[*i] == Type::Text => {
+                let mut n = 0;
+                if !ordered_unique(rows, *i, text_key, |index| {
+                    n += i64::from(!matches!(rows[index][*i], Value::Null))
+                }) {
+                    return None;
+                }
+                Value::BigInt(n)
+            }
+            _ => return None,
+        };
+        Some(result)
+    }
+
     fn result_type(&self, input: Type) -> Result<Type> {
         use AggregateKind::*;
         if self.distinct && input == Type::Mixed {
@@ -346,14 +484,22 @@ enum Join {
     Anti,
 }
 
-struct Input {
+struct Input<'a> {
     names: Vec<(Option<String>, String)>,
     columns: Vec<Type>,
-    rows: Vec<super::Row>,
+    rows: Cow<'a, [super::Row]>,
 }
 
-impl Input {
-    fn join(&mut self, kind: Join, right: Input, mut on: Option<Expr>) -> Result<()> {
+impl Input<'_> {
+    fn into_owned(self) -> Input<'static> {
+        Input {
+            names: self.names,
+            columns: self.columns,
+            rows: Cow::Owned(self.rows.into_owned()),
+        }
+    }
+
+    fn join(&mut self, kind: Join, right: Input<'_>, mut on: Option<Expr>) -> Result<()> {
         let left_width = self.names.len();
         let right_width = right.names.len();
         self.names.extend(right.names);
@@ -371,7 +517,7 @@ impl Input {
         }
         let mut rows = vec![];
         let mut matched_right = vec![false; right.rows.len()];
-        for mut left in self.rows.drain(..) {
+        for mut left in std::mem::take(&mut self.rows).into_owned() {
             let mut matched = false;
             for (i, r) in right.rows.iter().enumerate() {
                 left.extend_from_slice(r);
@@ -399,10 +545,10 @@ impl Input {
             }
         }
         if matches!(kind, Join::Right | Join::Full) {
-            for (matched, r) in matched_right.into_iter().zip(right.rows) {
+            for (matched, r) in matched_right.into_iter().zip(right.rows.iter()) {
                 if !matched {
                     let mut row = vec![Value::Null; left_width];
-                    row.extend(r);
+                    row.extend_from_slice(r);
                     rows.push(row);
                 }
             }
@@ -410,7 +556,7 @@ impl Input {
         if rows.len() > MAX_PRODUCT_ROWS {
             return Err("join result limit".into());
         }
-        self.rows = rows;
+        self.rows = Cow::Owned(rows);
         Ok(())
     }
 }
@@ -1513,8 +1659,7 @@ impl Catalog {
             data: result,
         })
     }
-    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input> {
-        use std::borrow::Cow;
+    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
@@ -1571,13 +1716,13 @@ impl Catalog {
             return Ok(Input {
                 names,
                 columns: table.types.clone(),
-                rows: vec![],
+                rows: Cow::Owned(vec![]),
             });
         }
         // Only a single source can apply WHERE before joins. For integer
         // equality the comparison cannot fail, so copy just the matching rows.
         let (columns, rows) = match table {
-            Cow::Owned(table) => (table.types, table.data.rows),
+            Cow::Owned(table) => (table.types, Cow::Owned(table.data.rows)),
             Cow::Borrowed(table) => {
                 let rows = if let Some((slot, key)) =
                     filter.as_ref().and_then(Expr::integer_equality)
@@ -1590,9 +1735,10 @@ impl Catalog {
                         .iter()
                         .filter(|row| row[slot] == Value::Int(key))
                         .cloned()
-                        .collect()
+                        .collect::<Vec<_>>()
+                        .into()
                 } else {
-                    table.data.rows.clone()
+                    Cow::Borrowed(table.data.rows.as_slice())
                 };
                 (table.types.clone(), rows)
             }
@@ -1603,8 +1749,8 @@ impl Catalog {
             rows,
         })
     }
-    fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input> {
-        let mut input: Option<Input> = None;
+    fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
+        let mut input: Option<Input<'_>> = None;
         for source in sources {
             let mut chain = self.scan(source.first, &mut None)?;
             for (kind, right, on) in source.joins {
@@ -1619,7 +1765,7 @@ impl Catalog {
         Ok(input.unwrap_or_else(|| Input {
             names: vec![],
             columns: vec![],
-            rows: vec![vec![]],
+            rows: Cow::Owned(vec![vec![]]),
         }))
     }
     fn select(
@@ -1809,21 +1955,15 @@ impl Catalog {
                 .all(|(i, expr)| matches!(expr, Expr::Slot(j) if *j == i))
             && group.is_none_or(|slot| columns[slot] != Type::Double)
         {
-            out.rows = rows;
-            if let Some(slot) = group
-                && !(columns[slot].integer() && group_ordered_integers(&mut out.rows, slot))
-            {
-                let mut seen = HashSet::new();
-                // Avoid holding both old and new key tables at peak worker memory.
-                seen.try_reserve(out.rows.len())
-                    .map_err(|_| "GROUP BY allocation failed")?;
-                out.rows
-                    .retain(|row| seen.insert(GroupKey::new(&row[slot])));
-            }
+            out.rows = if let Some(slot) = group {
+                group_identity(rows, slot, columns[slot])?
+            } else {
+                rows.into_owned()
+            };
             return Ok(Table { types, data: out });
         }
         if group.is_none() && aggregates.is_empty() {
-            out.rows = rows;
+            out.rows = rows.into_owned();
             self.threads.for_rows(&mut out.rows, |_, chunk| {
                 for row in chunk {
                     if let Some(x) = &filter
@@ -1842,8 +1982,18 @@ impl Catalog {
             }
             return Ok(Table { types, data: out });
         }
+        if group.is_none()
+            && filter.is_none()
+            && let Some(values) = aggregates
+                .iter()
+                .map(|(_, agg, _)| agg.reduce(&rows, &columns))
+                .collect::<Option<_>>()
+        {
+            out.rows[0] = values;
+            return Ok(Table { types, data: out });
+        }
         let mut groups = HashMap::new();
-        for mut row in rows {
+        for mut row in rows.into_owned() {
             if let Some(x) = &filter
                 && !x.matches_filter(&row, true)?
             {

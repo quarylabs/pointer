@@ -152,12 +152,17 @@ impl Expr {
     pub(crate) fn default_sql(&self) -> Result<String> {
         Ok(match self {
             Self::Case(case) => case.default_sql()?,
-            Self::Coalesce(args, _) => {
+            Self::Concat(args) | Self::Coalesce(args, _) => {
+                let name = if matches!(self, Self::Concat(_)) {
+                    "concat"
+                } else {
+                    "COALESCE"
+                };
                 let args = args
                     .iter()
                     .map(Self::default_sql)
                     .collect::<Result<Vec<_>>>()?;
-                format!("COALESCE({})", args.join(", "))
+                format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
