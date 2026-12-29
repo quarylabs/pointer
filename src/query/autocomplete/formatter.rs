@@ -580,16 +580,22 @@ impl FormatConfig {
                     .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with([' ', '(']))
             }) && !upper.split_whitespace().any(|w| w == "AS")
             {
+                // As in the pin, locate the column list on its original line,
+                // before joining the CREATE prefix (which can contain a comment).
+                let mut offset = 0;
                 if !code(&line)?.iter().any(|t| t.text == "(")
                     && let Some(next) = iter.peek()
                     && paren_list(next, true)?.is_some()
                 {
                     line.push(' ');
+                    offset = line.len();
                     line.push_str(iter.next().unwrap().trim_start_matches(' '));
                 }
-                if let Some(list) = paren_list(&line, true)?
+                if let Some(mut list) = paren_list(&line[offset..], true)?
                     && list.parts.len() > 1
                 {
+                    list.open += offset;
+                    list.close += offset;
                     let before = out.len();
                     self.write_list(&line, list, true, &mut out)?;
                     bytes += out[before..].iter().map(|s| s.len() + 1).sum::<usize>();
