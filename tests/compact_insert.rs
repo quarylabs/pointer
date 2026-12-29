@@ -122,10 +122,10 @@ fn computed_append_and_page_fit_the_debug_worker_budget() {
     std::fs::write(
         &path,
         format!(
-            "statement ok\nCREATE TABLE src AS SELECT i FROM range(20000) t(i);\n\n\
+            "load {{TEST_DIR}}/compact.db\n\nstatement ok\nCREATE TABLE src AS SELECT i FROM range(20000) t(i);\n\n\
          statement ok\nCREATE TABLE dst(i BIGINT, label VARCHAR);\n\n\
          query I\nINSERT INTO dst SELECT i+10, concat('{prefix}', i+10) FROM src;\n----\n20000\n\n\
-         query IT\nSELECT * FROM dst LIMIT 1 OFFSET 19999;\n----\n20009\t{prefix}20009\n"
+         statement ok\nCHECKPOINT;\n\nrestart\n\nquery IT\nSELECT * FROM dst LIMIT 1 OFFSET 19999;\n----\n20009\t{prefix}20009\n"
         ),
     )
     .unwrap();
@@ -140,6 +140,6 @@ fn computed_append_and_page_fit_the_debug_worker_budget() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        "4\t4\tPASS"
+        "7\t7\tPASS"
     );
 }

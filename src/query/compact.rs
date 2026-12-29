@@ -7,12 +7,15 @@ use super::{
 use crate::{Binding, Token};
 use std::{borrow::Cow, collections::HashMap, fmt::Write, sync::Arc};
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Column {
     prefix: Option<String>,
-    numbers: Arc<Vec<i64>>,
+    vector: usize,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Batch {
+    vectors: Vec<Vec<i64>>,
     columns: Vec<Column>,
     pub(super) len: usize,
 }
@@ -92,6 +95,7 @@ impl Catalog {
         let names = source.bindings(from.first.qualifier().unwrap());
         let mut columns = Vec::new();
         let mut computed = HashMap::new();
+        let mut vectors = Vec::new();
         for (item, ty) in items.iter().zip(&dest.table.types) {
             let Item::Expression(expr, _) = item else {
                 return Ok(None);
@@ -111,8 +115,8 @@ impl Catalog {
                 return Ok(None);
             };
             // The same expression can feed both a numeric and a text column.
-            let numbers = if let Some(values) = computed.get(&key) {
-                Arc::clone(values)
+            let vector = if let Some(&index) = computed.get(&key) {
+                index
             } else {
                 let mut numbers = Vec::new();
                 numbers.try_reserve_exact(rows.len()).map_err(|_| MEMORY)?;
@@ -127,18 +131,23 @@ impl Catalog {
                     };
                     numbers.push(n);
                 }
-                let values = Arc::new(numbers);
-                computed.insert(key, Arc::clone(&values));
-                values
+                let index = vectors.len();
+                computed.insert(key, index);
+                vectors.push(numbers);
+                index
             };
-            columns.push(Column { prefix, numbers });
+            columns.push(Column { prefix, vector });
         }
         let len = rows.len();
         let result = Output {
             names: vec!["Count".into()],
             rows: vec![vec![Value::BigInt(len as i64)]],
         };
-        let batch = Arc::new(Batch { columns, len });
+        let batch = Arc::new(Batch {
+            columns,
+            vectors,
+            len,
+        });
         let dest = Arc::get_mut(self.tables.get_mut(target).unwrap()).unwrap();
         dest.install_batch(batch);
         Ok(Some(result))
@@ -177,8 +186,9 @@ impl StoredTable {
                     });
                 }
             } else {
-                for column in &self.batch.as_ref().unwrap().columns {
-                    let n = column.numbers[index - base.len()];
+                let batch = self.batch.as_ref().unwrap();
+                for column in &batch.columns {
+                    let n = batch.vectors[column.vector][index - base.len()];
                     row.push(if let Some(prefix) = &column.prefix {
                         let mut text = String::new();
                         text.try_reserve_exact(prefix.len() + 20)

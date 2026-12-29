@@ -216,18 +216,13 @@ impl Catalog {
                     .cloned()
                     .zip(stored.default_sql.iter().cloned())
                     .collect(),
-                count: stored.len(),
+                count: rows.len(),
             };
             rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
-            let width = schema.types.len();
-            if stored.batch.is_some() {
-                let size = page_rows(width);
-                for offset in (0..stored.len()).step_by(size) {
-                    write_rows(&mut writer, &stored.page(offset, size)?.data.rows, width)?;
-                }
-            } else {
-                write_rows(&mut writer, rows, width)?;
-            }
+            write_rows(&mut writer, rows, schema.types.len())?;
+            // Preserve compact tails without allocating or serializing repeated prefixes.
+            rmp_serde::encode::write(&mut writer, &stored.batch.as_deref())
+                .map_err(storage_error)?;
         }
         writer.flush().map_err(storage_error)
     }
@@ -329,6 +324,11 @@ impl Snapshot {
                 data: Output { names, rows },
             };
             let mut stored = StoredTable::new(display_name, table, defaults);
+            let batch: Option<super::compact::Batch> =
+                rmp_serde::from_read(&mut reader).map_err(storage_error)?;
+            if let Some(batch) = batch {
+                stored.install_batch(Arc::new(batch));
+            }
             for constraint in constraints {
                 stored.add_constraint(constraint).map_err(storage_error)?;
             }
