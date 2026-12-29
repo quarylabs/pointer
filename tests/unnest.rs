@@ -101,6 +101,21 @@ fn cross_join_chains_can_reference_earlier_comma_sources() {
 }
 
 #[test]
+fn table_filter_and_timestamp_alias_survive_binding() {
+    assert_eq!(
+        rows("select x from unnest([1,2,null]) t(x) where x > 1"),
+        ["2"]
+    );
+    let mut session = Session::default();
+    session
+        .execute_one("create table stamps as select unnest([]::timestamp[]) as EventTime")
+        .unwrap();
+    let description = session.execute_one("describe stamps").unwrap();
+    assert_eq!(description.rows[0][0].to_string(), "EventTime");
+    assert_eq!(description.rows[0][1].to_string(), "TIMESTAMP");
+}
+
+#[test]
 fn child_type_survives_empty_materialization() {
     let mut session = Session::default();
     session
