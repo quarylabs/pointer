@@ -194,6 +194,10 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if self.eat(Token::LBracket) {
+                let index = self.expr(0, depth + 1)?;
+                self.expect(Token::RBracket)?;
+                left = Expr::ListIndex(Box::new(left), Box::new(index));
             } else if min <= 1 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
@@ -326,6 +330,7 @@ enum Expr {
     Abs(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
+    ListIndex(Box<Expr>, Box<Expr>),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
     Between(Box<[Expr; 3]>),
@@ -350,9 +355,11 @@ impl Expr {
             }
             Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
-            }
+            Self::ListIndex(l, r)
+            | Self::Binary(l, _, r)
+            | Self::And(l, r)
+            | Self::Or(l, r)
+            | Self::NullIf(l, r) => l.depends_only_on(slot) && r.depends_only_on(slot),
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
@@ -418,6 +425,14 @@ impl Expr {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
+            Self::ListIndex(list, index) => {
+                list.bind_scope(names, aliases, offset, input_width, columns)?;
+                index.bind_scope(names, aliases, offset, input_width, columns)?;
+                let ty = index.ty(columns);
+                if list.ty(columns) != Type::TextList || !(ty.integer() || ty == Type::Null) {
+                    return Err("expected VARCHAR[] and integer index".into());
+                }
+            }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
@@ -437,7 +452,7 @@ impl Expr {
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::In(_) | Self::Like(..) => Type::Bool,
-            Self::Concat(_) => Type::Text,
+            Self::Concat(_) | Self::ListIndex(..) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
@@ -610,6 +625,23 @@ impl Expr {
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::ListIndex(list, index) => {
+                let (Value::TextList(items), Some(i)) =
+                    (list.eval(row)?, index.eval(row)?.integer())
+                else {
+                    return Ok(Value::Null);
+                };
+                let offset = if i < 0 {
+                    items.len() as i128 + i
+                } else {
+                    i - 1
+                };
+                Ok(usize::try_from(offset)
+                    .ok()
+                    .and_then(|n| items.into_iter().nth(n))
+                    .flatten()
+                    .map_or(Value::Null, Value::Text))
+            }
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
             Self::Between(args) => {
                 let [input, lower, upper] = args.as_ref();
