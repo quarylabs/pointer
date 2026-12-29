@@ -86,9 +86,6 @@ impl Parser {
             }
         }
         let has_group = kind == Kind::Extract && args.len() - usize::from(has_flags) == 3;
-        if has_group && !constant_group(&args[2]) {
-            return Err("Group index must be a constant integer".into());
-        }
         let call = Call {
             kind,
             args,
@@ -100,16 +97,23 @@ impl Parser {
             },
             compiled: None,
         };
+        if has_group && !group_needs_policy(&call.args[2])? {
+            call.group()?;
+        }
         Ok(Some(Expr::Regex(Box::new(call))))
     }
 }
 
-fn constant_group(expr: &Expr) -> bool {
+fn group_needs_policy(expr: &Expr) -> Result<bool> {
     match expr {
-        Expr::Literal(_) => true,
-        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => constant_group(x),
-        Expr::Binary(l, _, r, _) => constant_group(l) && constant_group(r),
-        _ => false,
+        Expr::Literal(_) => Ok(false),
+        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => group_needs_policy(x),
+        Expr::Binary(l, _, r, policy) => {
+            let left = group_needs_policy(l)?;
+            let right = group_needs_policy(r)?;
+            Ok(left || right || policy.is_some())
+        }
+        _ => Err("Group index must be a constant integer".into()),
     }
 }
 

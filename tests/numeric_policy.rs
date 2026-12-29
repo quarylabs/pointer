@@ -169,3 +169,14 @@ fn table_arithmetic_uses_current_settings_after_schema_change() {
     db.execute_one("reset ieee_floating_point_ops").unwrap();
     assert!(matches!(row(&mut db,"execute rem")[0],Real(n) if n.is_nan()));
 }
+
+#[test]
+fn invalid_static_group_still_rejects_batch_before_writes() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    assert!(
+        db.execute("insert into t values (1); select regexp_extract('x','x',9+1)")
+            .is_err()
+    );
+    assert_eq!(row(&mut db, "select count(*) from t"), [BigInt(0)]);
+}
