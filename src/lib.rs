@@ -1088,7 +1088,7 @@ impl Session {
         self.execute_one_detailed(sql).map_err(Error::message)
     }
 
-    /// Like execute_one, retaining the origin of numeric execution errors.
+    /// Like execute_one, retaining typed diagnostics for binder and execution errors.
     pub fn execute_one_detailed(&mut self, sql: &str) -> Result<Output> {
         let mut statements = self.commands(sql)?;
         if statements.len() != 1 {
