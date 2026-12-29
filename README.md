@@ -58,7 +58,8 @@ after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.
 Scalar subqueries and uncorrelated EXISTS are eager, including projections.
 EXISTS and NOT EXISTS also support outer columns in the WHERE and projection
 of a simple SELECT, including nested EXISTS. Inner columns shadow bare names;
-inner aliases hide the same outer alias. These probes scan a statement snapshot
+qualified names fall back to the outer row if the inner alias lacks that column.
+These probes scan a statement snapshot
 until the first true predicate, without evaluating the projection. No correlation
 inside FROM, inner JOIN conditions, grouped, aggregate, ordered, DISTINCT, QUALIFY, OFFSET or set queries.
 CONCAT accepts one or more arguments and skips NULLs, returning an empty string if all are NULL.

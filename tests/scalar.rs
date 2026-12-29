@@ -242,13 +242,34 @@ fn nested_scopes_shadow_columns_and_aliases_independently() {
         ]
     );
     for sql in [
-        "select exists(select o.i from range(1) o(j)) from range(1) o(i)",
+        "select exists(select o.missing from range(1) o(j)) from range(1) o(i)",
         "select exists(select 1 from range(1) a(i), range(1) b(i) where i=o.i) from range(1) o(i)",
         "select exists(select 1 where missing=1) from range(0)",
         "select exists(select 1 where j=1) from (values (1,2)) o(i,j) group by i",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
+}
+
+#[test]
+fn qualified_exists_falls_back_by_column_not_just_alias() {
+    let rows = Session::default()
+        .execute_one(
+            "select x, exists(select t.x from (values (1)) t(y) where t.x=1),
+                    exists(select 1 from (values (1)) t(x) where t.x=1),
+                    not exists(select 1 from (values (1)) t(y)
+                               where exists(select 1 where t.x=t.y))
+             from (values (1),(2)) t(x) order by x",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![Int(1), Bool(true), Bool(true), Bool(false)],
+            vec![Int(2), Bool(false), Bool(true), Bool(true)],
+        ]
+    );
 }
 
 #[test]

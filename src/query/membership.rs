@@ -499,7 +499,7 @@ impl Prepared {
                 probe,
             } => (names, columns, probe),
         };
-        // Bare names and table aliases shadow independently. Keep every slot
+        // Bare names and qualified names shadow independently. Keep every slot
         // in row order even when its name is hidden by a nearer scope.
         let mut scope = names.clone();
         // QUALIFY reserves the leading slots for unprojected window ranks.
@@ -513,7 +513,10 @@ impl Prepared {
             if names.iter().any(|local| local.name == b.name && local.bare) {
                 b.bare = false;
             }
-            if names.iter().any(|local| local.table == b.table) {
+            if names
+                .iter()
+                .any(|local| local.table == b.table && local.name == b.name)
+            {
                 b.table = None;
             }
             scope.push(b);
