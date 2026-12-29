@@ -10,6 +10,109 @@ fn rows(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn union_value_preserves_the_named_member_even_for_null() {
+    let mut db = Session::default();
+    assert_eq!(
+        rows(
+            &mut db,
+            r#"select typeof(union_value("MyTag" => null::smallint)),
+            union_tag(union_value("MyTag" := null::smallint)),
+            typeof(union_value(x := null)), union_value(x := null) is null"#
+        ),
+        [[
+            "UNION(MyTag SMALLINT)",
+            "MyTag",
+            r#"UNION(x "NULL")"#,
+            "false"
+        ]]
+    );
+    db.execute(
+        "create table t(k int, u union(a bigint,b bigint) default union_value(b := null::int));
+        insert into t(k) values (1);
+        insert into t(u) values (union_value(a := null));
+        insert into t(u) select union_value(B := i) from (values (2),(null::int)) t(i)",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut db, "select union_tag(u), u is null, u.a, u.b from t"),
+        [
+            ["b", "false", "NULL", "NULL"],
+            ["a", "false", "NULL", "NULL"],
+            ["b", "false", "NULL", "2"],
+            ["b", "false", "NULL", "NULL"]
+        ]
+    );
+}
+
+#[test]
+fn union_value_combines_same_tag_integer_widths() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(u union(a bigint,b varchar));
+        insert into t select union_value(a:=1) union all select union_value(A:=2::bigint)",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut db, "select union_tag(u),u.a from t"),
+        [["a", "1"], ["a", "2"]]
+    );
+}
+
+#[test]
+fn union_value_casts_in_tuples_and_values() {
+    let mut db = Session::default();
+    assert_eq!(
+        rows(
+            &mut db,
+            "select (union_value(num := 1)::UNION(num INT, str VARCHAR), 2),
+            union_tag(u), union_extract(u,'num'), u.str, v
+            from (values (union_value(num := 1)::UNION(num INT, str VARCHAR), 3)) rhs(u,v)"
+        ),
+        [["(1, 2)", "num", "1", "NULL", "3"]]
+    );
+    assert_eq!(
+        rows(&mut db, "select union_tag(u),union_tag(u.u),u.u.rght from
+            (select union_value(u:=union_value(rght:=2))::union(lft int,u union(lft varchar,rght int)) u) t"),
+        [["u", "rght", "2"]]
+    );
+}
+
+#[test]
+fn union_value_try_cast_keeps_valid_list_elements() {
+    assert_eq!(
+        rows(
+            &mut Session::default(),
+            "select union_tag(u), u.x from
+        (select try_cast(union_value(x := ['1','bad']) as union(x int[])) u) t"
+        ),
+        [["x", "[1, NULL]"]]
+    );
+}
+
+#[test]
+fn union_value_requires_one_named_argument_and_matching_target() {
+    let mut db = Session::default();
+    for sql in [
+        "select union_value()",
+        "select union_value(1)",
+        "select union_value(i) from (select 1 i)",
+        "select union_value(x := 1, y := 2)",
+        "select union_value('x' := 1)",
+        "select union_value(x = 1)",
+        "select union_value(x := 1)::union(y int)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        rows(
+            &mut db,
+            "select try_cast(union_value(x := 'bad') as union(x int)) is null"
+        ),
+        [["true"]]
+    );
+}
+
+#[test]
 fn typed_nulls_survive_writes_delete_and_restart() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(

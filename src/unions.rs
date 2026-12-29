@@ -19,9 +19,35 @@ impl Union {
         )
     }
 
-    pub(crate) fn convert(value: Value, source: &Type, schema: Arc<Schema>) -> Result<Value> {
+    pub(crate) fn convert(
+        value: Value,
+        source: &Type,
+        schema: Arc<Schema>,
+        trying: bool,
+    ) -> Result<Value> {
         if *source == Type::Null || matches!(source, Type::Union(s) if *s == schema) {
             return Ok(value);
+        }
+        // A constructor selects by name, even for NULL or duplicate payload types.
+        if let Type::Union(input) = source
+            && let [(Some(name), ty)] = input.fields.as_slice()
+            && let Some(index) = schema.find(name)
+        {
+            let Value::Union(u) = value else {
+                return Ok(Value::Null);
+            };
+            let target = &schema.fields[index].1;
+            // Only containers can recover individual child failures. A failed
+            // scalar cast must null the UNION, not create a tagged NULL.
+            let try_children = trying && matches!(target, Type::List(_) | Type::Struct(_));
+            let payload = Arc::unwrap_or_clone(u)
+                .payload
+                .cast_child(ty, target, try_children)?;
+            return Ok(Value::Union(Arc::new(Self {
+                schema,
+                index,
+                payload,
+            })));
         }
         let mut best = None;
         let mut ambiguous = false;
@@ -42,7 +68,7 @@ impl Union {
         }
         let (_, index) = best.ok_or("no matching UNION member")?;
         let payload = match &schema.fields[index].1 {
-            Type::Union(inner) => Self::convert(value, source, inner.clone())?,
+            Type::Union(inner) => Self::convert(value, source, inner.clone(), trying)?,
             ty => value.cast_to(ty)?,
         };
         Ok(Value::Union(Arc::new(Self {

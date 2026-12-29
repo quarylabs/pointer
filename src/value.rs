@@ -101,6 +101,12 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
+            (Self::Union(a), Self::Union(b)) if a.fields.len() == 1 && b.fields.len() == 1 => {
+                match a.common(&b) {
+                    Self::Struct(schema) if schema.fields.len() == 1 => Self::Union(schema),
+                    _ => Self::Mixed,
+                }
+            }
             (Self::Union(_), _) | (_, Self::Union(_)) => Self::Mixed,
             (Self::Struct(a), Self::Struct(b)) => a.common(&b),
             (Self::Struct(_), _) | (_, Self::Struct(_)) => Self::Mixed,
@@ -368,7 +374,7 @@ impl Value {
     }
     pub(crate) fn cast_child(self, source: &Type, target: &Type, trying: bool) -> Result<Self> {
         if let Type::Union(schema) = target {
-            let result = super::Union::convert(self, source, schema.clone());
+            let result = super::Union::convert(self, source, schema.clone(), trying);
             return if trying {
                 Ok(result.unwrap_or(Self::Null))
             } else {
@@ -434,7 +440,7 @@ impl Value {
         }
         if let Type::Union(schema) = t {
             let source = self.ty();
-            return super::Union::convert(self, &source, schema);
+            return super::Union::convert(self, &source, schema, false);
         }
         if let Type::Struct(schema) = t {
             let Self::Struct(v) = self else {

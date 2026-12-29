@@ -1801,7 +1801,7 @@ impl Catalog {
                     {
                         for row in &mut data.rows {
                             let value = std::mem::replace(&mut row[i], Value::Null);
-                            row[i] = super::Union::convert(value, source, schema.clone())?;
+                            row[i] = super::Union::convert(value, source, schema.clone(), false)?;
                         }
                     }
                 }
@@ -2064,7 +2064,11 @@ impl Catalog {
                     || ((!inserting || union)
                         && matches!(
                             ty,
-                            Type::Date | Type::Timestamp | Type::List(..) | Type::Struct(_)
+                            Type::Date
+                                | Type::Timestamp
+                                | Type::List(..)
+                                | Type::Struct(_)
+                                | Type::Union(_)
                         ))
                     || (!inserting && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!inserting

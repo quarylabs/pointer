@@ -70,8 +70,10 @@ Use `union_tag(u)` for its name (returned as VARCHAR), and `u.i` or
 `union_extract(u, 'i')` for its value. Inactive members return NULL.
 Bare NULL has no tag; `NULL::INTEGER` selects `i` with a NULL payload.
 Assignments support exact types, common numeric widenings and nested UNIONs.
-Ambiguous matches fail. No UNION_VALUE constructor, ENUM tag type or
-general conversion between different UNION schemas.
+Ambiguous matches fail. Use `union_value(i := NULL::INTEGER)` to construct
+a single-member UNION explicitly. Casting it to a wider UNION matches the
+member by name, not payload type. No ENUM tag type or general conversion
+between multi-member UNION schemas.
 
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
