@@ -153,3 +153,86 @@ fn final_as_identifier() {
     let out = Session::default().execute_one("from (values(1,9)) t(i,final) match_recognize(order by i measures final as x, final.i as y pattern(final) define final as true)").unwrap();
     assert_eq!(out.rows, [vec![Int(9), Int(1)]]);
 }
+
+#[test]
+fn anchors_use_sorted_text_partitions_and_nulls_do_not_match() {
+    let out = Session::default()
+        .execute_one(
+            "select * from (values ('a',2,'a'),('A',1,'a'),('a',1,'b'),
+        (NULL,2,'a'),(NULL,1,NULL),('z',1,'A')) t(p,i,v)
+        match_recognize(partition by p order by i measures first(i) as f,
+        last(v) as l,count(*) as n,match_number() as m
+        pattern(A+ $) define A as v='a') order by p",
+        )
+        .unwrap();
+    let row = |p, i| vec![p, Int(i), Text("a".into()), BigInt(1), UBigInt(1)];
+    assert_eq!(
+        out.rows,
+        [
+            row(Text("A".into()), 1),
+            row(Text("a".into()), 2),
+            row(Null, 2)
+        ]
+    );
+}
+
+#[test]
+fn zero_width_boundaries_and_exact_repetition() {
+    let run = |pattern| {
+        Session::default()
+            .execute_one(&format!(
+                "from (values (1,'b'),(2,'a'),(3,'a')) t(i,v)
+         match_recognize(order by i measures first(i) as f,count(*) as n
+         pattern {pattern})"
+            ))
+            .unwrap()
+            .rows
+    };
+    assert!(run("($)").is_empty());
+    assert!(run("(^ A+) define A as v='a'").is_empty());
+    assert!(run("(^ A{2} $) define A as true").is_empty());
+    assert_eq!(run("(A{2} $) define A as true"), [vec![Int(2), BigInt(2)]]);
+    assert_eq!(run("(^ A{2}) define A as true"), [vec![Int(1), BigInt(2)]]);
+    assert_eq!(
+        run("(^ A B+ $) define A as v>next(v), B as v<first(A.v)"),
+        [vec![Int(1), BigInt(3)]]
+    );
+}
+
+#[test]
+fn failed_greedy_suffix_can_restart_on_the_failed_row() {
+    let out = Session::default()
+        .execute_one(
+            "from range(32768) t(i) match_recognize(order by i measures first(i) as f,
+        count(*) as n pattern(A B+ $) define A as true,B as i<>32765)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(32765), BigInt(3)]]);
+}
+
+#[test]
+fn bounded_text_and_repetition_guards() {
+    for clause in [
+        "pattern(A{0}) define A as true",
+        "pattern(A{65}) define A as true",
+        "pattern(A{1,2}) define A as true",
+        "pattern(A B+ $) define A as true,B as i>first(A.i)",
+        "pattern(A) define A as i='a'",
+    ] {
+        assert!(
+            Session::default()
+                .execute_one(&format!(
+                    "from range(0) t(i) match_recognize(order by i measures count(*) as n {clause})"
+                ))
+                .is_err(),
+            "{clause}"
+        );
+    }
+    for size in [64, 65] {
+        let out = Session::default().execute_one(&format!(
+            "from (values('{}')) t(v) match_recognize(order by v measures first(v) as f pattern(A) define A as true)",
+            "a".repeat(size)
+        ));
+        assert_eq!(out.is_ok(), size == 64);
+    }
+}
