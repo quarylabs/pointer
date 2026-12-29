@@ -49,7 +49,10 @@ accept numeric predicates (zero is false); JOIN ON requires booleans.
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
-Step defaults to one and can be negative but not zero. Ranges and intermediate
+Step defaults to one and can be negative but not zero.
+The table function `repeat_row(1, 'hello', num_rows=3)` repeats one or more
+scalar expressions as columns named column0, column1, etc. The named count
+must be a nonnegative integer. Ranges, repeated rows and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.

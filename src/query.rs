@@ -706,6 +706,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
+            Relation::RepeatRow(..) => Some("repeat_row"),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
         })
@@ -716,6 +717,50 @@ enum Relation {
     Derived(Query),
     DatabaseSize,
     Range(RangeKind, Vec<Expr>),
+    RepeatRow(Vec<Expr>, Box<Expr>),
+}
+
+const REPEAT_ROW_SIGNATURE: &str = "Binder Error: No function matches the given name and argument types for repeat_row(*args ANY, num_rows BIGINT)";
+
+fn repeat_row(mut args: Vec<Expr>, mut count: Expr, schema_only: bool) -> Result<Table> {
+    count.bind(&[], &[])?;
+    if !matches!(count.ty(&[]), Type::Int | Type::BigInt | Type::Null)
+        && !matches!(count, Expr::Literal(Value::Text(_)))
+    {
+        return Err(REPEAT_ROW_SIGNATURE.into());
+    }
+    if args.is_empty() {
+        return Err(
+            "Binder Error: repeat_rows requires at least one column to be specified".into(),
+        );
+    }
+    for arg in &mut args {
+        arg.bind(&[], &[])?;
+    }
+    let names = (0..args.len()).map(|i| format!("column{i}")).collect();
+    let types = args.iter().map(|arg| arg.ty(&[])).collect();
+    let rows = if schema_only {
+        vec![]
+    } else {
+        let Value::BigInt(n) = count.eval(&[])?.cast(Type::BigInt)? else {
+            return Err("Binder Error: num_rows should be an integer value >= 0".into());
+        };
+        if n < 0 {
+            return Err("Binder Error: num_rows cannot be less than zero".into());
+        }
+        if n > MAX_PRODUCT_ROWS as i64 {
+            return Err("repeat_row limit".into());
+        }
+        let row = args
+            .iter()
+            .map(|arg| arg.eval(&[]))
+            .collect::<Result<_>>()?;
+        vec![row; n as usize]
+    };
+    Ok(Table {
+        types,
+        data: Output { names, rows },
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1289,6 +1334,41 @@ impl Parser {
         }
         Ok(sources)
     }
+    fn repeat_row_source(&mut self) -> Result<Relation> {
+        let mut args = vec![];
+        let mut count = None;
+        while !self.eat(Token::RParen) {
+            if matches!(self.peek(), Token::Word(w) if w.value.eq_ignore_ascii_case("num_rows"))
+                && matches!(
+                    self.tokens.as_slice().get(1),
+                    Some(Token::Eq | Token::Assignment | Token::RArrow)
+                )
+            {
+                self.tokens.next();
+                self.tokens.next();
+                if count.is_some() {
+                    return Err(
+                        "Binder Error: Duplicate named argument \"num_rows\" in 'repeat_row'"
+                            .into(),
+                    );
+                }
+                count = Some(Box::new(self.expr(0, 0)?));
+            } else if count.is_some() {
+                return Err("Unnamed parameters cannot come after named parameters".into());
+            } else {
+                args.push(self.expr(0, 0)?);
+            }
+            if !self.eat(Token::Comma) {
+                self.expect(Token::RParen)?;
+                break;
+            }
+        }
+        Ok(Relation::RepeatRow(
+            args,
+            count.ok_or(REPEAT_ROW_SIGNATURE)?,
+        ))
+    }
+
     fn source(&mut self, depth: u8) -> Result<Source> {
         let relation = if self.eat(Token::LParen) {
             let q = self.query(depth + 1)?;
@@ -1297,6 +1377,8 @@ impl Parser {
         } else if self.function("pragma_database_size") {
             self.expect(Token::RParen)?;
             Relation::DatabaseSize
+        } else if self.function("repeat_row") {
+            self.repeat_row_source()?
         } else if let Some(kind) = [RangeKind::Range, RangeKind::GenerateSeries]
             .into_iter()
             .find(|kind| self.function(kind.name()))
@@ -1902,6 +1984,9 @@ impl Catalog {
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
+            Relation::RepeatRow(args, count) => {
+                Cow::Owned(repeat_row(args, *count, self.schema_only)?)
+            }
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;

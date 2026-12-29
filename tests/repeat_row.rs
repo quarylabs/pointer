@@ -1,0 +1,55 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn repeats_typed_values_with_default_names_and_aliases() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one("SELECT * FROM repeat_row(NULL, 1 + 2, '52', true = false, num_rows=2)")
+        .unwrap();
+    assert_eq!(result.names, ["column0", "column1", "column2", "column3"]);
+    assert_eq!(
+        result.rows,
+        vec![vec![Null, Int(3), Text("52".into()), Bool(false)]; 2]
+    );
+    let result = db
+        .execute_one("SELECT t.x, column1 FROM repeat_row(7::bigint, 'a', NUM_ROWS := 1+1) t(x)")
+        .unwrap();
+    assert_eq!(result.rows, vec![vec![BigInt(7), Text("a".into())]; 2]);
+    let result = db
+        .execute_one("SELECT repeat_row.column0 FROM repeat_row(1, num_rows => 0)")
+        .unwrap();
+    assert_eq!(result.names, ["column0"]);
+    assert!(result.rows.is_empty());
+    let result = db
+        .execute_one("FROM repeat_row(1, num_rows=10000)")
+        .unwrap();
+    assert_eq!(result.rows.len(), 10000);
+    assert!(result.rows.iter().all(|r| r == &[Int(1)]));
+}
+
+#[test]
+fn rejects_invalid_repeat_arguments_before_materialization() {
+    let mut db = Session::default();
+    for (args, message) in [
+        ("", "No function matches"),
+        ("1", "No function matches"),
+        ("num_rows=3", "requires at least one column"),
+        ("1,num_rows=NULL", "should be an integer"),
+        ("1,num_rows=-1", "cannot be less than zero"),
+        (
+            "1,num_rows=-9223372036854775808",
+            "cannot be less than zero",
+        ),
+        ("1,num_rows=1.5", "No function matches"),
+        ("1,num_rows=true", "No function matches"),
+        ("1,num_rows=1,num_rows=2", "Duplicate named argument"),
+        ("num_rows=1,2", "Unnamed parameters"),
+        ("1,num_rows=1000001", "repeat_row limit"),
+    ] {
+        let err = db
+            .execute_one(&format!("FROM repeat_row({args}) LIMIT 1"))
+            .err()
+            .unwrap();
+        assert!(err.contains(message), "{args}: {err}");
+    }
+}
