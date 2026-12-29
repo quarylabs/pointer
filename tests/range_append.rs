@@ -86,6 +86,22 @@ fn successive_descending_appends_preserve_null_mask_and_reject_stale_edits() {
 }
 
 #[test]
+fn append_materializes_membership_bounds() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select * from range(1000001) r(i);
+                begin;
+                insert into t select * from range(1000001,
+                    case when 1 in (select 1) then 1000002 else 1000001 end)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select count(*) from t").unwrap().rows,
+        [vec![BigInt(1_000_002)]]
+    );
+}
+
+#[test]
 fn invalid_appends_leave_bounds_intact() {
     let mut db = Session::default();
     db.execute_one("create table t as select * from range(1000001) r(i)")

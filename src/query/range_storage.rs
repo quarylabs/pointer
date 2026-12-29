@@ -147,15 +147,18 @@ impl Query {
 
 impl Catalog {
     pub(super) fn append_range(&mut self, name: &str, q: &mut Query) -> Result<Option<Output>> {
-        if self.schema_only || !q.inputs.is_empty() {
+        if self.schema_only {
             return Ok(None);
         }
-        let Some(table) = self.tables.get_mut(name) else {
+        let Some(table) = self.tables.get(name) else {
             return Ok(None);
         };
         let Some(range) = table.range_batch() else {
             return Ok(None);
         };
+        for input in std::mem::take(&mut q.inputs) {
+            input.materialize(self)?;
+        }
         let Some((Item::Star, source)) = q.range_projection() else {
             return Ok(None);
         };
@@ -165,6 +168,7 @@ impl Catalog {
         let (start, step, len) = range_bounds(*kind, args)?;
         if len != 0 {
             let batch = range.extend(start, step, len)?;
+            let table = self.tables.get_mut(name).unwrap();
             Arc::make_mut(table).replace_range(batch);
         }
         Ok(Some(Output {
