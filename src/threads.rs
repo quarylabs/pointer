@@ -96,7 +96,6 @@ impl Threads {
     pub(super) fn set(&self, value: Option<Expr>) -> Result<()> {
         let n = match value.map(|mut x| x.eval_constant()).transpose()? {
             None => self.default,
-            Some(Value::Int(n)) => n,
             Some(Value::Text(s)) => s
                 .trim()
                 .parse()
@@ -104,7 +103,9 @@ impl Threads {
             Some(Value::Null) => {
                 return Err("Invalid Input Error: threads must be a positive integer".into());
             }
-            _ => return Err("expected integer thread count".into()),
+            Some(value) => value
+                .implicit_int()
+                .ok_or("expected integer thread count")?,
         };
         if n < 1 {
             return Err("Syntax Error: Must have at least 1 thread!".into());

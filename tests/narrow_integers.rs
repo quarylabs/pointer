@@ -204,3 +204,17 @@ fn narrow_capture_indexes_widen_to_integer() {
         );
     }
 }
+
+#[test]
+fn narrow_thread_counts_keep_the_setting_limits() {
+    let mut db = Session::default();
+    db.execute_one("set threads=1::tinyint+1").unwrap();
+    assert!(db.execute_one("set threads=65::smallint").is_err());
+    assert_eq!(
+        db.execute_one("select current_setting('threads')")
+            .unwrap()
+            .rows,
+        [vec![Int(2)]]
+    );
+    db.execute_one("set threads=3::smallint").unwrap();
+}
