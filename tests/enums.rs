@@ -255,3 +255,18 @@ fn concurrent_dependency_changes_cannot_orphan_a_table() {
     assert!(b.execute_one("select * from u").is_err());
     assert_eq!(cells(&mut b, "select 'y'::e"), ["y"]);
 }
+
+#[test]
+fn between_uses_one_domain_for_both_bounds() {
+    let mut db = Session::default();
+    db.execute_one("create type e as enum ('z','a')").unwrap();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select 'a'::e between 'z'::e and 'zz'::varchar,
+        'z'::e between 'a'::e and 'zz', 'z'::e between 'a'::e and 'zz'::enum('zz'),
+        'z'::e between 'a'::e and 'z'::e"
+        ),
+        ["false", "true", "true", "false"]
+    );
+}

@@ -415,8 +415,19 @@ impl Expr {
                 }
             }
             Self::Between(args) => {
+                let mut common = Type::Null;
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
+                    common = common.common(x.ty(columns));
+                }
+                // Both bounds must compare in the same domain.
+                if common == Type::Text {
+                    for x in args.iter_mut() {
+                        if matches!(x.ty(columns), Type::Enum(_)) {
+                            let input = std::mem::replace(x, Self::Literal(Value::Null));
+                            *x = Self::Cast(Box::new(input), Type::Text, false);
+                        }
+                    }
                 }
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
