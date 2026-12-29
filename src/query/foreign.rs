@@ -143,6 +143,30 @@ impl Catalog {
         })
     }
 
+    // A concurrent ALTER can reuse a referenced column name for a different
+    // key. Require the new binding and parent schema to have coexisted.
+    pub(crate) fn check_reference_schemas(&self, working: &Self, committed: &Self) -> Result<()> {
+        for (name, child) in &self.tables {
+            for key in &child.foreign_keys {
+                let target = &key.reference.parent;
+                let parent = self.tables.get(target).ok_or("referenced table dropped")?;
+                if ![working, committed].iter().any(|source| {
+                    source
+                        .tables
+                        .get(name)
+                        .is_some_and(|t| t.identity == child.identity)
+                        && source
+                            .tables
+                            .get(target)
+                            .is_some_and(|t| t.same_schema(parent))
+                }) {
+                    return Err("transaction conflict: referenced schema changed".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_references(
         &self,
         change: Option<(&str, &Catalog)>,

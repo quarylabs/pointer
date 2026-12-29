@@ -268,10 +268,14 @@ impl StoredTable {
         }
     }
 
+    pub(crate) fn same_schema(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.schema, &other.schema)
+    }
+
     // Copy-on-write can detach a table even when no rows match.
     pub(crate) fn unchanged_from(&self, base: &Self) -> bool {
         std::ptr::eq(self, base)
-            || (Arc::ptr_eq(&self.schema, &base.schema)
+            || (self.same_schema(base)
                 && self.next_id == base.next_id
                 && (self.versions.get().is_none() && base.versions.get().is_none()
                     || self.versions() == base.versions()))
@@ -279,7 +283,7 @@ impl StoredTable {
 
     // Rebase local edits onto the latest committed rows, never rerunning predicates.
     pub(crate) fn merge(&mut self, base: &Self, local: &Self) -> Result<()> {
-        if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
+        if !self.same_schema(base) || !local.same_schema(base) {
             return Err("transaction conflict: schema changed".into());
         }
         let mut deleted = vec![];

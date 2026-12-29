@@ -79,11 +79,14 @@ impl Transaction {
                 return Err("transaction conflict: table changed".into());
             }
         }
-        for (name, table) in self.working.tables {
-            if !self.base.tables.contains_key(&name) && next.tables.insert(name, table).is_some() {
+        for (name, table) in &self.working.tables {
+            if !self.base.tables.contains_key(name)
+                && next.tables.insert(name.clone(), table.clone()).is_some()
+            {
                 return Err("transaction conflict: table created".into());
             }
         }
+        next.check_reference_schemas(&self.working, committed)?;
         next.check_references(None, None)?;
         *committed = next;
         Ok(())

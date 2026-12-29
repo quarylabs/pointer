@@ -167,3 +167,25 @@ fn committed_and_transaction_local_references_have_distinct_lifetimes() {
     ids(&mut db, "c", &[1]);
     rejected(&mut db, "insert into c values (2)");
 }
+
+#[test]
+fn concurrent_column_name_reuse_cannot_retarget_a_reference() {
+    for create_first in [true, false] {
+        let mut creator = Session::default();
+        creator
+            .execute("create table p(id int primary key, alt int unique)")
+            .unwrap();
+        let mut editor = creator.connect();
+        creator
+            .execute("begin; create table c(k int references p(id))")
+            .unwrap();
+        editor.execute("begin; alter table p rename column id to old_id; alter table p rename column alt to id").unwrap();
+        let (first, second) = if create_first {
+            (&mut creator, &mut editor)
+        } else {
+            (&mut editor, &mut creator)
+        };
+        first.execute_one("commit").unwrap();
+        assert!(second.execute_one("commit").is_err());
+    }
+}
