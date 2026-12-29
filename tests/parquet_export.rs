@@ -176,7 +176,12 @@ fn rejecting_non_queries_does_not_abort_pending_writes() {
     let mut db = Session::default();
     db.execute("create table t(i int); begin; insert into t values (42)")
         .unwrap();
-    for sql in ["set variable x = 1", "checkpoint", "delete from t"] {
+    for sql in [
+        "set variable x = 1",
+        "checkpoint",
+        "delete from t",
+        "prepare p as select 1",
+    ] {
         assert!(db.export_parquet(sql, Vec::new()).is_err());
         let copy = format!("copy ({sql}) to 'x.parquet'");
         let mut bytes = Vec::new();

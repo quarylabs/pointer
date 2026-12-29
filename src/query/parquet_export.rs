@@ -13,10 +13,8 @@ use parquet::{
 use std::io::Write;
 
 impl Parser {
-    fn parquet_copy(&mut self) -> Result<(Command, String, bool)> {
-        self.require("copy")?;
-        self.expect(Token::LParen)?;
-        let command = self.command()?;
+    fn parquet_copy_query(&mut self) -> Result<(Command, String, bool)> {
+        let command = self.sql_command()?;
         self.expect(Token::RParen)?;
         self.require("to")?;
         let Some(Token::SingleQuotedString(target)) = self.tokens.next() else {
@@ -48,9 +46,14 @@ impl Session {
         if !sink.is_empty() {
             return Err("COPY requires an empty output buffer".into());
         }
-        let (command, target, explicit_format) = Parser::from_sql(sql)
-            .and_then(|mut parser| parser.parquet_copy())
-            .inspect_err(|_| self.abort())?;
+        let mut parser = Parser::from_sql(sql).inspect_err(|_| self.abort())?;
+        parser.require("copy")?;
+        parser.expect(Token::LParen)?;
+        if !parser.starts_query(0) {
+            return Err("expected a query".into());
+        }
+        let (command, target, explicit_format) =
+            parser.parquet_copy_query().inspect_err(|_| self.abort())?;
         if target.is_empty() || target != destination {
             return Err("unbound COPY destination".into());
         }
