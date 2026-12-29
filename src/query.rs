@@ -202,6 +202,11 @@ impl Destination<'_> {
     }
 }
 
+struct SelectProjection<'a> {
+    mode: Projection<'a>,
+    deferred: Vec<membership::Input>,
+}
+
 enum Projection<'a> {
     All { prior_rows: usize },
     Exists(&'a [&'a SortKey]),
@@ -1206,6 +1211,12 @@ impl Parser {
                         input.unused = true;
                     }
                 }
+                for input in &mut self.inputs[projection_start..projection_end] {
+                    input.set_fallback_scope(terms.len());
+                }
+                for input in &mut self.inputs[filter_start..filter_end] {
+                    input.set_fallback_scope(terms.len());
+                }
                 if scalar_filter {
                     self.inputs[projection_start..filter_end]
                         .rotate_right(filter_end - filter_start);
@@ -1826,6 +1837,7 @@ impl Catalog {
             }
             _ => (None, false),
         };
+        let mut deferred = HashMap::<usize, Vec<_>>::new();
         for mut input in std::mem::take(&mut q.inputs) {
             if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
@@ -1845,7 +1857,13 @@ impl Catalog {
                 });
                 input.unused |= !ordered;
             }
-            input.materialize(self)?;
+            // A later COALESCE column can widen an otherwise unused scalar.
+            // Resolve its type against the scanned source before binding SELECT.
+            if let Some(term) = input.fallback_scope() {
+                deferred.entry(term).or_default().push(input);
+            } else {
+                input.materialize(self)?;
+            }
         }
         let limit = q
             .limit
@@ -1903,7 +1921,7 @@ impl Catalog {
         let union = q.terms.len() > 1;
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
-        for term in q.terms {
+        for (index, term) in q.terms.into_iter().enumerate() {
             let Table {
                 types: branch_types,
                 data,
@@ -1970,8 +1988,17 @@ impl Catalog {
                             prior_rows: if distinct { 0 } else { result.rows.len() },
                         }
                     };
-                    let mut table =
-                        self.select(items, sources, filter, group, qualify, projection)?;
+                    let mut table = self.select(
+                        items,
+                        sources,
+                        filter,
+                        group,
+                        qualify,
+                        SelectProjection {
+                            mode: projection,
+                            deferred: deferred.remove(&index).unwrap_or_default(),
+                        },
+                    )?;
                     if distinct {
                         has_distinct = true;
                         let mut seen = HashSet::new();
@@ -2174,7 +2201,10 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        projection: Projection,
+        SelectProjection {
+            mode: projection,
+            deferred,
+        }: SelectProjection,
     ) -> Result<Table> {
         let mut types = vec![];
         for item in &items {
@@ -2196,11 +2226,13 @@ impl Catalog {
                 }
             }
         }
+        let single = sources.len() == 1 && sources[0].joins.is_empty();
+        let early_filter = single && deferred.is_empty();
         let Input {
             names,
             columns,
             rows,
-        } = if sources.len() == 1 && sources[0].joins.is_empty() {
+        } = if single {
             // A single derived source can discard values when the outer
             // EXISTS needs only its row count, not any input columns.
             let source = sources.pop().unwrap().first;
@@ -2220,14 +2252,21 @@ impl Catalog {
             } else {
                 Destination::Read
             };
-            self.scan(source, &mut filter, destination)?
-        } else {
-            let input = self.scan_sources(sources)?;
-            if let Some(x) = &mut filter {
-                x.bind(&input.names, &input.columns)?;
+            if early_filter {
+                self.scan(source, &mut filter, destination)?
+            } else {
+                self.scan(source, &mut None, destination)?
             }
-            input
+        } else {
+            self.scan_sources(sources)?
         };
+        for mut input in deferred {
+            input.resolve_fallback(&names, &columns)?;
+            input.materialize(self)?;
+        }
+        if !early_filter && let Some(x) = &mut filter {
+            x.bind(&names, &columns)?;
+        }
         let group = if let Some(mut key) = group {
             key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {

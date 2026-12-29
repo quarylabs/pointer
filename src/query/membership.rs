@@ -19,6 +19,12 @@ pub(crate) struct Input {
     target: Target,
     pub(super) projected: Option<usize>,
     pub(crate) unused: bool,
+    fallback: Option<(Arc<Fallback>, Option<usize>)>,
+}
+
+struct Fallback {
+    ty: Type,
+    columns: Vec<(Option<String>, String)>,
 }
 
 struct ProjectionScope<'a> {
@@ -55,6 +61,34 @@ impl ProjectionScope<'_> {
                 .projection_type(value)
             }
             _ => None,
+        }
+    }
+}
+
+impl Fallback {
+    fn fits(&mut self, expr: &Expr, scope: &ProjectionScope<'_>) -> bool {
+        match expr {
+            Expr::Literal(v) if self.ty.integer() && v.integer().is_some() => {
+                v.clone().cast(self.ty).is_ok()
+            }
+            Expr::Column(table, name) => {
+                self.columns.push((table.clone(), name.clone()));
+                true
+            }
+            Expr::Scalar(cell) => scope.inputs.iter().any(|input| {
+                matches!(&input.target, Target::Scalar(c) if Arc::ptr_eq(c, cell))
+                    && input.inline_projection().is_some()
+                    && scope
+                        .projection_type(expr)
+                        .is_some_and(|ty| self.ty.common(ty) == self.ty)
+            }),
+            _ if expr.literal_expression() => self.ty.common(expr.ty(&[])) == self.ty,
+            Expr::Cast(_, ty) => self.ty.common(*ty) == self.ty,
+            Expr::Abs(x) | Expr::Neg(x) => self.fits(x, scope),
+            Expr::Binary(l, Token::Plus | Token::Minus | Token::Mul, r) if self.ty.integer() => {
+                self.fits(l, scope) && self.fits(r, scope)
+            }
+            _ => false,
         }
     }
 }
@@ -119,7 +153,13 @@ impl Input {
         }
     }
 
-    pub(crate) fn prune_coalesce(inputs: &mut [Self], args: &[Expr], index: usize) {
+    pub(crate) fn prune_coalesce(
+        all: &mut [Self],
+        range: std::ops::Range<usize>,
+        args: &[Expr],
+        index: usize,
+    ) {
+        let inputs = &all[range.clone()];
         let arg = &args[index];
         // Arithmetic can be skipped in the argument itself, or in a scalar
         // projection inlined from a single dummy row.
@@ -156,15 +196,54 @@ impl Input {
             }
             prior => prior.iter().all(fits),
         };
-        let later_fits = |arg: &Expr| match arg {
-            Expr::Literal(v) if ty.integer() && v.integer().is_some() => v.clone().cast(ty).is_ok(),
-            _ => fits(arg),
-        };
-        if inline && args[index + 1..].iter().all(later_fits) {
-            for input in inputs {
-                input.unused = true;
-            }
+        if !inline {
+            return;
         }
+        let mut fallback = Fallback {
+            ty,
+            columns: vec![],
+        };
+        let scope = ProjectionScope { inputs: all };
+        if !args[index + 1..]
+            .iter()
+            .all(|arg| fallback.fits(arg, &scope))
+        {
+            return;
+        }
+        let fallback = (!fallback.columns.is_empty()).then(|| Arc::new(fallback));
+        for input in &mut all[range] {
+            input.unused |= fallback.is_none();
+            input.fallback = fallback.clone().map(|f| (f, None));
+        }
+    }
+
+    pub(super) fn set_fallback_scope(&mut self, term: usize) {
+        if let Some((_, scope)) = &mut self.fallback {
+            *scope = Some(term);
+        }
+    }
+
+    pub(super) fn fallback_scope(&self) -> Option<usize> {
+        self.fallback.as_ref()?.1.filter(|_| !self.unused)
+    }
+
+    pub(super) fn resolve_fallback(
+        &mut self,
+        names: &[crate::Binding],
+        types: &[Type],
+    ) -> Result<()> {
+        if let Some((fallback, _)) = self.fallback.take() {
+            for (table, name) in &fallback.columns {
+                let Some((_, slot)) = crate::Binding::lookup(names, table, name)? else {
+                    return Ok(());
+                };
+                if fallback.ty.common(types[slot]) != fallback.ty {
+                    return Ok(());
+                }
+            }
+            self.unused = true;
+        }
+        Ok(())
     }
 
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
@@ -292,6 +371,7 @@ impl Parser {
             target,
             projected: None,
             unused: false,
+            fallback: None,
         });
         Ok(Expr::Scalar(cell))
     }
@@ -311,6 +391,7 @@ impl Parser {
                 target: Target::Membership(column.clone()),
                 projected: None,
                 unused: false,
+                fallback: None,
             });
             Candidates::Query(column)
         } else {

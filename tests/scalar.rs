@@ -807,3 +807,53 @@ fn first_rank_allows_literals_but_retains_membership_inputs() {
             .is_err()
     );
 }
+
+#[test]
+fn nonliteral_coalesce_fallbacks_use_bound_widths() {
+    let mut db = Session::default();
+    db.execute("create table t(i int, b bigint); insert into t values(2,2)")
+        .unwrap();
+    for arg in [
+        "(select 2147483647+1)",
+        "(select (select 1 from range(2))+1)",
+        "(select 1 from range(2))+1",
+    ] {
+        for (fallback, source) in [
+            ("i", " from (values(2)) v(i)"),
+            ("t.i", " from t"),
+            ("abs(i)", " from t"),
+            ("i+1", " from t"),
+            ("(select 2)", ""),
+        ] {
+            let sql = format!("select coalesce(1,{arg},{fallback}){source}");
+            assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]], "{sql}");
+        }
+        for fallback in [
+            "b",
+            "(select 2::bigint)",
+            "(select 2 from range(1))",
+            "(select 2 limit 2)",
+            "i+1::bigint",
+            "(select 2 from range(2))",
+            "missing",
+        ] {
+            let sql = format!("select coalesce(1,{arg},{fallback}) from t");
+            assert!(db.execute_one(&sql).is_err(), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn coalesce_fallbacks_bind_to_their_own_select() {
+    let mut db = Session::default();
+    let expr = "coalesce(1,(select 2147483647+1),i)";
+    let sql = format!(
+        "select distinct {expr} from (values(1)) v(i) union all select 2 from (values(2)) v(i) where {expr}=1"
+    );
+    assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)], [Int(2)]]);
+    assert_eq!(
+        db.execute_one(&sql.replace("values(2)", "values(2::bigint)"))
+            .unwrap_err(),
+        "integer overflow"
+    );
+}
