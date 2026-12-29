@@ -4,6 +4,7 @@ use super::{Binding, Expr, Parser, Result, Token, Type, Value, list::Budget, que
 pub(super) enum Op {
     Reduce,
     Transform,
+    Filter,
 }
 
 #[derive(Clone)]
@@ -13,15 +14,50 @@ pub(super) struct ListLambda {
     params: Vec<String>,
     body: Expr,
     seed: Option<Expr>,
+    predicate: Option<Expr>,
     pub(super) ty: Type,
     width: usize,
 }
 
 impl Parser {
-    pub(super) fn list_lambda(&mut self, depth: u8, op: Op) -> Result<Expr> {
+    // The leading expression needs lambda scope before we consume FOR.
+    pub(super) fn is_comprehension(&self) -> bool {
+        let mut nesting = 0;
+        for (i, token) in self.tokens.as_slice().iter().enumerate() {
+            match token {
+                Token::LBracket | Token::LParen => nesting += 1,
+                Token::RBracket | Token::RParen if nesting == 0 => break,
+                Token::RBracket | Token::RParen => nesting -= 1,
+                Token::Comma if nesting == 0 => break,
+                _ if nesting == 0 && self.at_keyword(i, "for") => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(super) fn comprehension(&mut self, depth: u8) -> Result<Expr> {
+        let body = self.lambda_body(depth)?;
+        self.require("for")?;
+        let params = self.lambda_params(Op::Transform)?;
+        self.require("in")?;
         let list = self.expr(0, depth)?;
-        self.expect(Token::Comma)?;
-        self.require("lambda")?;
+        let predicate = self
+            .keyword("if")
+            .then(|| self.lambda_body(depth))
+            .transpose()?;
+        self.expect(Token::RBracket)?;
+        Ok(ListLambda::expression(
+            Op::Transform,
+            list,
+            params,
+            body,
+            None,
+            predicate,
+        ))
+    }
+
+    fn lambda_params(&mut self, op: Op) -> Result<Vec<String>> {
         let mut params = vec![self.ident()?];
         if op == Op::Reduce {
             self.expect(Token::Comma)?;
@@ -37,7 +73,10 @@ impl Parser {
         {
             return Err("duplicate lambda parameter".into());
         }
-        self.expect(Token::Colon)?;
+        Ok(params)
+    }
+
+    fn lambda_body(&mut self, depth: u8) -> Result<Expr> {
         // Widening an accumulator can require binding its entire body twice.
         if self.lambda_depth >= 8 {
             return Err("lambda nesting limit".into());
@@ -48,30 +87,55 @@ impl Parser {
         let body = self.expr(0, depth);
         self.qualify_windows = windows;
         self.lambda_depth -= 1;
-        let body = body?;
+        body
+    }
+
+    pub(super) fn list_lambda(&mut self, depth: u8, op: Op) -> Result<Expr> {
+        let list = self.expr(0, depth)?;
+        self.expect(Token::Comma)?;
+        self.require("lambda")?;
+        let params = self.lambda_params(op)?;
+        self.expect(Token::Colon)?;
+        let body = self.lambda_body(depth)?;
         let seed = (op == Op::Reduce && self.eat(Token::Comma))
             .then(|| self.expr(0, depth))
             .transpose()?;
         self.expect(Token::RParen)?;
-        Ok(Expr::ListLambda(Box::new(ListLambda {
+        Ok(ListLambda::expression(op, list, params, body, seed, None))
+    }
+}
+
+impl ListLambda {
+    fn expression(
+        op: Op,
+        list: Expr,
+        params: Vec<String>,
+        body: Expr,
+        seed: Option<Expr>,
+        predicate: Option<Expr>,
+    ) -> Expr {
+        Expr::ListLambda(Box::new(Self {
             op,
             list,
             params,
             body,
             seed,
+            predicate,
             ty: Type::Null,
             width: 0,
-        })))
+        }))
     }
-}
 
-impl ListLambda {
     pub(super) fn depends_only_on(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
         self.list.depends_only_on(allowed)
             && self
                 .seed
                 .as_ref()
                 .is_none_or(|seed| seed.depends_only_on(allowed))
+            && self
+                .predicate
+                .as_ref()
+                .is_none_or(|p| p.depends_only_on(&|i| i >= self.width || allowed(i)))
             && self
                 .body
                 .depends_only_on(&|i| i >= self.width || allowed(i))
@@ -118,11 +182,14 @@ impl ListLambda {
             scope.push(Binding::new(None, name.clone(), types.len() - offset));
             types.push(ty);
         }
-        if self.op == Op::Transform {
+        if self.op != Op::Reduce {
+            if let Some(predicate) = &mut self.predicate {
+                predicate.bind_scope(&scope, aliases, offset, input_width, &types)?;
+            }
             self.body
                 .bind_scope(&scope, aliases, offset, input_width, &types)?;
-            self.ty = if list == Type::Null {
-                Type::Null
+            self.ty = if list == Type::Null || self.op == Op::Filter {
+                list
             } else {
                 self.body.ty(&types).list()
             };
@@ -162,20 +229,34 @@ impl ListLambda {
         // Constant folding can evaluate without an input row.
         let mut frame = row.to_vec();
         frame.resize(self.width, Value::Null);
-        let mut apply = |acc: Option<Value>, item: &Value, i: usize| {
+        let fill = |frame: &mut Vec<Value>, acc: Option<Value>, item: &Value, i: usize| {
             frame.truncate(self.width);
             frame.extend(acc);
             frame.push(item.clone());
             if frame.len() < self.width + self.params.len() {
                 frame.push(Value::BigInt(i as i64 + 1));
             }
-            self.body.eval(&frame)
         };
-        if self.op == Op::Transform {
+        if self.op != Op::Reduce {
             let mut budget = Budget::default();
             let mut values = Vec::new();
             for (i, item) in items {
-                let value = apply(None, item, i)?;
+                fill(&mut frame, None, item, i);
+                let predicate = if self.op == Op::Filter {
+                    Some(&self.body)
+                } else {
+                    self.predicate.as_ref()
+                };
+                if let Some(predicate) = predicate
+                    && !predicate.matches_filter(&frame, true)?
+                {
+                    continue;
+                }
+                let value = if self.op == Op::Filter {
+                    item.clone()
+                } else {
+                    self.body.eval(&frame)?
+                };
                 budget.charge(&value)?;
                 values.push(value);
             }
@@ -191,7 +272,8 @@ impl ListLambda {
         };
         let mut acc = initial.cast(self.ty)?;
         for (i, item) in items {
-            acc = apply(Some(acc), item, i)?.cast(self.ty)?;
+            fill(&mut frame, Some(acc), item, i);
+            acc = self.body.eval(&frame)?.cast(self.ty)?;
             Budget::default().charge(&acc)?;
         }
         Ok(acc)

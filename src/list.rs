@@ -88,6 +88,9 @@ impl Parser {
     pub(super) fn list_expr(&mut self, depth: u8) -> Result<Option<Expr>> {
         let mut push_front = false;
         let (op, end) = if self.eat(Token::LBracket) {
+            if self.is_comprehension() {
+                return self.comprehension(depth + 1).map(Some);
+            }
             (ListFn::Pack, Token::RBracket)
         } else if let [Token::Word(w), token, ..] = self.tokens.as_slice()
             && w.quote_style.is_none()
@@ -113,6 +116,13 @@ impl Parser {
                             self.tokens.next();
                             return self
                                 .list_lambda(depth + 1, super::lambda::Op::Transform)
+                                .map(Some);
+                        }
+                        "list_filter" | "array_filter" | "filter" => {
+                            self.tokens.next();
+                            self.tokens.next();
+                            return self
+                                .list_lambda(depth + 1, super::lambda::Op::Filter)
                                 .map(Some);
                         }
                         "list_value" | "list_pack" => ListFn::Pack,

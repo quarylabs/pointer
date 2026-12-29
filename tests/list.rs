@@ -7,6 +7,76 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn comprehension_maps_typed_lists_and_keeps_original_positions() {
+    assert_eq!(
+        row("select ['thisisalongprefix_'||x for x in ['a', 'b', 'c', 'z']]"),
+        ["[thisisalongprefix_a, thisisalongprefix_b, thisisalongprefix_c, thisisalongprefix_z]"]
+    );
+    assert_eq!(
+        row("select [i for x,i in [null,2,3,4] if x>1 and i<>3],
+             [x::int for x in ['bad','2'] if x='2'], [x for x in [null,0,1] if x],
+             typeof([i for x,i in []]), typeof([x for x in null::int[] if true]),
+             [x for x in null], [x for x in []], [x for x in [null,1]]"),
+        [
+            "[2, 4]",
+            "[2]",
+            "[1]",
+            "BIGINT[]",
+            "INTEGER[]",
+            "NULL",
+            "[]",
+            "[NULL, 1]"
+        ]
+    );
+}
+
+#[test]
+fn comprehension_scopes_captures_and_nested_lists() {
+    assert_eq!(
+        row("select [[x+y for y in [1,2] if y<=x] for x in [1,2]],
+             [x for x in [x*2 for x in [1,2,3]] if x>2],
+             [x+t.x+i for x,i in xs if x>lo], [x+1 for x in [1,2]][2],
+             [[1,2],[3,4]], ['for','if'] from (values (10,[1,2,3],1)) t(x,xs,lo)"),
+        [
+            "[[2], [3, 4]]",
+            "[4, 6]",
+            "[14, 16]",
+            "3",
+            "[[1, 2], [3, 4]]",
+            "[for, if]"
+        ]
+    );
+}
+
+#[test]
+fn filter_uses_the_same_lambda_scope_and_keeps_input_elements() {
+    assert_eq!(
+        row(
+            "select list_transform(list_filter([0,1,2,3,4,5],lambda x:x%2=0),lambda y:y*y),
+             filter([null,3,2],lambda x,i:i<>2), array_filter([2,3],lambda x:x>2)"
+        ),
+        ["[0, 4, 16]", "[NULL, 2]", "[3]"]
+    );
+}
+
+#[test]
+fn comprehension_rejects_invalid_scope_and_syntax() {
+    for sql in [
+        "select [x for x,x in [1]]",
+        "select [x for x,i,j in [1]]",
+        "select [x for x in 1]",
+        "select [missing for x in []]",
+        "select [x for x in [] if missing]",
+        "select [x for x in [x]]",
+        "select [x for x in [1] if v>0] from (values(1,2)) t(k,v) group by k",
+        "select array[x for x in [1]]",
+        "select [1,x for x in [1]]",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn transform_preserves_positions_and_binds_result_types_without_rows() {
     assert_eq!(
         row("select list_apply([null,5,2],lambda x,i:coalesce(x,10)+i),
