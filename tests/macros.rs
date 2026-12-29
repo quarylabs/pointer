@@ -147,3 +147,16 @@ fn macro_names_respect_sql_syntax_and_projection_scope() {
         [vec![BigInt(0), BigInt(0)], vec![BigInt(1), BigInt(1)]]
     );
 }
+
+#[test]
+fn commit_in_batch_sees_local_and_concurrently_published_macros() {
+    let mut db = Session::default();
+    let mut other = db.connect();
+    db.execute("begin; create macro local_fn(x) as x+1")
+        .unwrap();
+    other
+        .execute_one("create macro remote_fn(x) as x*2")
+        .unwrap();
+    let out = db.execute("commit; select remote_fn(local_fn(2))").unwrap();
+    assert_eq!(out[1].rows, [vec![Int(6)]]);
+}

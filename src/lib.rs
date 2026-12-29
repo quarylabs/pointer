@@ -701,7 +701,17 @@ impl Session {
                         parser.macros = definitions;
                     }
                 }
-                Command::Commit => before_transaction = None,
+                Command::Commit => {
+                    if let Some(committed) = before_transaction.take()
+                        && !Arc::ptr_eq(&committed, &parser.macros)
+                    {
+                        Arc::make_mut(&mut parser.macros).extend(
+                            committed
+                                .iter()
+                                .map(|(name, definition)| (name.clone(), definition.clone())),
+                        );
+                    }
+                }
                 _ => {}
             }
             if !parser.inputs.is_empty() {
