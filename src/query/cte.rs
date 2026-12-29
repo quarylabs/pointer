@@ -65,7 +65,7 @@ impl Query {
                                 names.insert(name.clone());
                             }
                             Relation::Derived(q) => names.extend(q.dependencies().0),
-                            Relation::Range(..) => {}
+                            Relation::Range(..) | Relation::DatabaseSize => {}
                         }
                     }
                 }
@@ -137,7 +137,7 @@ impl Cte {
                 || !self.query.ctes.is_empty()
                 || !self.query.order.is_empty()
                 || self.query.limit.is_some()
-                || self.query.offset != 0
+                || self.query.offset.is_some()
             {
                 return Err("expected anchor UNION ALL recursive member".into());
             }
@@ -149,7 +149,7 @@ impl Cte {
         } else {
             None
         };
-        let mut result = scope.scoped_query(self.query, catalog)?;
+        let mut result = scope.scoped_query(self.query, catalog, false)?;
         let names = &mut result.data.names;
         if self.columns.len() > names.len() {
             return Err("too many column aliases".into());
@@ -169,7 +169,7 @@ impl Cte {
             // Each reference reads only the preceding iteration, never the
             // accumulated output. An anti join can emit rows even on an empty anchor.
             local.bind_cte(self.name.clone(), frontier);
-            let mut next = local.scoped_query(step.clone(), catalog)?;
+            let mut next = local.scoped_query(step.clone(), catalog, false)?;
             if next.types.len() != result.types.len() {
                 return Err("UNION width mismatch".into());
             }

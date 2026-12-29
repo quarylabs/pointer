@@ -198,18 +198,13 @@ fn prepared_qualify_rebinds_parameters_before_limited_table_sort() {
          prepare q as select i, rank() over (order by i) as r from t qualify r = ?",
     )
     .unwrap();
+    use pointer::Value::{BigInt, Int};
     for (sql, expected) in [
-        ("execute p(2)", vec![3]),
-        ("execute p(1)", vec![4]),
-        ("execute q(3)", vec![2, 3]),
+        ("execute p(2)", vec![BigInt(3)]),
+        ("execute p(1)", vec![BigInt(4)]),
+        ("execute q(3)", vec![BigInt(2), Int(3)]),
     ] {
-        assert_eq!(
-            db.execute_one(sql).unwrap().rows,
-            [expected
-                .into_iter()
-                .map(pointer::Value::Int)
-                .collect::<Vec<_>>()]
-        );
+        assert_eq!(db.execute_one(sql).unwrap().rows, [expected]);
     }
 }
 
