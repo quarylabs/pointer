@@ -166,8 +166,7 @@ impl Session {
         for lookup in lookups {
             let (mut name, required, slot) = match lookup {
                 Lookup::CurrentDatabase(slot) => {
-                    let name = self.committed.lock().unwrap().database_name();
-                    slot.get_or_init(|| (Type::Text, Value::Text(name.into())));
+                    slot.get_or_init(|| (Type::Text, Value::Text(self.current_database())));
                     continue;
                 }
                 Lookup::Variable {

@@ -1,0 +1,102 @@
+use super::{Catalog, HashMap, Mutex, Parser, Result, Session, Token};
+use std::sync::Arc;
+
+pub(super) type SharedCatalog = Arc<Mutex<Catalog>>;
+pub(super) type Attachments = Arc<Mutex<HashMap<String, SharedCatalog>>>;
+
+pub(super) struct Selection {
+    name: String,
+    catalog: SharedCatalog,
+}
+
+pub(super) enum Action {
+    Attach(String),
+    Use(String),
+}
+
+impl Parser {
+    fn catalog_name(&mut self) -> Result<String> {
+        if self.at_identifier()
+            && let Some(Token::Word(word)) = self.tokens.next()
+        {
+            return Ok(word.value);
+        }
+        Err("expected database name".into())
+    }
+
+    pub(super) fn catalog_action(&mut self) -> Result<Option<Action>> {
+        if self.keyword("attach") {
+            self.keyword("database");
+            if !matches!(self.tokens.next(), Some(Token::SingleQuotedString(path)) if path == ":memory:")
+            {
+                return Err("only ATTACH ':memory:' is supported".into());
+            }
+            self.require("as")?;
+            return Ok(Some(Action::Attach(self.catalog_name()?)));
+        }
+        if self.keyword("use") {
+            let name = if let Token::SingleQuotedString(name) = self.peek() {
+                let name = name.clone();
+                self.tokens.next();
+                name
+            } else {
+                self.catalog_name()?
+            };
+            return Ok(Some(Action::Use(name)));
+        }
+        Ok(None)
+    }
+}
+
+impl Session {
+    pub(super) fn active_catalog(&self) -> &SharedCatalog {
+        self.selected
+            .as_ref()
+            .map_or(&self.committed, |s| &s.catalog)
+    }
+
+    pub(super) fn current_database(&self) -> String {
+        // DuckDB preserves the spelling in USE, not the original ATTACH.
+        self.selected.as_ref().map_or_else(
+            || self.committed.lock().unwrap().database_name().into(),
+            |s| s.name.clone(),
+        )
+    }
+
+    pub(super) fn change_catalog(&mut self, action: Action) -> Result<()> {
+        match action {
+            Action::Attach(name) => {
+                let key = name.to_ascii_lowercase();
+                let root = self.committed.lock().unwrap();
+                if matches!(key.as_str(), "" | "main" | "system" | "temp") {
+                    return Err(format!("reserved database name {name}"));
+                }
+                let mut attached = self.attachments.lock().unwrap();
+                if key == root.database_name() || attached.contains_key(&key) {
+                    return Err(format!("database {name} already exists"));
+                }
+                let catalog = Catalog {
+                    attached_name: Some(name),
+                    threads: root.threads.clone(),
+                    ..Default::default()
+                };
+                attached.insert(key, Arc::new(Mutex::new(catalog)));
+            }
+            Action::Use(name) => {
+                let catalog =
+                    if name.eq_ignore_ascii_case(self.committed.lock().unwrap().database_name()) {
+                        self.committed.clone()
+                    } else {
+                        self.attachments
+                            .lock()
+                            .unwrap()
+                            .get(&name.to_ascii_lowercase())
+                            .cloned()
+                            .ok_or_else(|| format!("unknown database {name}"))?
+                    };
+                self.selected = Some(Selection { name, catalog });
+            }
+        }
+        Ok(())
+    }
+}

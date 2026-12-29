@@ -188,6 +188,15 @@ or ROLLBACK (each optionally followed by TRANSACTION). BEGIN snapshots the
 catalog and rows. Writes copy affected tables on demand. Parse and execution
 errors abort the transaction; COMMIT then rolls back, as does disconnecting.
 
+`ATTACH [DATABASE] ':memory:' AS name` adds an empty catalog shared by all
+connections. `USE name` selects it for unqualified statements and
+`current_database()` (alias `current_catalog()`) on this connection only. New connections start in the
+original catalog (`memory`, or `temporary` after a temporary load).
+ATTACH and USE are supported outside transactions only. File attachments,
+options, qualified table names and DETACH are unsupported. Database size
+reports only the active catalog. Restart retains only the original temporary
+database.
+
 Prepared statements are private to each connection. For example:
 `PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.
 SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:

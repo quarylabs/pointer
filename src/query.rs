@@ -867,7 +867,7 @@ impl Parser {
             _ => Err("expected identifier".into()),
         }
     }
-    fn table_alias(&mut self) -> Result<Option<String>> {
+    pub(super) fn at_identifier(&self) -> bool {
         // DuckDB TableAliasWithoutAs takes Identifier, not the narrower BareColLabel.
         // Pinned PEG keywords outside the unreserved and column-name categories.
         #[rustfmt::skip]
@@ -886,18 +886,15 @@ impl Parser {
             "then", "to", "trailing", "true", "union", "unique", "unpack", "unpivot", "using",
             "variadic", "verbose", "when", "where", "window", "with",
         ];
-        if self.keyword("as") {
+        matches!(self.peek(), Token::Word(word) if word.quote_style.is_some()
+            || RESERVED.binary_search(&word.value.to_ascii_lowercase().as_str()).is_err())
+    }
+
+    fn table_alias(&mut self) -> Result<Option<String>> {
+        if self.keyword("as") || self.at_identifier() {
             return self.ident().map(Some);
         }
-        let Token::Word(word) = self.peek() else {
-            return Ok(None);
-        };
-        let name = word.value.to_ascii_lowercase();
-        if word.quote_style.is_none() && RESERVED.binary_search(&name.as_str()).is_ok() {
-            return Ok(None);
-        }
-        self.tokens.next();
-        Ok(Some(name))
+        Ok(None)
     }
 
     fn alias(&mut self) -> Result<Option<String>> {
