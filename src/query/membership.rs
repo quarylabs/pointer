@@ -1,4 +1,6 @@
-use super::{Catalog, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value};
+use super::{
+    Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
+};
 use std::sync::{Arc, OnceLock};
 
 type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
@@ -15,11 +17,17 @@ enum Target {
 pub(crate) struct Input {
     query: Query,
     target: Target,
+    pub(super) projected: bool,
+    pub(crate) unused: bool,
 }
 
 impl Input {
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
-        let table = catalog.query(self.query)?;
+        let table = if self.unused || matches!(self.target, Target::Exists(_)) {
+            catalog.query_for_destination(self.query, Destination::Exists, None)?
+        } else {
+            catalog.query(self.query)?
+        };
         let column = match self.target {
             Target::Exists(cell) => {
                 return cell
@@ -30,7 +38,7 @@ impl Input {
                 let [ty] = table.types.as_slice() else {
                     return Err("scalar subquery must return one column".into());
                 };
-                if table.data.rows.len() > 1 {
+                if !self.unused && table.data.rows.len() > 1 {
                     return Err(
                         "More than one row returned by a subquery used as an expression".into(),
                     );
@@ -185,7 +193,12 @@ impl Parser {
         } else {
             Target::Scalar(cell.clone())
         };
-        self.inputs.push(Input { query, target });
+        self.inputs.push(Input {
+            query,
+            target,
+            projected: false,
+            unused: false,
+        });
         Ok(Expr::Scalar(cell))
     }
 
@@ -195,6 +208,8 @@ impl Parser {
         self.inputs.push(Input {
             query,
             target: Target::Membership(column.clone()),
+            projected: false,
+            unused: false,
         });
         Ok(Candidates::Query(column, op))
     }
