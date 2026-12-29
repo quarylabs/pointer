@@ -163,3 +163,19 @@ fn derived_double_keys_and_extrema_are_widened() {
         .unwrap();
     assert_eq!(out.rows[0], vec![Real(1.), Real(1.)]);
 }
+
+#[test]
+fn skipped_creation_binds_dynamic_columns() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); insert into t values (1);
+        create table if not exists t as pivot t on i;
+        create table if not exists t as select \"1\" from (pivot t on i)",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("create table if not exists t as select missing from (pivot t on i)")
+            .is_err()
+    );
+    assert_eq!(db.execute_one("from t").unwrap().rows, [vec![Int(1)]]);
+}

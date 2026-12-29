@@ -184,11 +184,23 @@ impl Catalog {
             label,
             groups,
         } = pivot;
+        // A skipped CTAS still needs the dynamic schema to bind outer references.
+        // Read only the source for discovery; do not run the pivot aggregates.
+        let discovery;
+        let scope = if self.schema_only && axes.iter().any(|axis| axis.labels.is_empty()) {
+            discovery = Catalog {
+                schema_only: false,
+                ..self.clone()
+            };
+            &discovery
+        } else {
+            self
+        };
         let Input {
             names,
             columns,
             mut rows,
-        } = self.scan(source, &mut None)?;
+        } = scope.scan(source, &mut None)?;
         // Derived inputs can retain integer values in DOUBLE columns. Normalize
         // before rendering keys, projecting groups or updating extrema.
         if let Cow::Owned(input) = &mut rows {
