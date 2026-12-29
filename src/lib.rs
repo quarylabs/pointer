@@ -532,7 +532,7 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[(Option<String>, String)], columns: &[Type]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0, columns)
+        self.bind_input(names, columns, false)
     }
     fn bind_scope(
         &mut self,
@@ -540,6 +540,7 @@ impl Expr {
         aliases: &mut [query::SelectAlias],
         offset: usize,
         columns: &[Type],
+        constant: bool,
     ) -> Result<()> {
         self.bind_visible(
             names,
@@ -547,7 +548,7 @@ impl Expr {
             offset,
             VisibleColumns {
                 width: names.len(),
-                constant: false,
+                constant,
             },
             columns,
         )
@@ -558,16 +559,7 @@ impl Expr {
         columns: &[Type],
         constant: bool,
     ) -> Result<()> {
-        self.bind_visible(
-            names,
-            &mut [],
-            0,
-            VisibleColumns {
-                width: names.len(),
-                constant,
-            },
-            columns,
-        )
+        self.bind_scope(names, &mut [], 0, columns, constant)
     }
 
     // Qualified references can also access slots hidden from bare names.

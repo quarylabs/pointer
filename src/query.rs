@@ -2263,7 +2263,7 @@ impl Catalog {
             if windows.is_empty() && q.windows.is_empty() {
                 return Err("QUALIFY requires a window function".into());
             }
-            q.bind(&names, &mut aliases, &columns, &types)?;
+            q.bind(&names, &mut aliases, &columns, &types, constant)?;
             for (i, window) in q.windows.drain(..).enumerate() {
                 windows.push((exprs.len() + i, window));
             }
