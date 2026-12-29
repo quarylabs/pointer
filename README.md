@@ -80,9 +80,13 @@ and optional ESCAPE. Patterns match the entire value: `_` consumes one
 Unicode scalar, `%` any sequence. ESCAPE takes one byte or an empty string
 to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
-FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
+FULL, SEMI and ANTI JOIN with ON or USING (key, ...). Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
-columns. No USING, lateral references, hash joins or filter pushdown.
+columns. USING matches all listed keys by equality and emits each key once
+in its left position for * and bare references (right value for RIGHT,
+coalesced for FULL). Qualified columns and table.* retain both inputs.
+No lateral references, hash joins or filter pushdown.
+
 String filters support NOT, regexp_matches (search) and regexp_full_match.
 regexp_extract returns one capture (default 0, constant index 0–9);
 regexp_extract_all returns a VARCHAR list, with NULL for unmatched groups.
@@ -96,9 +100,19 @@ limits and diagnostics can differ. No byte-mode \C or named struct extraction.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
 project alongside expressions of the group key or constants when grouped.
-Each single-expression aggregate accepts DISTINCT independently, per group
+Each of these single-expression aggregates accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
+
+Grouped and ungrouped queries also support numeric AVG (DOUBLE),
+BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
+These return NULL on empty input. FIRST and LAST include NULLs in encounter
+order; ANY_VALUE takes the first non-NULL value. ARG_MIN and ARG_MAX ignore
+rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
+values and accepts a literal separator (default comma, NULL yields NULL);
+output is limited to 64 MiB per aggregate across groups. No aggregate-local
+ORDER BY, FILTER or DISTINCT for these additional functions.
+
 Range and generate_series values and counts use BIGINT. UHUGEINT sums use
 checked UHUGEINT; other integer and boolean sums use checked HUGEINT.
 BIGNUM sums retain arbitrary precision. Floating sums and all products use DOUBLE.
