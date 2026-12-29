@@ -1641,7 +1641,8 @@ impl Catalog {
                     returning,
                 )?;
                 if !updates.is_empty() {
-                    Arc::make_mut(table).apply_upsert_updates(updates);
+                    Arc::make_mut(table)
+                        .apply_upsert_updates(updates, self.pending_updates.get_mut(&name));
                 }
                 if rows.is_empty() {
                     return Ok(output);

@@ -549,6 +549,20 @@ mod tests {
     }
 
     #[test]
+    fn upsert_blocks_index_build_on_updated_column_until_commit() {
+        let mut a = Session::default();
+        a.execute("create table t(i int primary key,k int); insert into t values (1,1)")
+            .unwrap();
+        let mut b = a.connect();
+        b.execute("begin; insert into t values (1,2) on conflict(i) do update set k=excluded.k")
+            .unwrap();
+        assert!(a.execute("create index idx on t(k)").is_err());
+        b.execute("commit").unwrap();
+        a.execute("create index idx on t(k)").unwrap();
+        compare(&mut a, 2, 1);
+    }
+
+    #[test]
     fn pending_updates_follow_renames_not_reused_names() {
         let mut db = Session::default();
         db.execute(

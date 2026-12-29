@@ -184,8 +184,23 @@ impl StoredTable {
     pub(in crate::query) fn apply_upsert_updates(
         &mut self,
         updates: std::collections::BTreeMap<usize, Row>,
+        pending: Option<&mut super::PendingUpdates>,
     ) {
-        self.versions();
+        let versions = self.versions();
+        if let Some(pending) = pending {
+            for (&i, row) in &updates {
+                if versions[i].0 >= pending.first_private_id {
+                    continue;
+                }
+                let changed =
+                    (0..row.len()).filter(|&slot| row[slot] != self.table.data.rows[i][slot]);
+                if !changed.clone().any(|slot| self.indexed(slot)) {
+                    for slot in changed {
+                        pending.record(self, slot);
+                    }
+                }
+            }
+        }
         let rows = &mut Arc::make_mut(&mut self.table).data.rows;
         let versions = Arc::make_mut(&mut self.versions).get_mut().unwrap();
         for (i, row) in updates {
