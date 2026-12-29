@@ -47,7 +47,9 @@ impl GroupKey {
             }
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::Timestamp(t) => return Self::Timestamp(*t),
-            Value::List(l) => return Self::List(l.values.iter().map(Self::new).collect()),
+            Value::List(l) | Value::Array(l) => {
+                return Self::List(l.values.iter().map(Self::new).collect());
+            }
             Value::Decimal(_) => value.real().expect("validated DOUBLE key"),
             Value::BigNum(n) => return Self::BigNum(n.clone()),
             Value::TinyInt(_)
@@ -1381,7 +1383,7 @@ fn order_by<'a>(
                 .map(|row| &row[slot])
                 .filter(|v| **v != Value::Null)
             {
-                if matches!(value, Value::List(_)) && ty == Type::Mixed {
+                if matches!(value, Value::List(_) | Value::Array(_)) && ty == Type::Mixed {
                     return Err("incompatible list sort types".into());
                 }
                 if matches!(value, Value::BigNum(_) | Value::Decimal(_)) {
@@ -2166,7 +2168,9 @@ impl Catalog {
                 .map_err(|_| "not enough memory for projection")?;
             for expr in &exprs {
                 let value = expr.eval(row)?;
-                if !matches!(expr, Expr::Slot(_)) && matches!(value, Value::List(_)) {
+                if !matches!(expr, Expr::Slot(_))
+                    && matches!(value, Value::List(_) | Value::Array(_))
+                {
                     budget.lock().unwrap().charge(&value)?;
                 }
                 values.push(value);

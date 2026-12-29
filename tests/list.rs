@@ -138,7 +138,7 @@ fn invalid_operations_do_not_succeed_on_empty_inputs() {
         "select [1]||2",
         "select list_append([])",
         "select [1][1:2:0]",
-        "select [1]::int[1]",
+        "select [1]::int[2]",
         "select flatten([1])",
         "values ([]),([1]),(['text']) order by 1",
     ] {

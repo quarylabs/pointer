@@ -151,7 +151,13 @@ impl Type {
             Self::Decimal(w, s) => return Ok(format!("DECIMAL({w},{s})")),
             Self::Text => "VARCHAR",
             Self::Timestamp => "TIMESTAMP",
-            Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
+            Self::List(..) => {
+                let name = self.child()?.sql_name()?;
+                return Ok(match self.width() {
+                    Some(n) => format!("{name}[{n}]"),
+                    None => format!("{name}[]"),
+                });
+            }
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("invalid stored type".into()),
         }
@@ -173,6 +179,7 @@ impl Expr {
                     .collect::<Result<Vec<_>>>()?;
                 let name = match function {
                     Pack => "list_value",
+                    ArrayValue => "array_value",
                     Extract => "list_extract",
                     Slice {
                         open_start,
@@ -287,7 +294,7 @@ impl Expr {
             Self::Literal(Value::Float(n)) if n.is_finite() => format!("CAST({n:?} AS FLOAT)"),
             Self::Literal(Value::Float(n)) => format!("CAST('{n}' AS FLOAT)"),
             Self::Literal(Value::Real(n)) if !n.is_finite() => format!("CAST('{n}' AS DOUBLE)"),
-            Self::Literal(Value::List(list)) => {
+            Self::Literal(Value::List(list) | Value::Array(list)) => {
                 let items = list
                     .as_slice()
                     .iter()
@@ -295,7 +302,11 @@ impl Expr {
                     .collect::<Result<Vec<_>>>()?
                     .join(", ");
                 if matches!(list.ty, Type::List(crate::value::Leaf::Null, _)) {
-                    format!("[{items}]")
+                    if list.ty.width().is_some() {
+                        format!("array_value({items})")
+                    } else {
+                        format!("[{items}]")
+                    }
                 } else {
                     format!("CAST([{items}] AS {})", list.ty.sql_name()?)
                 }

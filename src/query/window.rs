@@ -222,7 +222,7 @@ impl Window {
             let mut sample = None;
             for value in values.iter().filter(|v| **v != Value::Null) {
                 // An empty list can compare equal without validating child types.
-                if ty == super::Type::Mixed && matches!(value, Value::List(_)) {
+                if ty == super::Type::Mixed && matches!(value, Value::List(_) | Value::Array(_)) {
                     return Err("incompatible list sort types".into());
                 }
                 value.compare(sample.get_or_insert(value))?;
