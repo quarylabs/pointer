@@ -97,11 +97,17 @@ impl Parser {
             if self.keyword("rename") {
                 let list = self.eat(Token::LParen);
                 loop {
-                    let first = self.ident()?;
-                    let (table, column) = if self.eat(Token::Period) {
-                        (Some(first), self.ident()?)
+                    let (table, column) = if let Token::SingleQuotedString(name) = self.peek() {
+                        let column = name.to_ascii_lowercase();
+                        self.tokens.next();
+                        (None, column)
                     } else {
-                        (None, first)
+                        let first = self.ident()?;
+                        if self.eat(Token::Period) {
+                            (Some(first), self.ident()?)
+                        } else {
+                            (None, first)
+                        }
                     };
                     self.require("as")?;
                     let label = self.declared_name()?;

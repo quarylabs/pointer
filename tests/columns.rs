@@ -267,6 +267,12 @@ fn rename_matches_original_inputs_and_allows_duplicate_outputs() {
         .unwrap();
     assert_eq!(out.names, ["new.name", "a.b"]);
     assert!(out.rows.is_empty());
+    let out = db
+        .execute_one(
+            r#"select columns(* rename ('A' as x, 't.a' as y)) from (select 1 a, 2 "t.a") t"#,
+        )
+        .unwrap();
+    assert_eq!(out.names, ["x", "y"]);
 }
 
 #[test]
@@ -284,6 +290,9 @@ fn rename_only_labels_bare_unaliased_projections() {
     for expr in [
         "columns(* exclude a rename t.a as x)",
         "columns(* rename a x)",
+        "columns(* rename 't'.a as x)",
+        "columns(* rename t.'a' as x)",
+        "columns(* rename a as 'x')",
         "columns(* rename a as x)+columns(* rename a as y)",
     ] {
         let sql = format!("select {expr} from (select 1 a,2 b) t where false");
