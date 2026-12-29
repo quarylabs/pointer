@@ -34,6 +34,48 @@ impl fmt::Display for BitString {
 }
 
 impl BitString {
+    pub(crate) fn bit_length(&self) -> i64 {
+        self.0.len() as i64
+    }
+
+    pub(crate) fn padded(input: Value, length: Value) -> Result<Value> {
+        if matches!(input, Value::Null) || matches!(length, Value::Null) {
+            return Ok(Value::Null);
+        }
+        let Value::Int(n) = length else {
+            return Err("bitstring expects an INTEGER length".into());
+        };
+        let n = usize::try_from(n)
+            .map_err(|_| "Invalid Input Error: The bitstring length cannot be negative")?;
+        let digits = match &input {
+            Value::Text(s) => s.as_str(),
+            Value::Bit(bits) => &*bits.0,
+            _ => return Err("bitstring expects BIT or VARCHAR".into()),
+        };
+        if n < digits.len() {
+            return Err(
+                "Invalid Input Error: Length must be equal or larger than input string".into(),
+            );
+        }
+        let bits = match input {
+            Value::Bit(bits) => bits,
+            Value::Text(s) => {
+                Self::try_from(s).map_err(|err| format!("Conversion Error: {err}"))?
+            }
+            _ => unreachable!(),
+        };
+        if n == bits.0.len() {
+            return Ok(Value::Bit(bits));
+        }
+        let mut result = String::new();
+        result
+            .try_reserve_exact(n)
+            .map_err(|_| "BIT result too large")?;
+        result.extend(std::iter::repeat_n('0', n - bits.0.len()));
+        result.push_str(&bits.0);
+        Ok(Value::Bit(Self(result.into_boxed_str())))
+    }
+
     fn parse(s: String) -> Result<Self> {
         if s.is_empty() {
             return Ok(Self("0".into()));

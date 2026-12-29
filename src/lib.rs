@@ -155,6 +155,21 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
+        } else if self.function("bitstring") {
+            let input = self.expr(0, depth + 1)?;
+            if !self.eat(Token::Comma) {
+                return Err("Binder Error: No function matches bitstring without a length".into());
+            }
+            let mut length = self.expr(0, depth + 1)?;
+            if matches!(length, Expr::Literal(Value::Text(_))) {
+                length = Expr::Cast(Box::new(length), Type::Int);
+            }
+            self.expect(Token::RParen)?;
+            Expr::BitString(Box::new(input), Box::new(length))
+        } else if self.function("bit_length") {
+            let input = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::BitLength(Box::new(input))
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -324,6 +339,8 @@ enum Expr {
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
+    BitString(Box<Expr>, Box<Expr>),
+    BitLength(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -345,14 +362,17 @@ impl Expr {
             Self::Slot(i) => *i == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
+            Self::BitLength(x) => x.depends_only_on(slot),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
             Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
-            }
+            Self::BitString(l, r)
+            | Self::Binary(l, _, r)
+            | Self::And(l, r)
+            | Self::Or(l, r)
+            | Self::NullIf(l, r) => l.depends_only_on(slot) && r.depends_only_on(slot),
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
@@ -367,6 +387,21 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::BitLength(input) | Self::BitString(input, _) => {
+                input.bind_scope(names, aliases, offset, input_width, columns)?;
+                if !matches!(input.ty(columns), Type::Text | Type::Bit | Type::Null) {
+                    return Err("Binder Error: No function matches, expected BIT or VARCHAR".into());
+                }
+                if let Self::BitString(_, length) = self {
+                    length.bind_scope(names, aliases, offset, input_width, columns)?;
+                    if !matches!(length.ty(columns), Type::Int | Type::Null) {
+                        return Err(
+                            "Binder Error: No function matches bitstring, expected INTEGER length"
+                                .into(),
+                        );
+                    }
+                }
+            }
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -436,6 +471,8 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
+            Self::BitString(..) => Type::Bit,
+            Self::BitLength(_) => Type::BigInt,
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
@@ -612,6 +649,15 @@ impl Expr {
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::BitString(input, length) => {
+                BitString::padded(input.eval(row)?, length.eval(row)?)
+            }
+            Self::BitLength(input) => match input.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Bit(bits) => Ok(Value::BigInt(bits.bit_length())),
+                Value::Text(s) => Ok(Value::BigInt(s.len() as i64 * 8)),
+                _ => Err("bit_length expects BIT or VARCHAR".into()),
+            },
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
             Self::Between(args) => {

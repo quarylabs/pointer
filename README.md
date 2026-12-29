@@ -41,8 +41,9 @@ Text casts accept binary digits or an `x` prefix followed by hex digits;
 empty text becomes one zero bit. Numeric casts use the full bit pattern
 (eight bits for BOOLEAN). Casting back zero-extends shorter inputs and
 rejects wider inputs, even with leading zeroes. For example, `'11111111'::BIT::INT`
-is 255 but `(-1)::BIT::INT` is -1. BIT functions and bitwise operators
-are not included.
+is 255 but `(-1)::BIT::INT` is -1. `bitstring(value, length)` left-pads
+BIT or nonempty binary text with zeroes and never truncates. `bit_length`
+counts digits for BIT and eight bits per UTF-8 byte for VARCHAR.
 
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).

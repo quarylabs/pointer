@@ -198,6 +198,10 @@ impl Expr {
                 }
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
+            Self::BitLength(x) => format!("bit_length({})", x.default_sql()?),
+            Self::BitString(x, n) => {
+                format!("bitstring({}, {})", x.default_sql()?, n.default_sql()?)
+            }
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),

@@ -1,6 +1,80 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn bitstring_pads_binary_digits_and_preserves_bit_type() {
+    let mut db = Session::default();
+    db.execute(
+        "create table inputs (v varchar, n integer);
+                insert into inputs values ('01', 4), ('1', 1), (null, 3), ('bad', null);
+                create table padded as select bitstring(v,n) as b from inputs",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select b::varchar, bit_length(b) from padded")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Text("0001".into()), BigInt(4)],
+            vec![Text("1".into()), BigInt(1)],
+            vec![Null, Null],
+            vec![Null, Null],
+        ]
+    );
+    let out = db
+        .execute_one(
+            "select bitstring('x1'::bit,4)::varchar, bitstring('x1'::bit,5)::varchar,
+        bit_length(bitstring('0101011',203)), bit_length('é'), bit_length(''), bit_length(null),
+        bitstring('1','4')::varchar, bitstring(null,4)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Text("0001".into()),
+            Text("00001".into()),
+            BigInt(203),
+            BigInt(16),
+            BigInt(0),
+            Null,
+            Text("0001".into()),
+            Null
+        ]]
+    );
+}
+
+#[test]
+fn bit_functions_reject_invalid_inputs_without_truncating() {
+    let mut db = Session::default();
+    for (expr, error) in [
+        (
+            "bitstring('x1'::bit,3)",
+            "Invalid Input Error: Length must be equal or larger",
+        ),
+        (
+            "bitstring('001',2)",
+            "Invalid Input Error: Length must be equal or larger",
+        ),
+        (
+            "bitstring('1',-1)",
+            "Invalid Input Error: The bitstring length cannot be negative",
+        ),
+        (
+            "bitstring('',0)",
+            "Conversion Error: Cannot cast empty string",
+        ),
+        ("bitstring('x1',5)", "Conversion Error: Invalid character"),
+        ("bitstring('1')", "Binder Error"),
+        ("bitstring(1,3)", "Binder Error"),
+        ("bitstring('1',4::bigint)", "Binder Error"),
+        ("bit_length(1)", "Binder Error"),
+    ] {
+        let err = db.execute_one(&format!("select {expr}")).unwrap_err();
+        assert!(err.contains(error), "{expr}: {err}");
+    }
+}
+
+#[test]
 fn numeric_bits_reinterpret_at_the_destination_width() {
     let mut db = Session::default();
     let row = db
