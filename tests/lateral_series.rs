@@ -172,3 +172,50 @@ fn standalone_ordinality_uses_global_offsets_and_keeps_empty_schema() {
     assert!(empty.rows.is_empty());
     assert!(db.execute_one("from range(1) with").is_err());
 }
+
+#[test]
+fn correlated_ordinality_binds_aliases_even_without_rows() {
+    let mut db = Session::default();
+    for n in [0, 2] {
+        for call in ["range(i)", "generate_series(1,i)"] {
+            let from = format!("from range({n}) t(i), {call} with ordinality s");
+            let duplicate = format!("select count(*) {from}(x,X)");
+            assert_eq!(
+                db.execute_one(&duplicate).unwrap_err(),
+                "duplicate column x"
+            );
+            let out = db
+                .execute_one(&format!("select s.* {from}(x,o,x)"))
+                .unwrap();
+            assert_eq!(out.names, ["x", "o"]);
+            assert_eq!(out.rows.len(), usize::from(n == 2));
+            assert!(db.execute_one(&format!("select z {from}(x,o,z)")).is_err());
+        }
+    }
+}
+
+#[test]
+fn constant_ordinality_resolves_only_used_aliases() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("select count(*) from range(2) with ordinality r(x,x)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(2)]]);
+    for sql in [
+        "select * from range(0) with ordinality r(x,x)",
+        "select x from range(2) with ordinality r(x,x)",
+        "select r.* from range(2) with ordinality r(x,o)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    let out = db
+        .execute_one("select * from range(1) with ordinality r(ordinality)")
+        .unwrap();
+    assert_eq!(out.names, ["ordinality", "ordinality0"]);
+    assert_eq!(out.rows, [vec![BigInt(0), BigInt(1)]]);
+    let out = db
+        .execute_one("select * from range(0) with ordinality r(x,o,z)")
+        .unwrap();
+    assert_eq!(out.names, ["x", "o"]);
+    assert!(out.rows.is_empty());
+}

@@ -721,6 +721,36 @@ struct Source {
     columns: Vec<String>,
 }
 impl Source {
+    fn bind_ordinality_aliases(&mut self, items: &[Item]) -> Result<()> {
+        if !matches!(&self.relation, Relation::Range(spec, _) if spec.ordinality) {
+            return Ok(());
+        }
+        let lateral = self.lateral_range();
+        // The pinned binder considers the two outputs of a constant
+        // WITH ORDINALITY call ambiguous for a qualified star only.
+        if !lateral
+            && let Some(table) = self.qualifier()
+            && items
+                .iter()
+                .any(|item| matches!(item, Item::QualifiedStar(t) if t == table))
+        {
+            return Err(format!("ambiguous table {table}"));
+        }
+        self.columns.truncate(2);
+        match self.columns.as_slice() {
+            [name] if name == "ordinality" => self.columns.push("ordinality0".into()),
+            // Constant calls can leave duplicate names unused (e.g. count(*)).
+            [value, ordinal]
+                if value == ordinal
+                    && (lateral || items.iter().any(|item| matches!(item, Item::Star))) =>
+            {
+                return Err(format!("duplicate column {ordinal}"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn lateral_range(&self) -> bool {
         matches!(&self.relation, Relation::Range(_, args) if args.iter().any(|arg| !arg.depends_only_on(None)))
     }
@@ -2116,6 +2146,12 @@ impl Catalog {
         mut qualify: Option<Box<Qualify>>,
         prior_rows: usize,
     ) -> Result<Table> {
+        for chain in &mut sources {
+            chain.first.bind_ordinality_aliases(&items)?;
+            for (_, source, _) in &mut chain.joins {
+                source.bind_ordinality_aliases(&items)?;
+            }
+        }
         let mut types = vec![];
         for item in &items {
             if let Item::QualifiedStar(table) = item {
