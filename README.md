@@ -70,6 +70,11 @@ outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. USING matches all listed keys by equality and emits each key once
 in its left position for * and bare references (right value for RIGHT,
 coalesced for FULL). Qualified columns and table.* retain both inputs.
+POSITIONAL JOIN pairs rows in input order without ON or USING and pads the
+shorter side with NULLs. For a simple positional chain with LIMIT and no
+post-join filter or ordering, streaming input projections stop after the
+2048-row chunk that supplies the requested prefix (including OFFSET).
+Base ranges are still materialized and subject to the usual row limit.
 No lateral references, hash joins or filter pushdown.
 
 String filters support NOT, regexp_matches (search) and regexp_full_match.

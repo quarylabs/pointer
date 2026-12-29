@@ -564,12 +564,21 @@ enum Condition {
 #[derive(Clone, Copy, PartialEq)]
 enum Join {
     Cross,
+    Positional,
     Inner,
     Left,
     Right,
     Full,
     Semi,
     Anti,
+}
+
+const POSITIONAL_VECTOR_SIZE: usize = 2048;
+
+struct SelectBounds {
+    prior_rows: usize,
+    positional_prefix: Option<usize>,
+    projection_demand: Option<usize>,
 }
 
 struct Input<'a> {
@@ -631,6 +640,22 @@ impl Input<'_> {
         if existence {
             self.names.truncate(left_names);
             self.columns.truncate(left_width);
+        }
+        if kind == Join::Positional {
+            let len = self.rows.len().max(right.rows.len());
+            if len > MAX_PRODUCT_ROWS {
+                return Err("join result limit".into());
+            }
+            let rows = self.rows.to_mut();
+            rows.resize_with(len, || vec![Value::Null; left_width]);
+            for (i, row) in rows.iter_mut().enumerate() {
+                if let Some(values) = right.rows.get(i) {
+                    row.extend_from_slice(values);
+                } else {
+                    row.resize(left_width + right_width, Value::Null);
+                }
+            }
+            return Ok(());
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
@@ -1225,7 +1250,7 @@ impl Parser {
         Ok(Term::Values(rows))
     }
     fn join_condition(&mut self, kind: Join) -> Result<Condition> {
-        Ok(if kind == Join::Cross {
+        Ok(if matches!(kind, Join::Cross | Join::Positional) {
             Condition::Cross
         } else if self.keyword("using") {
             self.expect(Token::LParen)?;
@@ -1253,6 +1278,7 @@ impl Parser {
         }
         for (keyword, kind) in [
             ("cross", Join::Cross),
+            ("positional", Join::Positional),
             ("inner", Join::Inner),
             ("left", Join::Left),
             ("right", Join::Right),
@@ -1649,7 +1675,7 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let data = self.query_for_destination(q, true, None)?.data;
+                let data = self.query_for_destination(q, true, None, None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1685,7 +1711,7 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, false, None)
+        self.query_for_destination(q, false, None, None)
     }
 
     fn query_for_destination(
@@ -1693,6 +1719,7 @@ impl Catalog {
         mut q: Query,
         inserting: bool,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
+        positional_demand: Option<usize>,
     ) -> Result<Table> {
         for input in std::mem::take(&mut q.inputs) {
             input.materialize(self)?;
@@ -1759,7 +1786,7 @@ impl Catalog {
                 data,
             } = match term {
                 Term::Grouped(query) => {
-                    self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
+                    self.query_for_destination(*query, false, Some(&mut grouped_aliases), None)?
                 }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
@@ -1805,7 +1832,33 @@ impl Catalog {
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
-                    let mut table = self.select(items, sources, filter, group, qualify, prior)?;
+                    // Only a streaming SELECT can transfer demand to its inputs.
+                    let streaming = !union
+                        && !distinct
+                        && q.order.is_empty()
+                        && group.is_none()
+                        && qualify.is_none()
+                        && !items
+                            .iter()
+                            .any(|item| matches!(item, Item::Aggregate(..) | Item::Window(..)));
+                    let demand = positional_demand.map(|n| {
+                        let n = n.min(limit.unwrap_or(usize::MAX));
+                        if n == 0 { 0 } else { offset.saturating_add(n) }
+                    });
+                    let positional = streaming
+                        && filter.is_none()
+                        && sources.len() == 1
+                        && !sources[0].joins.is_empty()
+                        && sources[0]
+                            .joins
+                            .iter()
+                            .all(|(kind, _, _)| *kind == Join::Positional);
+                    let bounds = SelectBounds {
+                        prior_rows: prior,
+                        positional_prefix: if positional { demand.or(prefix) } else { None },
+                        projection_demand: if streaming { demand } else { None },
+                    };
+                    let mut table = self.select(items, sources, filter, group, qualify, bounds)?;
                     if distinct {
                         has_distinct = true;
                         let mut seen = HashSet::new();
@@ -1886,7 +1939,12 @@ impl Catalog {
         }
         Ok(table)
     }
-    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
+    fn scan(
+        &self,
+        source: Source,
+        filter: &mut Option<Expr>,
+        demand: Option<usize>,
+    ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
@@ -1897,7 +1955,7 @@ impl Catalog {
                     .table,
             ),
             Relation::Derived(q) => {
-                let mut table = self.query(q)?;
+                let mut table = self.query_for_destination(q, false, None, demand)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
@@ -1969,12 +2027,45 @@ impl Catalog {
             rows,
         })
     }
+    fn scan_positional_prefix(&self, source: FromItem, prefix: usize) -> Result<Input<'_>> {
+        // The widest available input vector determines the output chunk.
+        // Inspect direct scans first: a filtered projection may need to refill
+        // to match them even when LIMIT falls inside that chunk.
+        let mut sources: Vec<_> = std::iter::once(source.first)
+            .chain(source.joins.into_iter().map(|(_, right, _)| right))
+            .enumerate()
+            .collect();
+        sources.sort_by_key(|(_, s)| matches!(s.relation, Relation::Derived(_)));
+        let vector_end = prefix.saturating_add(POSITIONAL_VECTOR_SIZE - 1) / POSITIONAL_VECTOR_SIZE
+            * POSITIONAL_VECTOR_SIZE;
+        let mut demand = prefix;
+        let mut inputs = Vec::with_capacity(sources.len());
+        for (index, source) in sources {
+            let derived = matches!(source.relation, Relation::Derived(_));
+            let mut input = self.scan(source, &mut None, Some(demand))?;
+            if !derived {
+                demand = demand.max(input.rows.len().min(vector_end));
+            }
+            match &mut input.rows {
+                Cow::Borrowed(rows) => *rows = &rows[..prefix.min(rows.len())],
+                Cow::Owned(rows) => rows.truncate(prefix),
+            }
+            inputs.push((index, input));
+        }
+        inputs.sort_unstable_by_key(|(index, _)| *index);
+        let mut inputs = inputs.into_iter().map(|(_, input)| input);
+        let mut chain = inputs.next().unwrap();
+        for right in inputs {
+            chain.join(Join::Positional, right, Condition::Cross)?;
+        }
+        Ok(chain)
+    }
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None)?;
+            let mut chain = self.scan(source.first, &mut None, None)?;
             for (kind, right, condition) in source.joins {
-                chain.join(kind, self.scan(right, &mut None)?, condition)?;
+                chain.join(kind, self.scan(right, &mut None, None)?, condition)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, Condition::Cross)?;
@@ -1995,8 +2086,13 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        prior_rows: usize,
+        bounds: SelectBounds,
     ) -> Result<Table> {
+        let SelectBounds {
+            prior_rows,
+            positional_prefix,
+            projection_demand,
+        } = bounds;
         let mut types = vec![];
         for item in &items {
             if let Item::QualifiedStar(table) = item {
@@ -2021,8 +2117,10 @@ impl Catalog {
             names,
             columns,
             rows,
-        } = if sources.len() == 1 && sources[0].joins.is_empty() {
-            self.scan(sources.pop().unwrap().first, &mut filter)?
+        } = if let Some(prefix) = positional_prefix {
+            self.scan_positional_prefix(sources.pop().unwrap(), prefix)?
+        } else if sources.len() == 1 && sources[0].joins.is_empty() {
+            self.scan(sources.pop().unwrap().first, &mut filter, None)?
         } else {
             let input = self.scan_sources(sources)?;
             if let Some(x) = &mut filter {
@@ -2207,6 +2305,24 @@ impl Catalog {
             if let Some(q) = qualify {
                 q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
                 check_union_size(prior_rows, out.rows.len())?;
+            }
+            return Ok(Table { types, data: out });
+        }
+        if let Some(n) = projection_demand {
+            // DuckDB projects whole input vectors. A filter can leave fewer
+            // than a vector of output, so count survivors, not source rows.
+            for chunk in rows.chunks(POSITIONAL_VECTOR_SIZE) {
+                if out.rows.len() >= n {
+                    break;
+                }
+                for row in chunk {
+                    if let Some(x) = &filter
+                        && !x.matches_filter(row, true)?
+                    {
+                        continue;
+                    }
+                    out.rows.push(project(row)?);
+                }
             }
             return Ok(Table { types, data: out });
         }
