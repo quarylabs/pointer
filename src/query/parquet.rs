@@ -41,6 +41,12 @@ pub(super) fn read(catalog: &Catalog, path: &str) -> Result<Table> {
         .map(|col| column_type(col))
         .collect::<Result<Vec<_>>>()?;
     let mut rows = Vec::new();
+    if catalog.schema_only {
+        return Ok(Table {
+            types,
+            data: Output { names, rows },
+        });
+    }
     let mut budget = 16 * 1024 * 1024usize;
     for i in 0..file.num_row_groups() {
         let group = file.get_row_group(i).map_err(|_| INVALID)?;
