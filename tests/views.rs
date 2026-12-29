@@ -370,7 +370,7 @@ fn describe_view_does_not_bind_a_shadowing_cte() {
 }
 
 #[test]
-fn describe_view_defaults_untyped_null_to_integer() {
+fn describe_view_preserves_untyped_null() {
     let mut db = Session::default();
     db.execute(
         "create view v as select null as n, 'a' as s;
@@ -378,7 +378,7 @@ fn describe_view_defaults_untyped_null_to_integer() {
     )
     .unwrap();
     let rows = db.execute_one("describe v").unwrap().rows;
-    assert_eq!(rows[0][1], pointer::Value::Text("INTEGER".into()));
+    assert_eq!(rows[0][1], pointer::Value::Text("\"NULL\"".into()));
     assert_eq!(rows[1][1], pointer::Value::Text("VARCHAR".into()));
     assert!(
         db.execute_one("describe mixed")
@@ -429,5 +429,42 @@ fn views_supply_snapshot_rows_but_cannot_be_conflict_or_update_targets() {
             vec![Int(3), Int(20)],
             vec![Int(4), Int(20)]
         ]
+    );
+}
+
+#[test]
+fn views_use_reader_settings_after_creation_and_restart() {
+    use pointer::Value::Null;
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "set variable x=5;
+         create view v as select i, getvariable('x') as x
+         from (values (1),(NULL)) t(i) order by i limit 1",
+    )
+    .unwrap();
+    let mut other = db.connect();
+    other
+        .execute("set variable x=7; set default_null_order='nulls_first'")
+        .unwrap();
+    let sql = "select * from v";
+    assert_eq!(other.execute_one(sql).unwrap().rows, [vec![Null, Int(7)]]);
+    assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(1), Int(5)]]);
+    drop(other);
+    let mut db = db.restart().unwrap();
+    assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(1), Null]]);
+}
+
+#[test]
+fn projected_page_uses_the_cte_inside_a_view() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select 1 as i;
+        create view v as with t(i) as (values (8), (7))
+        select i from t order by i limit 1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from v").unwrap().rows,
+        [vec![Int(7)]]
     );
 }

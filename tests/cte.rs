@@ -198,3 +198,33 @@ fn invalid_bindings_and_unbounded_recursion_fail() {
         .unwrap_err();
     assert!(err.contains("iteration limit"), "{err}");
 }
+
+#[test]
+fn recursive_distinct_casts_directly_to_bigint_anchor() {
+    let out = Session::default()
+        .execute_one(
+            "with recursive r(n) as (select 0::bigint union all
+         select distinct x+9007199254740992 from r, (values (1),(2.0)) t(x) where n=0)
+         select n from r order by n",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![BigInt(0)],
+            vec![BigInt(9007199254740993)],
+            vec![BigInt(9007199254740994)]
+        ]
+    );
+}
+
+#[test]
+fn cte_filter_compares_double_values_like_a_derived_table() {
+    let out = Session::default()
+        .execute_one(
+            "with t(x) as (values(9007199254740993),(9007199254740992e0))
+         select count(*) from t where x=9007199254740992",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(2)]]);
+}

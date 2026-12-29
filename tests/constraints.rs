@@ -6,6 +6,39 @@ fn rejected(db: &mut Session, sql: &str, reason: &str) {
 }
 
 #[test]
+fn restart_rebinds_committed_constraints_after_rollback_and_schema_changes() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(x int, a int, b int default 2, c int, d int not null, unique(c,d));
+         alter table t add primary key(a,b);
+         alter table t drop x;
+         alter table t rename column a to id;
+         insert into t(id,c,d) values (1,3,4);
+         create table u(i int);
+         begin; alter table u add primary key(i); rollback;
+         begin; drop table t; create table t(i int)",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        db = db.restart().unwrap();
+        rejected(&mut db, "insert into t(id,d) values (1,5)", "primary key");
+        rejected(&mut db, "insert into t values (null,2,5,6)", "NOT NULL");
+        rejected(
+            &mut db,
+            "insert into t values (2,2,3,4)",
+            "unique constraint",
+        );
+        rejected(&mut db, "update t set d=null", "NOT NULL");
+        db.execute(
+            "begin; insert into t values (2,2,null,4),(3,2,null,4);
+                    insert into u values (1),(1); rollback",
+        )
+        .unwrap();
+        assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 1);
+    }
+}
+
+#[test]
 fn keys_bind_after_columns_and_check_cast_rows_atomically() {
     let mut db = Session::default();
     db.execute(
@@ -130,5 +163,39 @@ fn failed_statement_aborts_transaction_and_rollback_releases_keys() {
     assert_eq!(
         db.execute_one("select * from t").unwrap().rows,
         [vec![Value::Int(1)]]
+    );
+}
+
+#[test]
+fn dense_integer_key_batches_check_existing_rows_and_fallback_atomically() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(v int, k int primary key);
+        insert into t values (0, 4), (0, -1);
+        insert into t select 1, i from generate_series(0, 2) s(i);
+        insert into t values (2, 2147483646), (2, 2147483647)",
+    )
+    .unwrap();
+    let before = db.execute_one("select * from t").unwrap().rows;
+    for (sql, reason) in [
+        (
+            "insert into t select 3, i from generate_series(3, 5) s(i)",
+            "primary key",
+        ),
+        ("insert into t values (3, 2)", "primary key"),
+        ("insert into t values (3, 5), (3, 6), (3, 5)", "primary key"),
+        ("insert into t values (3, 5), (3, null)", "NOT NULL"),
+    ] {
+        rejected(&mut db, sql, reason);
+        assert_eq!(before, db.execute_one("select * from t").unwrap().rows);
+    }
+    db.execute(
+        "insert into t values (3, 5), (3, 8);
+        update t set v=9 where 5=k",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select k from t where v=9").unwrap().rows,
+        [vec![Value::Int(5)]]
     );
 }

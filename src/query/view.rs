@@ -118,6 +118,12 @@ impl Catalog {
         if let Some(value) = parser.current_threads {
             value.get_or_init(|| self.threads.count());
         }
+        if let Some(order) = parser.current_null_order {
+            order.get_or_init(|| self.view_null_order);
+        }
+        if let Some(variables) = &self.view_variables {
+            crate::variables::resolve(variables, parser.lookups)?;
+        }
         Ok(query)
     }
 
@@ -167,6 +173,7 @@ impl Catalog {
         scope.ctes.clear();
         let query = self.view_query(view, depth)?;
         let mut table = scope.query(query)?;
+        table.promote_wide_doubles()?;
         let names = &mut table.data.names;
         if view.aliases.len() > names.len() {
             return Err("too many column aliases".into());
@@ -176,6 +183,7 @@ impl Catalog {
         }
         let mut seen = HashSet::new();
         for column in names {
+            column.make_ascii_lowercase();
             if !seen.insert(column.clone()) {
                 let mut suffix = 1;
                 while !seen.insert(format!("{column}_{suffix}")) {
