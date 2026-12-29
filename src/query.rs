@@ -196,6 +196,11 @@ pub(super) struct Query {
     offset: Option<RowCount>,
 }
 
+struct ProjectionBounds<'a> {
+    prior_rows: usize,
+    runtime_end: Option<&'a mut dyn FnMut() -> Result<usize>>,
+}
+
 #[derive(Clone)]
 enum RowCount {
     Literal(usize),
@@ -1850,6 +1855,20 @@ impl Catalog {
         let union = q.terms.len() > 1;
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
+        let streaming = !union && q.order.is_empty() && (q.limit.is_some() || q.offset.is_some());
+        let mut resolve_page = || -> Result<usize> {
+            if let Some(count) = q.limit.take() {
+                limit = Some(count.count(usize::MAX, self)?);
+            }
+            if let Some(count) = q.offset.take() {
+                offset = count.count(0, self)?;
+            }
+            Ok(match limit {
+                Some(0) => 0,
+                Some(n) => n.saturating_add(offset),
+                None => usize::MAX,
+            })
+        };
         for term in q.terms {
             let Table {
                 types: branch_types,
@@ -1911,7 +1930,15 @@ impl Catalog {
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
-                    let mut table = self.select(items, sources, filter, group, qualify, prior)?;
+                    let bounds = ProjectionBounds {
+                        prior_rows: prior,
+                        runtime_end: if streaming && !distinct {
+                            Some(&mut resolve_page)
+                        } else {
+                            None
+                        },
+                    };
+                    let mut table = self.select(items, sources, filter, group, qualify, bounds)?;
                     if distinct {
                         has_distinct = true;
                         let mut seen = HashSet::new();
@@ -1960,12 +1987,7 @@ impl Catalog {
             coerce_input_rows(&types, &mut result.rows, q.membership)?;
         }
         if !result.rows.is_empty() {
-            if let Some(count) = q.limit {
-                limit = Some(count.count(usize::MAX, self)?);
-            }
-            if let Some(count) = q.offset {
-                offset = count.count(0, self)?;
-            }
+            resolve_page()?;
         }
         if !q.order.is_empty() {
             let prefix = limit.map(|n| n.saturating_add(offset));
@@ -2110,8 +2132,12 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        prior_rows: usize,
+        bounds: ProjectionBounds<'_>,
     ) -> Result<Table> {
+        let ProjectionBounds {
+            prior_rows,
+            runtime_end,
+        } = bounds;
         let mut types = vec![];
         for item in &items {
             if let Item::QualifiedStar(table) = item {
@@ -2357,7 +2383,23 @@ impl Catalog {
                 }
                 Ok(())
             };
-            if exprs.iter().any(Expr::has_sequence)
+            if let Some(resolve_end) = runtime_end {
+                // DuckDB's streaming limit sees the first nonempty vector
+                // after projection, then stops requesting vectors at the page end.
+                const VECTOR_SIZE: usize = 2048;
+                let mut produced = 0;
+                let mut scanned = 0;
+
+                for chunk in out.rows.chunks_mut(VECTOR_SIZE) {
+                    project_rows(0, chunk)?;
+                    scanned += chunk.len();
+                    produced += chunk.iter().filter(|row| !row.is_empty()).count();
+                    if produced > 0 && produced >= resolve_end()? {
+                        break;
+                    }
+                }
+                out.rows.truncate(scanned);
+            } else if exprs.iter().any(Expr::has_sequence)
                 || filter.as_ref().is_some_and(Expr::has_sequence)
             {
                 project_rows(0, &mut out.rows)?;

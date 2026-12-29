@@ -415,3 +415,16 @@ fn runtime_zero_limit_executes_its_input() {
     );
     scalar(&mut s, "select currval('s')", 5);
 }
+
+#[test]
+fn runtime_limit_stops_at_vector_boundaries() {
+    for (limit, consumed) in [(0, 2048), (1, 2048), (2048, 2048), (2049, 4096)] {
+        let mut s = Session::default();
+        s.execute(&format!("create sequence s maxvalue {}", consumed + 1))
+            .unwrap();
+        let sql =
+            format!("select nextval('s') from range(6000) limit if(1 in (select 1), {limit}, 9)");
+        assert_eq!(s.execute_one(&sql).unwrap().rows.len(), limit);
+        scalar(&mut s, "select nextval('s')", consumed + 1);
+    }
+}
