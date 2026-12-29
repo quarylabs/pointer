@@ -373,7 +373,8 @@ are accepted. Storage is a private anonymous temporary file.
 `restart` requires such a load. It disconnects named sessions, clears variables
 and prepared statements, discards open transactions and writes committed tables (including
 declared names, types, default values and expressions, constraints and rows).
-It rebuilds a new catalog from the file and restores the thread limit. Clean
+It rebuilds a new catalog from the file and restores the thread limit and global
+lambda syntax setting. Clean
 completion also flushes before disposal. This is a private paged snapshot
 (MessagePack metadata and typed values, packed INT, non-null BIGINT and all-NULL pages),
 not a DuckDB file, WAL or crash recovery. No existing files, modes, storage

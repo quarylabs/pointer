@@ -651,3 +651,17 @@ fn prepared_arrows_check_mode_when_bound() {
     );
     assert!(db.execute_one("execute q(1)").is_err());
 }
+
+#[test]
+fn temporary_restart_retains_only_global_lambda_mode() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "set global lambda_syntax=enable_single_arrow;
+                set session lambda_syntax=disable_single_arrow",
+    )
+    .unwrap();
+    let mut reopened = db.restart().unwrap();
+    reopened.execute_one("select apply([1], x->x)").unwrap();
+    reopened.execute_one("reset global lambda_syntax").unwrap();
+    assert!(reopened.execute_one("select apply([1], x->x)").is_err());
+}
