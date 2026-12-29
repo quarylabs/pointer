@@ -589,3 +589,17 @@ fn nested_scalar_width_controls_coalesce_inlining() {
             .contains("More than one row")
     );
 }
+
+#[test]
+fn later_coalesce_arguments_can_widen_scalar_projections() {
+    let mut db = Session::default();
+    for scalar in [
+        "(select 2147483647+1)",
+        "(select (select 1 from range(2))+1)",
+    ] {
+        let sql = format!("select coalesce(1,{scalar},1::bigint)");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+        let sql = format!("select coalesce(1,{scalar},1::int)");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]]);
+    }
+}

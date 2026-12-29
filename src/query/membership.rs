@@ -55,7 +55,7 @@ impl Query {
 impl Input {
     // DuckDB can inline arithmetic from a single dummy row into COALESCE.
     // Cast projections and relational inputs still execute independently.
-    pub(crate) fn prune_coalesce_projection(&mut self, prior: &[Expr]) {
+    pub(crate) fn prune_coalesce_projection(&mut self, prior: &[Expr], later: &[Expr]) {
         use super::{Item, Term};
         let q = &self.query;
         if matches!(self.target, Target::Scalar(_))
@@ -86,7 +86,10 @@ impl Input {
                     .iter()
                     .all(|x| x.literal_expression() && ty.common(x.ty(&[])) == ty),
             };
-            self.unused |= inline;
+            self.unused |= inline
+                && later
+                    .iter()
+                    .all(|arg| arg.literal_expression() && ty.common(arg.ty(&[])) == ty);
         }
     }
 
