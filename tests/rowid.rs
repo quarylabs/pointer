@@ -18,21 +18,21 @@ fn ids_survive_filter_sort_mutations_and_rename() {
     assert_eq!(
         out.rows,
         [
-            vec![BigInt(3), Int(3)],
-            vec![BigInt(4), Int(7)],
-            vec![BigInt(2), Int(12)]
+            vec![BigInt(3), BigInt(3)],
+            vec![BigInt(4), BigInt(7)],
+            vec![BigInt(2), BigInt(12)]
         ]
     );
     let sorted = db
         .execute_one("select * from u order by rowid desc limit 2")
         .unwrap();
     assert_eq!(sorted.names, ["i"]);
-    assert_eq!(sorted.rows, [vec![Int(7)], vec![Int(3)]]);
+    assert_eq!(sorted.rows, [vec![BigInt(7)], vec![BigInt(3)]]);
     assert_eq!(
         db.execute_one("select sum(rowid), min(rowid) from u")
             .unwrap()
             .rows,
-        [vec![BigInt(9), BigInt(0)]]
+        [vec![HugeInt(9), BigInt(0)]]
     );
 }
 
@@ -132,8 +132,8 @@ fn outer_join_pads_hidden_slots_without_expanding_them() {
     assert_eq!(
         out.rows,
         [
-            vec![Int(0), Null, BigInt(0), Null],
-            vec![Int(1), Int(0), BigInt(1), BigInt(0)]
+            vec![BigInt(0), Null, BigInt(0), Null],
+            vec![BigInt(1), BigInt(0), BigInt(1), BigInt(0)]
         ]
     );
 }
@@ -204,4 +204,44 @@ fn bare_name_prefers_declared_column_over_another_tables_hidden_id() {
         .unwrap();
     assert_eq!(out.rows, [vec![Int(42), BigInt(0)]]);
     assert!(db.execute_one("select rowid from b x, b y").is_err());
+}
+
+#[test]
+fn update_from_and_window_use_ids_before_projection() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select range as i from range(4);
+        delete from t where rowid = 1;
+        update t as a set i = b.rowid + 10 from t as b where a.rowid = b.rowid + 1",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select t.* from t qualify row_number() over(order by rowid desc)=1")
+        .unwrap();
+    assert_eq!(out.names, ["i"]);
+    assert_eq!(out.rows, [vec![BigInt(12)]]);
+    let out = db
+        .execute_one("select distinct i > 0 as x from t order by rowid desc")
+        .unwrap();
+    assert_eq!(out.names, ["x"]);
+    assert_eq!(out.rows, [vec![Bool(true)], vec![Bool(false)]]);
+}
+
+#[test]
+fn pending_append_uses_next_id_after_deletion() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); insert into t values (1),(2);
+        delete from t where rowid=0;
+        begin; insert into t values (3);
+        update t set i=case when rowid=2 then 42 else i end where rowid=2;
+        commit",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select rowid,i from t order by rowid")
+            .unwrap()
+            .rows,
+        [vec![BigInt(1), Int(2)], vec![BigInt(2), Int(42)]]
+    );
 }
