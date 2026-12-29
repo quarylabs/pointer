@@ -273,6 +273,28 @@ fn qualified_exists_falls_back_by_column_not_just_alias() {
 }
 
 #[test]
+fn qualified_star_preserves_exists_correlation_and_source_checks() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select i, exists(select r.* from range(1) r(j) where r.j=t.i)
+         from range(2) t(i) order by i",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [vec![BigInt(0), Bool(true)], vec![BigInt(1), Bool(false)]]
+    );
+    for sql in [
+        "select exists(select missing.* from range(1) r(j))",
+        "select exists(select r.* from range(1) r(i), range(1) r(j))",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn correlated_predicates_use_the_statement_snapshot() {
     let mut db = Session::default();
     db.execute(

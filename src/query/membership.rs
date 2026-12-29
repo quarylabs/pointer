@@ -420,9 +420,12 @@ impl Prepared {
                 },
             ] => match kind {
                 Kind::Scalar => update && matches!(items.as_slice(), [Item::Expression(..)]),
-                Kind::Exists => items
-                    .iter()
-                    .all(|item| matches!(item, Item::Expression(..) | Item::Star)),
+                Kind::Exists => items.iter().all(|item| {
+                    matches!(
+                        item,
+                        Item::Expression(..) | Item::Star | Item::QualifiedStar(_)
+                    )
+                }),
             },
             _ => false,
         };
@@ -461,6 +464,7 @@ impl Prepared {
         else {
             unreachable!()
         };
+        super::validate_star_sources(&items, &sources)?;
         let super::Input {
             names,
             columns,
@@ -470,7 +474,12 @@ impl Prepared {
         for item in items {
             match item {
                 Item::Expression(expr, _) => projection.push(expr),
-                Item::Star if !names.is_empty() => (),
+                Item::Star if names.iter().any(|b| b.visible.is_some()) => (),
+                Item::QualifiedStar(table)
+                    if names.iter().any(|b| b.table.as_ref() == Some(&table)) =>
+                {
+                    continue;
+                }
                 _ => return Err("star requires a source".into()),
             }
         }
