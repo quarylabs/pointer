@@ -635,9 +635,19 @@ fn prepared_arrows_check_mode_when_bound() {
     db.execute_one("set lambda_syntax=enable_single_arrow")
         .unwrap();
     db.execute_one(fixed).unwrap();
+    db.execute(
+        "create table t(i int); insert into t values (1);
+        prepare table_query as select apply([i],x->x+1) from t",
+    )
+    .unwrap();
     db.execute_one("prepare q as select apply([1],x->x+$1)")
         .unwrap();
     db.execute_one("reset lambda_syntax").unwrap();
     db.execute_one("execute p").unwrap();
+    assert!(
+        db.execute_one("execute table_query")
+            .unwrap_err()
+            .contains("Deprecated lambda arrow")
+    );
     assert!(db.execute_one("execute q(1)").is_err());
 }

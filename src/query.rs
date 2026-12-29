@@ -1410,6 +1410,9 @@ impl Parser {
                 ..Query::default()
             })
         } else {
+            if let Some(parameters) = &mut self.parameters {
+                parameters.reads_table = true;
+            }
             Relation::Table(self.ident()?)
         };
         let alias = self.table_alias()?;

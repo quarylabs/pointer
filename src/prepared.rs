@@ -9,6 +9,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
+    pub(super) reads_table: bool,
     highest_position: usize,
     slots: HashMap<String, Slot>,
 }
@@ -156,10 +157,16 @@ impl Session {
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
                 let (mut command, mut params) = template.instantiate()?;
-                // A fixed plan bound its arrows at PREPARE. Parameters or
-                // statement-local lookups require binding again at EXECUTE.
+                // Only a fixed, catalog-independent read can reuse the
+                // PREPARE-time binding when the arrow mode changes.
                 if params.slots.is_empty()
-                    && let Command::Sql(_, None, _, lookups) = &mut command
+                    && !params.reads_table
+                    && let Command::Sql(
+                        super::variables::Action::Statement(super::query::Statement::Read(_)),
+                        None,
+                        _,
+                        lookups,
+                    ) = &mut command
                     && lookups.iter().all(|lookup| matches!(lookup, Lookup::Arrow))
                 {
                     lookups.clear();
