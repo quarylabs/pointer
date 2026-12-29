@@ -261,6 +261,30 @@ fn direct_insert_sorts_exact_keys_before_destination_cast() {
 }
 
 #[test]
+fn mad_preserves_extreme_coefficients_and_interpolates_at_input_scale() {
+    let max = "99999999999999999999999999999999999999";
+    assert_eq!(
+        row(&format!(
+            "select mad(x) from (values ({max}::decimal(38,0)),(-{max}::decimal(38,0))) t(x)"
+        )),
+        [max]
+    );
+    assert_eq!(
+        row(&format!(
+            "select mad(x) from (values ({max}::decimal(38,0)),(-{max}::decimal(38,0)),(-{max}::decimal(38,0))) t(x)"
+        )),
+        ["0"]
+    );
+    assert_eq!(
+        row(
+            "select mad(i::decimal(18,0)), mad(i::decimal(38,0)), mad(i::decimal(39,0))
+         from (values (-10),(-4),(-1),(1)) t(i)"
+        ),
+        ["2", "3", "3"]
+    );
+}
+
+#[test]
 fn grouped_average_only_rewrites_for_a_matching_sum_or_count() {
     let input = "from (values (9007199254740993::decimal(38,0),1),(0,1),(0,1),(null,1)) t(i,g)";
     let native = "3002399751580331.0";
@@ -274,6 +298,24 @@ fn grouped_average_only_rewrites_for_a_matching_sum_or_count() {
             "select avg(i),mean(i),count(*),count(distinct i),sum(g) {input} group by g"
         )),
         [native, native, "4", "2", "4"]
+    );
+    for (predicate, expected) in [
+        ("i is not null", rewritten),
+        ("i >= 0", rewritten),
+        ("g is not null", native),
+    ] {
+        assert_eq!(
+            row(&format!(
+                "select avg(i),count(*) {input} where {predicate} group by g"
+            ))[0],
+            expected
+        );
+    }
+    assert_eq!(
+        row(&format!(
+            "select avg(coalesce(i,0)),count(coalesce(i,0)),avg(coalesce(i,1)) {input} where i is not null group by g"
+        )),
+        [rewritten, "3", native]
     );
     for shared in ["count(i)", "sum(i)"] {
         assert_eq!(
@@ -311,25 +353,22 @@ fn native_decimal_average_keeps_scale_and_null_groups() {
 }
 
 #[test]
-fn mad_preserves_extreme_coefficients_and_interpolates_at_input_scale() {
-    let max = "99999999999999999999999999999999999999";
-    assert_eq!(
-        row(&format!(
-            "select mad(x) from (values ({max}::decimal(38,0)),(-{max}::decimal(38,0))) t(x)"
-        )),
-        [max]
-    );
-    assert_eq!(
-        row(&format!(
-            "select mad(x) from (values ({max}::decimal(38,0)),(-{max}::decimal(38,0)),(-{max}::decimal(38,0))) t(x)"
-        )),
-        ["0"]
-    );
+fn native_average_rounds_through_extended_precision() {
+    // One unit past a DOUBLE midpoint, but still a tie at extended precision.
     assert_eq!(
         row(
-            "select mad(i::decimal(18,0)), mad(i::decimal(38,0)), mad(i::decimal(39,0))
-         from (values (-10),(-4),(-1),(1)) t(i)"
+            "select avg(i),avg(-i) from (values (73786976294838214657::decimal(38,0),1)) t(i,g) group by g"
         ),
-        ["2", "3", "3"]
+        ["7.378697629483821e19", "-7.378697629483821e19"]
+    );
+}
+
+#[test]
+fn wide_average_rounds_the_accumulated_byte_prefix() {
+    assert_eq!(
+        row(
+            "select avg(i),avg(-i) from (values (170141183460469250630376607231319736321::decimal(39,0))) t(i)"
+        ),
+        ["1.7014118346046923e38", "-1.7014118346046923e38"]
     );
 }

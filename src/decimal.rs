@@ -1,6 +1,6 @@
 use super::{Error, NumericFn, Parser, Result, Token, Type, Value};
 use num_bigint::BigInt;
-use num_traits::{FromPrimitive, Signed, Zero};
+use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 use std::fmt;
 
 // Bound both declared precision and powers of ten derived from untrusted SQL.
@@ -170,9 +170,70 @@ fn parse(input: &str, width: u32, scale: u32) -> Option<BigInt> {
     Some(if input.starts_with('-') { -n } else { n })
 }
 
+fn divide_even(numerator: BigInt, denominator: BigInt) -> BigInt {
+    let mut quotient = &numerator / &denominator;
+    let twice_remainder = (&numerator % &denominator) * 2u8;
+    if twice_remainder > denominator || (twice_remainder == denominator && quotient.bit(0)) {
+        quotient += 1;
+    }
+    quotient
+}
+
+// The pinned Linux build uses long double intermediates (64 significant bits).
+// Keep these integers nonnegative so ties round symmetrically for either sign.
+fn extended_integer(n: BigInt) -> BigInt {
+    let shift = n.bits().saturating_sub(64);
+    if shift == 0 {
+        n
+    } else {
+        divide_even(n, BigInt::from(1) << shift) << shift
+    }
+}
+
+fn extended_average(sum: &BigInt, divisor: BigInt) -> f64 {
+    // Above signed HUGEINT, DuckDB builds the magnitude byte by byte.
+    // The ninth byte forces rounding to 64 bits. After that each new byte
+    // is below half an ulp, so the remaining bytes only shift the result.
+    let mut n = if sum.bits() > 127 {
+        let shift = (sum.bits().div_ceil(8) - 9) * 8;
+        extended_integer(sum.abs() >> shift) << shift
+    } else {
+        extended_integer(sum.abs())
+    };
+    let mut d = extended_integer(divisor);
+    let mut shift = 64 + d.bits() as i32 - n.bits() as i32;
+    if shift >= 0 {
+        n <<= shift;
+    } else {
+        d <<= -shift;
+    }
+    // Normalize the quotient to [2^63, 2^64) before rounding.
+    if n >= &d << 64 {
+        d <<= 1;
+        shift -= 1;
+    }
+    let mantissa = divide_even(n, d).to_f64().unwrap();
+    let result = (mantissa / 2f64.powi(63)) * 2f64.powi(63 - shift);
+    if sum.is_negative() { -result } else { result }
+}
+
 impl Decimal {
     pub(crate) fn average(&self, count: usize) -> Result<f64> {
-        // Divide the coefficient before converting to DOUBLE. As in DuckDB's
+        if self.coefficient.is_zero() {
+            return Ok(0.0);
+        }
+        if self.scale <= f64::MAX_10_EXP as u32 {
+            let scale = factor(self.scale).to_f64().unwrap();
+            if self.width <= 4 {
+                return Ok(self.coefficient.to_f64().unwrap() / (scale * count as f64));
+            }
+            let divisor = BigInt::from_f64(scale).unwrap() * count;
+            let value = extended_average(&self.coefficient, divisor);
+            if value.is_normal() {
+                return Ok(value);
+            }
+        }
+        // Beyond the floating-point range, as in DuckDB's
         // wide decimal AVG, retain guard digits and a sticky remainder digit.
         let extra = 40 + count.ilog10() + 1;
         let scaled = &self.coefficient * factor(extra);
@@ -284,11 +345,7 @@ impl Decimal {
             denominator *= factor(a.scale - s - b.scale);
         }
         // Unlike a cast, decimal_division breaks ties toward an even quotient.
-        let mut quotient = &numerator / &denominator;
-        let twice_remainder = (&numerator % &denominator) * 2u8;
-        if twice_remainder > denominator || (twice_remainder == denominator && quotient.bit(0)) {
-            quotient += 1;
-        }
+        let quotient = divide_even(numerator, denominator);
         if quotient.magnitude().to_str_radix(10).len() > w as usize {
             return Err(Error::Range(
                 "decimal_division: result out of range for result type",

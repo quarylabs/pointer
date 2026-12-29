@@ -417,6 +417,14 @@ impl Distinct {
 fn same_numeric_input(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
         (Expr::Slot(x), Expr::Slot(y)) => x == y,
+        (Expr::Coalesce(xs, t), Expr::Coalesce(ys, u)) => {
+            t == u
+                && xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| same_numeric_input(x, y))
+        }
+        (Expr::NullIf(l, r), Expr::NullIf(x, y)) => {
+            same_numeric_input(l, x) && same_numeric_input(r, y)
+        }
         (Expr::Literal(x), Expr::Literal(y)) => x == y,
         (Expr::Abs(x), Expr::Abs(y)) | (Expr::Neg(x), Expr::Neg(y)) => same_numeric_input(x, y),
         (Expr::Cast(x, t, f), Expr::Cast(y, u, g)) => t == u && f == g && same_numeric_input(x, y),
@@ -427,8 +435,30 @@ fn same_numeric_input(a: &Expr, b: &Expr) -> bool {
     }
 }
 
+fn excludes_null(filter: &Expr, slot: usize) -> bool {
+    let column = |x: &Expr| matches!(x, Expr::Slot(i) if *i == slot);
+    match filter {
+        Expr::IsNull(x, true) => column(x),
+        Expr::And(l, r) => excludes_null(l, slot) || excludes_null(r, slot),
+        Expr::Binary(
+            l,
+            Token::Eq | Token::Neq | Token::Gt | Token::GtEq | Token::Lt | Token::LtEq,
+            r,
+        ) => column(l) || column(r),
+        _ => false,
+    }
+}
+
 impl Aggregate {
-    fn shares_average_input(&self, arg: &Expr) -> bool {
+    fn shares_average_input(&self, arg: &Expr, filter: Option<&Expr>) -> bool {
+        // COUNT(column) becomes COUNT(*) if the filter guarantees a non-null column.
+        if let (AggregateKind::Count, Expr::Literal(value), Expr::Slot(slot)) =
+            (&self.kind, &self.arg, arg)
+        {
+            return !self.distinct
+                && *value != Value::Null
+                && filter.is_some_and(|f| excludes_null(f, *slot));
+        }
         !self.distinct
             && matches!(self.kind, AggregateKind::Sum | AggregateKind::Count)
             && same_numeric_input(&self.arg, arg)
@@ -2544,7 +2574,7 @@ impl Catalog {
                 let shared = || {
                     aggregates
                         .iter()
-                        .any(|(_, other, _)| other.shares_average_input(&agg.arg))
+                        .any(|(_, other, _)| other.shares_average_input(&agg.arg, filter.as_ref()))
                 };
                 let native_decimal = matches!(sum_type, Type::Decimal(width, _)
                     if *width > 38 || (group.is_some() && !shared()));
