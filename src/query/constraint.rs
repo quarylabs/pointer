@@ -147,7 +147,7 @@ pub(super) enum Check<'a> {
         is_local: &'a dyn Fn(usize) -> bool,
         failure: &'a mut InsertFailure,
     },
-    Update(&'a [usize]),
+    Update(&'a dyn Fn(usize) -> bool),
     Build,
     Commit,
 }
@@ -320,10 +320,7 @@ impl Constraint {
                         }
                         continue;
                     }
-                    Check::Update(indices)
-                        if indices.binary_search(&previous).is_ok()
-                            && indices.binary_search(&index).is_ok() =>
-                    {
+                    Check::Update(is_local) if is_local(previous) && is_local(index) => {
                         Conflict::Batch
                     }
                     Check::Update(_) => Conflict::Existing,

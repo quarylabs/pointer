@@ -162,17 +162,17 @@ impl StoredTable {
             .enumerate()
             .map(|(i, row)| updates.get(&i).unwrap_or(row))
             .chain(&inserts);
-        let changed: Vec<_> = updates
-            .keys()
-            .copied()
-            .chain(stored.len()..stored.len() + inserts.len())
-            .collect();
+        let is_local = |i| {
+            i >= stored.len()
+                || updates.contains_key(&i)
+                || local.as_ref().is_some_and(|keys| keys.contains(self, i))
+        };
         for key in &self.constraints {
             key.check(
                 &self.display_name,
                 &self.column_names,
                 result.clone(),
-                super::Check::Update(&changed),
+                super::Check::Update(&is_local),
             )?;
         }
         if !projection.exprs.is_empty() {

@@ -423,3 +423,24 @@ fn upserts_move_only_indexed_assignments_to_local_storage() {
         assert_eq!(err.to_string(), format!("Constraint Error: {expected}"));
     }
 }
+
+#[test]
+fn targeted_inserts_and_updates_recognize_other_local_keys() {
+    for sql in [
+        "insert into t values(3,2) on conflict(i) do nothing",
+        "insert into t values(1,2) on conflict(i) do update set j=excluded.j",
+        "update t set j=2 where i=1",
+    ] {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(i int primary key,j int unique);
+            insert into t values(1,1);begin;insert into t values(2,2)",
+        )
+        .unwrap();
+        let err = db.execute_one_detailed(sql).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key "2""#
+        );
+    }
+}

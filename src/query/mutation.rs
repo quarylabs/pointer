@@ -136,6 +136,10 @@ impl LocalKeys {
             .versions
             .get()
             .map_or(index as u64, |rows| rows[index].0);
+        self.contains_id(id)
+    }
+
+    fn contains_id(&self, id: u64) -> bool {
         id >= self.first_insert || self.updated.contains(&id)
     }
 }
@@ -777,6 +781,16 @@ impl Catalog {
                         }
                     }
                 };
+                let local = self
+                    .local_keys
+                    .as_ref()
+                    .and_then(|tables| tables.get(&name));
+                let is_local = |i: usize| {
+                    indices.binary_search(&i).is_ok()
+                        || local.is_some_and(|keys| {
+                            keys.contains_id(stored.versions.get().unwrap()[i].0)
+                        })
+                };
                 swap(rows, &mut values);
                 for key in &stored.constraints {
                     if !updates.iter().any(|(slot, _)| key.includes(*slot)) {
@@ -786,7 +800,7 @@ impl Catalog {
                         &stored.display_name,
                         &stored.column_names,
                         rows.iter(),
-                        Check::Update(&indices),
+                        Check::Update(&is_local),
                     ) {
                         swap(rows, &mut values);
                         return Err(err);
