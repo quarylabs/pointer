@@ -25,11 +25,13 @@ pub(super) struct Snapshot {
 pub(super) fn boolean(value: Expr) -> Result<bool> {
     let value = match value {
         Expr::Column(None, name) => Value::Text(name),
-        expr => expr.eval(&[])?,
+        mut expr => expr.eval_constant()?,
     };
     match value {
         Value::Bool(b) => Ok(b),
         Value::Int(n) => Ok(n != 0),
+        Value::BigInt(n) => Ok(n != 0),
+        Value::HugeInt(n) => Ok(n != 0),
         Value::Float(n) => Ok(n != 0.0),
         Value::Real(n) => Ok(n != 0.0),
         Value::Text(s) => match s.to_ascii_lowercase().as_str() {
@@ -138,7 +140,7 @@ impl Threads {
     }
 
     pub(super) fn set(&self, value: Option<Expr>) -> Result<()> {
-        let n = match value.map(|x| x.eval(&[])).transpose()? {
+        let n = match value.map(|mut x| x.eval_constant()).transpose()? {
             None => self.default,
             Some(Value::Int(n)) => n,
             Some(Value::Text(s)) => s

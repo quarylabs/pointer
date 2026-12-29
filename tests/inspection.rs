@@ -6,6 +6,37 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
+fn restart_preserves_committed_spelling_and_default_expressions() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(Id int primary key, Flag bool default 4 not between 1 and 2 + 1);
+         alter table t rename to MixedCase;
+         alter table MixedCase rename column Id to ItemId;
+         insert into MixedCase(ItemId) values (1)",
+    )
+    .unwrap();
+    let before = db.execute_one("describe mixedcase").unwrap().rows;
+    db.execute("begin; alter table mixedcase alter flag drop default")
+        .unwrap();
+    let mut db = db.restart().unwrap();
+    assert_eq!(
+        db.execute_one("show tables").unwrap().rows,
+        [vec![text("MixedCase")]]
+    );
+    assert_eq!(db.execute_one("describe mixedcase").unwrap().rows, before);
+    db.execute_one("insert into mixedcase(itemid) values (2)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select flag from mixedcase").unwrap().rows,
+        [vec![Value::Bool(true)], vec![Value::Bool(true)]]
+    );
+    assert!(
+        db.execute_one("insert into mixedcase(itemid) values (1)")
+            .is_err()
+    );
+}
+
+#[test]
 fn visibility_follows_local_ddl_and_connection_snapshots() {
     let mut a = Session::default();
     let mut b = a.connect();

@@ -1,3 +1,4 @@
+use super::variables::Lookup;
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
@@ -14,7 +15,12 @@ pub(super) struct Parameters {
 
 pub(super) enum Action {
     Prepare(String, Template),
-    Execute(String, Vec<(Option<String>, Expr)>, Option<super::Settings>),
+    Execute(
+        String,
+        Vec<(Option<String>, Expr)>,
+        Option<super::Settings>,
+        Vec<Lookup>,
+    ),
     Deallocate(String),
 }
 
@@ -34,6 +40,7 @@ impl Template {
             tokens: self.0.clone().into_iter(),
             settings,
             parameters: Some(Parameters::default()),
+            ..Default::default()
         };
         let command = parser.sql_command()?;
         parser.expect(Token::EOF)?;
@@ -43,12 +50,15 @@ impl Template {
 
 impl Parser {
     pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
+        let suffix = &key[1..];
+        let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
+        if named && self.parameters.is_none() {
+            return Ok(self.lookup(Expr::Literal(Value::Text(suffix.to_owned())), true));
+        }
         let params = self
             .parameters
             .as_mut()
             .ok_or("parameter outside PREPARE")?;
-        let suffix = &key[1..];
-        let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
         if !params.slots.is_empty() && params.named() != named {
             return Err("cannot mix named and positional parameters".into());
         }
@@ -79,7 +89,7 @@ impl Parser {
             let name = self.ident()?;
             self.require("as")?;
             if !matches!(self.peek(), Token::Word(w) if w.quote_style.is_none() &&
-                matches!(w.value.to_ascii_lowercase().as_str(), "select" | "values" | "insert" | "update" | "delete"))
+                matches!(w.value.to_ascii_lowercase().as_str(), "select" | "from" | "values" | "insert" | "update" | "delete"))
             {
                 return Err("expected query or data modification after AS".into());
             }
@@ -118,7 +128,12 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
-        Ok(Some(Action::Execute(name, args, self.settings.take())))
+        Ok(Some(Action::Execute(
+            name,
+            args,
+            self.settings.take(),
+            std::mem::take(&mut self.lookups),
+        )))
     }
 }
 
@@ -131,18 +146,19 @@ impl Session {
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, settings) => {
+            Action::Execute(name, args, settings, lookups) => {
                 let template = self
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
                 let (command, mut params) = template.instantiate(settings.clone())?;
-                if args.len() != params.slots.len() {
+                if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
                 if let Some(value) = settings {
                     self.init_settings(&value);
                 }
+                self.resolve_variables(lookups)?;
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
                     if key.is_some() != params.named() {
                         return Err("expected matching parameter style".into());
@@ -152,9 +168,15 @@ impl Session {
                         .slots
                         .remove(&key)
                         .ok_or("unknown or duplicate parameter")?;
-                    expr.bind(&[])?;
-                    let value = expr.eval(&[])?;
+                    let value = expr.eval_constant()?;
                     slot.get_or_init(|| (expr.ty(&[]), value));
+                }
+                for (name, slot) in params.slots {
+                    let value = self
+                        .variables
+                        .get(&name)
+                        .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
+                    slot.get_or_init(|| value.clone());
                 }
                 return self.run(command);
             }

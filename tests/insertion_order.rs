@@ -1,12 +1,38 @@
 use pointer::{Session, Value};
 
 #[test]
+fn settings_resolve_variables_and_named_parameters_in_a_batch() {
+    let mut db = Session::default();
+    let output = db
+        .execute(
+            "set variable flag=0::hugeint;
+         set preserve_insertion_order=getvariable('flag');
+         prepare p as select $flag, current_setting('preserve_insertion_order');
+         execute p;
+         set session preserve_insertion_order=1::bigint;
+         execute p;
+         reset session preserve_insertion_order;
+         execute p",
+        )
+        .unwrap();
+    for (index, expected) in [(3, false), (5, true), (7, false)] {
+        assert_eq!(
+            output[index].rows,
+            [[Value::HugeInt(0), Value::Bool(expected)]]
+        );
+    }
+}
+
+#[test]
 fn nested_unions_keep_aggregate_inputs_stable() {
     let mut db = Session::default();
     db.execute_one("set preserve_insertion_order=false")
         .unwrap();
     let sum = "select sum(i) from (select -1 as i union all values (2147483647), (1)) t";
-    assert_eq!(db.execute_one(sum).unwrap().rows, [[Value::Int(i32::MAX)]]);
+    assert_eq!(
+        db.execute_one(sum).unwrap().rows,
+        [[Value::HugeInt(i32::MAX.into())]]
+    );
     let min = "select m // 2 from (select min(i) as m from
         (select 3.0 as i union all values (3), (4)) t) s";
     assert_eq!(db.execute_one(min).unwrap().rows, [[Value::Real(1.5)]]);
