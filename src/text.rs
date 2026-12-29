@@ -3,6 +3,22 @@ use super::{Expr, Result, Type, Value};
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 impl Expr {
+    fn text_arg<'a>(&'a self, row: &'a [Value], tmp: &'a mut Value) -> Result<Option<&'a str>> {
+        let value = match self {
+            Self::Slot(i) => &row[*i],
+            Self::Literal(v) => v,
+            _ => {
+                *tmp = self.eval(row)?;
+                tmp
+            }
+        };
+        match value {
+            Value::Null => Ok(None),
+            Value::Text(s) => Ok(Some(s)),
+            _ => Err("expected text".into()),
+        }
+    }
+
     pub(super) fn can_fold_text_null(&self) -> bool {
         matches!(self, Self::TextCall(function, args) if function.ty() != Type::BigInt && args.iter().any(|arg| match arg {
             Self::Literal(Value::Null) => true,
@@ -83,17 +99,37 @@ impl TextFn {
 
     pub fn eval(self, args: &[Expr], row: &[Value]) -> Result<Value> {
         use Value::{BigInt, Bool, Null, Text};
-        if matches!(self, Self::Length | Self::BitLength) {
-            let value = match &args[0] {
-                Expr::Slot(i) => &row[*i],
-                Expr::Literal(v) => v,
-                arg => &arg.eval(row)?,
+        if matches!(self, Self::Length | Self::BitLength | Self::Replace) {
+            let mut input = Null;
+            let Some(s) = args[0].text_arg(row, &mut input)? else {
+                return Ok(Null);
             };
-            return match value {
-                Null => Ok(Null),
-                Text(s) => Ok(BigInt(self.measure(s))),
-                _ => Err(format!("invalid arguments to {self:?}")),
+            if matches!(self, Self::Length | Self::BitLength) {
+                return Ok(BigInt(self.measure(s)));
+            }
+            let (mut needle, mut replacement) = (Null, Null);
+            let Some(pattern) = args[1].text_arg(row, &mut needle)? else {
+                return Ok(Null);
             };
+            let Some(replacement) = args[2].text_arg(row, &mut replacement)? else {
+                return Ok(Null);
+            };
+            if pattern.is_empty() {
+                return Ok(Text(s.to_owned()));
+            }
+            if replacement.is_empty()
+                && let Some(rest) = s.strip_prefix(pattern)
+                && rest.len() < pattern.len()
+            {
+                return Ok(Text(rest.to_owned()));
+            }
+            if replacement.len() > pattern.len() {
+                let growth = replacement.len() - pattern.len();
+                if s.matches(pattern).count() > MAX_BYTES.saturating_sub(s.len()) / growth {
+                    return Err("replace result too large".into());
+                }
+            }
+            return Ok(Text(s.replace(pattern, replacement)));
         }
         let mut values = [Null, Null, Null];
         for (i, arg) in args.iter().enumerate() {
@@ -131,18 +167,6 @@ impl TextFn {
                 }
                 s.push_str(&pattern);
                 Text(s)
-            }
-            (Self::Replace, [Text(s), Text(pattern), Text(replacement)]) => {
-                if pattern.is_empty() {
-                    return Ok(Text(s));
-                }
-                if replacement.len() > pattern.len() {
-                    let growth = replacement.len() - pattern.len();
-                    if s.matches(&pattern).count() > MAX_BYTES.saturating_sub(s.len()) / growth {
-                        return Err("replace result too large".into());
-                    }
-                }
-                Text(s.replace(&pattern, &replacement))
             }
             _ => return Err(format!("invalid arguments to {self:?}")),
         })

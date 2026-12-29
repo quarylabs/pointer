@@ -97,6 +97,18 @@ fn null_concat_allows_numeric_fallbacks() {
 }
 
 #[test]
+fn position_separator_is_not_a_membership_predicate() {
+    let result = Session::default()
+        .execute_one(
+            "select position('é' || 'x' in ('🦆éx')),
+                    position('x' in '🦆éx') in (1,3),
+                    position(if('a' in ('a'), 'x', 'q') in '🦆éx')",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![BigInt(2), Bool(true), BigInt(3)]]);
+}
+
+#[test]
 fn searches_count_characters_not_bytes() {
     let result = Session::default()
         .execute_one(
@@ -118,6 +130,28 @@ fn searches_count_characters_not_bytes() {
             Bool(false),
             Bool(true)
         ]]
+    );
+}
+
+#[test]
+fn replace_preserves_non_overlapping_matches_and_nulls() {
+    let result = Session::default()
+        .execute_one(
+            "select replace(s, p, r), replace(upper(s), upper(p), lower(r))
+             from (values ('🦆xy','🦆',''), ('abab','ab',''), ('aaa','aa','B'),
+                          ('ab','abc',''), ('abc','',null), (null,'a','b')) t(s,p,r)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Text("xy".into()), Text("XY".into())],
+            vec![Text(String::new()), Text(String::new())],
+            vec![Text("Ba".into()), Text("bA".into())],
+            vec![Text("ab".into()), Text("AB".into())],
+            vec![Null, Null],
+            vec![Null, Null],
+        ]
     );
 }
 
