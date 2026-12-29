@@ -8,7 +8,7 @@ mod threads;
 mod transaction;
 mod value;
 mod variables;
-use query::StoredTable;
+use query::{StoredTable, membership};
 use sqlparser::{
     dialect::DuckDbDialect,
     tokenizer::{Token, Tokenizer},
@@ -51,6 +51,10 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    inputs: Vec<membership::Input>,
+    has_membership: bool,
+    query_depth: u8,
+    outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
@@ -95,7 +99,7 @@ impl Parser {
         }
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
-        if depth > 64 {
+        if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
         let mut left = if let Some(slot) = self.qualify_window()? {
@@ -111,9 +115,9 @@ impl Parser {
             if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
                 && !matches!(rest.first(), Some(Token::DoubleColon))
             {
-                let value = Value::number(&format!("-{n}"))?;
+                let value = Expr::number(&format!("-{n}"))?;
                 self.tokens.next();
-                Expr::Literal(value)
+                value
             } else {
                 Expr::Neg(Box::new(self.expr(7, depth + 1)?))
             }
@@ -175,7 +179,7 @@ impl Parser {
         } else {
             match self.tokens.next() {
                 Some(Token::Placeholder(key)) => self.placeholder(&key)?,
-                Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
+                Some(Token::Number(n, false)) => Expr::number(&n)?,
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
@@ -196,6 +200,11 @@ impl Parser {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
+            } else if min <= 4
+                && (self.at_keyword(0, "in")
+                    || self.at_keyword(0, "not") && self.at_keyword(1, "in"))
+            {
+                left = self.membership(left, depth)?;
             } else if min <= 4
                 && let Some(op) = self.like_operator()?
             {
@@ -314,44 +323,33 @@ enum Expr {
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
+    Decimal(Value, usize, usize),
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
+    In(Box<membership::Predicate>),
     Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    // Only a cast directly on the parameter determines its input type.
-    fn visit_cast_parameters(&self, visit: &mut impl FnMut(&prepared::Slot, Type)) {
-        let mut descend = |expr: &Expr| expr.visit_cast_parameters(visit);
-        match self {
-            Self::Cast(inner, ty) => match inner.as_ref() {
-                Self::Parameter(slot) => visit(slot, *ty),
-                arg => descend(arg),
-            },
-            Self::Case(case) => case.for_each_expr(descend),
-            Self::Coalesce(args, _) | Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().for_each(descend)
-            }
-            Self::Regex(call) => call.args.iter().for_each(descend),
-            Self::Between(args) => args.iter().for_each(descend),
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) => descend(x),
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                descend(l);
-                descend(r);
-            }
-            Self::Slot(_)
-            | Self::Variable(_)
-            | Self::Parameter(_)
-            | Self::Literal(_)
-            | Self::Threads(_)
-            | Self::Column(..) => {}
+    fn number(text: &str) -> Result<Self> {
+        let value = Value::number(text)?;
+        let unsigned = text.trim_start_matches('-');
+        if let Some((whole, fraction)) = unsigned.split_once('.')
+            && !unsigned.contains(['e', 'E'])
+        {
+            return Ok(Self::Decimal(
+                value,
+                whole.len() + fraction.len(),
+                fraction.len(),
+            ));
         }
+        Ok(Self::Literal(value))
     }
 
     fn depends_only_on(&self, slot: usize) -> bool {
@@ -363,11 +361,16 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::Decimal(..)
+            | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
+            Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
@@ -386,6 +389,10 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::In(p) => p.bind(
+                |x| x.bind_scope(names, aliases, offset, input_width, columns),
+                columns,
+            )?,
             Self::Case(case) => case.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -451,8 +458,9 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::Like(..) => Type::Bool,
+            Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
+            Self::Decimal(..) => Type::Double,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
@@ -524,6 +532,9 @@ impl Expr {
     }
 
     fn matches_filter(&self, row: &[Value], allow_numeric: bool) -> Result<bool> {
+        if let Self::In(p) = self {
+            return Ok(p.eval(row, true)? == Value::Bool(true));
+        }
         if let Some((slot, key)) = self.integer_equality()
             && let Value::Int(value) = row[slot]
         {
@@ -571,7 +582,7 @@ impl Expr {
                 let mut text = String::with_capacity(24);
                 for arg in args {
                     let value = match arg {
-                        Self::Literal(v) => v,
+                        Self::Literal(v) | Self::Decimal(v, ..) => v,
                         Self::Slot(i) => &row[*i],
                         _ => {
                             if let Some(n) = arg.bigint(row) {
@@ -610,12 +621,13 @@ impl Expr {
             }
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::In(p) => p.eval(row, false),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Variable(slot) | Self::Parameter(slot) => {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
-            Self::Literal(v) => Ok(v.clone()),
+            Self::Literal(v) | Self::Decimal(v, ..) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
@@ -691,6 +703,9 @@ impl Session {
                 continue;
             }
             let stmt = parser.command()?;
+            if !parser.inputs.is_empty() {
+                return Err("IN subqueries require a query or mutation".into());
+            }
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }

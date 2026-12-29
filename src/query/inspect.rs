@@ -151,6 +151,7 @@ impl Expr {
     // Store the expression, not its evaluated insert value (including DEFAULT NULL).
     pub(crate) fn default_sql(&self) -> Result<String> {
         Ok(match self {
+            Self::In(p) => p.default_sql()?,
             Self::Case(case) => case.default_sql()?,
             Self::Concat(args) | Self::Coalesce(args, _) => {
                 let name = if matches!(self, Self::Concat(_)) {
@@ -167,7 +168,7 @@ impl Expr {
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
-            Self::Literal(v) => v.to_string(),
+            Self::Literal(v) | Self::Decimal(v, ..) => v.to_string(),
             Self::Like(op, args) => {
                 let input = args[0].default_sql()?;
                 let pattern = args[1].default_sql()?;
