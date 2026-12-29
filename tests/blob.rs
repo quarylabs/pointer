@@ -36,11 +36,16 @@ fn byte_length_binds_returning_columns_and_qualify_aliases() {
 #[test]
 fn mixed_non_binary_concatenation_still_has_a_text_schema() {
     let mut db = Session::default();
-    db.execute_one("create table t as select b||b as x from (values (1), ('a')) t(b)")
+    db.execute_one("create table t as select b||b as x from (select 1 union all select 'a') t(b)")
         .unwrap();
     assert_eq!(
-        db.execute_one("select x from t order by x").unwrap().rows,
-        [vec![Text("11".into())], vec![Text("aa".into())]]
+        db.execute_one("select x, typeof(x) from t order by x")
+            .unwrap()
+            .rows,
+        [
+            vec![Text("11".into()), Text("VARCHAR".into())],
+            vec![Text("aa".into()), Text("VARCHAR".into())]
+        ]
     );
 }
 
