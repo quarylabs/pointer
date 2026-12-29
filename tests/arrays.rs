@@ -1,6 +1,30 @@
 use pointer::{Session, Value};
 
 #[test]
+fn restart_preserves_fixed_width_and_timestamp_array_defaults() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table events(id int, times timestamp[2] default array_value(timestamp 'epoch', NULL));
+         insert into events(id) values (1)",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute_one("insert into events(id) values (2)").unwrap();
+    assert!(
+        db.execute_one("insert into events values (3, [timestamp 'epoch'])")
+            .is_err()
+    );
+    let rows = db
+        .execute_one("select times, count(*) from events group by times")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0][0], Value::Array(_)));
+    assert_eq!(rows[0][0].to_string(), "['1970-01-01 00:00:00', NULL]");
+    assert_eq!(rows[0][1].to_string(), "2");
+}
+
+#[test]
 fn array_casts_preserve_nulls_and_dimensions() {
     let mut db = Session::default();
     let result=db.execute_one("select [[1, null], [3,4]]::double[2][2], array[1,2]::int[2]::varchar[], null::int[2], array_value(1,2)::varchar").unwrap();

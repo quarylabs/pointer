@@ -8,7 +8,18 @@ use std::sync::Arc;
 
 // Keep bound types Copy. Only fixed dimensions need metadata beyond depth.
 // Each pair holds the nesting level (counting from the leaf) and its width.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub(crate) struct Shape {
     depth: u8,
     fixed: [(u8, u32); 4],
@@ -25,9 +36,9 @@ impl Shape {
 
 macro_rules! sql_types {
     ($($name:ident),*) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
         pub(crate) enum Leaf { $($name,)* Decimal(u32, u32) }
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
         pub(crate) enum Type { $($name,)* Decimal(u32, u32), Mixed, List(Leaf, Shape) }
 
         impl Type {
@@ -108,38 +119,6 @@ impl Type {
             _ => unreachable!(),
         }
     }
-    pub fn sql_name(self) -> Result<String> {
-        Ok(match self {
-            Self::Null => r#""NULL""#,
-            Self::Mixed => return Err("no common type".into()),
-            Self::List(..) => {
-                let name = self.child()?.sql_name()?;
-                return Ok(match self.width() {
-                    Some(n) => format!("{name}[{n}]"),
-                    None => format!("{name}[]"),
-                });
-            }
-            Self::Bool => "BOOLEAN",
-            Self::Date => "DATE",
-            Self::Timestamp => "TIMESTAMP",
-            Self::TinyInt => "TINYINT",
-            Self::SmallInt => "SMALLINT",
-            Self::Int => "INTEGER",
-            Self::BigInt => "BIGINT",
-            Self::HugeInt => "HUGEINT",
-            Self::UTinyInt => "UTINYINT",
-            Self::USmallInt => "USMALLINT",
-            Self::UInt => "UINTEGER",
-            Self::UBigInt => "UBIGINT",
-            Self::UHugeInt => "UHUGEINT",
-            Self::BigNum => "BIGNUM",
-            Self::Float => "FLOAT",
-            Self::Double => "DOUBLE",
-            Self::Decimal(w, s) => return Ok(format!("DECIMAL({w},{s})")),
-            Self::Text => "VARCHAR",
-        }
-        .into())
-    }
     pub fn unsigned(self) -> bool {
         matches!(
             self,
@@ -216,7 +195,7 @@ impl Type {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
     Bool(bool),
     Date(super::Date),
@@ -305,6 +284,14 @@ impl Value {
                 .or_else(|_| n.parse().map(Self::UHugeInt))
                 .or_else(|_| parse_bignum(n).map(|v| Self::BigNum(Box::new(v))).ok_or(()))
                 .map_err(|_| "invalid or out of range integer".into())
+        }
+    }
+    pub(crate) fn implicit_int(&self) -> Option<i32> {
+        match self {
+            Self::TinyInt(n) => Some((*n).into()),
+            Self::SmallInt(n) => Some((*n).into()),
+            Self::Int(n) => Some(*n),
+            _ => None,
         }
     }
     pub(crate) fn integer(&self) -> Option<i128> {

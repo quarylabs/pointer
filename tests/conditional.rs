@@ -1,6 +1,43 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn conditionals_bind_hidden_ranks_and_select_aliases() {
+    let mut db = Session::default();
+    db.execute_one("set variable n=if(true,2,0)").unwrap();
+    let out = db
+        .execute_one(
+            "select i+1 as k from range(4) r(i)
+         qualify case when row_number() over(order by i) <= getvariable('n')
+                      then k else 0 end=2",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(2)]]);
+}
+
+#[test]
+fn conditionals_bind_defaults_excluded_and_update_sources() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int primary key, v bigint default case when true then coalesce(null,7) else 0 end);
+         insert into t(id) values(1)",
+    ).unwrap();
+    let out = db
+        .execute_one(
+            "insert into t values (1,2147483648) on conflict (id) do update
+         set v=if(v=7,excluded.v,0) returning coalesce(v,0)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(2147483648)]]);
+    let out = db
+        .execute_one(
+            "update t set v=coalesce(s.n,v) from (values (2147483649)) s(n)
+         returning nullif(v,0)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(2147483649)]]);
+}
+
+#[test]
 fn searched_case_is_lazy_but_binds_all_arms() {
     let mut db = Session::default();
     let out = db
