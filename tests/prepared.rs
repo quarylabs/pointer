@@ -355,6 +355,7 @@ fn nullif_reuses_returning_only_for_matching_literal_types() {
         ("1.00", "3.00", "3.0"),
         ("1.0::double", "3::double", "3.0"),
         ("1.0::double", "3e0", "3.0 + 2"),
+        ("1.0", "3.0", "3.0 + NULL"),
         ("1e0", "3::double", "3.0"),
     ] {
         let mut db = Session::default();
@@ -394,6 +395,8 @@ fn returning_matches_decimal_arithmetic_and_branch_types() {
         ),
         ("bool", "$1 in (1.0,2.0)", "3.0", "3::double"),
         ("bool", "$1 in [1.0,2.0]", "3.0", "30.0"),
+        ("bool", "1.0 in [$1,2]", "3", "3000000000.0"),
+        ("bool", "1.0 in [$1,2.00]", "3.00", "3.0"),
     ] {
         let mut db = Session::default();
         db.execute(&format!(
@@ -413,19 +416,95 @@ fn returning_matches_decimal_arithmetic_and_branch_types() {
 }
 
 #[test]
+fn named_decimal_arguments_preserve_precision_across_queries_and_conditionals() {
+    for (arg, first) in [
+        ("(select 3.0)", Int(1)),
+        ("(select 3.0 from range(1))", Int(1)),
+        ("(select -3.0)", Int(1)),
+        ("case when true then 3.0 else 2.0 end", Int(1)),
+        ("coalesce(3.0,2.0)", Int(1)),
+        ("(select 3.00)", Int(7)),
+        ("(select 30.0)", Int(7)),
+        ("(select 3::double)", Int(7)),
+        ("case when true then 3.0 else 2.00 end", Int(7)),
+        ("coalesce(3.0,20.0)", Int(7)),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i double);
+             set variable x=1;
+             set variable arg={arg};
+             prepare p as insert into t values (nullif(1.0,$arg)) returning getvariable('x');
+             set variable x=7"
+        ))
+        .unwrap();
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [[first]],
+            "{arg}"
+        );
+        db.execute_one("set variable arg=3.0").unwrap();
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [[Int(1)]],
+            "{arg}"
+        );
+    }
+}
+
+#[test]
+fn direct_decimal_conditionals_match_named_and_positional_parameters() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i double);
+        set variable x=1;
+        prepare p as insert into t values (nullif(1.0,$arg)) returning getvariable('x');
+        prepare q as insert into t values (nullif(1.0,$1)) returning getvariable('x');
+        set variable x=7",
+    )
+    .unwrap();
+    for (arg, expected) in [
+        ("case when true then 3.0 else 2.0 end", Int(1)),
+        ("coalesce(3.0,2.0)", Int(1)),
+        ("case when true then 3.0 else 2.00 end", Int(7)),
+        ("coalesce(3.0,20.0)", Int(7)),
+    ] {
+        for call in [
+            format!("execute p(arg := {arg})"),
+            format!("execute q({arg})"),
+        ] {
+            assert_eq!(
+                db.execute_one(&call).unwrap().rows,
+                [[expected.clone()]],
+                "{call}"
+            );
+        }
+    }
+}
+
+#[test]
 fn returning_matches_named_decimal_variables_after_reassignment() {
     let mut db = Session::default();
     db.execute(
         "create table t(i double);
         set variable arg=3.0;
         prepare p as insert into t values (nullif(1.0,$arg)) returning getvariable('x');
+        prepare q as insert into t values (nullif(1::double,$arg)) returning getvariable('x');
         set variable x=7",
     )
     .unwrap();
     assert_eq!(db.execute_one("execute p").unwrap().rows, [[Null]]);
-    for (arg, expected) in [("3::double", Int(7)), ("30.0", Int(7)), ("4.0", Null)] {
+    for (arg, expected) in [
+        ("3::double", Int(7)),
+        ("30.0", Int(7)),
+        ("4.0", Null),
+        ("(select 3.0)", Null),
+        ("(values (30.0))", Int(7)),
+    ] {
         db.execute_one(&format!("set variable arg={arg}")).unwrap();
         assert_eq!(db.execute_one("execute p").unwrap().rows, [[expected]]);
+        let expected = if arg == "3::double" { Null } else { Int(7) };
+        assert_eq!(db.execute_one("execute q").unwrap().rows, [[expected]]);
     }
 }
 

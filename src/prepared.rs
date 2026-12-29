@@ -63,6 +63,12 @@ impl InputType {
             Expr::Literal(value) => Self::Native(value.ty()),
             Expr::Cast(_, ty) => Self::Native(*ty),
             Expr::Neg(x) | Expr::Abs(x) | Expr::NullIf(x, _) => Self::of(x, runtime),
+            Expr::Case(case) if runtime == Type::Double => {
+                Self::branches(case.source_expressions().filter_map(|(expr, role)| {
+                    (role == super::conditional::BranchRole::Result).then_some(expr)
+                }))
+            }
+            Expr::Coalesce(args, _) if runtime == Type::Double => Self::branches(args.iter()),
             Expr::Binary(l, op @ (Token::Plus | Token::Minus | Token::Mul | Token::Mod), r)
                 if runtime == Type::Double =>
             {
@@ -70,6 +76,12 @@ impl InputType {
             }
             _ => Self::Native(runtime),
         }
+    }
+
+    fn branches<'a>(results: impl Iterator<Item = &'a Expr>) -> Self {
+        results.fold(Self::Native(Type::Null), |input, expr| {
+            input.combine(Self::of(expr, Type::Double), None)
+        })
     }
 
     fn decimal_parts(self) -> Option<(usize, usize)> {
@@ -85,6 +97,7 @@ impl InputType {
     pub(super) fn combine(self, other: Self, op: Option<&Token>) -> Self {
         use InputType::*;
         match (self, other) {
+            (Native(Type::Null), _) | (_, Native(Type::Null)) if op.is_some() => Native(Type::Null),
             (Native(Type::Null), t) | (t, Native(Type::Null)) => t,
             (Native(a), Native(b)) => Native(a.common(b)),
             (Native(t), _) | (_, Native(t)) if !t.integer() => Native(t),
