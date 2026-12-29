@@ -287,3 +287,14 @@ fn union_coerces_binary_values_before_sorting_and_concatenation() {
         ]
     );
 }
+
+#[test]
+fn blob_comparisons_decode_text_on_either_side() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(r"select '\x61'=b, b<'\x62' from (select blob 'a' b) t where b='a'")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Value::Bool(true), Value::Bool(true)]]);
+    assert!(db.execute_one(r"select blob 'a'='\xGG'").is_err());
+}

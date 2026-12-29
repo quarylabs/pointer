@@ -447,6 +447,8 @@ impl Value {
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Blob(a), Self::Blob(b)) => Ok(a.cmp(b)),
+            (Self::Blob(a), Self::Text(b)) => Ok(a.cmp(&super::blob::parse(b)?)),
+            (Self::Text(a), Self::Blob(b)) => Ok(super::blob::parse(a)?.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
                 let (a, b) = (self.real()?, other.real()?);
