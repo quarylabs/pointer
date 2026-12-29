@@ -123,3 +123,21 @@ fn ordered_pages_compare_stored_accumulators() {
         );
     }
 }
+
+#[test]
+fn returning_exposes_scalars_without_changing_stored_signatures() {
+    let mut db = Session::default();
+    db.execute_one("create table states as select product(3) export_state as p")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("insert into states select product(2) export_state returning p")
+            .unwrap()
+            .rows,
+        [vec![Real(2.0)]]
+    );
+    let out = db
+        .execute("select finalize(combine_aggr(p)) from states; delete from states returning *")
+        .unwrap();
+    assert_eq!(out[0].rows, [vec![Real(6.0)]]);
+    assert_eq!(out[1].rows, [vec![Real(3.0)], vec![Real(2.0)]]);
+}

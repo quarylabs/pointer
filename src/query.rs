@@ -1627,21 +1627,7 @@ impl Catalog {
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
-            Statement::Read(q) => {
-                let mut table = self.query(q)?;
-                // Output has no logical type metadata. Expose physical values
-                // only at the client boundary, never for derived tables or CTAS.
-                for (i, ty) in table.types.iter().enumerate() {
-                    if matches!(ty, Type::State(_)) {
-                        for row in &mut table.data.rows {
-                            if let Value::State(s) = row[i] {
-                                row[i] = s.finalize();
-                            }
-                        }
-                    }
-                }
-                return Ok(table.data);
-            }
+            Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, if_missing) => {
                 let mut result = Output {
                     names: vec!["Count".into()],

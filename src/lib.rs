@@ -699,7 +699,7 @@ impl Session {
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
         self.commands(sql)?
             .into_iter()
-            .map(|s| self.run(s))
+            .map(|s| self.run_client(s))
             .collect()
     }
     /// Enforce the one-statement contract before evaluating a test record.
@@ -708,7 +708,18 @@ impl Session {
         if statements.len() != 1 {
             return Err("expected exactly one statement".into());
         }
-        self.run(statements.remove(0))
+        self.run_client(statements.remove(0))
+    }
+    // Output has no logical type metadata. Expose physical values only at
+    // the client boundary, after storage and internal projections finish.
+    fn run_client(&mut self, command: Command) -> Result<Output> {
+        let mut output = self.run(command)?;
+        for value in output.rows.iter_mut().flatten() {
+            if let Value::State(state) = value {
+                *value = state.finalize();
+            }
+        }
+        Ok(output)
     }
     fn parse(sql: &str) -> Result<Vec<Command>> {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
