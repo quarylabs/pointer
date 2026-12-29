@@ -617,6 +617,9 @@ impl Expr {
     }
 
     fn matches_filter(&self, row: &[Value], allow_numeric: bool) -> Result<bool> {
+        if let Self::Alias(expr) = self {
+            return expr.matches_filter(row, allow_numeric);
+        }
         if let Self::In(p) = self {
             return Ok(p.eval(row, true)? == Value::Bool(true));
         }

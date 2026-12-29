@@ -127,3 +127,9 @@ fn explicit_alias_wins_over_later_input_names() {
         );
     }
 }
+
+#[test]
+fn filter_alias_keeps_short_circuiting() {
+    let result = Session::default().execute_one("select s!='bad' and cast(s as int)>0 as keep from (values ('bad'),('2')) t(s) where alias.keep").unwrap();
+    assert_eq!(result.rows, [vec![Bool(true)]]);
+}
