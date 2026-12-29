@@ -149,3 +149,103 @@ fn anonymous_positions_follow_the_highest_explicit_position() {
             .is_err()
     );
 }
+
+#[test]
+fn insert_returning_binds_before_registration_without_running_the_insert() {
+    let mut db = Session::default();
+    db.execute(
+        "begin; create table t(i integer primary key);
+         prepare p as insert into t as a select ? returning t.i, t.*, '?', i+1",
+    )
+    .unwrap();
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
+    db.execute_one("commit").unwrap();
+
+    for expr in [
+        "a.i",
+        "a.*",
+        "missing",
+        "case when true then i else a.i end",
+    ] {
+        let sql = format!("prepare p as insert into t as a values (1) returning {expr}");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("execute p(3)").unwrap().rows,
+        [[Int(3), Int(3), Text("?".into()), Int(4)]]
+    );
+
+    db.execute_one("prepare b as insert into t values (5) returning 'bad'::integer")
+        .unwrap();
+    assert!(db.execute_one("execute b").is_err());
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(3)]]);
+}
+
+#[test]
+fn insert_returning_rejects_even_nested_and_reused_parameters_at_prepare() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i integer)").unwrap();
+    for expr in [
+        "?",
+        "i / ?",
+        "? / i",
+        "i, ?::integer",
+        "nullif(i, ?)",
+        "coalesce(i, ?)",
+        "case when true then i else ? end",
+        "case when ? then i else 0 end",
+        "getvariable(?)",
+        "$1",
+        "$x",
+    ] {
+        let sql = format!("prepare bad as insert into t values (1) returning {expr}");
+        let err = db.execute_one(&sql).unwrap_err();
+        assert!(
+            err.contains("Unexpected prepared parameter"),
+            "{sql}: {err}"
+        );
+    }
+    for slot in ["$1", "$x"] {
+        let sql = format!("prepare bad as insert into t values ({slot}) returning i + {slot}");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+    assert!(db.execute_one("execute bad(x := 1)").is_err());
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
+}
+
+#[test]
+fn insert_returning_uses_the_alias_only_with_on_conflict() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i integer primary key)")
+        .unwrap();
+    assert!(
+        db.execute_one("insert into t as a values (1) returning a.i")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("insert into t as a values (1) returning t.i")
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+    let sql = "prepare p as insert into t as a values (?) on conflict do nothing returning";
+    assert!(db.execute_one(&format!("{sql} t.i")).is_err());
+    db.execute_one(&format!("{sql} a.*")).unwrap();
+    assert!(db.execute_one("execute p(1)").unwrap().rows.is_empty());
+    assert_eq!(db.execute_one("execute p(2)").unwrap().rows, [[Int(2)]]);
+}
+
+#[test]
+fn insert_returning_uses_fresh_variable_values_at_execute() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i integer);
+         prepare p as insert into t values ($x) returning coalesce(i, getvariable('fallback'));
+         set variable fallback = 7",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p(x := null)").unwrap().rows,
+        [[Int(7)]]
+    );
+}

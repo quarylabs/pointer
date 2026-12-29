@@ -345,6 +345,10 @@ impl StoredTable {
         !self.table.data.rows.is_empty() && self.constraints.is_empty()
     }
 
+    pub(crate) fn bind_returning(&self, name: &str, items: Vec<Returning>) -> Result<()> {
+        Projection::bind(self, name, items).map(drop)
+    }
+
     pub(super) fn prepare_insert(
         &self,
         name: &str,

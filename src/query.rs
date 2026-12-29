@@ -6,7 +6,7 @@ mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::{PendingAppend, StoredTable};
+pub(super) use mutation::{PendingAppend, Returning, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -962,6 +962,18 @@ impl Parser {
             };
             let query = self.query(0)?;
             let conflict = self.conflict_clause()?;
+            // Only ON CONFLICT introduces the target alias into DuckDB's binder.
+            let alias = alias.filter(|_| conflict.is_some());
+            if self.at_keyword(0, "returning")
+                && let Some(params) = &mut self.parameters
+            {
+                // RETURNING ends the single-statement template. Count repeated slots too.
+                params.returning_parameter = self
+                    .tokens
+                    .as_slice()
+                    .iter()
+                    .any(|t| matches!(t, Token::Placeholder(_)));
+            }
             Ok(Statement::Insert(
                 name,
                 columns,

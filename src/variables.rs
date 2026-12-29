@@ -20,6 +20,12 @@ pub(super) struct Lookup {
     value: Arc<OnceLock<(Type, Value)>>,
 }
 
+impl Lookup {
+    pub(super) fn bind_as_null(self) {
+        self.value.get_or_init(|| (Type::Null, Value::Null));
+    }
+}
+
 impl Parser {
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
         let value = Arc::new(OnceLock::new());

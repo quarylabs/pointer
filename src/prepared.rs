@@ -1,4 +1,5 @@
-use super::variables::Lookup;
+use super::query::{Returning, Statement};
+use super::variables::{Action as SqlAction, Lookup};
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
@@ -9,12 +10,20 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
+    pub(super) returning_parameter: bool,
     highest_position: usize,
     slots: HashMap<String, Slot>,
 }
 
+pub(super) struct InsertReturning {
+    table: String,
+    alias: Option<String>,
+    items: Vec<Returning>,
+    has_parameter: bool,
+}
+
 pub(super) enum Action {
-    Prepare(String, Template),
+    Prepare(String, Template, Option<Box<InsertReturning>>),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -99,8 +108,28 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
-            return Ok(Some(Action::Prepare(name, template)));
+            let (command, params) = template.instantiate()?;
+            let returning = match command {
+                Command::Sql(
+                    SqlAction::Statement(Statement::Insert(table, _, _, alias, _, items)),
+                    _,
+                    _,
+                    lookups,
+                ) if !items.is_empty() => {
+                    // Conditional binding needs types. Don't evaluate lookups until EXECUTE.
+                    for lookup in lookups {
+                        lookup.bind_as_null();
+                    }
+                    Some(Box::new(InsertReturning {
+                        table,
+                        alias,
+                        items,
+                        has_parameter: params.returning_parameter,
+                    }))
+                }
+                _ => None,
+            };
+            return Ok(Some(Action::Prepare(name, template, returning)));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -139,7 +168,17 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template) => {
+            Action::Prepare(name, template, returning) => {
+                if let Some(insert) = returning {
+                    self.with_catalog(true, |catalog, _| {
+                        let table = catalog.tables.get(&insert.table)
+                            .ok_or_else(|| format!("unknown table {}", insert.table))?;
+                        if insert.has_parameter {
+                            return Err("Unexpected prepared parameter. This type of statement can't be prepared!".into());
+                        }
+                        table.bind_returning(insert.alias.as_deref().unwrap_or(&insert.table), insert.items)
+                    })?;
+                }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {
