@@ -319,7 +319,11 @@ impl StoredTable {
         if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
             return Err("transaction conflict: schema changed".into());
         }
-        if self.merge_runs(base, local) {
+        if local.int_pages().is_some()
+            && self.int_pages().is_some()
+            && (local.dense() || local.versions().starts_with(base.versions()))
+        {
+            self.merge_runs(base, local);
             return Ok(());
         }
         self.expand(0)?;

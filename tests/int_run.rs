@@ -125,6 +125,25 @@ fn rebase_pages_across_restart_and_keep_scan_limit() {
 }
 
 #[test]
+fn concurrent_runs_stay_compact_after_delete_and_refill() {
+    let mut a = Session::default();
+    a.execute(
+        "create table t(i int); insert into t values(42); delete from t;
+         insert into t select i from range(1000000) r(i);
+         begin; insert into t select i from range(1, 3) r(i)",
+    )
+    .unwrap();
+    a.connect()
+        .execute_one("insert into t select i from range(3, 5) r(i)")
+        .unwrap();
+    a.execute_one("commit").unwrap();
+    assert_eq!(
+        a.execute_one("select sum(i) from t").unwrap().rows,
+        [vec![HugeInt(499999500010)]]
+    );
+}
+
+#[test]
 fn deleted_ids_are_not_reused_by_runs() {
     let mut a = Session::default();
     a.execute("create table t(i int); insert into t select i from range(3) r(i)")
