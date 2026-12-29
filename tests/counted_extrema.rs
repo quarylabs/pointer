@@ -99,3 +99,80 @@ fn typed_results_use_native_comparisons() {
         ["[[1], [1, 2], [1, NULL]]|[[1, NULL], [1, 2]]"]
     );
 }
+
+#[test]
+fn ranked_capacity_uses_first_eligible_row_per_group() {
+    assert_eq!(
+        rows(
+            "select g,arg_min(a,k,n),arg_max(a,k,n) from (values
+            (1,null,0,0),(2,3,null,0),(3,4,2,1),(2,6,1,2),
+            (2,7,0,null),(2,8,2,0),(3,9,0,3)) t(g,a,k,n) group by g order by g"
+        ),
+        ["1|NULL|NULL", "2|[7, 6]|[8, 6]", "3|[9]|[4]"]
+    );
+    assert_eq!(
+        rows("select arg_min(i,i,0),arg_max(i,i,null) from range(0)t(i)"),
+        ["NULL|NULL"]
+    );
+    assert_eq!(rows("select arg_min('a',1,999999)"), ["[a]"]);
+    for (count, reason) in [
+        ("null", "cannot be NULL"),
+        ("0", "must be > 0"),
+        ("-1", "must be > 0"),
+        ("1000000", "must be < 1000000"),
+    ] {
+        let error = Session::default()
+            .execute_one(&format!("select arg_max('x',1,{count})"))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!("Invalid input for arg_min/arg_max: n value {reason}")
+        );
+    }
+    for expr in ["arg_min(i,missing,2)", "arg_max(i,i,1.5)", "arg_min(i,i)"] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select {expr} from range(0)t(i)"))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn ranked_ties_and_distinct_triples() {
+    assert_eq!(
+        rows("select arg_min(i,1,4),arg_max(i,1,5) from range(8)t(i)"),
+        ["[3, 1, 2, 0]|[3, 1, 4, 2, 0]"]
+    );
+    assert_eq!(
+        rows(
+            "select arg_min(i,k,3),arg_max(i,k,3)
+        from (values (1,2),(2,2),(3,1),(4,1),(5,0),(6,2)) t(i,k)"
+        ),
+        ["[5, 4, 3]|[6, 1, 2]"]
+    );
+    assert_eq!(
+        rows(
+            "select arg_min(distinct a,k,n)
+        from (values (1,2,5),(1,2,5),(1,3,5),(1,3,6),(2,4,5))t(a,k,n)"
+        ),
+        ["[1, 1, 1, 2]"]
+    );
+}
+
+#[test]
+fn ranked_payload_type_is_independent_of_full_width_unsigned_key() {
+    assert_eq!(
+        rows(
+            "select typeof(a),a,b from (select arg_min(v,k,2) a,arg_max(v,k,2) b
+        from (values (255::utinyint,'340282366920938463463374607431768211455'::uhugeint),
+        (0::utinyint,'340282366920938463463374607431768211454'::uhugeint),
+        (128::utinyint,0::uhugeint)) t(v,k)) u"
+        ),
+        ["UTINYINT[]|[128, 0]|[255, 0]"]
+    );
+    assert_eq!(
+        rows("select arg_max(v,k,2) from (values (1.5::double,1),('NaN'::double,2)) t(v,k)"),
+        ["[nan, 1.5]"]
+    );
+}

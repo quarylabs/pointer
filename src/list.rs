@@ -56,6 +56,10 @@ impl fmt::Display for List {
                     || s.contains([',', ':', '=', '{', '}', '[', ']', '\'', '"', '\\']))
             {
                 write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?;
+            } else if matches!(v, Value::Real(n) if n.is_nan())
+                || matches!(v, Value::Float(n) if n.is_nan())
+            {
+                f.write_str("nan")?;
             } else if let Value::Interval(span) = v {
                 let text = span.to_string();
                 if text.contains(':') {
