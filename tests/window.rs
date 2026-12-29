@@ -199,6 +199,16 @@ fn window_extrema_widen_before_outer_arithmetic() {
 }
 
 #[test]
+fn list_extrema_order_prefixes_and_null_elements() {
+    check(
+        "select min(xs) over (), max(xs) over ()
+         from (select regexp_extract_all(s, '(a)?b', 1) as xs
+               from (values ('abab'),('ab'),('b')) t(s)) lists limit 1",
+        &["[a],[NULL]"],
+    );
+}
+
+#[test]
 fn qualify_shares_list_extrema_until_filtering() {
     let sql = format!(
         "select max(regexp_extract_all(case when i=0 then '{}' end, '.')) over ()

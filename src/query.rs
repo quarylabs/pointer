@@ -545,7 +545,18 @@ impl Aggregate {
                 } else {
                     std::cmp::Ordering::Greater
                 };
-                if *state == Value::Null || value.compare(state)? == better {
+                let replace = match (&value, &*state) {
+                    (_, Value::Null) => true,
+                    (Value::TextList(a), Value::TextList(b)) => {
+                        // DuckDB compares list elements lexicographically, NULL last.
+                        fn key(v: &Option<String>) -> (bool, Option<&str>) {
+                            (v.is_none(), v.as_deref())
+                        }
+                        a.iter().map(key).cmp(b.iter().map(key)) == better
+                    }
+                    _ => value.compare(state)? == better,
+                };
+                if replace {
                     *state = value;
                 }
             }
