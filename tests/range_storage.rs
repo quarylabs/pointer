@@ -293,6 +293,12 @@ fn oversized_filtered_snapshot_keeps_order_counts_and_guards() {
             vec![BigInt(3000001)]
         ]
     );
+    assert_eq!(
+        db.execute_one("select * from u where i>=4000000 limit 2 offset 1")
+            .unwrap()
+            .rows,
+        [vec![BigInt(4000100)], vec![BigInt(4000200)]]
+    );
     for sql in [
         "select * from u",
         "insert into u values (1)",

@@ -95,7 +95,7 @@ impl Catalog {
         if self.schema_only || !q.order.is_empty() || q.limit.is_some() || q.offset.is_some() {
             return Ok(None);
         }
-        if let Some((binding, range, predicate)) = self.filtered_source(q)
+        if let Some((binding, [range], predicate)) = self.filtered_source(q)
             && let Some(parts) = range.segments(predicate)
             && parts.iter().map(|part| part.len).sum::<usize>() > MAX_PRODUCT_ROWS
         {
@@ -197,7 +197,7 @@ impl Catalog {
     fn filtered_source<'a, 'q>(
         &'a self,
         q: &'q mut Query,
-    ) -> Option<(Binding, &'a RangeColumn, &'q mut Expr)> {
+    ) -> Option<(Binding, &'a [RangeColumn], &'q mut Expr)> {
         let [
             Term::Select {
                 distinct: false,
@@ -219,7 +219,7 @@ impl Catalog {
             return None;
         };
         let table = self.tables.get(name)?;
-        let range = table.range_batch()?;
+        let range = table.range_parts()?;
         if !from.joins.is_empty()
             || !matches!(items.as_slice(), [Item::Star])
             || source.columns.len() > 1
@@ -241,34 +241,36 @@ impl Catalog {
         mut offset: usize,
         limit: Option<usize>,
     ) -> Result<Option<Table>> {
-        let Some((binding, range, predicate)) = self.filtered_source(q) else {
+        let Some((binding, parts, predicate)) = self.filtered_source(q) else {
             return Ok(None);
         };
         predicate.bind(std::slice::from_ref(&binding), &[Type::BigInt])?;
         let mut rows = Vec::new();
-        for index in range.candidates(predicate)? {
-            if Some(rows.len()) == limit {
-                break;
+        'scan: for range in parts {
+            for index in range.candidates(predicate)? {
+                if Some(rows.len()) == limit {
+                    break 'scan;
+                }
+                let row = [range.value(index)];
+                if !predicate.matches_filter(&row, true)? {
+                    continue;
+                }
+                if offset > 0 {
+                    offset -= 1;
+                    continue;
+                }
+                if rows.len() == MAX_PRODUCT_ROWS {
+                    return Err("cross product limit".into());
+                }
+                let mut output = Vec::new();
+                output
+                    .try_reserve_exact(1)
+                    .map_err(|_| "not enough memory for filtered range")?;
+                output.extend(row);
+                rows.try_reserve(1)
+                    .map_err(|_| "not enough memory for filtered range")?;
+                rows.push(output);
             }
-            let row = [range.value(index)];
-            if !predicate.matches_filter(&row, true)? {
-                continue;
-            }
-            if offset > 0 {
-                offset -= 1;
-                continue;
-            }
-            if rows.len() == MAX_PRODUCT_ROWS {
-                return Err("cross product limit".into());
-            }
-            let mut output = Vec::new();
-            output
-                .try_reserve_exact(1)
-                .map_err(|_| "not enough memory for filtered range")?;
-            output.extend(row);
-            rows.try_reserve(1)
-                .map_err(|_| "not enough memory for filtered range")?;
-            rows.push(output);
         }
         Ok(Some(Table {
             types: vec![Type::BigInt],
