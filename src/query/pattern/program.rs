@@ -11,6 +11,17 @@ enum Expr {
     Repeat(Box<Expr>, usize, Option<usize>, bool),
 }
 
+impl Expr {
+    fn nullable(&self) -> bool {
+        match self {
+            Self::Symbol(_) => false,
+            Self::Sequence(terms) => terms.iter().all(Self::nullable),
+            Self::Choice(branches) => branches.iter().any(Self::nullable),
+            Self::Repeat(inner, min, ..) => *min == 0 || inner.nullable(),
+        }
+    }
+}
+
 impl Parser {
     fn optional_mark(&mut self) -> bool {
         self.eat(Token::Question) || self.eat(Token::Placeholder("?".into()))
@@ -201,7 +212,9 @@ impl Program {
                     let loop_pc = self.emit(Op::Accept)?;
                     let body = self.compile(inner, loop_pc, visits)?;
                     self.code[loop_pc] = split(body);
-                    next = if required == 0 {
+                    // A mandatory empty iteration must not mark the optional
+                    // loop body as already visited at the same row.
+                    next = if required == 0 || inner.nullable() {
                         loop_pc
                     } else {
                         required -= 1;

@@ -371,3 +371,16 @@ fn reject_capture_dependent_branches_and_unbounded_expansion() {
         );
     }
 }
+
+#[test]
+fn mandatory_empty_iterations_do_not_block_the_greedy_loop() {
+    for pattern in ["(() | A)*", "(() | A)+", "(() | A){2,}", "(A??)+"] {
+        let out = Session::default()
+            .execute_one(&format!(
+                "from range(3) t(i) match_recognize(order by i measures count(*) as n
+             pattern({pattern}) define A as true)"
+            ))
+            .unwrap();
+        assert_eq!(out.rows, [vec![BigInt(3)]], "{pattern}");
+    }
+}
