@@ -32,6 +32,7 @@ pub(crate) enum Type {
     Mixed,
     List(Arc<Type>),
     Struct(Arc<Schema>),
+    Union(Arc<Schema>),
 }
 impl Type {
     pub fn list(self) -> Self {
@@ -50,7 +51,7 @@ impl Type {
     pub fn depth(&self) -> usize {
         match self {
             Self::List(t) => 1 + t.depth(),
-            Self::Struct(s) => s.depth,
+            Self::Struct(s) | Self::Union(s) => s.depth,
             _ => 0,
         }
     }
@@ -100,6 +101,7 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
+            (Self::Union(_), _) | (_, Self::Union(_)) => Self::Mixed,
             (Self::Struct(a), Self::Struct(b)) => a.common(&b),
             (Self::Struct(_), _) | (_, Self::Struct(_)) => Self::Mixed,
             (Self::List(a), Self::List(b)) => (*a).clone().common((*b).clone()).list(),
@@ -179,6 +181,7 @@ pub enum Value {
     Text(String),
     List(Arc<super::List>),
     Struct(Arc<super::Struct>),
+    Union(Arc<super::Union>),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -203,6 +206,7 @@ impl fmt::Display for Value {
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
             Self::Struct(v) => v.fmt(f),
+            Self::Union(v) => v.payload.fmt(f),
             Self::List(l) => l.fmt(f),
         }
     }
@@ -230,6 +234,7 @@ impl Value {
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
             Self::Struct(v) => Type::Struct(v.schema.clone()),
+            Self::Union(v) => Type::Union(v.schema.clone()),
             Self::List(l) => l.ty.clone(),
         }
     }
@@ -409,6 +414,10 @@ impl Value {
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
+        }
+        if let Type::Union(schema) = t {
+            let source = self.ty();
+            return super::Union::convert(self, &source, schema);
         }
         if let Type::Struct(schema) = t {
             let Self::Struct(v) = self else {
@@ -633,6 +642,18 @@ impl Value {
     pub(crate) fn compare(&self, other: &Self) -> Result<std::cmp::Ordering> {
         if let (Some(a), Some(b)) = (self.integer(), other.integer()) {
             return Ok(a.cmp(&b));
+        }
+        if let (Self::Union(a), Self::Union(b)) = (self, other) {
+            if a.schema != b.schema {
+                return Err("incompatible UNION types".into());
+            }
+            return match a.index.cmp(&b.index) {
+                std::cmp::Ordering::Equal => super::list::compare_children(
+                    std::slice::from_ref(&a.payload),
+                    std::slice::from_ref(&b.payload),
+                ),
+                order => Ok(order),
+            };
         }
         if let (Self::Struct(a), Self::Struct(b)) = (self, other) {
             if a.schema != b.schema {

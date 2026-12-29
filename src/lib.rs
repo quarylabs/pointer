@@ -1,3 +1,5 @@
+mod unions;
+pub use unions::Union;
 mod structs;
 pub use structs::Struct;
 use structs::StructFn;
@@ -121,6 +123,15 @@ impl Parser {
                     || w.value.eq_ignore_ascii_case("row") =>
             {
                 self.struct_type(depth, false)
+            }
+            Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("union") => {
+                let Type::Struct(schema) = self.struct_type(depth, false)? else {
+                    unreachable!()
+                };
+                if !(1..=256).contains(&schema.fields.len()) {
+                    return Err("expected 1 to 256 UNION members".into());
+                }
+                Ok(Type::Union(schema))
             }
             Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("tuple") => {
                 self.struct_type(depth, true)
@@ -364,7 +375,7 @@ impl Parser {
                 left = self.subscript(left, depth)?;
             } else if self.eat(Token::Period) {
                 left = Expr::StructCall(
-                    StructFn::Extract,
+                    StructFn::Dot,
                     vec![left, Expr::Literal(Value::Text(self.ident()?))],
                     Type::Null,
                 );
@@ -519,6 +530,7 @@ enum Expr {
     Calendar(date::Calendar, Vec<Expr>),
     TextCall(TextFn, Vec<Expr>),
     Cast(Box<Expr>, Type, bool),
+    UnionCast(Box<Expr>, Type, std::sync::Arc<structs::Schema>, bool),
     Binary(Box<Expr>, Token, Box<Expr>),
     Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
@@ -578,9 +590,12 @@ impl Expr {
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::TypeOf(x, _) => x.depends_only_on(slot),
             Self::Column(..) => false,
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
-                x.depends_only_on(slot)
-            }
+            Self::Not(x)
+            | Self::IsNull(x, _)
+            | Self::Neg(x)
+            | Self::Abs(x)
+            | Self::UnionCast(x, ..)
+            | Self::Cast(x, ..) => x.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
@@ -697,7 +712,7 @@ impl Expr {
                         .any(|b| b.table.as_ref() == Some(base) && &b.name == name)
                 {
                     *self = Self::StructCall(
-                        StructFn::Extract,
+                        StructFn::Dot,
                         vec![
                             Self::Column(None, base.clone()),
                             Self::Literal(Value::Text(name.clone())),
@@ -744,8 +759,18 @@ impl Expr {
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }
-            Self::Cast(x, ty, _) => {
+            Self::Cast(x, ty, trying) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
+                if let Type::Union(schema) = ty {
+                    let source = x.ty(columns);
+                    *self = Self::UnionCast(
+                        std::mem::replace(x, Box::new(Self::Literal(Value::Null))),
+                        source,
+                        schema.clone(),
+                        *trying,
+                    );
+                    return Ok(());
+                }
                 // Keep explicit INT casts distinct from untyped integer literals.
                 if ty.integer()
                     && *ty != Type::Int
@@ -923,6 +948,7 @@ impl Expr {
                 Type::Bool
             }
             Self::Cast(_, t, _) => t.clone(),
+            Self::UnionCast(_, _, schema, _) => Type::Union(schema.clone()),
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
@@ -1099,6 +1125,14 @@ impl Expr {
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::UnionCast(x, source, schema, trying) => {
+                let result = Union::convert(x.eval(row)?, source, schema.clone());
+                if *trying {
+                    Ok(result.unwrap_or(Value::Null))
+                } else {
+                    result
+                }
+            }
             Self::Cast(x, t, true) => x.eval(row)?.try_cast(t.clone()),
             Self::Cast(x, t, false) => x.eval(row)?.cast(t.clone()),
             Self::Binary(l, op, r) => {

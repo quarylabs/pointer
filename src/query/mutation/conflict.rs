@@ -106,6 +106,7 @@ impl StoredTable {
                     return Err(format!("duplicate assignment to {col}").into());
                 }
                 let mut expr = expr.unwrap_or_else(|| Expr::Literal(self.defaults[slot].clone()));
+                expr.assign_union(&self.table.types[slot]);
                 bind(&mut expr)?;
                 assignments.push((slot, expr));
             }

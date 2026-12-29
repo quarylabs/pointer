@@ -204,6 +204,7 @@ pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Opti
         Some(mut x) => {
             // Binding can fold away casts needed to replay the default.
             let sql = x.default_sql();
+            x.assign_union(&ty);
             x.bind(&[], &[])?;
             let value = x.eval(&[])?;
             // Validate now, but preserve the constant if the column later changes type.
@@ -504,6 +505,7 @@ impl StoredTable {
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}").into());
                     }
+                    expr.assign_union(&self.table.types[slot]);
                     expr.bind(&bindings, &self.table.types)?;
                     updates.push((slot, expr));
                 }
@@ -698,6 +700,7 @@ impl Catalog {
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}").into());
                     }
+                    expr.assign_union(&stored.table.types[slot]);
                     expr.bind(&bindings, &columns)?;
                     updates.push((slot, expr));
                 }
@@ -821,6 +824,7 @@ impl Catalog {
                 }
                 stored.defaults[i].clone().cast(ty.clone())?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
+                expr.assign_union(&ty);
                 expr.bind(&stored.bindings(&name), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;
                 let mut values = Vec::new();

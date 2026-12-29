@@ -5,7 +5,7 @@ use std::{cmp::Ordering, fmt, sync::Arc};
 pub(crate) struct Schema {
     pub depth: usize,
     named: bool,
-    fields: Vec<(Option<String>, Type)>,
+    pub(crate) fields: Vec<(Option<String>, Type)>,
 }
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Struct {
@@ -66,8 +66,11 @@ impl Schema {
         Self::build(self.named || other.named, fields)
     }
     pub fn sql_name(&self) -> Result<String> {
+        self.named_sql(if self.named { "STRUCT" } else { "TUPLE" })
+    }
+    pub(crate) fn named_sql(&self, kind: &str) -> Result<String> {
         if self.fields.is_empty() {
-            return Ok(if self.named { "STRUCT" } else { "TUPLE" }.into());
+            return Ok(kind.into());
         }
         let mut fields = vec![];
         for (name, t) in &self.fields {
@@ -79,11 +82,7 @@ impl Schema {
             field.push_str(&t.sql_name()?);
             fields.push(field)
         }
-        Ok(format!(
-            "{}({})",
-            if self.named { "STRUCT" } else { "TUPLE" },
-            fields.join(", ")
-        ))
+        Ok(format!("{}({})", kind, fields.join(", ")))
     }
 }
 impl Struct {
@@ -153,6 +152,9 @@ impl fmt::Display for Struct {
 pub(super) enum StructFn {
     Pack(bool, Vec<Option<String>>),
     Modify { replace: bool, slots: Vec<usize> },
+    Dot,
+    UnionTag,
+    UnionExtract,
     Extract,
     ExtractAt,
     Subscript,
@@ -194,6 +196,10 @@ impl Parser {
         let named = brace || modify || self.function("struct_pack");
         let op = if named || self.function("row") {
             StructFn::Pack(named, vec![])
+        } else if self.function("union_tag") {
+            StructFn::UnionTag
+        } else if self.function("union_extract") {
+            StructFn::UnionExtract
         } else if self.function("struct_extract") {
             StructFn::Extract
         } else if self.function("struct_extract_at") {
@@ -328,11 +334,26 @@ impl StructFn {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(format!("{name}({})", parts.join(", ")))
             }
-            Self::Extract | Self::ExtractAt | Self::Subscript => {
+            Self::UnionTag => {
+                let [base] = args else {
+                    return Err("expected one UNION".into());
+                };
+                Ok(format!("union_tag({})", base.default_sql()?))
+            }
+            Self::Dot | Self::UnionExtract | Self::Extract | Self::ExtractAt | Self::Subscript => {
                 let [base, key] = args else {
                     return Err("expected struct and field".into());
                 };
                 let (base, key) = (base.default_sql()?, key.default_sql()?);
+                if matches!(self, Self::Dot) {
+                    let Expr::Literal(Value::Text(field)) = &args[1] else {
+                        return Err("expected field".into());
+                    };
+                    return Ok(format!("({base}).{}", field_sql(field)));
+                }
+                if matches!(self, Self::UnionExtract) {
+                    return Ok(format!("union_extract({base}, {key})"));
+                }
                 if matches!(self, Self::Subscript) {
                     return Ok(format!("({base})[{key}]"));
                 }
@@ -397,12 +418,23 @@ impl StructFn {
                 }
                 Schema::checked(named, fields)
             }
-            Self::Extract | Self::ExtractAt | Self::Subscript => {
+            Self::UnionTag => {
+                let [base] = args else {
+                    return Err("expected one UNION".into());
+                };
+                if !matches!(base.ty(columns), Type::Union(_)) {
+                    return Err("expected UNION".into());
+                }
+                Ok(Type::Text)
+            }
+            Self::Dot | Self::UnionExtract | Self::Extract | Self::ExtractAt | Self::Subscript => {
                 let [arg, key] = args else {
                     return Err("expected struct and field".into());
                 };
-                let Type::Struct(schema) = arg.ty(columns) else {
-                    return Err("expected struct".into());
+                let schema = match arg.ty(columns) {
+                    Type::Struct(s) if !matches!(self, Self::UnionExtract) => s,
+                    Type::Union(s) if matches!(self, Self::Dot | Self::UnionExtract) => s,
+                    _ => return Err("expected struct or union".into()),
                 };
                 let index = match key {
                     Expr::Literal(Value::Text(name))
@@ -429,9 +461,18 @@ impl StructFn {
         }
     }
     pub(super) fn eval(&self, args: &[Expr], ty: &Type, row: &[Value]) -> Result<Value> {
+        if matches!(self, Self::UnionTag) {
+            return match args[0].eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Union(u) => Ok(Value::Text(u.member().0.to_owned())),
+                _ => Err("expected UNION".into()),
+            };
+        }
         if let Self::Field(index) = self {
             return match args[0].eval(row)? {
                 Value::Null => Ok(Value::Null),
+                Value::Union(u) if u.index == *index => Ok(u.payload.clone()),
+                Value::Union(_) => Ok(Value::Null),
                 Value::Struct(s) => s
                     .values
                     .get(*index)
