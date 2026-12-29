@@ -124,3 +124,14 @@ fn regex_group_indexes_resolve_after_the_statement_mode() {
         [vec![Text("a".into())]]
     );
 }
+
+#[test]
+fn fdiv_preserves_float_precision() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select fdiv(3::float,2::float) + 16777216::float")
+            .unwrap()
+            .rows,
+        [vec![Float(16777216.0)]]
+    );
+}

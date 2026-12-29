@@ -487,7 +487,7 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
-            Self::Floor(_) => Type::Double,
+            Self::Floor(x) => x.ty(columns),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -654,6 +654,7 @@ impl Expr {
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Floor(x) => match x.eval(row)? {
+                Value::Float(n) => Ok(Value::Float(n.floor())),
                 Value::Null => Ok(Value::Null),
                 n => Ok(Value::Real(n.real()?.floor())),
             },
