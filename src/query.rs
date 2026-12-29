@@ -1798,7 +1798,7 @@ impl Catalog {
                     self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables(visible) => {
-                    self.show_tables(*visible.get().expect("listing bound"))
+                    self.show_tables(visible.get().expect("listing bound"))?
                 }
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {

@@ -4,7 +4,7 @@ use super::{
     query::{NullOrder, Query, Statement},
 };
 
-pub(super) type ListingSlot = super::Arc<super::OnceLock<bool>>;
+pub(super) type ListingSlot = super::Arc<super::OnceLock<Result<bool>>>;
 
 pub(super) enum Action {
     Threads(Option<Expr>),
@@ -170,8 +170,7 @@ impl Session {
         for lookup in lookups {
             let (mut name, required, slot) = match lookup {
                 Lookup::ListingVisible(slot) => {
-                    let visible = self.listing_visible()?;
-                    slot.get_or_init(|| visible);
+                    slot.get_or_init(|| self.listing_visible());
                     continue;
                 }
                 Lookup::CurrentDatabase(slot) => {
