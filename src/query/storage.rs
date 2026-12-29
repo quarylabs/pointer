@@ -20,6 +20,7 @@ struct Schema {
     defaults: Vec<(Value, Option<String>)>,
     constraints: Vec<super::constraint::Definition>,
     count: usize,
+    sparse_ids: Option<(u64, Vec<u64>)>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -217,6 +218,7 @@ impl Catalog {
                     .zip(stored.default_sql.iter().cloned())
                     .collect(),
                 count: rows.len(),
+                sparse_ids: stored.sparse_ids(),
             };
             rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
             write_rows(&mut writer, rows, schema.types.len())?;
@@ -314,6 +316,7 @@ impl Snapshot {
                 defaults,
                 constraints,
                 count,
+                sparse_ids,
             }: Schema = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
             let rows = read_rows(&mut reader, count, types.len())?;
             let table = Table {
@@ -321,6 +324,9 @@ impl Snapshot {
                 data: Output { names, rows },
             };
             let mut stored = StoredTable::new(display_name, table, defaults);
+            if let Some((next_id, ids)) = sparse_ids {
+                stored.restore_ids(next_id, ids);
+            }
             for constraint in constraints {
                 stored.add_constraint(constraint).map_err(storage_error)?;
             }

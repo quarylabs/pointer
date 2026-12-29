@@ -245,3 +245,21 @@ fn pending_append_uses_next_id_after_deletion() {
         [vec![BigInt(1), Int(2)], vec![BigInt(2), Int(42)]]
     );
 }
+
+#[test]
+fn restart_preserves_gaps_and_allocation_after_a_trailing_delete() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(i int); insert into t values(1),(2),(3);
+        delete from t where rowid=0 or rowid=2",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute_one("insert into t values (4)").unwrap();
+    assert_eq!(
+        db.execute_one("select rowid,i from t order by rowid")
+            .unwrap()
+            .rows,
+        [vec![BigInt(1), Int(2)], vec![BigInt(3), Int(4)]]
+    );
+}

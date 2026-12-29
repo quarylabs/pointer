@@ -426,6 +426,17 @@ impl StoredTable {
             .collect()
     }
 
+    // Dense IDs can be rebuilt from the row count. Revisions are transaction-local.
+    pub(super) fn sparse_ids(&self) -> Option<(u64, Vec<u64>)> {
+        (self.next_id != self.table.data.rows.len() as u64)
+            .then(|| (self.next_id, self.versions().iter().map(|v| v.0).collect()))
+    }
+
+    pub(super) fn restore_ids(&mut self, next_id: u64, ids: Vec<u64>) {
+        self.next_id = next_id;
+        self.versions = ids.into_iter().map(|id| (id, 0)).collect::<Vec<_>>().into();
+    }
+
     pub(super) fn rowid(&self, index: usize) -> Result<Value> {
         let len = self.table.data.rows.len();
         let id = if index >= len {
