@@ -512,3 +512,26 @@ fn coalesce_skips_only_inline_scalar_arithmetic() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn coalesce_widening_cast_keeps_the_scalar_live() {
+    let mut db = Session::default();
+    for prior in ["1::bigint", "null,1::bigint", "1::double", "2147483648"] {
+        let sql = format!("select coalesce({prior},(select 2147483647+1))");
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "integer overflow",
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("select coalesce(null,1::int,(select 2147483647+1))")
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+    assert!(
+        db.execute_one("select coalesce(1,(select missing+1))")
+            .is_err()
+    );
+}

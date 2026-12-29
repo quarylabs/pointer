@@ -17,7 +17,7 @@ impl Expr {
     pub(super) fn literal_expression(&self) -> bool {
         match self {
             Self::Literal(_) => true,
-            Self::Cast(x, _) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
+            Self::Cast(x, _) | Self::Abs(x) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
                 x.literal_expression()
             }
             Self::Binary(l, _, r) => l.literal_expression() && r.literal_expression(),
@@ -127,12 +127,12 @@ impl Parser {
         })))
     }
 
-    fn coalesce_arg(&mut self, depth: u8, unused: bool) -> Result<Expr> {
+    fn coalesce_arg(&mut self, depth: u8, prior: &[Expr]) -> Result<Expr> {
         let start = self.inputs.len();
         let arg = self.expr(0, depth)?;
-        if unused {
+        if matches!(arg, Expr::Scalar(_)) && prior.iter().any(Expr::known_non_null) {
             for input in &mut self.inputs[start..] {
-                input.prune_coalesce_projection();
+                input.prune_coalesce_projection(prior);
             }
         }
         Ok(arg)
@@ -161,20 +161,17 @@ impl Parser {
             }
             "nullif" | "ifnull" => {
                 self.expect(Token::Comma)?;
-                let second =
-                    self.coalesce_arg(depth, name == "ifnull" && first.known_non_null())?;
                 if name == "nullif" {
-                    Expr::NullIf(Box::new(first), Box::new(second))
+                    Expr::NullIf(Box::new(first), Box::new(self.expr(0, depth)?))
                 } else {
+                    let second = self.coalesce_arg(depth, std::slice::from_ref(&first))?;
                     Expr::Coalesce(vec![first, second], Type::Null)
                 }
             }
             "coalesce" => {
-                let mut unused = first.known_non_null();
                 let mut args = vec![first];
                 while self.eat(Token::Comma) {
-                    let arg = self.coalesce_arg(depth, unused)?;
-                    unused |= arg.known_non_null();
+                    let arg = self.coalesce_arg(depth, &args)?;
                     args.push(arg);
                 }
                 Expr::Coalesce(args, Type::Null)
