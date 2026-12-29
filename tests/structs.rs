@@ -269,3 +269,12 @@ fn distinct_sorts_fields_but_only_deduplicates_visible_columns() {
         .rows;
     assert_eq!(rows, [[Value::Int(1)], [Value::Int(2)]]);
 }
+
+#[test]
+fn untyped_null_field_replays_in_described_default() {
+    let mut db = Session::default();
+    db.execute("set variable v={x:null}; create table t(s struct(x int) default getvariable('v'))")
+        .unwrap();
+    let sql = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(row(&format!("select {sql}")), ["{'x': NULL}"]);
+}
