@@ -216,6 +216,11 @@ impl RowCount {
     }
 }
 
+struct SelectContext<'a> {
+    prior_rows: usize,
+    order: &'a mut [SortKey],
+}
+
 struct SortKey<C = SortColumn> {
     column: C,
     descending: bool,
@@ -266,6 +271,24 @@ enum SortColumn {
 }
 
 impl SortKey {
+    fn bind_repeated_column(&mut self, names: &[String], exprs: &[Expr]) {
+        let SortColumn::Name(name) = &self.column else {
+            return;
+        };
+        let mut matches = names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| *n == name)
+            .peekable();
+        if let Some((first, _)) = matches.next()
+            && let Expr::Slot(slot) = exprs[first]
+            && matches.peek().is_some()
+            && matches.all(|(i, _)| matches!(exprs[i], Expr::Slot(s) if s == slot))
+        {
+            self.column = SortColumn::Position(first + 1);
+        }
+    }
+
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
@@ -1805,7 +1828,12 @@ impl Catalog {
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
-                    let mut table = self.select(items, sources, filter, group, qualify, prior)?;
+                    // Slot identity is local to a SELECT, not shared across UNION branches.
+                    let context = SelectContext {
+                        prior_rows: prior,
+                        order: if union { &mut [] } else { &mut q.order },
+                    };
+                    let mut table = self.select(items, sources, filter, group, qualify, context)?;
                     if distinct {
                         has_distinct = true;
                         let mut seen = HashSet::new();
@@ -1995,7 +2023,7 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        prior_rows: usize,
+        SelectContext { prior_rows, order }: SelectContext<'_>,
     ) -> Result<Table> {
         let mut types = vec![];
         for item in &items {
@@ -2134,6 +2162,9 @@ impl Catalog {
                     exprs.push(x);
                 }
             }
+        }
+        for key in order {
+            key.bind_repeated_column(&out.names, &exprs);
         }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();

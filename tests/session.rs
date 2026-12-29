@@ -783,6 +783,50 @@ fn projected_page_rejects_ambiguous_columns() {
 }
 
 #[test]
+fn order_by_repeated_columns_uses_bound_input_slots() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(jan int, id int);
+        insert into t values (3,30),(1,10),(2,20),(null,40)",
+    )
+    .unwrap();
+    for filter in ["", "where jan > 0"] {
+        let page = db
+            .execute_one(&format!(
+                "select *, t.jan as JAN from t {filter} order by jan limit 1 offset 1"
+            ))
+            .unwrap();
+        assert_eq!(page.names, ["jan", "id", "jan"]);
+        assert_eq!(page.rows, [vec![Int(2), Int(20), Int(2)]]);
+    }
+    let full = db
+        .execute_one("select jan as x, jan as x, jan as x from t order by x desc nulls first")
+        .unwrap();
+    assert_eq!(
+        full.rows,
+        [
+            vec![Null; 3],
+            vec![Int(3); 3],
+            vec![Int(2); 3],
+            vec![Int(1); 3]
+        ]
+    );
+    for sql in [
+        "select a.jan, b.jan from t a, t b order by jan limit 1",
+        "select jan, jan, id as jan from t where id < 0 order by jan",
+        "select jan, jan + 1 as jan from t order by jan",
+        "select jan, jan from t union all select jan, id from t order by jan",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .contains("ambiguous ORDER BY"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn ordered_column_pages_match_full_sort_across_ties() {
     let mut db = Session::default();
     db.execute(
