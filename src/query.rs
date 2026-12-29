@@ -477,6 +477,19 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
 }
 
 impl Table {
+    fn promote_wide_doubles(&mut self) -> Result<()> {
+        for (i, &ty) in self.types.iter().enumerate() {
+            if ty == Type::Double {
+                for row in &mut self.data.rows {
+                    if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
+                        row[i] = row[i].clone().cast(ty)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn range(kind: RangeKind, rows: Vec<super::Row>) -> Self {
         Self {
             types: vec![Type::BigInt],
@@ -1425,6 +1438,7 @@ impl Catalog {
                     let prior = if distinct { 0 } else { result.rows.len() };
                     let mut table = self.select(items, sources, filter, group, qualify, prior)?;
                     if distinct {
+                        table.promote_wide_doubles()?;
                         let mut seen = HashSet::new();
                         table.data.rows.retain(|row| {
                             seen.insert(row.iter().map(GroupKey::new).collect::<Vec<_>>())
@@ -1507,15 +1521,7 @@ impl Catalog {
             ),
             Relation::Derived(q) => {
                 let mut table = self.query(q)?;
-                for (i, &ty) in table.types.iter().enumerate() {
-                    if ty == Type::Double {
-                        for row in &mut table.data.rows {
-                            if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
-                                row[i] = row[i].clone().cast(ty)?;
-                            }
-                        }
-                    }
-                }
+                table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
@@ -1677,7 +1683,7 @@ impl Catalog {
                     // Extrema are duplicate-insensitive, so don't retain their inputs.
                     let seen = (agg.distinct
                         && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))
-                    .then(Distinct::default);
+                    .then(|| (Distinct::default(), agg.arg.ty(&columns)));
                     aggregates.push((exprs.len() - 1, agg, seen));
                 }
                 Item::Star => {
@@ -1846,14 +1852,17 @@ impl Catalog {
                 0
             };
             for (i, agg, seen) in &mut aggregates {
-                let value = agg.arg.eval(&row)?;
+                let mut value = agg.arg.eval(&row)?;
                 if value == Value::Null {
                     continue;
                 }
-                if let Some(seen) = seen
-                    && !seen.insert(index, &value)?
-                {
-                    continue;
+                if let Some((seen, input)) = seen {
+                    if *input == Type::Double {
+                        value = value.cast(Type::Double)?;
+                    }
+                    if !seen.insert(index, &value)? {
+                        continue;
+                    }
                 }
                 agg.update(&mut out.rows[index][*i], value, types[*i])?;
             }

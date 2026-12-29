@@ -261,3 +261,15 @@ fn derived_double_filters_use_the_group_key_width() {
         [vec![Real(9007199254740992.), BigInt(3)]]
     );
 }
+
+#[test]
+fn distinct_uses_the_inferred_double_width() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select distinct x+9007199254740992 from (values (1),(0.0)) t(x)")
+            .unwrap()
+            .rows,
+        [vec![Real(9007199254740992.)]]
+    );
+    assert_eq!(db.execute_one("select count(distinct x+9007199254740992), sum(distinct x+9007199254740992) from (values (1),(0.0)) t(x)").unwrap().rows, [vec![BigInt(1),Real(9007199254740992.)]]);
+}
