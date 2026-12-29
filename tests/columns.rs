@@ -218,3 +218,75 @@ fn create_as_suffixes_case_collisions_before_storing_columns() {
     let out = db.execute_one("select x,x_1 from t").unwrap();
     assert_eq!(out.rows, [vec![Value::Int(1), Value::Int(2)]]);
 }
+
+// DuckDB 0a7e8df597: RENAME changes labels, not the slots selected by USING.
+#[test]
+fn rename_keeps_visible_and_qualified_join_slots_separate() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select columns(* rename (l.a as Shared, r.a as hidden)), \
+                columns(l.* rename a as lhs), columns(r.* rename r.a as rhs) \
+         from (select 1 a,2 b) l full outer join (select 3 a,4 c) r using(a) order by 1",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["Shared", "b", "c", "lhs", "b", "rhs", "c"]);
+    use Value::{Int, Null};
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), Int(2), Null, Int(1), Int(2), Null, Null],
+            vec![Int(3), Null, Int(4), Null, Null, Int(3), Int(4)],
+        ]
+    );
+    let out = db
+        .execute_one(
+            "select columns(* rename a as b) from range(1) t1(a) join range(1) t2(a) using(a)",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["b"]);
+    assert_eq!(out.rows, [vec![Value::BigInt(0)]]);
+}
+
+#[test]
+fn rename_matches_original_inputs_and_allows_duplicate_outputs() {
+    let mut db = Session::default();
+    let sql = "select columns(* rename (t.a as first_name, T.A as X, u.a as x, unused as z,)) \
+               from (select 1 a) t, (select 2 a) u";
+    let out = db.execute_one(sql).unwrap();
+    assert_eq!(out.names, ["X", "x"]);
+    let outer = db
+        .execute_one(&format!("select x_1,x from ({sql})"))
+        .unwrap();
+    assert_eq!(outer.rows, [vec![Value::Int(2), Value::Int(1)]]);
+    let out = db
+        .execute_one(
+            r#"select columns(* rename ("t.t"."a.b" as "new.name", b as "a.b"))
+           from (select 1 "a.b", 2 b) "t.t" where false"#,
+        )
+        .unwrap();
+    assert_eq!(out.names, ["new.name", "a.b"]);
+    assert!(out.rows.is_empty());
+}
+
+#[test]
+fn rename_only_labels_bare_unaliased_projections() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            r#"select columns(* exclude b rename a as B), columns(* rename a as x)::int,
+                  columns(* rename a as x) as "prefix_\0",
+                  columns(* rename a as x)+columns(* rename A as X)
+           from (select 1 A,2 b)"#,
+        )
+        .unwrap();
+    assert_eq!(out.names, ["B", "A", "b", "prefix_A", "prefix_b", "A", "b"]);
+    for expr in [
+        "columns(* exclude a rename t.a as x)",
+        "columns(* rename a x)",
+        "columns(* rename a as x)+columns(* rename a as y)",
+    ] {
+        let sql = format!("select {expr} from (select 1 a,2 b) t where false");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+}

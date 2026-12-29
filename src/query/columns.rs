@@ -2,9 +2,47 @@ use super::{AggregateKind, Expr, HashMap, HashSet, Item, Parser, Reduction, Resu
 use crate::Binding;
 use regex::Regex;
 
+#[derive(Clone, Default)]
+pub(crate) struct Renames {
+    labels: HashMap<Option<String>, String>,
+    last_table: Option<String>,
+}
+
+impl PartialEq for Renames {
+    fn eq(&self, other: &Self) -> bool {
+        self.labels.len() == other.labels.len()
+            && self.labels.iter().all(|(table, label)| {
+                other
+                    .labels
+                    .get(table)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(label))
+            })
+    }
+}
+
+impl Renames {
+    fn insert(&mut self, table: Option<String>, label: String) {
+        // Unqualified sources overlap any table. Updating an existing
+        // source changes its label, not which inputs it matches.
+        let key = if table.is_none() || self.labels.contains_key(&None) {
+            self.last_table.clone()
+        } else {
+            table
+        };
+        if self.labels.insert(key.clone(), label).is_none() {
+            self.last_table = key;
+        }
+    }
+
+    fn get(&self, table: &Option<String>) -> Option<&String> {
+        self.labels.get(table).or_else(|| self.labels.get(&None))
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) enum Selector {
     Star {
+        rename: HashMap<String, Renames>,
         qualifier: Option<String>,
         exclude: HashSet<String>,
     },
@@ -55,7 +93,35 @@ impl Parser {
                     self.expect(Token::RParen)?;
                 }
             }
-            Selector::Star { qualifier, exclude }
+            let mut rename = HashMap::<String, Renames>::new();
+            if self.keyword("rename") {
+                let list = self.eat(Token::LParen);
+                loop {
+                    let first = self.ident()?;
+                    let (table, column) = if self.eat(Token::Period) {
+                        (Some(first), self.ident()?)
+                    } else {
+                        (None, first)
+                    };
+                    self.require("as")?;
+                    let label = self.declared_name()?;
+                    if exclude.contains(&column) {
+                        return Err(format!("column {column} in both EXCLUDE and RENAME"));
+                    }
+                    rename.entry(column).or_default().insert(table, label);
+                    if !list || !self.eat(Token::Comma) || self.peek() == &Token::RParen {
+                        break;
+                    }
+                }
+                if list {
+                    self.expect(Token::RParen)?;
+                }
+            }
+            Selector::Star {
+                qualifier,
+                exclude,
+                rename,
+            }
         };
         self.expect(Token::RParen)?;
         Ok(selector)
@@ -223,8 +289,18 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
             Item::Expression(_, alias) | Item::Aggregate(_, alias) => alias.take(),
             _ => unreachable!(),
         };
+        let mut renames = HashMap::new();
         let (qualifier, mut required, include, regex) = match selector {
-            Selector::Star { qualifier, exclude } => (qualifier, exclude, false, None),
+            Selector::Star {
+                qualifier,
+                exclude,
+                rename,
+            } => {
+                if alias.is_none() && matches!(item, Item::Expression(Expr::Columns(_), _)) {
+                    renames = rename;
+                }
+                (qualifier, exclude, false, None)
+            }
             Selector::Names(set) => (None, set, true, None),
             Selector::Regex(pattern) => (
                 None,
@@ -240,7 +316,8 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
                 continue;
             };
             let name = &binding.name;
-            let listed = required.get(&name.to_ascii_lowercase());
+            let folded = name.to_ascii_lowercase();
+            let listed = required.get(&folded);
             if let Some(key) = listed {
                 found.insert(key.clone());
             }
@@ -248,6 +325,10 @@ pub(super) fn expand(items: Vec<Item>, names: &[Binding]) -> Result<Vec<Item>> {
                 continue;
             }
             remaining = remaining.checked_sub(1).ok_or("COLUMNS expansion limit")?;
+            let name = renames
+                .get(&folded)
+                .and_then(|entries| entries.get(&binding.table))
+                .unwrap_or(name);
             let label = output_name(alias.as_deref(), name, regex.as_ref())?;
             bytes = bytes
                 .checked_sub(cost + label.len())
