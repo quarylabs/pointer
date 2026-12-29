@@ -15,7 +15,7 @@ impl Query {
             {
                 for item in items {
                     match item {
-                        Item::Star => {
+                        Item::Star | Item::QualifiedStar(_) => {
                             for column in table.column_names.iter().skip(source.first.columns.len())
                             {
                                 aliases.insert(column.to_ascii_lowercase(), column.clone());
@@ -271,9 +271,11 @@ impl Expr {
             ),
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
-                let (_, value) = slot.get().ok_or("invalid column default")?;
-                match value {
-                    Value::Float(_) => format!("CAST({value} AS FLOAT)"),
+                let (ty, value) = slot.get().ok_or("invalid column default")?;
+                match ty {
+                    Type::TinyInt | Type::SmallInt | Type::BigInt | Type::HugeInt | Type::Float => {
+                        format!("CAST({value} AS {})", ty.sql_name()?)
+                    }
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
