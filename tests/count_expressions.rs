@@ -15,9 +15,9 @@ fn count_expressions_share_the_filtered_snapshot() {
     assert_eq!(
         result.rows,
         [vec![
-            Int(4),
-            Int(5),
-            Int(2),
+            BigInt(4),
+            BigInt(5),
+            BigInt(2),
             Bool(true),
             Bool(true),
             Int(7),
@@ -25,9 +25,9 @@ fn count_expressions_share_the_filtered_snapshot() {
         ]]
     );
     let query = "select count(*) - 1 from t";
-    assert_eq!(db.execute_one(query).unwrap().rows, [vec![Int(4)]]);
+    assert_eq!(db.execute_one(query).unwrap().rows, [vec![BigInt(4)]]);
     db.execute_one("rollback").unwrap();
-    assert_eq!(db.execute_one(query).unwrap().rows, [vec![Int(3)]]);
+    assert_eq!(db.execute_one(query).unwrap().rows, [vec![BigInt(3)]]);
 }
 
 #[test]
@@ -45,9 +45,9 @@ fn grouped_counts_use_independent_states_and_the_bound_key() {
     assert_eq!(
         result.rows,
         [
-            vec![Int(2), Int(4), Int(0), Bool(false), Int(1)],
-            vec![Int(1), Int(3), Int(1), Bool(true), Int(1)],
-            vec![Null, Null, Int(0), Bool(false), Int(0)],
+            vec![Int(2), BigInt(4), BigInt(0), Bool(false), BigInt(1)],
+            vec![Int(1), BigInt(3), BigInt(1), Bool(true), BigInt(1)],
+            vec![Null, Null, BigInt(0), Bool(false), BigInt(0)],
         ]
     );
 }
@@ -58,13 +58,29 @@ fn empty_input_and_derived_types() {
     db.execute_one("create table counts as select count(*) + 1 as n, 0 = count(distinct i) as empty, count(i) / 2 as ratio from range(0) t(i)").unwrap();
     assert_eq!(
         db.execute_one("select * from counts").unwrap().rows,
-        [vec![Int(1), Bool(true), Real(0.0)]]
+        [vec![BigInt(1), Bool(true), Real(0.0)]]
     );
     assert!(
         db.execute_one("select count(*) + 1 from range(0) t(i) group by i")
             .unwrap()
             .rows
             .is_empty()
+    );
+}
+
+#[test]
+fn unfiltered_counts_preserve_constants_and_finish_reductions() {
+    let result = Session::default()
+        .execute(
+            "select 7, count(*) from range(2);
+                  select count(*) + 2147483647, case when count(*) > 0 then avg(x) else 0 end,
+                         arg_max(x, y) + count(x) from (values (1,5),(3,4)) t(x,y)",
+        )
+        .unwrap();
+    assert_eq!(result[0].rows, [vec![Int(7), BigInt(2)]]);
+    assert_eq!(
+        result[1].rows,
+        [vec![BigInt(2147483649), Real(2.0), BigInt(3)]]
     );
 }
 
@@ -79,7 +95,7 @@ fn invalid_count_projections_fail() {
         "select getvariable(count(*))",
         "select count(distinct *) + 1",
         "select count(*) + 'word'",
-        "select count(*) + 2147483647",
+        "select count(*) + 9223372036854775807",
         "select 1 where count(*) > 0",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");

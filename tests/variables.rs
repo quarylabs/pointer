@@ -17,7 +17,7 @@ fn from_first_variable_pages_report_created_rows() {
     assert_eq!(created.rows, [[BigInt(2)]]);
     assert_eq!(
         db.execute_one("from page order by i desc").unwrap().rows,
-        [[Int(2)], [Int(1)]]
+        [[BigInt(2)], [BigInt(1)]]
     );
     let empty = db
         .execute_one("create table empty_page as from src order by i limit $n offset 5")
@@ -27,7 +27,7 @@ fn from_first_variable_pages_report_created_rows() {
         .unwrap();
     assert_eq!(
         db.execute_one("execute p").unwrap().rows,
-        [[Int(2)], [Int(3)]]
+        [[BigInt(2)], [BigInt(3)]]
     );
 }
 
