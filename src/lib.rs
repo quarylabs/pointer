@@ -617,6 +617,20 @@ impl Expr {
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
+                // The input and lower bound establish the comparison type first.
+                if args[..2].iter().any(|x| x.ty(columns) == Type::Blob) {
+                    for x in args.iter_mut() {
+                        if matches!(x, Self::Literal(Value::Text(_))) {
+                            x.cast_as_blob();
+                        } else if !matches!(x.ty(columns), Type::Blob | Type::Null) {
+                            return Err("incompatible BLOB range types".into());
+                        }
+                    }
+                } else if args[2].ty(columns) == Type::Blob
+                    && args[..2].iter().any(|x| x.ty(columns) != Type::Null)
+                {
+                    return Err("incompatible BLOB range types".into());
+                }
             }
             Self::Binary(l, op, r) => {
                 // Binding can fold an explicit cast into a typed literal.
@@ -624,6 +638,16 @@ impl Expr {
                 let right_literal = matches!(**r, Self::Literal(_));
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
+                if matches!(
+                    op,
+                    Token::Eq | Token::Neq | Token::Gt | Token::Lt | Token::GtEq | Token::LtEq
+                ) {
+                    match (l.ty(columns), r.ty(columns)) {
+                        (Type::Blob, Type::Text) => r.cast_as_blob(),
+                        (Type::Text, Type::Blob) => l.cast_as_blob(),
+                        _ => {}
+                    }
+                }
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
@@ -644,6 +668,10 @@ impl Expr {
             _ => {}
         }
         Ok(())
+    }
+    fn cast_as_blob(&mut self) {
+        let value = std::mem::replace(self, Self::Literal(Value::Null));
+        *self = Self::Cast(Box::new(value), Type::Blob);
     }
     fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
         let ty = other.ty(columns);

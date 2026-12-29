@@ -308,3 +308,17 @@ fn ordered_insert_decodes_values_before_limiting_rows() {
         [vec![Blob(Box::new([98]))]]
     );
 }
+
+#[test]
+fn blob_between_uses_one_type_for_both_comparisons() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(r"select '\x7a' between blob 'a' and 'b', blob 'z' between 'a' and '\x7a'")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Value::Bool(false), Value::Bool(true)]]);
+    assert!(
+        db.execute_one(r"select '\x7a' between 'a' and blob 'z'")
+            .is_err()
+    );
+}

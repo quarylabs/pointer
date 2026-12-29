@@ -1855,8 +1855,7 @@ impl Catalog {
                                 && *ty == Type::Blob
                                 && matches!(expr, Expr::Literal(Value::Text(_)))
                             {
-                                let literal = std::mem::replace(expr, Expr::Literal(Value::Null));
-                                *expr = Expr::Cast(Box::new(literal), Type::Blob);
+                                expr.cast_as_blob();
                             }
                             if expr.ty(&[]).unsigned() {
                                 unsigned_columns.insert(i);
