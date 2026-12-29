@@ -58,7 +58,11 @@ and uncorrelated single-column SELECT or VALUES queries. A match wins over a NUL
 in the candidates. Otherwise a NULL makes the result unknown, except that
 bracketed lists ignore NULL elements and an empty list or subquery never matches,
 even for a NULL probe. Subqueries are materialized once per enclosing query
-or UPDATE/DELETE. Correlated and multi-column membership are unsupported.
+or UPDATE/DELETE. A row probe such as `(x, y) IN (SELECT a, b FROM t)` or
+`ROW(x, y) NOT IN (VALUES (1, 2))` compares fields by position. A differing
+non-NULL pair rules out a candidate even when another field is NULL. Otherwise
+a partial NULL makes the result unknown unless another row matches exactly.
+Correlated membership and general tuple values are unsupported.
 CONCAT accepts one or more arguments and skips NULLs, returning an empty string if all are NULL.
 Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
 and optional ESCAPE. Patterns match the entire value: `_` consumes one

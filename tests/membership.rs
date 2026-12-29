@@ -111,6 +111,73 @@ fn subqueries_distinguish_empty_inputs_from_nulls() {
 }
 
 #[test]
+fn row_subqueries_only_propagate_null_for_compatible_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table table1(x integer, y integer);
+         insert into table1 values (null, 2), (1, null);
+         create table table2(i integer);
+         insert into table2 values (1), (2), (3);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select (x, y) in (select i, i + 1 from table2) from table1")
+            .unwrap()
+            .rows,
+        [vec![Null], vec![Null]]
+    );
+    let result = db
+        .execute_one(
+            "select (x,y) in (values (9,null),(8,2)), row(x,y) not in (values (9,null),(8,2)),
+                (x,y) in (select 1,2 where false)
+         from (values (1,2),(null,2),(9,1),(null,null),(8,2),(8,null),(1,null)) t(x,y)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Bool(false), Bool(true), Bool(false)],
+            vec![Null, Null, Bool(false)],
+            vec![Null, Null, Bool(false)],
+            vec![Null, Null, Bool(false)],
+            vec![Bool(true), Bool(false), Bool(false)],
+            vec![Null, Null, Bool(false)],
+            vec![Bool(false), Bool(true), Bool(false)],
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select (1,2) in (values (1,null),(1,2)), (1,null) not in (select 2,2)")
+            .unwrap()
+            .rows,
+        [vec![Bool(true), Bool(true)]]
+    );
+}
+
+#[test]
+fn row_subqueries_bind_each_field_and_check_width_before_lookup() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select ('01', 'x', 9007199254740993) in (select 1,'x',9007199254740993),
+                    (true, 9007199254740993) in (select 1,9007199254740992)",
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true), Bool(false)]]
+    );
+    for sql in [
+        "select (1,2) in (select 1 where false)",
+        "select row(1) in (1)",
+        "select (1,2) in (select 1,2,3)",
+        "select (1,2) in (select 1,'2'::varchar)",
+        "select (1,missing) in (select 1,2)",
+        "select (x,y) in (select 1,2) from (values (1,2)) t(x,y) group by x",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn mutation_subqueries_see_the_statement_snapshot() {
     let mut db = Session::default();
     db.execute(
