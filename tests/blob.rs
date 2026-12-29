@@ -192,6 +192,18 @@ fn self_insert_uses_maximum_byte_length_before_append() {
 }
 
 #[test]
+fn binary_membership_uses_decoded_bytes() {
+    let rows = Session::default()
+        .execute_one(
+            r"select blob '\xff' in (values (blob 'a'), ('\xFF')),
+                     blob 'ab' in (blob 'a'||blob 'b', blob 'x')",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0], [Value::Bool(true), Value::Bool(true)]);
+}
+
+#[test]
 fn grouping_and_order_use_unsigned_bytes() {
     let rows = Session::default()
         .execute_one(
