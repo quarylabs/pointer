@@ -15,6 +15,7 @@ use std::sync::Arc;
 use window::Qualify;
 pub(super) use window::Window;
 
+#[derive(Clone)]
 pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
@@ -26,6 +27,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Text(Box<str>),
+    Blob(Box<[u8]>),
     TextList(Box<[Option<String>]>),
     Number(u64),
     Integer([u8; 16]),
@@ -41,6 +43,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
+            Value::Blob(b) => return Self::Blob(b.clone()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::TinyInt(_)
             | Value::SmallInt(_)
@@ -500,7 +503,7 @@ impl Aggregate {
 
     fn bind_type(&mut self, input: Type) -> Result<Type> {
         use AggregateKind::*;
-        if self.distinct && input == Type::Mixed {
+        if self.distinct && input.is_mixed() {
             return Err("unsupported mixed DISTINCT types".into());
         }
         match &mut self.kind {
@@ -657,7 +660,7 @@ impl Input<'_> {
                         self.names[li].visible = Some(r);
                     } else if kind == Join::Full {
                         let ty = self.columns[l].common(self.columns[r]);
-                        if ty == Type::Mixed {
+                        if ty.is_mixed() {
                             return Err(format!("incompatible USING types for {key}").into());
                         }
                         self.names[li].visible = Some(self.columns.len());
@@ -1517,10 +1520,11 @@ fn coerce_input_rows(
     unsigned_columns: Option<&HashSet<usize>>,
 ) -> Result<()> {
     for (i, &ty) in types.iter().enumerate() {
-        if membership && ty == Type::Mixed {
+        if membership && ty.is_mixed() {
             return Err("incompatible IN input types".into());
         }
         if membership
+            || ty == Type::Blob
             || ty.integer()
             || (ty == Type::Double && unsigned_columns.is_some_and(|columns| columns.contains(&i)))
         {
@@ -1577,7 +1581,7 @@ impl Catalog {
                 .enumerate()
                 .filter(|(_, n)| *n == column);
             let (slot, _) = matches.next()?;
-            if matches.next().is_some() || table.types[slot] == Type::Mixed {
+            if matches.next().is_some() || table.types[slot].is_mixed() {
                 return None;
             }
             names.push(column.clone());
@@ -1661,7 +1665,7 @@ impl Catalog {
                 for ty in &mut table.types {
                     match ty {
                         Type::Null => *ty = Type::Int,
-                        Type::Mixed => return Err("unsupported mixed column types".into()),
+                        t if t.is_mixed() => return Err("unsupported mixed column types".into()),
                         _ => {}
                     }
                 }
@@ -1711,12 +1715,19 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let slots = self
+                let table = self
                     .tables
                     .get(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?
-                    .insert_slots(columns)?;
-                let data = self.query_for_destination(q, true, None)?.data;
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = table.insert_slots(columns)?;
+                let destination = slots.as_ref().map(|indices| {
+                    indices
+                        .iter()
+                        .map(|&i| table.table.types[i])
+                        .collect::<Vec<_>>()
+                });
+                let types = destination.as_deref().unwrap_or(&table.table.types);
+                let data = self.query_for_destination(q, Some(types), None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1752,15 +1763,16 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, false, None)
+        self.query_for_destination(q, None, None)
     }
 
     fn query_for_destination(
         &self,
         mut q: Query,
-        inserting: bool,
+        destination: Option<&[Type]>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
+        let inserting = destination.is_some();
         for input in std::mem::take(&mut q.inputs) {
             input.materialize(self)?;
         }
@@ -1828,11 +1840,12 @@ impl Catalog {
                 data,
             } = match term {
                 Term::Grouped(query) => {
-                    self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
+                    self.query_for_destination(*query, None, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
-                Term::Values(rows) => {
+                Term::Values(mut rows) => {
+                    let bind_values = (!inserting || union) && !q.membership;
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
                     let mut types = vec![Type::Null; width];
@@ -1840,28 +1853,50 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for mut row in rows {
+                    for row in &mut rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        for expr in &mut row {
-                            expr.bind(&[], &[])?;
-                        }
-                        if !self.schema_only {
-                            data.rows
-                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
-                        }
                         for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
+                            expr.bind(&[], &[])?;
+                            // Ordered INSERT VALUES must sort decoded bytes for BLOB
+                            // targets but preserve literal escapes for VARCHAR targets.
+                            if !union
+                                && !q.order.is_empty()
+                                && let Some(&target @ (Type::Text | Type::Blob)) =
+                                    destination.and_then(|types| types.get(i))
+                                && matches!(
+                                    (target, expr.ty(&[])),
+                                    (Type::Blob, Type::Text) | (Type::Text, Type::Blob)
+                                )
+                            {
+                                expr.wrap_cast(target);
+                            }
+                            if bind_values
+                                && *ty == Type::Blob
+                                && matches!(expr, Expr::Literal(Value::Text(_)))
+                            {
+                                expr.wrap_cast(Type::Blob);
+                            }
                             if expr.ty(&[]).unsigned() {
                                 unsigned_columns.insert(i);
                             }
                             *ty = if q.membership {
-                                membership::values_type(*ty, &expr)
+                                membership::values_type(*ty, expr)
                             } else {
                                 super::InferredType::Typed(*ty)
-                                    .combine(super::InferredType::of(&expr, &[]))
+                                    .combine(super::InferredType::of(expr, &[]))
                                     .resolve()
                             };
+                            if bind_values && *ty == Type::MixedWithBlob {
+                                return Err("incompatible VALUES input types".into());
+                            }
+                        }
+                    }
+                    if !self.schema_only && (!bind_values || union || limit != Some(0)) {
+                        for row in rows {
+                            data.rows
+                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                     }
                     // Resolve VALUES before UNION can widen the branch to VARCHAR.
@@ -1929,7 +1964,9 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = if q.membership {
+                    *ty = if *ty == Type::Blob || other == Type::Blob {
+                        Type::Blob
+                    } else if q.membership {
                         membership::union_type(*ty, other)
                     } else {
                         ty.common(other)
@@ -2192,7 +2229,7 @@ impl Catalog {
                             let (expr, ty) = &mut key.column;
                             expr.bind(&names, &columns)?;
                             *ty = expr.ty(&columns);
-                            if *ty == Type::Mixed {
+                            if ty.is_mixed() {
                                 return Err("invalid aggregate order key type".into());
                             }
                         }
@@ -2285,7 +2322,7 @@ impl Catalog {
             return Err("ranking over grouped results requires a derived table".into());
         }
         if let Some(slot) = group {
-            if columns[slot] == Type::Mixed {
+            if columns[slot].is_mixed() {
                 return Err("unsupported mixed GROUP BY types".into());
             }
             if !exprs.iter().all(|x| x.depends_only_on(Some(slot))) {

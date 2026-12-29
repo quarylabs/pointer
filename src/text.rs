@@ -13,7 +13,40 @@ impl Expr {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(super) enum Md5Format {
+    Hex,
+    Number,
+    Upper,
+    Lower,
+}
+
+impl Md5Format {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hex => "md5",
+            Self::Number => "md5_number",
+            Self::Upper => "md5_number_upper",
+            Self::Lower => "md5_number_lower",
+        }
+    }
+
+    fn digest(self, bytes: &[u8]) -> Value {
+        let digest = md5::compute(bytes);
+        // DuckDB names the first eight digest bytes "upper", but reads them
+        // as the least significant half of the little-endian number.
+        let number = u128::from_le_bytes(digest.0);
+        match self {
+            Self::Hex => Value::Text(format!("{digest:x}")),
+            Self::Number => Value::UHugeInt(number),
+            Self::Upper => Value::UBigInt(number as u64),
+            Self::Lower => Value::UBigInt((number >> 64) as u64),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) enum TextFn {
+    Md5(Md5Format),
     Prefix,
     Suffix,
     Contains,
@@ -30,6 +63,10 @@ pub(super) enum TextFn {
 impl TextFn {
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name.to_ascii_lowercase().as_str() {
+            "md5" => Self::Md5(Md5Format::Hex),
+            "md5_number" => Self::Md5(Md5Format::Number),
+            "md5_number_upper" => Self::Md5(Md5Format::Upper),
+            "md5_number_lower" => Self::Md5(Md5Format::Lower),
             "prefix" | "starts_with" => Self::Prefix,
             "suffix" | "ends_with" => Self::Suffix,
             "contains" => Self::Contains,
@@ -46,7 +83,7 @@ impl TextFn {
 
     pub fn arity(self) -> usize {
         match self {
-            Self::Length | Self::BitLength | Self::Upper | Self::Lower => 1,
+            Self::Md5(_) | Self::Length | Self::BitLength | Self::Upper | Self::Lower => 1,
             Self::Replace => 3,
             _ => 2,
         }
@@ -54,6 +91,8 @@ impl TextFn {
 
     pub fn ty(self) -> Type {
         match self {
+            Self::Md5(Md5Format::Number) => Type::UHugeInt,
+            Self::Md5(Md5Format::Upper | Md5Format::Lower) => Type::UBigInt,
             Self::Prefix | Self::Suffix | Self::Contains => Type::Bool,
             Self::Instr | Self::Length | Self::BitLength => Type::BigInt,
             _ => Type::Text,
@@ -61,7 +100,11 @@ impl TextFn {
     }
 
     pub fn check_type(self, i: usize, ty: Type) -> Result<()> {
-        let valid = if matches!(self, Self::Repeat) && i == 1 {
+        let valid = if matches!(self, Self::Concat) {
+            true
+        } else if matches!(self, Self::Md5(_)) {
+            matches!(ty, Type::Text | Type::Blob)
+        } else if matches!(self, Self::Repeat) && i == 1 {
             ty.integer() && ty != Type::HugeInt
         } else {
             ty == Type::Text
@@ -75,16 +118,18 @@ impl TextFn {
 
     pub fn eval(self, args: &[Expr], row: &[Value]) -> Result<Value> {
         use Value::{BigInt, Bool, Null, Text};
-        if matches!(self, Self::Length | Self::BitLength) {
+        if matches!(self, Self::Md5(_) | Self::Length | Self::BitLength) {
             let value = match &args[0] {
                 Expr::Slot(i) => &row[*i],
                 Expr::Literal(v) => v,
                 arg => &arg.eval(row)?,
             };
-            return match value {
-                Null => Ok(Null),
-                Text(s) if matches!(self, Self::Length) => Ok(BigInt(s.chars().count() as i64)),
-                Text(s) => Ok(BigInt(s.len() as i64 * 8)),
+            return match (self, value) {
+                (_, Null) => Ok(Null),
+                (Self::Md5(format), Text(s)) => Ok(format.digest(s.as_bytes())),
+                (Self::Md5(format), Value::Blob(bytes)) => Ok(format.digest(bytes)),
+                (Self::Length, Text(s)) => Ok(BigInt(s.chars().count() as i64)),
+                (Self::BitLength, Text(s)) => Ok(BigInt(s.len() as i64 * 8)),
                 _ => Err(format!("invalid arguments to {self:?}").into()),
             };
         }
@@ -125,6 +170,13 @@ impl TextFn {
                 s.push_str(&pattern);
                 Text(s)
             }
+            (Self::Concat, [Value::Blob(a), Value::Blob(b), _]) => {
+                if a.len() + b.len() > MAX_BYTES {
+                    return Err("concatenation result too large".into());
+                }
+                Value::Blob([a, b].concat().into())
+            }
+            (Self::Concat, [a, b, _]) => Text(format!("{a}{b}")),
             (Self::Replace, [Text(s), Text(pattern), Text(replacement)]) => {
                 if pattern.is_empty() {
                     return Ok(Text(s));

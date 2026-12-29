@@ -6,6 +6,7 @@ use std::fmt;
 pub(crate) enum Type {
     Null,
     Mixed,
+    MixedWithBlob,
     Bool,
     // Each integer family is ordered by width for common type inference.
     TinyInt,
@@ -21,9 +22,13 @@ pub(crate) enum Type {
     Float,
     Double,
     Text,
+    Blob,
     TextList,
 }
 impl Type {
+    pub fn is_mixed(self) -> bool {
+        matches!(self, Self::Mixed | Self::MixedWithBlob)
+    }
     pub fn storage_name(self) -> &'static str {
         match self {
             Self::TinyInt => "INT8",
@@ -58,6 +63,9 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
+            (Self::Blob | Self::MixedWithBlob, _) | (_, Self::Blob | Self::MixedWithBlob) => {
+                Self::MixedWithBlob
+            }
             (a, b) if a.integer() && b.integer() => {
                 if a.unsigned() == b.unsigned() {
                     return a.max(b);
@@ -96,6 +104,7 @@ impl Type {
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
             "double" | "float8" => Ok(Self::Double),
+            "blob" | "bytea" => Ok(Self::Blob),
             "varchar" | "text" | "string" => Ok(Self::Text),
             _ => Err(format!("unsupported type {s}").into()),
         }
@@ -118,6 +127,7 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
+    Blob(Box<[u8]>),
     TextList(Vec<Option<String>>),
 }
 impl fmt::Display for Value {
@@ -138,6 +148,16 @@ impl fmt::Display for Value {
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
+            Self::Blob(bytes) => {
+                for &b in bytes {
+                    if (32..127).contains(&b) && !matches!(b, b'\\' | b'\'' | b'"') {
+                        write!(f, "{}", char::from(b))?;
+                    } else {
+                        write!(f, "\\x{b:02X}")?;
+                    }
+                }
+                Ok(())
+            }
             Self::TextList(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -180,6 +200,7 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
+            Self::Blob(_) => Type::Blob,
             Self::TextList(_) => Type::TextList,
         }
     }
@@ -272,6 +293,12 @@ impl Value {
         }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
+        }
+        if t == Type::Blob {
+            return match self {
+                Self::Text(s) => Ok(Self::Blob(super::blob::parse(&s)?)),
+                _ => Err("expected string for BLOB cast".into()),
+            };
         }
         if let Self::Text(s) = &self {
             let s = s.trim();
@@ -419,6 +446,7 @@ impl Value {
         }
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
+            (Self::Blob(a), Self::Blob(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
                 let (a, b) = (self.real()?, other.real()?);
@@ -434,7 +462,11 @@ impl Value {
             return Ok(Self::Null);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = self.compare(r)?;
+            let ord = match (self, r) {
+                (Self::Blob(a), Self::Text(b)) => a.cmp(&super::blob::parse(b)?),
+                (Self::Text(a), Self::Blob(b)) => super::blob::parse(a)?.cmp(b),
+                _ => self.compare(r)?,
+            };
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),
