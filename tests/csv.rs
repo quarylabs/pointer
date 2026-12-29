@@ -5,6 +5,21 @@ fn csv(text: &'static str) -> Session {
 }
 
 #[test]
+fn skipped_ctas_binds_declared_columns_without_converting_csv_rows() {
+    let mut db = csv("bad\n");
+    db.execute_one("create table t(i int)").unwrap();
+    let source = "read_csv('test', columns={'i':'int'}, auto_detect=false)";
+    let skipped = "create table if not exists t as select";
+    db.execute_one(&format!("{skipped} i from {source}"))
+        .unwrap();
+    assert!(
+        db.execute_one(&format!("{skipped} missing from {source}"))
+            .is_err()
+    );
+    assert!(db.execute_one(&format!("from {source}")).is_err());
+}
+
+#[test]
 fn temporary_databases_keep_the_host_reader_across_restart() {
     let sql = "from read_csv('test') select distinct id where id > 1";
     let mut db = csv("id\n1\n2\n2").load_temporary().unwrap();

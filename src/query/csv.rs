@@ -168,9 +168,23 @@ impl Scan {
         Ok((leading_blanks, records))
     }
 
+    fn declared_schema(&self) -> Table {
+        let (names, types) = self.columns.iter().cloned().unzip();
+        Table {
+            types,
+            data: Output {
+                names,
+                rows: vec![],
+            },
+        }
+    }
+
     pub(super) fn read(&self, catalog: &Catalog) -> Result<Table> {
         let reader = catalog.csv.as_ref().ok_or("CSV fixtures disabled")?;
         let input = reader(&self.path)?;
+        if catalog.schema_only && !self.columns.is_empty() {
+            return Ok(self.declared_schema());
+        }
         let input = input.strip_prefix('\u{feff}').unwrap_or(&input);
         if input.contains('\0') {
             return Err("invalid CSV text".into());
@@ -187,14 +201,7 @@ impl Scan {
         let delim = self.delimiter.unwrap_or_else(|| detect_delimiter(input));
         let (leading_blanks, records) = self.records(input, delim)?;
         if records.is_empty() && !self.columns.is_empty() && self.header != Some(true) {
-            let (names, types) = self.columns.iter().cloned().unzip();
-            return Ok(Table {
-                types,
-                data: Output {
-                    names,
-                    rows: vec![],
-                },
-            });
+            return Ok(self.declared_schema());
         }
         // Leading empty lines in a one-column file are data only without a header.
         let first = records
