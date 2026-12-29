@@ -376,3 +376,27 @@ fn boolean_membership_does_not_trim_string_literals() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn boolean_float_membership_requires_explicit_cast_for_typed_inputs() {
+    let mut db = Session::default();
+    for sql in [
+        "select true in (select 1::double)",
+        "select true in (select 1::float)",
+        "select 1::double in (select true)",
+        "select 1::float in (select true)",
+        "select null::boolean in (select null::float where false)",
+        "select true in [1::float]",
+        "select 1::float in [true]",
+        "select true in [true, 1::double]",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    let out = db
+        .execute_one(
+            "select true in (1::float), 1::double in (true), true in (select 1),
+                1::double in (select true union all select 1::double)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true); 4]]);
+}
