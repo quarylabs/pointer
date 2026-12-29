@@ -157,6 +157,11 @@ fn order_duplicates_large_numbers_and_scalar_casts() {
 
 #[test]
 fn mixed_sort_checks_every_string_against_json() {
+    let window = "select rank() over (order by j) from (values ('1'),(json '2'),('bad')) t(j)";
+    assert_eq!(
+        Session::default().execute_one(window).unwrap_err(),
+        "Malformed JSON"
+    );
     for suffix in ["", " limit 1"] {
         let sql = format!("values ('1'),(json '2'),('not-json') order by 1{suffix}");
         assert!(Session::default().execute_one(&sql).is_err());

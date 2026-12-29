@@ -219,10 +219,7 @@ impl Window {
                 .iter()
                 .map(|row| key.column.eval(row))
                 .collect::<Result<Vec<_>>>()?;
-            let mut sample = None;
-            for value in values.iter().filter(|v| **v != Value::Null) {
-                value.compare(sample.get_or_insert(value))?;
-            }
+            super::validate_sort_values(values.iter())?;
             let ty = key.column.ty(columns);
             keys.push((key, values, ty));
         }
