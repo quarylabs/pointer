@@ -36,6 +36,72 @@ fn ordered_typed_storage_and_atomic_insert() {
 }
 
 #[test]
+fn projections_preserve_order_and_nested_elements() {
+    assert_eq!(
+        row("select map_keys(m), map_values(m), map_values(m)[1]
+             from (select map([3,1,2], ['x',null,'x']) as m) t"),
+        ["[3, 1, 2]", "[x, NULL, x]", "x"]
+    );
+    assert_eq!(
+        row("select map_keys(m), map_values(m)
+             from (select map([[2,null],[1]], [map(),map([1],[2])]) as m) t"),
+        ["[[2, NULL], [1]]", "[{}, {1=2}]"]
+    );
+}
+
+#[test]
+fn projections_distinguish_empty_and_null_maps() {
+    assert_eq!(
+        row(
+            "select map_keys(null::map(text,bigint)), map_values(null::map(text,bigint)),
+             typeof(map_keys(null::map(text,bigint))), typeof(map_values(null::map(text,bigint)))"
+        ),
+        ["NULL", "NULL", "VARCHAR[]", "BIGINT[]"]
+    );
+    assert_eq!(
+        row("select map_keys(map()), map_values(map([],[])),
+             map_keys(null), map_values(null),
+             typeof(map_keys(null)), typeof(map_values(null))"),
+        ["[]", "[]", "NULL", "NULL", r#""NULL"[]"#, r#""NULL"[]"#]
+    );
+    let mut db = Session::default();
+    db.execute_one("create table t(m map(text,bigint))")
+        .unwrap();
+    db.execute_one("insert into t values (map()), (null), (map(['a'],[null]))")
+        .unwrap();
+    let out = db
+        .execute_one(
+            "select map_keys(m), map_values(m), typeof(map_keys(m)), typeof(map_values(m)) from t",
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 3);
+    for (r, (keys, values)) in
+        out.rows
+            .iter()
+            .zip([("[]", "[]"), ("NULL", "NULL"), ("[a]", "[NULL]")])
+    {
+        assert_eq!(
+            r.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [keys, values, "VARCHAR[]", "BIGINT[]"]
+        );
+    }
+}
+
+#[test]
+fn projections_require_one_map_at_bind_time() {
+    for expr in [
+        "map_keys(1)",
+        "map_values([])",
+        "map_keys()",
+        "map_values(map(),map())",
+        "map_keys(null::integer)",
+    ] {
+        let sql = format!("select {expr} where false");
+        assert!(Session::default().execute_one(&sql).is_err(), "{expr}");
+    }
+}
+
+#[test]
 fn entries_use_field_positions_and_row_local_keys() {
     let mut db = Session::default();
     db.execute_one("create table t(xs struct(b int, a varchar)[])")

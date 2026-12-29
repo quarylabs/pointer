@@ -178,6 +178,8 @@ impl Expr {
                     Pack => "list_value",
                     Map => "map",
                     MapFromEntries => "map_from_entries",
+                    MapKeys => "map_keys",
+                    MapValues => "map_values",
                     Extract => "list_extract",
                     Slice {
                         open_start,
