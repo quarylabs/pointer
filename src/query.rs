@@ -2,6 +2,7 @@ mod constraint;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
+mod pattern;
 mod reduction;
 mod storage;
 mod window;
@@ -751,11 +752,12 @@ impl Source {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
-            Relation::Derived(_) => None,
+            Relation::Derived(_) | Relation::Pattern(..) => None,
         })
     }
 }
 enum Relation {
+    Pattern(Box<Source>, Box<pattern::Pattern>),
     Table(String),
     Derived(Query),
     DatabaseSize,
@@ -1370,6 +1372,17 @@ impl Parser {
         } else {
             Relation::Table(self.ident()?)
         };
+        let input = self.aliased_source(relation)?;
+        if self.function("match_recognize") {
+            let pattern = self
+                .row_pattern()
+                .map_err(|e| format!("unsupported MATCH_RECOGNIZE clause: {e}"))?;
+            self.aliased_source(Relation::Pattern(Box::new(input), Box::new(pattern)))
+        } else {
+            Ok(input)
+        }
+    }
+    fn aliased_source(&mut self, relation: Relation) -> Result<Source> {
         let alias = self.table_alias()?;
         let mut columns = vec![];
         if alias.is_some() && self.eat(Token::LParen) {
@@ -1996,6 +2009,10 @@ impl Catalog {
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
+            Relation::Pattern(input, pattern) => {
+                let input = self.scan(*input, &mut None)?;
+                Cow::Owned(pattern.run(input)?)
+            }
             Relation::Table(n) => Cow::Borrowed(
                 &self
                     .tables
