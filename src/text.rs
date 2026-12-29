@@ -73,6 +73,14 @@ impl TextFn {
         }
     }
 
+    pub fn measure(self, text: &str) -> i64 {
+        match self {
+            Self::Length => text.chars().count() as i64,
+            Self::BitLength => text.len() as i64 * 8,
+            _ => unreachable!(),
+        }
+    }
+
     pub fn eval(self, args: &[Expr], row: &[Value]) -> Result<Value> {
         use Value::{BigInt, Bool, Null, Text};
         if matches!(self, Self::Length | Self::BitLength) {
@@ -83,8 +91,7 @@ impl TextFn {
             };
             return match value {
                 Null => Ok(Null),
-                Text(s) if matches!(self, Self::Length) => Ok(BigInt(s.chars().count() as i64)),
-                Text(s) => Ok(BigInt(s.len() as i64 * 8)),
+                Text(s) => Ok(BigInt(self.measure(s))),
                 _ => Err(format!("invalid arguments to {self:?}")),
             };
         }
