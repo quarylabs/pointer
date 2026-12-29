@@ -137,8 +137,10 @@ fn mixed_scalar_and_exists_inputs_are_coerced_before_sorting() {
 fn skipped_create_binds_exists_without_evaluating_it() {
     let mut db = Session::default();
     db.execute("create table t(i int)").unwrap();
-    db.execute_one("create table if not exists t as select exists(select cast('bad' as int))")
-        .unwrap();
+    db.execute_one(
+        "create table if not exists t as select exists(select 1 where cast('bad' as int)=0)",
+    )
+    .unwrap();
     assert!(
         db.execute_one("create table if not exists t as select exists(select missing)",)
             .is_err()
@@ -249,6 +251,21 @@ fn nested_scopes_shadow_columns_and_aliases_independently() {
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
+}
+
+#[test]
+fn correlated_exists_skips_projected_scalar_cardinality_checks() {
+    let rows = Session::default()
+        .execute_one(
+            "select i, exists(select (select 1 union all select 2) where i=1)
+             from range(2) t(i) order by i",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [vec![BigInt(0), Bool(false)], vec![BigInt(1), Bool(true)]]
+    );
 }
 
 #[test]
@@ -415,4 +432,74 @@ fn scalar_first_list_item_is_not_a_grouped_query() {
         .execute_one("select 2 in ((select 1), 2), 3 in (((select 1) + 2), 4)")
         .unwrap();
     assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+}
+
+#[test]
+fn scalar_execution_waits_for_the_selected_branch() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select case when false then (select 1 union all select 2) else 1 end,
+                if(false, (select cast('bad' as int)), 2),
+                if(1=1, 3, (select 1 union all select 2)),
+                case 1 when 1 then 4 else (select (select 1 union all select 2)) end",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(1), Int(2), Int(3), Int(4)]]);
+    assert!(
+        db.execute_one(
+            "select case when i=1 then (select 1 union all select 2) else 1 end from range(2) t(i)"
+        )
+        .unwrap_err()
+        .contains("More than one row returned")
+    );
+    for sql in [
+        "select if(false, (select missing), 1)",
+        "select coalesce(3, (select 1 union all select 2))",
+        "select if(false, (select 1 where cast('bad' as int)>0), 1)",
+        "select case when false then (select 1, 2) else 1 end",
+        "select coalesce(1, (select i from missing))",
+        "select exists(select missing)",
+        "select exists(select (select 1,2))",
+        "select exists(select 1 where missing)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn exists_skips_only_unused_projections() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select exists(select cast('bad' as int)),
+                exists(select cast('bad' as int) where false),
+                exists(select sum(cast('bad' as int))),
+                exists(select (select 1 union all select 2)),
+                exists(select 1, cast('bad' as int) order by 1),
+                exists(select cast('bad' as int) from range(2) offset 1),
+                exists(select cast('bad' as int) from range(2) qualify row_number() over()=1)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Bool(true),
+            Bool(false),
+            Bool(true),
+            Bool(true),
+            Bool(true),
+            Bool(true),
+            Bool(true)
+        ]]
+    );
+    for sql in [
+        "select exists(select 1 where cast('bad' as int)=0)",
+        "select exists(select cast('bad' as int) order by 1)",
+        "select exists(select distinct cast('bad' as int))",
+        "select exists(select cast('bad' as int) as n from range(2) qualify row_number() over()=1 and n=1)",
+        "select exists(select 1 where (select 1 union all select 2)=1)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
 }
