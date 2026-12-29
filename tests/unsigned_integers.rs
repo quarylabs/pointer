@@ -93,6 +93,12 @@ fn unsigned_casts_check_both_ends_and_preserve_exact_integers() {
 fn arithmetic_widens_mixed_types_and_checks_unsigned_results() {
     let mut db = Session::default();
     assert_eq!(
+        db.execute_one("select 255::utinyint + 1::smallint, 1::bigint + 255::utinyint")
+            .unwrap()
+            .rows,
+        [vec![SmallInt(256), BigInt(256)]]
+    );
+    assert_eq!(
         db.execute_one(
             "select 1::utinyint + 254, 1::utinyint + 1::tinyint,
         1::uinteger + 1::integer, 1::ubigint + -1, 1::uhugeint + -1,
@@ -164,6 +170,15 @@ fn mixed_unsigned_derived_columns_use_double_before_arithmetic() {
 #[test]
 fn unsigned_literals_and_distinct_sums_keep_their_bound_types() {
     let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select avg(x) from (values
+             (340282366920938463463374607431768211455::uhugeint),(1::uhugeint)) t(x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Real((1_u128 << 127) as f64)]]
+    );
     assert_eq!(
         db.execute_one(
             "select typeof(x), typeof(case when true then x else 0 end),
