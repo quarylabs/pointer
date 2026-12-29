@@ -167,3 +167,33 @@ fn typeof_checks_group_keys_without_evaluating_its_argument() {
         [vec![Text("INTEGER".into())]]
     );
 }
+
+#[test]
+fn numeric_qualify_alias_and_hidden_sort_key_keep_distinct_slots() {
+    let out = Session::default()
+        .execute_one(
+            "select floor(i) as f from range(4) t(i)
+         qualify sign(f)=1 and row_number() over (order by i)<=3
+         order by i desc limit 2",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["f"]);
+    assert_eq!(out.rows, [vec![Real(2.)], vec![Real(1.)]]);
+}
+
+#[test]
+fn describe_retains_numeric_defaults_and_typeof_handles_lists() {
+    let mut db = Session::default();
+    db.execute_one("create table d(x varchar default typeof(2), y int default 4!)")
+        .unwrap();
+    let rows = db.execute_one("describe d").unwrap().rows;
+    assert_eq!(rows[0][4], Text("typeof(2)".into()));
+    assert_eq!(rows[1][4], Text("factorial(4)".into()));
+    let out = db
+        .execute_one("select typeof(regexp_extract_all('a','a')), typeof(null)")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Text("VARCHAR[]".into()), Text("\"NULL\"".into())]]
+    );
+}

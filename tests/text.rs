@@ -1,7 +1,36 @@
 use pointer::{Session, Value::*};
 
 #[test]
-fn untyped_null_concat_allows_numeric_fallbacks() {
+fn text_calls_bind_qualify_aliases_and_narrow_counts() {
+    let result = Session::default()
+        .execute_one(
+            "select s as label, concat(null,s,1::smallint) as tag
+             from (values ('a'), ('b'), (null)) t(s)
+             qualify row_number() over () > 0 and repeat(label,2::tinyint) = 'aa'",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Text("a".into()), Text("a1".into())]]);
+}
+
+#[test]
+fn describe_keeps_text_default_expression() {
+    let mut db = Session::default();
+    db.execute_one("create table t(s varchar default (upper('abc') || '!'))")
+        .unwrap();
+    let result = db.execute_one("describe t").unwrap();
+    assert_eq!(result.rows[0][4], Text("(upper('abc') || '!')".into()));
+}
+
+#[test]
+fn null_length_keeps_bigint_width_in_conditionals() {
+    let result = Session::default()
+        .execute_one("select coalesce(upper(null), length(null), 2147483647) + 1")
+        .unwrap();
+    assert_eq!(result.rows, [vec![BigInt(2147483648)]]);
+}
+
+#[test]
+fn null_concat_allows_numeric_fallbacks() {
     let mut db = Session::default();
     let result = db
         .execute_one(
@@ -9,10 +38,11 @@ fn untyped_null_concat_allows_numeric_fallbacks() {
         )
         .unwrap();
     assert_eq!(result.rows, [vec![Int(42), Int(1), Int(2)]]);
-    assert!(
-        db.execute_one("select coalesce(null::varchar || 'z', 42)")
-            .is_err()
-    );
+    let typed = db
+        .execute_one("select coalesce(null::varchar || 'z', 42), ifnull(upper(null), 1::tinyint)")
+        .unwrap();
+    assert_eq!(typed.rows, [vec![Int(42), TinyInt(1)]]);
+    assert!(db.execute_one("select coalesce('a' || 'z', 42)").is_err());
 }
 
 #[test]
@@ -46,7 +76,7 @@ fn strict_text_calls_propagate_null_unlike_concat() {
         .execute_one(
             "select upper(null), starts_with(null,''), instr('x',null),
          null || 'x', concat(null,'x'), replace('aaa','aa','b'),
-         replace('abc','','x'), repeat('abc',-1), ucase('é') || lcase('Ö')",
+         replace('abc','','x'), repeat('abc',-1), ucase('é') || lcase('Ö'), repeat('x','2')",
         )
         .unwrap();
     assert_eq!(
@@ -60,7 +90,8 @@ fn strict_text_calls_propagate_null_unlike_concat() {
             Text("ba".into()),
             Text("abc".into()),
             Text(String::new()),
-            Text("Éö".into())
+            Text("Éö".into()),
+            Text("xx".into())
         ]]
     );
 }
@@ -84,7 +115,8 @@ fn calls_bind_columns_and_preserve_output_types() {
         "select contains(null,null)",
         "select position('a','b')",
         "select replace('x','y')",
-        "select repeat('x','2')",
+        "select repeat('x','2'::varchar)",
+        "select repeat('x',2::hugeint)",
         "select repeat('xy',9223372036854775807)",
         "select replace('aaa','a',repeat('x',6000000))",
     ] {

@@ -2,6 +2,16 @@ use super::{Expr, Result, Type, Value};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
+impl Expr {
+    pub(super) fn can_fold_text_null(&self) -> bool {
+        matches!(self, Self::TextCall(function, args) if function.ty() != Type::BigInt && args.iter().any(|arg| match arg {
+            Self::Literal(Value::Null) => true,
+            Self::Cast(inner, _) => matches!(**inner, Self::Literal(Value::Null)),
+            _ => false,
+        }))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum TextFn {
     Prefix,
@@ -52,7 +62,7 @@ impl TextFn {
 
     pub fn check_type(self, i: usize, ty: Type) -> Result<()> {
         let valid = if matches!(self, Self::Repeat) && i == 1 {
-            ty.integer()
+            ty.integer() && ty != Type::HugeInt
         } else {
             ty == Type::Text
         };
@@ -65,6 +75,19 @@ impl TextFn {
 
     pub fn eval(self, args: &[Expr], row: &[Value]) -> Result<Value> {
         use Value::{BigInt, Bool, Null, Text};
+        if matches!(self, Self::Length | Self::BitLength) {
+            let value = match &args[0] {
+                Expr::Slot(i) => &row[*i],
+                Expr::Literal(v) => v,
+                arg => &arg.eval(row)?,
+            };
+            return match value {
+                Null => Ok(Null),
+                Text(s) if matches!(self, Self::Length) => Ok(BigInt(s.chars().count() as i64)),
+                Text(s) => Ok(BigInt(s.len() as i64 * 8)),
+                _ => Err(format!("invalid arguments to {self:?}").into()),
+            };
+        }
         let mut values = [Null, Null, Null];
         for (i, arg) in args.iter().enumerate() {
             values[i] = arg.eval(row)?;
@@ -73,8 +96,6 @@ impl TextFn {
             }
         }
         Ok(match (self, values) {
-            (Self::Length, [Text(s), ..]) => BigInt(s.chars().count() as i64),
-            (Self::BitLength, [Text(s), ..]) => BigInt(s.len() as i64 * 8),
             (Self::Upper, [Text(s), ..]) => Text(s.to_uppercase()),
             (Self::Lower, [Text(s), ..]) => Text(s.to_lowercase()),
             (Self::Repeat, [Text(s), count, _]) => {
