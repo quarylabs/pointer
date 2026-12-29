@@ -278,3 +278,14 @@ fn untyped_null_field_replays_in_described_default() {
     let sql = db.execute_one("describe t").unwrap().rows[0][4].to_string();
     assert_eq!(row(&format!("select {sql}")), ["{'x': NULL}"]);
 }
+
+#[test]
+fn typed_null_variable_keeps_schema_for_field_default() {
+    let mut db = Session::default();
+    db.execute("set variable n=null::struct(x int); create table t(x int default struct_extract(getvariable('n'),'x'))").unwrap();
+    let sql = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(
+        row(&format!("select {sql}, typeof({sql})")),
+        ["NULL", "INTEGER"]
+    );
+}
