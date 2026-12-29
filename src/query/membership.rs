@@ -29,7 +29,14 @@ impl Input {
                 .map_err(|_| "repeated EXISTS input".into());
         }
         let table = if self.unused {
-            catalog.query_for_destination(self.query, Destination::Exists(vec![]), None)?
+            catalog.query_for_destination(
+                self.query,
+                Destination::Exists {
+                    keys: vec![],
+                    needs_order: true,
+                },
+                None,
+            )?
         } else {
             catalog.query(self.query)?
         };
@@ -293,7 +300,7 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
+    pub(crate) fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
         self.probe.slots_match(allowed)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
@@ -458,7 +465,14 @@ impl Prepared {
             _ => false,
         };
         if !plain_select || !query.order.is_empty() || query.offset.is_some() {
-            let table = catalog.query_for_destination(query, Destination::Exists(vec![]), None)?;
+            let table = catalog.query_for_destination(
+                query,
+                Destination::Exists {
+                    keys: vec![],
+                    needs_order: true,
+                },
+                None,
+            )?;
             return Ok(Self::Constant(!table.data.rows.is_empty()));
         }
         for mut input in query.inputs {
@@ -573,7 +587,7 @@ impl Probe {
         self.filter
             .iter()
             .chain(&self.projection)
-            .all(|x| x.slots_match(&|i| i < self.width || allowed(i - self.width)))
+            .all(|x| x.slots_match(Some(&|i| i < self.width || allowed(i - self.width))))
     }
 
     fn matches(&self, row: &[Value]) -> Result<bool> {
