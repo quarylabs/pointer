@@ -132,6 +132,14 @@ impl Value {
                 .map_err(|_| "invalid or out of range integer".into())
         }
     }
+    pub(crate) fn implicit_int(&self) -> Option<i32> {
+        match self {
+            Self::TinyInt(n) => Some((*n).into()),
+            Self::SmallInt(n) => Some((*n).into()),
+            Self::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
     pub(crate) fn integer(&self) -> Option<i128> {
         match self {
             Self::TinyInt(n) => Some((*n).into()),
