@@ -117,7 +117,7 @@ impl Parser {
                 self.tokens.next();
                 Expr::Literal(value)
             } else {
-                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+                Expr::Neg(Box::new(self.expr(8, depth + 1)?))
             }
         } else if self.keyword("case") {
             self.case_expr(depth + 1)?
@@ -155,6 +155,13 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
+        } else if self.function("xor") {
+            let left = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let right = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            // Use sqlparser's XOR token internally; DuckDB has no infix #.
+            Expr::Binary(Box::new(left), Token::Sharp, Box::new(right))
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -232,8 +239,9 @@ impl Parser {
             } else {
                 let prec = match self.peek() {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
-                    Token::Plus | Token::Minus => 5,
-                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
+                    Token::ShiftLeft | Token::ShiftRight | Token::Ampersand | Token::Pipe => 5,
+                    Token::Plus | Token::Minus => 6,
+                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 7,
                     _ => break,
                 };
                 if prec < min {
@@ -484,11 +492,21 @@ impl Expr {
             Self::Binary(l, op, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
+                let bitwise = value::is_bitwise(op);
+                if bitwise
+                    && [l.ty(columns), r.ty(columns)]
+                        .iter()
+                        .any(|t| !t.integer() && *t != Type::Null)
+                {
+                    return Err("bitwise operations require integers".into());
+                }
                 // A fitting integer literal takes the other operand's narrow width.
-                if matches!(
-                    op,
-                    Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
-                ) {
+                if bitwise
+                    || matches!(
+                        op,
+                        Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
+                    )
+                {
                     l.bind_integer_literal(r, columns);
                     r.bind_integer_literal(l, columns);
                 }
