@@ -22,6 +22,23 @@ pub(crate) struct Input {
 }
 
 impl Input {
+    // DuckDB can inline arithmetic from a single dummy row into COALESCE.
+    // Cast projections and relational inputs still execute independently.
+    pub(crate) fn prune_coalesce_projection(&mut self) {
+        use super::{Item, Term};
+        let q = &self.query;
+        if matches!(self.target, Target::Scalar(_))
+            && q.order.is_empty()
+            && q.offset.is_none()
+            && matches!(q.terms.as_slice(), [Term::Select {
+                distinct: false, sources, items, filter: None, group: None, qualify: None,
+            }] if sources.is_empty() && matches!(items.as_slice(),
+                [Item::Expression(Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_), _)]))
+        {
+            self.unused = true;
+        }
+    }
+
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
         if let Target::Exists(cell) = self.target {
             return cell
