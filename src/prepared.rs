@@ -10,6 +10,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
+    pub(super) returning_lookup_start: usize,
     pub(super) returning_parameter: bool,
     highest_position: usize,
     slots: HashMap<String, Slot>,
@@ -20,6 +21,8 @@ pub(super) struct InsertReturning {
     alias: Option<String>,
     items: Vec<Returning>,
     has_parameter: bool,
+    threads: Option<Arc<OnceLock<i32>>>,
+    lookups: Vec<Lookup>,
 }
 
 pub(super) enum Action {
@@ -112,15 +115,14 @@ impl Parser {
             let returning = match command {
                 Command::Sql(
                     SqlAction::Statement(Statement::Insert(table, _, _, alias, _, items)),
+                    threads,
                     _,
-                    _,
-                    lookups,
+                    mut lookups,
                 ) if !items.is_empty() => {
-                    // Conditional binding needs types. Don't evaluate lookups until EXECUTE.
-                    for lookup in lookups {
-                        lookup.bind_as_null();
-                    }
                     Some(Box::new(InsertReturning {
+                        threads,
+                        // Source and conflict lookups can still depend on EXECUTE arguments.
+                        lookups: lookups.split_off(params.returning_lookup_start),
                         table,
                         alias,
                         items,
@@ -170,13 +172,23 @@ impl Session {
         match action {
             Action::Prepare(name, template, returning) => {
                 if let Some(insert) = returning {
+                    let insert = *insert;
+                    if insert.has_parameter {
+                        return Err("Unexpected prepared parameter. This type of statement can't be prepared!".into());
+                    }
+                    if let Some(value) = insert.threads {
+                        value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                    }
+                    self.resolve_variables(insert.lookups)?;
                     self.with_catalog(true, |catalog, _| {
-                        let table = catalog.tables.get(&insert.table)
+                        let table = catalog
+                            .tables
+                            .get(&insert.table)
                             .ok_or_else(|| format!("unknown table {}", insert.table))?;
-                        if insert.has_parameter {
-                            return Err("Unexpected prepared parameter. This type of statement can't be prepared!".into());
-                        }
-                        table.bind_returning(insert.alias.as_deref().unwrap_or(&insert.table), insert.items)
+                        table.bind_returning(
+                            insert.alias.as_deref().unwrap_or(&insert.table),
+                            insert.items,
+                        )
                     })?;
                 }
                 self.prepared.insert(name, template);

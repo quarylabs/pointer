@@ -165,6 +165,8 @@ fn insert_returning_binds_before_registration_without_running_the_insert() {
         "a.i",
         "a.*",
         "missing",
+        "getvariable(missing)",
+        "getvariable(12)",
         "case when true then i else a.i end",
     ] {
         let sql = format!("prepare p as insert into t as a values (1) returning {expr}");
@@ -240,12 +242,12 @@ fn insert_returning_uses_fresh_variable_values_at_execute() {
     let mut db = Session::default();
     db.execute(
         "create table t(i integer);
-         prepare p as insert into t values ($x) returning coalesce(i, getvariable('fallback'));
+         prepare p as insert into t values (getvariable($x)) returning coalesce(i, getvariable('fallback'));
          set variable fallback = 7",
     )
     .unwrap();
     assert_eq!(
-        db.execute_one("execute p(x := null)").unwrap().rows,
+        db.execute_one("execute p(x := 'absent')").unwrap().rows,
         [[Int(7)]]
     );
 }

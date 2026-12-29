@@ -967,6 +967,7 @@ impl Parser {
             if self.at_keyword(0, "returning")
                 && let Some(params) = &mut self.parameters
             {
+                params.returning_lookup_start = self.lookups.len();
                 // RETURNING ends the single-statement template. Count repeated slots too.
                 params.returning_parameter = self
                     .tokens
