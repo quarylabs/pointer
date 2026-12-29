@@ -271,6 +271,11 @@ fn oversized_filtered_snapshot_keeps_order_counts_and_guards() {
         .rows,
         [vec![BigInt(1_090_000)]]
     );
+    db.execute("create table saved as select i as n from u; drop table u; create table u as select * from saved a(i); drop table saved").unwrap();
+    assert!(
+        db.execute_one("create table bad as select case when i=0 then null else i end from u")
+            .is_err()
+    );
     db.execute_one("drop table t").unwrap();
     let mut db = db.restart().unwrap();
     assert_eq!(

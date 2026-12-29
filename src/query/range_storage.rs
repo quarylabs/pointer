@@ -157,7 +157,7 @@ impl Catalog {
                 )
             }
             Relation::Table(name) => {
-                let Some(stored) = self.tables.get(name).filter(|t| t.range_batch().is_some())
+                let Some(stored) = self.tables.get(name).filter(|t| t.range_parts().is_some())
                 else {
                     return Ok(None);
                 };
@@ -179,7 +179,7 @@ impl Catalog {
                     Expr::Slot(0) => (alias.clone().unwrap_or(column), batch),
                     Expr::Case(case) if let Some(filter) = case.null_mask() => {
                         let Batch::Range(range) = &*batch else {
-                            unreachable!()
+                            return Err("cross product limit".into());
                         };
                         (
                             alias.clone().unwrap_or_else(|| "expr0".into()),
