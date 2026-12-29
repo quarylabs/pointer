@@ -199,22 +199,27 @@ pub(super) struct Query {
 #[derive(Clone)]
 enum RowCount {
     Literal(usize),
-    Expression(Box<Expr>),
+    Expression(Box<(Expr, Vec<membership::Input>)>),
 }
 
 impl RowCount {
-    fn count(self, null_value: usize, schema_only: bool) -> Result<usize> {
-        match self {
-            Self::Literal(n) => Ok(n),
-            Self::Expression(mut expr) if schema_only => {
-                expr.bind(&[], &[])?;
-                Ok(null_value)
-            }
-            Self::Expression(mut expr) => match expr.eval_constant()?.cast(Type::Int)? {
-                Value::Int(n) if n >= 0 => Ok(n as usize),
-                Value::Null => Ok(null_value),
-                _ => Err("expected nonnegative row count".into()),
-            },
+    fn count(self, null_value: usize, catalog: &Catalog) -> Result<usize> {
+        let expression = match self {
+            Self::Literal(n) => return Ok(n),
+            Self::Expression(expression) => expression,
+        };
+        let (mut expr, inputs) = *expression;
+        for input in inputs {
+            input.materialize(catalog)?;
+        }
+        if catalog.schema_only {
+            expr.bind(&[], &[])?;
+            return Ok(null_value);
+        }
+        match expr.eval_constant()?.cast(Type::Int)? {
+            Value::Int(n) if n >= 0 => Ok(n as usize),
+            Value::Null => Ok(null_value),
+            _ => Err("expected nonnegative row count".into()),
         }
     }
 }
@@ -1216,7 +1221,12 @@ impl Parser {
         {
             self.nonnegative_integer().map(RowCount::Literal)
         } else {
-            self.expr(0, 0).map(Box::new).map(RowCount::Expression)
+            let start = self.inputs.len();
+            let expr = self.expr(0, 0)?;
+            Ok(RowCount::Expression(Box::new((
+                expr,
+                self.inputs.split_off(start),
+            ))))
         }
     }
     fn nonnegative_integer(&mut self) -> Result<usize> {
@@ -1748,22 +1758,19 @@ impl Catalog {
             scope.schema_only = true;
             scope.query_for_destination(q.clone(), defaults, None)?;
         }
-        for input in std::mem::take(&mut q.inputs) {
-            input.materialize(self)?;
-        }
         let limit = q
             .limit
             .take()
-            .map(|n| n.count(usize::MAX, self.schema_only))
+            .map(|n| n.count(usize::MAX, self))
             .transpose()?;
-        let offset = q
-            .offset
-            .take()
-            .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
+        let offset = q.offset.take().map_or(Ok(0), |n| n.count(0, self))?;
         if limit == Some(0) && !self.schema_only {
             let mut scope = self.clone();
             scope.schema_only = true;
             return scope.query_for_destination(q, defaults, outer_aliases);
+        }
+        for input in std::mem::take(&mut q.inputs) {
+            input.materialize(self)?;
         }
         if !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit

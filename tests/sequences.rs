@@ -363,3 +363,18 @@ fn qualify_schema_check_does_not_consume_in_subquery() {
     assert_eq!(output.rows[0][0], BigInt(2));
     scalar(&mut s, "SELECT currval('s')", 2);
 }
+
+#[test]
+fn zero_limit_binds_in_subqueries_without_advancing() {
+    let mut s = Session::default();
+    s.execute("CREATE SEQUENCE s").unwrap();
+    for limit in ["0", "if(1 in (select 1), 0, 1)"] {
+        let sql = format!("select 1 in (select nextval('s')) limit {limit}");
+        assert!(s.execute_one(&sql).unwrap().rows.is_empty());
+    }
+    assert!(
+        s.execute_one("select 1 in (select missing) limit 0")
+            .is_err()
+    );
+    scalar(&mut s, "select nextval('s')", 1);
+}
