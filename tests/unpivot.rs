@@ -255,3 +255,18 @@ fn created_star_disambiguates_retained_names() {
         [vec![Int(1), Int(3)]]
     );
 }
+
+#[test]
+fn created_source_aliases_retain_spelling_for_regex() {
+    for projection in ["*", "jan"] {
+        let mut s = Session::default();
+        s.execute_one(&format!(
+            "CREATE TABLE t AS SELECT {projection} FROM (VALUES(1)) s(Jan)"
+        ))
+        .unwrap();
+        assert_eq!(
+            s.execute_one("UNPIVOT t ON COLUMNS('^Jan$')").unwrap().rows,
+            [vec![Text("Jan".into()), Int(1)]]
+        );
+    }
+}

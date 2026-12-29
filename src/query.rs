@@ -246,7 +246,7 @@ struct SelectContext<'a> {
 enum Destination {
     Result,
     Insert,
-    Unpivot,
+    Declared,
 }
 
 struct SortKey<C = SortColumn> {
@@ -1692,28 +1692,34 @@ impl Catalog {
                 }
                 let expands_star = matches!(q.terms.first(), Some(Term::Select { items, .. })
                     if items.iter().any(|item| matches!(item, Item::Star | Item::QualifiedStar(_))));
-                let aliases = q.declared_aliases(self);
-                let mut table = self.query(q)?;
-                let mut seen = HashSet::new();
-                for col in &table.data.names {
-                    if !expands_star && !seen.insert(col) {
-                        return Err(format!("duplicate column {col}").into());
+                let mut table = if expands_star {
+                    let mut table = self.query_for_destination(q, Destination::Declared)?;
+                    let mut used = HashSet::new();
+                    for name in &mut table.data.names {
+                        *name = unpivot::unique(std::mem::take(name), &mut used);
                     }
-                }
+                    table
+                } else {
+                    let aliases = q.declared_aliases(self);
+                    let mut table = self.query(q)?;
+                    let mut seen = HashSet::new();
+                    for col in &table.data.names {
+                        if !seen.insert(col) {
+                            return Err(format!("duplicate column {col}").into());
+                        }
+                    }
+                    for name in &mut table.data.names {
+                        if let Some(alias) = aliases.get(name) {
+                            name.clone_from(alias);
+                        }
+                    }
+                    table
+                };
                 for ty in &mut table.types {
                     match ty {
                         Type::Null => *ty = Type::Int,
                         Type::Mixed => return Err("unsupported mixed column types".into()),
                         _ => {}
-                    }
-                }
-                let mut used = HashSet::new();
-                for name in &mut table.data.names {
-                    if let Some(alias) = aliases.get(name) {
-                        name.clone_from(alias);
-                    }
-                    if expands_star {
-                        *name = unpivot::unique(std::mem::take(name), &mut used);
                     }
                 }
                 Table::cast_rows(&table.types, &mut table.data.rows)?;
@@ -1798,7 +1804,7 @@ impl Catalog {
 
     fn query_for_destination(&self, mut q: Query, destination: Destination) -> Result<Table> {
         let inserting = destination == Destination::Insert;
-        let preserve_names = destination == Destination::Unpivot;
+        let preserve_names = destination == Destination::Declared;
         let limit = q
             .limit
             .take()
@@ -2077,7 +2083,7 @@ impl Catalog {
             ),
             Relation::Derived(q) => {
                 let destination = if preserve_names {
-                    Destination::Unpivot
+                    Destination::Declared
                 } else {
                     Destination::Result
                 };

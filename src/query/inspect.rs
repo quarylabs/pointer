@@ -10,28 +10,22 @@ impl Query {
         if let Some(Term::Select { items, sources, .. }) = self.terms.first() {
             if let [source] = sources.as_slice()
                 && source.joins.is_empty()
-                && let super::Relation::Table(name, ..) = &source.first.relation
-                && let Some(table) = catalog.tables.get(name)
             {
+                let columns = &source.first.columns;
+                let stored = match &source.first.relation {
+                    super::Relation::Table(name) => {
+                        catalog.tables.get(name).map(|t| t.column_names.as_slice())
+                    }
+                    _ => None,
+                };
                 for item in items {
-                    match item {
-                        Item::Star | Item::QualifiedStar(_) => {
-                            for column in table.column_names.iter().skip(source.first.columns.len())
-                            {
-                                aliases.insert(column.to_ascii_lowercase(), column.clone());
-                            }
-                        }
-                        Item::Expression(Expr::Column(_, name), None) => {
-                            if let Some(column) = table
-                                .column_names
-                                .iter()
-                                .skip(source.first.columns.len())
-                                .find(|n| n.eq_ignore_ascii_case(name))
-                            {
-                                aliases.insert(name.clone(), column.clone());
-                            }
-                        }
-                        _ => {}
+                    if let Item::Expression(Expr::Column(_, name), None) = item
+                        && let Some(column) = columns
+                            .iter()
+                            .chain(stored.unwrap_or_default().iter().skip(columns.len()))
+                            .find(|n| n.eq_ignore_ascii_case(name))
+                    {
+                        aliases.insert(name.clone(), column.clone());
                     }
                 }
             }
