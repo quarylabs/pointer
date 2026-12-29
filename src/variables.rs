@@ -4,6 +4,8 @@ use super::{
 };
 use std::sync::{Arc, OnceLock};
 
+pub(super) type Variables = std::collections::HashMap<String, (Type, Value)>;
+
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
@@ -21,14 +23,19 @@ pub(super) struct Lookup {
 }
 
 impl Parser {
-    pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
+    pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Result<Expr> {
         let value = Arc::new(OnceLock::new());
+        let sql = if !self.in_column_default {
+            None
+        } else {
+            Some(name.default_sql()?.into_boxed_str())
+        };
         self.lookups.push(Lookup {
             name,
             required,
             value: value.clone(),
         });
-        Expr::Variable(value)
+        Ok(Expr::Variable(value, sql))
     }
 
     fn parameter(&mut self) -> Option<String> {
@@ -158,38 +165,38 @@ impl Parser {
     }
 }
 
-impl Session {
-    pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
-        for mut lookup in lookups {
-            let value = match lookup.name.eval_constant()? {
-                Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
-                    Some(value) => value.clone(),
-                    None if lookup.required => {
-                        return Err(format!("Values were not provided for parameter {name}"));
-                    }
-                    None => (Type::Null, Value::Null),
-                },
-                Value::Null => (Type::Null, Value::Null),
-                _ => return Err("getvariable requires a constant VARCHAR name".into()),
-            };
-            lookup.value.get_or_init(|| value);
-        }
-        Ok(())
+pub(super) fn resolve_variables(variables: &Variables, lookups: Vec<Lookup>) -> Result<()> {
+    for mut lookup in lookups {
+        let value = match lookup.name.eval_constant()? {
+            Value::Text(name) => match variables.get(&name.to_ascii_lowercase()) {
+                Some(value) => value.clone(),
+                None if lookup.required => {
+                    return Err(format!("Values were not provided for parameter {name}"));
+                }
+                None => (Type::Null, Value::Null),
+            },
+            Value::Null => (Type::Null, Value::Null),
+            _ => return Err("getvariable requires a constant VARCHAR name".into()),
+        };
+        lookup.value.get_or_init(|| value);
     }
+    Ok(())
+}
 
+impl Session {
     pub(super) fn execute_action(
         &mut self,
         action: Action,
         lookups: Vec<Lookup>,
     ) -> Result<Output> {
-        self.resolve_variables(lookups)?;
+        resolve_variables(&self.variables, lookups)?;
         match action {
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
-                    });
+                return self.with_catalog(
+                    matches!(stmt, Statement::Read(_)),
+                    |catalog, pending, variables| catalog.run(stmt, pending, variables),
+                );
             }
             Action::Reset(name) => {
                 self.variables.remove(&name);
@@ -199,7 +206,7 @@ impl Session {
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
+                let mut table = self.with_catalog(true, |catalog, _, _| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());

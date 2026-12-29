@@ -120,9 +120,7 @@ impl Catalog {
                 Value::Text(ty.sql_name()?),
                 Value::Text(if nullable { "YES" } else { "NO" }.into()),
                 key.map_or(Value::Null, |k| Value::Text(k.into())),
-                stored.default_sql[i]
-                    .clone()
-                    .map_or(Value::Null, Value::Text),
+                stored.defaults[i].sql().map_or(Value::Null, Value::Text),
                 Value::Null,
             ]);
         }
@@ -216,14 +214,8 @@ impl Expr {
                 if *not { "NOT " } else { "" }
             ),
             Self::Threads(_) => "current_setting('threads')".into(),
-            Self::Variable(slot) => {
-                let (_, value) = slot.get().ok_or("invalid column default")?;
-                match value {
-                    Value::Float(_) => format!("CAST({value} AS FLOAT)"),
-                    _ => Self::Literal(value.clone()).default_sql()?,
-                }
-            }
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
+            Self::Variable(_, Some(name)) => format!("getvariable({name})"),
+            Self::Variable(_, None) | Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
                 return Err("invalid column default".into());
             }
         })
@@ -233,7 +225,12 @@ impl Expr {
 #[test]
 fn only_variable_slots_render_as_defaults() {
     let slot = std::sync::Arc::new(std::sync::OnceLock::from((Type::Int, Value::Int(7))));
-    assert_eq!(Expr::Variable(slot.clone()).default_sql().unwrap(), "7");
+    assert_eq!(
+        Expr::Variable(slot.clone(), Some("'n'".into()))
+            .default_sql()
+            .unwrap(),
+        "getvariable('n')"
+    );
     assert!(Expr::Parameter(slot).default_sql().is_err());
 }
 

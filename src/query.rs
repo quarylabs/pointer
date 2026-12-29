@@ -169,7 +169,7 @@ pub(super) enum Statement {
         String,
         Vec<String>,
         Vec<Type>,
-        Vec<Option<Expr>>,
+        Vec<Option<mutation::DefaultExpr>>,
         Vec<constraint::Definition>,
     ),
     CreateAs(String, Query, bool),
@@ -1563,6 +1563,7 @@ impl Catalog {
         &mut self,
         stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
+        variables: &crate::variables::Variables,
     ) -> Result<Output> {
         if let Some(slot) = &mut pending
             && let Some(mut batch) = slot.take()
@@ -1571,7 +1572,7 @@ impl Catalog {
                 Statement::Mutate(name, change, inputs)
                     if inputs.is_empty() && batch.accepts(&name, &change) =>
                 {
-                    let output = batch.stage(self, change)?;
+                    let output = batch.stage(self, change, variables)?;
                     **slot = Some(batch);
                     return Ok(output);
                 }
@@ -1621,7 +1622,7 @@ impl Catalog {
                 let count = i64::try_from(table.data.rows.len())
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
-                let defaults = vec![(Value::Null, None); table.types.len()];
+                let defaults = vec![mutation::ColumnDefault::Absent; table.types.len()];
                 self.tables.insert(
                     name,
                     Arc::new(StoredTable::new(display_name, table, defaults)),
@@ -1655,15 +1656,19 @@ impl Catalog {
                 for input in inputs {
                     input.materialize(self)?;
                 }
-                return self.mutate(name, change);
+                return self.mutate(name, change, variables);
             }
             Statement::Insert(name, columns, mut q, alias, conflict, returning) => {
                 let target = self
                     .tables
                     .get(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
+                let context = mutation::DefaultContext {
+                    variables,
+                    threads: &self.threads,
+                };
                 let slots = target.insert_slots(columns)?;
-                target.bind_insert_values(&mut q, slots.as_deref())?;
+                target.bind_insert_values(&mut q, slots.as_deref(), context)?;
                 let data = self.query_for_destination(q, true, None)?.data;
                 let table = self
                     .tables
@@ -1674,6 +1679,7 @@ impl Catalog {
                     updates,
                     output,
                 } = table.prepare_insert(
+                    context,
                     alias.as_deref().unwrap_or(&name),
                     slots,
                     data,

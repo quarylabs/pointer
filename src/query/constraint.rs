@@ -1,4 +1,4 @@
-use super::{Expr, GroupKey, HashSet, Parser, Result, Token, Value};
+use super::{GroupKey, HashSet, Parser, Result, Token, Value, mutation::DefaultExpr};
 use crate::Row;
 
 const DUPLICATE_PRIMARY: &str = "Constraint Error: Duplicate key violates primary key constraint";
@@ -65,7 +65,7 @@ impl Parser {
         &mut self,
         name: &str,
         defs: &mut Vec<Definition>,
-    ) -> Result<Option<Expr>> {
+    ) -> Result<Option<DefaultExpr>> {
         let mut default = None;
         loop {
             let named = self.constraint_name()?;

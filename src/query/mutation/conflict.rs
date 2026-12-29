@@ -66,6 +66,7 @@ impl Parser {
 impl StoredTable {
     pub(super) fn upsert(
         &self,
+        context: super::DefaultContext,
         name: &str,
         clause: ConflictClause,
         rows: Vec<Row>,
@@ -93,7 +94,8 @@ impl StoredTable {
                 b.offset(width)
             }));
             let columns = self.table.types.repeat(2);
-            assignments = self.bind_assignments(update.assignments, &bindings, &columns)?;
+            assignments =
+                self.bind_assignments(context, update.assignments, &bindings, &columns)?;
             filter = update.filter;
             if let Some(expr) = &mut filter {
                 expr.bind(&bindings, &columns)?;

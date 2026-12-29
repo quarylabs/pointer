@@ -49,10 +49,13 @@ impl Template {
 
 impl Parser {
     pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
+        if self.in_column_default {
+            return Err("DEFAULT values cannot contain parameters".into());
+        }
         let suffix = &key[1..];
         let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
         if named && self.parameters.is_none() {
-            return Ok(self.lookup(Expr::Literal(Value::Text(suffix.to_owned())), true));
+            return self.lookup(Expr::Literal(Value::Text(suffix.to_owned())), true);
         }
         let params = self
             .parameters
@@ -157,7 +160,7 @@ impl Session {
                 if let Some(value) = threads {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());
                 }
-                self.resolve_variables(lookups)?;
+                super::variables::resolve_variables(&self.variables, lookups)?;
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
                     if key.is_some() != params.named() {
                         return Err("expected matching parameter style".into());

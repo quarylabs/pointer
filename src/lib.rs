@@ -34,7 +34,7 @@ pub struct Output {
 pub struct Session {
     default_null_order: query::NullOrder,
     temporary_owner: bool,
-    variables: HashMap<String, (Type, Value)>,
+    variables: variables::Variables,
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
@@ -55,12 +55,24 @@ struct Parser {
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: Vec<variables::Lookup>,
+    in_column_default: bool,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
+    fn from_sql(sql: &str) -> Result<Self> {
+        let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
+            .tokenize()
+            .map_err(|e| e.to_string())?;
+        tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+        Ok(Self {
+            tokens: tokens.into_iter(),
+            ..Default::default()
+        })
+    }
+
     fn peek(&self) -> &Token {
         self.tokens.as_slice().first().unwrap_or(&Token::EOF)
     }
@@ -146,7 +158,7 @@ impl Parser {
             let name = self.expr(0, depth + 1)?;
             self.qualify_windows = windows;
             self.expect(Token::RParen)?;
-            self.lookup(name, false)
+            self.lookup(name, false)?
         } else if let Some(expr) = self.like_function(depth)? {
             expr
         } else if let Some(call) = self.regexp(depth)? {
@@ -317,7 +329,7 @@ enum Expr {
     NullIf(Box<Expr>, Box<Expr>),
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
-    Variable(prepared::Slot),
+    Variable(prepared::Slot, Option<Box<str>>),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -346,7 +358,7 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(..) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -436,7 +448,9 @@ impl Expr {
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
-            Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Variable(slot, _) | Self::Parameter(slot) => {
+                slot.get().expect("parameter bound").0
+            }
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::In(_) | Self::Like(..) => Type::Bool,
@@ -604,7 +618,7 @@ impl Expr {
             Self::In(p) => p.eval(row, false),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
-            Self::Variable(slot) | Self::Parameter(slot) => {
+            Self::Variable(slot, _) | Self::Parameter(slot) => {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
@@ -669,14 +683,7 @@ impl Session {
         self.run(statements.remove(0))
     }
     fn parse(sql: &str) -> Result<Vec<Command>> {
-        let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
-            .tokenize()
-            .map_err(|e| e.to_string())?;
-        tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
-        let mut parser = Parser {
-            tokens: tokens.into_iter(),
-            ..Default::default()
-        };
+        let mut parser = Parser::from_sql(sql)?;
         let mut results = vec![];
         while parser.peek() != &Token::EOF {
             if parser.eat(Token::SemiColon) {

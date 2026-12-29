@@ -141,13 +141,20 @@ fn variable_patterns_work_in_like_operators_and_functions() {
 #[test]
 fn describe_preserves_float_variable_defaults() {
     let mut db = Session::default();
-    db.execute("set variable n=0.1::float; create table t(x double default $n)")
+    db.execute_one("set variable n=0.1::float").unwrap();
+    assert!(
+        db.execute_one("create table bad(x double default $n)")
+            .is_err()
+    );
+    db.execute("create table t(x double default getvariable('n')); insert into t values(default)")
         .unwrap();
+    assert!(
+        db.execute_one("alter table t alter x set default $n")
+            .is_err()
+    );
     let desc = db.execute_one("describe t").unwrap();
-    assert_eq!(desc.rows[0][4], Text("CAST(0.1 AS FLOAT)".into()));
-    let result = db
-        .execute_one("select cast(0.1 as float)::double = $n::double")
-        .unwrap();
+    assert_eq!(desc.rows[0][4], Text("getvariable('n')".into()));
+    let result = db.execute_one("select x = $n::double from t").unwrap();
     assert_eq!(result.rows, [[Bool(true)]]);
 }
 
@@ -321,4 +328,93 @@ fn named_parameters_default_to_session_values_at_execution() {
         .unwrap();
     assert!(db.execute_one("execute p").is_err());
     assert!(db.execute_one("execute q").is_err());
+}
+
+#[test]
+fn defaults_use_the_writer_not_the_creator() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "set variable x = 10;
+        create table t(i int, a int default getvariable('X'), b int default getvariable('x') + 1);
+        set variable x = 20;
+        insert into t(i) values (1);
+        begin; insert into t values (2, default, default);
+        set variable x = 30; update t set a=default where i=1; commit",
+    )
+    .unwrap();
+    let mut other = db.connect();
+    other
+        .execute(
+            "insert into t(i) values (3); set variable x=40;
+        insert into t(i) select 4",
+        )
+        .unwrap();
+    drop(other);
+    db.execute(
+        "insert into t values(5, null, default);
+        reset variable x; insert into t(i) values (6); set variable x=50",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute(
+        "insert into t(i) values (7); set variable x=60;
+        insert into t values(8, default, default)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from t order by i").unwrap().rows,
+        [
+            [Int(1), Int(30), Int(21)],
+            [Int(2), Int(20), Int(21)],
+            [Int(3), Null, Null],
+            [Int(4), Int(40), Int(41)],
+            [Int(5), Null, Int(31)],
+            [Int(6), Null, Null],
+            [Int(7), Null, Null],
+            [Int(8), Int(60), Int(61)]
+        ]
+    );
+}
+
+#[test]
+fn altered_defaults_backfill_once_and_rebind_on_conflict_and_execute() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int primary key, v int);
+        insert into t values(1,0); set variable x=3;
+        alter table t alter v set default getvariable('x');
+        alter table t add column b int default getvariable('x');
+        prepare p as insert into t(i) values (2);
+        set variable x=4; execute p;
+        set variable x=5; insert into t values(1,0,0) on conflict(i) do update set v=default;
+        alter table t alter v drop default;
+        insert into t(i) values (3)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from t order by i").unwrap().rows,
+        [
+            [Int(1), Int(5), Int(3)],
+            [Int(2), Int(4), Int(4)],
+            [Int(3), Null, Int(5)]
+        ]
+    );
+}
+
+#[test]
+fn variable_default_casts_are_checked_on_use_without_partial_writes() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable x='bad'; create table t(i int default getvariable('x'));
+        insert into t values (1)",
+    )
+    .unwrap();
+    assert!(db.execute_one("insert into t values(2),(default)").is_err());
+    assert!(db.execute_one("update t set i=default").is_err());
+    db.execute("set variable x='42'; insert into t values(default)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("from t order by i").unwrap().rows,
+        [[Int(1)], [Int(42)]]
+    );
 }
