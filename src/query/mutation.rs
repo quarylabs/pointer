@@ -64,6 +64,15 @@ struct Projection {
 
 impl Projection {
     fn bind(table: &StoredTable, name: &str, items: Vec<Returning>) -> Result<Self> {
+        Self::bind_projection(table, name, items, false)
+    }
+
+    fn bind_projection(
+        table: &StoredTable,
+        name: &str,
+        items: Vec<Returning>,
+        with_id: bool,
+    ) -> Result<Self> {
         let mut result = Output::default();
         let mut exprs = vec![];
         let mut bindings = None;
@@ -81,10 +90,9 @@ impl Projection {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    expr.bind(
-                        bindings.get_or_insert_with(|| table.bindings(name)),
-                        &table.table.types,
-                    )?;
+                    let (names, columns, _) =
+                        bindings.get_or_insert_with(|| table.edit_inputs(name, with_id));
+                    expr.bind(names, columns)?;
                     exprs.push(expr);
                 }
             }
@@ -723,12 +731,21 @@ impl Catalog {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
-                let mut projection = Projection::bind(stored, &name, returning)?;
+                // Only DELETE exposes the old row's hidden ID in RETURNING.
+                let with_id = returning.iter().any(
+                    |item| matches!(item, Returning::Expression(x, _) if x.references_rowid()),
+                ) && !stored.table.data.names.iter().any(|n| n == "rowid");
+                let mut projection =
+                    Projection::bind_projection(stored, &name, returning, with_id)?;
                 let indices = stored.matching_rows(&name, filter, &[])?;
                 projection.set_count(indices.len())?;
                 if !projection.exprs.is_empty() {
                     for &i in &indices {
-                        projection.push(&stored.table.data.rows[i])?;
+                        projection.push(&stored.input_row(
+                            i,
+                            &stored.table.data.rows[i],
+                            with_id,
+                        )?)?;
                     }
                 }
                 stored.delete(indices);

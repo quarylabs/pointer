@@ -282,3 +282,17 @@ fn using_keeps_the_declared_rowid_at_its_star_position() {
         .unwrap();
     assert_eq!(out.rows[0], [Int(2), Null, BigInt(1), Null]);
 }
+
+#[test]
+fn delete_returning_can_read_the_old_id_but_updates_cannot() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values(1),(2); delete from t where rowid=0")
+        .unwrap();
+    assert!(
+        db.execute_one("update t set i=4 where rowid=1 returning rowid")
+            .is_err()
+    );
+    let out = db.execute_one("delete from t returning rowid,*").unwrap();
+    assert_eq!(out.names, ["rowid", "i"]);
+    assert_eq!(out.rows, [vec![BigInt(1), Int(2)]]);
+}
