@@ -4,7 +4,7 @@ mod mutation;
 mod reduction;
 mod storage;
 mod window;
-use super::{Catalog, Expr, Output, Parser, QueryMode, Result, Token, Type, Value};
+use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 pub(super) use mutation::{Mutation, PendingAppend, Returning, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
@@ -12,6 +12,14 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 use window::Qualify;
 pub(super) use window::Window;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum QueryMode {
+    #[default]
+    Execute,
+    BindOnly,
+    PreparedMetadata,
+}
 
 pub(super) struct SelectAlias {
     pub(super) name: String,
@@ -1017,7 +1025,11 @@ impl Parser {
             } else {
                 None
             };
+            let before_source = self.tokens.len();
             let query = self.query(0)?;
+            if let Some(params) = &mut self.parameters {
+                params.insert_source = Some((before_source, self.tokens.len()));
+            }
             let conflict = self.conflict_clause()?;
             // Only ON CONFLICT introduces the target alias into DuckDB's binder.
             let alias = alias.filter(|_| conflict.is_some());

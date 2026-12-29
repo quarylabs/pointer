@@ -8,7 +8,7 @@ mod threads;
 mod transaction;
 mod value;
 mod variables;
-use query::StoredTable;
+use query::{QueryMode, StoredTable};
 use sqlparser::{
     dialect::DuckDbDialect,
     tokenizer::{Token, Tokenizer},
@@ -38,14 +38,6 @@ pub struct Session {
     prepared: HashMap<String, prepared::Entry>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum QueryMode {
-    #[default]
-    Execute,
-    BindOnly,
-    PreparedMetadata,
 }
 
 #[derive(Clone, Default)]
@@ -447,30 +439,39 @@ impl Expr {
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
+            Self::Neg(x) | Self::Abs(x) if metadata => x.infer_type(columns, true),
+            Self::Binary(l, op, r) if metadata => {
+                let left = l.infer_type(columns, true);
+                let right = r.infer_type(columns, true);
+                match (Self::binary_type(left, op, right), left, right) {
+                    (Type::Double, Type::Float, t) | (Type::Double, t, Type::Float)
+                        if t.integer() =>
+                    {
+                        Type::Float
+                    }
+                    (Type::Double, Type::Mixed, Type::Mixed | Type::Float)
+                    | (Type::Double, Type::Float, Type::Mixed) => Type::Mixed,
+                    (ty, ..) => ty,
+                }
+            }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
-            Self::Neg(x) | Self::Abs(x) => x.infer_type(columns, metadata),
-            Self::Binary(l, op, r) => match op {
-                Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
-                    Type::Bool
-                }
-                _ => match (
-                    l.infer_type(columns, metadata),
-                    r.infer_type(columns, metadata),
-                ) {
-                    (Type::Float, Type::Float) => Type::Float,
-                    (Type::Float, t) | (t, Type::Float) if metadata && t.integer() => Type::Float,
-                    (Type::Mixed, Type::Mixed | Type::Float) | (Type::Float, Type::Mixed)
-                        if metadata && *op == Token::Div =>
-                    {
-                        Type::Mixed
-                    }
-                    _ if *op == Token::Div => Type::Double,
-                    (a, b) if a.integer() && b.integer() => a.common(b),
-                    (Type::Null, t) | (t, Type::Null) => t,
-                    (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
-                    _ => Type::Double,
-                },
+            Self::Neg(x) | Self::Abs(x) => x.ty(columns),
+            Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
+        }
+    }
+    fn binary_type(left: Type, op: &Token, right: Type) -> Type {
+        match op {
+            Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                Type::Bool
+            }
+            _ => match (left, right) {
+                (Type::Float, Type::Float) => Type::Float,
+                _ if *op == Token::Div => Type::Double,
+                (a, b) if a.integer() && b.integer() => a.common(b),
+                (Type::Null, t) | (t, Type::Null) => t,
+                (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
+                _ => Type::Double,
             },
         }
     }

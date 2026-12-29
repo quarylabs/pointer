@@ -201,8 +201,8 @@ queries and bind INSERT RETURNING against the target schema visible at PREPARE
 without inserting rows or evaluating the projection. Parameterized reads, mutable
 scans, unresolved projections, UPDATE/DELETE RETURNING and INSERT RETURNING
 with ON CONFLICT or an unbound SELECT source report NULL. A known SQL NULL type
-appears as '"NULL"' inside the list. Known changed-row counts report BIGINT. SQL formatting uses sqlparser with a
-token fallback, not a byte-for-byte DuckDB pretty printer.
+appears as '"NULL"' inside the list. Known changed-row counts report BIGINT. SQL formatting reuses
+the validated tokens and source boundaries, not a byte-for-byte DuckDB pretty printer.
 
 Commits merge concurrent appends and changes to disjoint rows. Conflicting
 row or schema writes are checked optimistically at commit, not necessarily at

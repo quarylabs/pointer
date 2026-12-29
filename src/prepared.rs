@@ -11,6 +11,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 #[derive(Default)]
 pub(super) struct Parameters {
     occurrences: Vec<String>,
+    pub(super) insert_source: Option<(usize, usize)>,
     pub(super) returning_lookup_start: usize,
     pub(super) returning_parameter: bool,
     highest_position: usize,
@@ -359,7 +360,7 @@ fn type_list(types: Option<Vec<String>>) -> Value {
 impl Entry {
     fn new(template: Template, params: Parameters, types: Option<Vec<String>>) -> Self {
         let count = params.slots.len();
-        let statement = render(&template.tokens, params.occurrences);
+        let statement = render(&template.tokens, params.occurrences, params.insert_source);
         let result_types = type_list(types);
         Entry {
             template,
@@ -424,54 +425,47 @@ impl Session {
     }
 }
 
-// Render the validated template, not argument values. Parameter occurrences
-// use the same numbering as the parser, including repeated and anonymous slots.
-fn render(tokens: &[Token], occurrences: Vec<String>) -> String {
-    use sqlparser::{ast::Statement, dialect::DuckDbDialect, parser::Parser};
-    let mut tokens = tokens.to_vec();
-    let placeholders = tokens
-        .iter_mut()
-        .filter(|t| matches!(t, Token::Placeholder(_)));
-    for (token, name) in placeholders.zip(occurrences) {
-        *token = Token::Placeholder(format!("${name}"));
-    }
-    // Tokenizer returns decoded literals. Give both renderers escaped text;
-    // otherwise sqlparser treats adjacent apostrophes as already escaped.
-    let mut fallback = false;
-    for token in &mut tokens {
-        match token {
-            Token::SingleQuotedString(s) => {
-                fallback |= s.contains("\\'");
-                *s = s.replace('\'', "''");
-            }
-            Token::Word(w) if w.quote_style == Some('"') => {
-                fallback |= w.value.contains("\\\"");
-                w.value = w.value.replace('"', "\"\"");
-            }
-            _ => {}
+// Reuse the pilot's validated tokens. Linking a second SQL parser for
+// formatting alone consumes several MiB of every worker's address space.
+fn render(
+    tokens: &[Token],
+    occurrences: Vec<String>,
+    insert_source: Option<(usize, usize)>,
+) -> String {
+    use sqlparser::keywords::Keyword;
+    use std::fmt::Write;
+    let mut names = occurrences.into_iter();
+    let mut sql = String::new();
+    let mut space = false;
+    for (i, token) in tokens.iter().enumerate() {
+        let remaining = tokens.len() - i;
+        if space
+            && !matches!(
+                token,
+                Token::Comma | Token::RParen | Token::Period | Token::DoubleColon
+            )
+        {
+            sql.push(' ');
         }
-    }
-    let mut parser = Parser::new(&DuckDbDialect {})
-        .with_recursion_limit(16)
-        .with_tokens(tokens.clone());
-    let Some(statement) = (!fallback)
-        .then(|| parser.parse_statements().ok())
-        .flatten()
-        .and_then(|mut statements| statements.pop())
-    else {
-        // Keep pilot-only syntax inspectable even when the formatter cannot parse it.
-        return tokens
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" ");
-    };
-    let sql = statement.to_string();
-    if let Statement::Insert(insert) = &statement
-        && let Some(source) = &insert.source
-        && let Some(prefix) = sql.strip_suffix(&source.to_string())
-    {
-        return format!("{prefix}({source})");
+        // The INSERT parser records the remaining token counts around its query.
+        if insert_source.is_some_and(|(start, _)| start == remaining) {
+            sql.push('(');
+        }
+        match token {
+            Token::Placeholder(_) => write!(sql, "${}", names.next().unwrap()).unwrap(),
+            Token::SingleQuotedString(s) => write!(sql, "'{}'", s.replace('\'', "''")).unwrap(),
+            Token::Word(w) if w.quote_style == Some('"') => {
+                write!(sql, "\"{}\"", w.value.replace('"', "\"\"")).unwrap()
+            }
+            Token::Word(w) if w.quote_style.is_none() && w.keyword != Keyword::NoKeyword => {
+                sql.push_str(&w.value.to_ascii_uppercase())
+            }
+            _ => write!(sql, "{token}").unwrap(),
+        }
+        if insert_source.is_some_and(|(_, end)| end == remaining - 1) {
+            sql.push(')');
+        }
+        space = !matches!(token, Token::LParen | Token::Period | Token::DoubleColon);
     }
     sql
 }
