@@ -17,7 +17,7 @@ enum Target {
 pub(crate) struct Input {
     query: Query,
     target: Target,
-    pub(super) projected: bool,
+    pub(super) projected: Option<usize>,
     pub(crate) unused: bool,
 }
 
@@ -145,7 +145,7 @@ impl Parser {
         self.inputs.push(Input {
             query,
             target,
-            projected: false,
+            projected: None,
             unused: false,
         });
         Ok(Expr::Scalar(cell))
@@ -164,7 +164,7 @@ impl Parser {
             self.inputs.push(Input {
                 query,
                 target: Target::Membership(column.clone()),
-                projected: false,
+                projected: None,
                 unused: false,
             });
             Candidates::Query(column)

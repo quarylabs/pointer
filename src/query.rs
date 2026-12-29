@@ -350,6 +350,17 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
+impl Item {
+    fn alias(&self) -> Option<&str> {
+        match self {
+            Self::Expression(_, alias) | Self::Window(_, alias) | Self::Aggregate(_, alias) => {
+                alias.as_deref()
+            }
+            Self::Star | Self::QualifiedStar(_) => None,
+        }
+    }
+}
+
 enum AggregateKind {
     Reduce(Reduction),
     Count,
@@ -1090,6 +1101,7 @@ impl Parser {
                 let projection_start = self.inputs.len();
                 let mut items = vec![];
                 loop {
+                    let start = self.inputs.len();
                     if implicit_star {
                         items.push(Item::Star);
                         break;
@@ -1111,11 +1123,15 @@ impl Parser {
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
+                    if !distinct {
+                        for input in &mut self.inputs[start..] {
+                            input.projected = Some(items.len() - 1);
+                        }
+                    }
                     if !self.eat(Token::Comma) {
                         break;
                     }
                 }
-                let projection_end = self.inputs.len();
                 let sources = self.parse_from_clause(depth)?;
                 let filter = self.filter()?;
                 let sources = match (leading.is_empty(), sources.is_empty()) {
@@ -1129,10 +1145,25 @@ impl Parser {
                 } else {
                     None
                 };
+                // Until binding resolves aliases, conservatively retain inputs
+                // whose alias occurs in the QUALIFY predicate.
+                let mut references = vec![];
+                if self.at_keyword(0, "qualify") {
+                    for (index, input) in self.inputs.iter().enumerate().skip(projection_start) {
+                        if let Some(slot) = input.projected
+                            && let Some(alias) = items[slot].alias()
+                            && let Some(pos) = self.tokens.as_slice().iter().position(|token| {
+                                matches!(token, Token::Word(w) if w.value.eq_ignore_ascii_case(alias))
+                            })
+                        {
+                            references.push((index, self.tokens.len() - pos));
+                        }
+                    }
+                }
                 let qualify = self.qualify()?;
-                if !distinct && qualify.is_none() {
-                    for input in &mut self.inputs[projection_start..projection_end] {
-                        input.projected = true;
+                for (index, remaining) in references {
+                    if remaining > self.tokens.len() {
+                        self.inputs[index].projected = None;
                     }
                 }
                 terms.push(Term::Select {
@@ -1725,8 +1756,23 @@ impl Catalog {
             _ => None,
         };
         for mut input in std::mem::take(&mut q.inputs) {
-            if required.as_ref().is_some_and(Vec::is_empty) && input.projected {
-                input.unused = true;
+            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+                (&required, input.projected, q.terms.as_slice())
+            {
+                let alias = items[index].alias();
+                // A preceding wildcard can shift the output ordinal.
+                let shifted = items[..index]
+                    .iter()
+                    .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                let ordered = keys.iter().any(|key| match &key.column {
+                    SortColumn::All => true,
+                    SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                    SortColumn::Name(name) => alias.map_or_else(
+                        || shifted || *name == format!("expr{index}"),
+                        |a| a.eq_ignore_ascii_case(name),
+                    ),
+                });
+                input.unused |= !ordered;
             }
             input.materialize(self)?;
         }
