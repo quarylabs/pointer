@@ -219,7 +219,20 @@ impl Window {
                 .map(|row| key.column.eval(row))
                 .collect::<Result<Vec<_>>>()?;
             let ty = key.column.ty(columns);
-            super::validate_sort_keys(&ty, values.iter())?;
+            let mut sample = None;
+            for value in values.iter().filter(|v| **v != Value::Null) {
+                if ty == super::Type::Mixed && matches!(value, Value::Map(_)) {
+                    return Err("incompatible map sort types".into());
+                }
+                if ty == super::Type::Mixed && matches!(value, Value::Struct(_)) {
+                    return Err("incompatible struct sort types".into());
+                }
+                // An empty list can compare equal without validating child types.
+                if ty == super::Type::Mixed && matches!(value, Value::List(_)) {
+                    return Err("incompatible list sort types".into());
+                }
+                value.compare(sample.get_or_insert(value))?;
+            }
             keys.push((key, values, ty));
         }
 

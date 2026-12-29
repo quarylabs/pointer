@@ -176,7 +176,7 @@ impl Expr {
                     .collect::<Result<Vec<_>>>()?;
                 let name = match function {
                     Pack => "list_value",
-                    Map => "\"map\"",
+                    Map => "map",
                     MapFromEntries => "map_from_entries",
                     Extract => "list_extract",
                     Slice {
@@ -289,6 +289,28 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::Literal(Value::Map(map)) => {
+                let mut keys = Vec::new();
+                let mut values = Vec::new();
+                for (key, value) in map.entries() {
+                    keys.push(Self::Literal(key.clone()).default_sql()?);
+                    values.push(Self::Literal(value.clone()).default_sql()?);
+                }
+                let ty = Type::Map(map.types.clone()).stored().sql_name()?;
+                format!(
+                    "CAST(map([{}], [{}]) AS {ty})",
+                    keys.join(", "),
+                    values.join(", ")
+                )
+            }
+            Self::Literal(Value::Struct(record)) => {
+                let items = record
+                    .fields()
+                    .map(|(_, v)| Self::Literal(v.clone()).default_sql())
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ");
+                format!("CAST(row({items}) AS {})", record.schema.sql_name()?)
+            }
             Self::Literal(Value::List(list)) => {
                 let items = list
                     .as_slice()

@@ -134,6 +134,31 @@ fn empty_ctas_preserves_shared_schema_to_depth_limit() {
 }
 
 #[test]
+fn map_defaults_survive_restart_and_render_as_sql() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "set variable v = map(['a''b'], [timestamp 'epoch']);
+        create table t(id int, m map(varchar,timestamp) default getvariable('v'),
+        n map(int,int) default map_from_entries([(1,2)]), p map(int,int) default map([3],[4]));
+        insert into t(id) values (1)",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    let columns = db.execute_one("describe t").unwrap().rows;
+    let defaults = row(&format!(
+        "select {}, {}, {}",
+        columns[1][4], columns[2][4], columns[3][4]
+    ));
+    assert_eq!(
+        defaults,
+        ["{'a\\'b'='1970-01-01 00:00:00'}", "{1=2}", "{3=4}"]
+    );
+    db.execute_one("insert into t(id) values (2)").unwrap();
+    let out = db.execute_one("select m,n,p from t order by id").unwrap();
+    assert_eq!(out.rows[0], out.rows[1]);
+}
+
+#[test]
 fn quote_delimiters_in_map_text() {
     assert_eq!(
         row(
