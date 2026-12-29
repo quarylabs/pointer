@@ -144,7 +144,9 @@ impl Parser {
                         && !source.reads_table()
                         && params.returning_lookup_start == 0
                     {
-                        source.insert_parameter_types(&params.slots)
+                        source
+                            .insert_parameter_types(&params.slots)
+                            .and_then(|signature| signature.reusable())
                     } else {
                         None
                     };

@@ -212,9 +212,9 @@ impl Query {
     pub(super) fn insert_parameter_types(
         &self,
         slots: &HashMap<String, crate::prepared::Slot>,
-    ) -> Option<Vec<(String, usize, Option<Type>)>> {
+    ) -> Option<SourceSignature> {
         if slots.is_empty() {
-            return Some(vec![]);
+            return Some(SourceSignature::default());
         }
         let mut binder = SourceParameters::default();
         match self.terms.as_slice() {
@@ -224,7 +224,7 @@ impl Query {
                         binder.index = i;
                         if let Expr::Parameter(slot) = expr {
                             // A direct VALUES parameter takes its type from the target.
-                            binder.bind(slot, None)?;
+                            binder.bind(slot, None);
                         } else {
                             binder.infer(expr)?;
                         }
@@ -241,13 +241,31 @@ impl Query {
             }
             _ => return None,
         }
-        slots
+        let types = slots
             .iter()
             .map(|(name, slot)| {
                 let &(index, ty) = binder.types.get(&Arc::as_ptr(slot))?;
                 Some((name.clone(), index, ty))
             })
-            .collect()
+            .collect::<Option<_>>()?;
+        Some(SourceSignature {
+            types,
+            rebind: binder.rebind,
+        })
+    }
+}
+
+// Known parameter types suffice for the INSERT count, but don't guarantee
+// that RETURNING can reuse values bound at PREPARE.
+#[derive(Default)]
+pub(super) struct SourceSignature {
+    types: Vec<(String, usize, Option<Type>)>,
+    rebind: bool,
+}
+
+impl SourceSignature {
+    pub(super) fn reusable(self) -> Option<Vec<(String, usize, Option<Type>)>> {
+        (!self.rebind).then_some(self.types)
     }
 }
 
@@ -258,15 +276,16 @@ type SlotId = *const std::sync::OnceLock<(Type, Value)>;
 #[derive(Default)]
 struct SourceParameters {
     index: usize,
+    rebind: bool,
     types: HashMap<SlotId, (usize, Option<Type>)>,
 }
 
 impl SourceParameters {
-    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<Type>) -> Option<()> {
-        self.types
+    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<Type>) {
+        self.rebind |= self
+            .types
             .insert(Arc::as_ptr(slot), (self.index, ty))
-            .is_none()
-            .then_some(())
+            .is_some();
     }
 
     fn conditional<'a>(
@@ -281,9 +300,7 @@ impl SourceParameters {
             if role != BranchRole::Comparison
                 && let Expr::Parameter(slot) = expr
             {
-                if self.types.contains_key(&Arc::as_ptr(slot)) {
-                    return None;
-                }
+                self.rebind |= self.types.contains_key(&Arc::as_ptr(slot));
                 pending.push((slot, role));
             } else {
                 let ty = self.infer(expr)?;
@@ -305,9 +322,7 @@ impl SourceParameters {
                 .types
                 .entry(Arc::as_ptr(slot))
                 .or_insert((self.index, Some(common)));
-            if *ty != Some(common) {
-                return None;
-            }
+            self.rebind |= *ty != Some(common);
         }
         Some(common)
     }
@@ -317,7 +332,7 @@ impl SourceParameters {
             Expr::Parameter(_) => return None,
             Expr::Cast(inner, ty) => {
                 if let Expr::Parameter(slot) = inner.as_ref() {
-                    self.bind(slot, Some(*ty))?;
+                    self.bind(slot, Some(*ty));
                 } else {
                     self.infer(inner)?;
                 }
@@ -333,10 +348,15 @@ impl SourceParameters {
                 // DuckDB expands the left argument twice.
                 let count = self.types.len();
                 let ty = self.infer(left)?;
-                if self.types.len() != count {
-                    return None;
+                self.rebind |= self.types.len() != count;
+                if let Expr::Parameter(slot) = right.as_ref() {
+                    if matches!(ty, Type::Null | Type::Mixed) {
+                        return None;
+                    }
+                    self.bind(slot, Some(ty));
+                } else {
+                    self.infer(right)?;
                 }
-                self.infer(right)?;
                 ty
             }
             Expr::Binary(left, op, right) => {
