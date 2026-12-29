@@ -452,7 +452,7 @@ impl Expr {
     // DuckDB's MoveConstantsRule compares b with c - a for a + b COMP c.
     // A wider comparison casts the whole sum first, blocking the rewrite.
     fn compare_constant_sum(&self, op: &Token, other: &Self, reversed: bool) -> Option<Value> {
-        let Self::Binary(a, Token::Plus, b) = self else {
+        let Self::Binary(_, Token::Plus, _) = self else {
             return None;
         };
         if !self.is_constant_arithmetic() || !other.is_constant_arithmetic() {
@@ -462,16 +462,31 @@ impl Expr {
         if !ty.integer() || ty.common(other.ty(&[])) != ty {
             return None;
         }
-        let a = a.eval(&[]).ok()?.integer()?;
-        let b = b.eval(&[]).ok()?;
-        let c = other.eval(&[]).ok()?;
-        if b == Value::Null || c == Value::Null {
+        self.compare_sum_bound(op, other.eval(&[]).ok()?, reversed)
+    }
+
+    fn compare_sum_bound(&self, op: &Token, bound: Value, reversed: bool) -> Option<Value> {
+        let Self::Binary(left, Token::Plus, right) = self else {
+            return None;
+        };
+        let ty = self.ty(&[]);
+        // If the left sum overflows, move the right constant first instead.
+        let (a, rest) = match left.eval(&[]) {
+            Ok(value) => (value, right),
+            Err(_) => (right.eval(&[]).ok()?, left),
+        };
+        let a = a.integer()?;
+        let b = rest.eval(&[]);
+        if matches!(b, Ok(Value::Null)) || bound == Value::Null {
             return Some(Value::Null);
         }
-        let adjusted = c.integer()?.checked_sub(a)?;
+        let adjusted = bound.integer()?.checked_sub(a)?;
         let Ok(bound) = Value::HugeInt(adjusted).cast(ty) else {
             // Only equality can fold an unrepresentable adjusted bound.
-            return (*op == Token::Eq).then_some(Value::Bool(false));
+            return (*op == Token::Eq && b.is_ok()).then_some(Value::Bool(false));
+        };
+        let Ok(b) = b else {
+            return (rest.ty(&[]) == ty).then(|| rest.compare_sum_bound(op, bound, reversed))?;
         };
         if reversed {
             bound.binary(op, b).ok()

@@ -417,3 +417,19 @@ fn folding_preserves_column_default_sql() {
         Text("((1 + 2) = 3)".into())
     );
 }
+
+#[test]
+fn nested_sums_move_one_constant_at_a_time() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select (2147483647+1)+1<0, 1+(2147483647+1)<0, 0<(2147483647+1)+1")
+            .unwrap()
+            .rows,
+        [vec![Bool(false), Bool(false), Bool(true)]]
+    );
+    assert_eq!(
+        db.execute_one("select (2147483647+1)+1::bigint<0")
+            .unwrap_err(),
+        "integer overflow"
+    );
+}
