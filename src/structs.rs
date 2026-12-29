@@ -382,41 +382,65 @@ fn field_sql(name: &str) -> String {
 
 impl StructFn {
     pub(super) fn default_sql(&self, args: &[Expr]) -> Result<String> {
-        let mut parts = args
-            .iter()
-            .map(Expr::default_sql)
-            .collect::<Result<Vec<_>>>()?;
-        let name = match self {
-            Self::Pack(true, keys) => {
-                for (part, key) in parts.iter_mut().zip(keys) {
-                    if let Some(key) = key {
-                        *part = format!("{} := {part}", field_sql(key));
-                    }
-                }
-                "struct_pack"
-            }
-            Self::Pack(false, _) => "row",
+        let call = |name: &str| -> Result<String> {
+            let parts = args
+                .iter()
+                .map(Expr::default_sql)
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("{name}({})", parts.join(", ")))
+        };
+        let named_fields = |keys: &[Option<String>], fields: &[Expr]| {
+            keys.iter()
+                .zip(fields)
+                .map(|(name, expr)| {
+                    let key = name.as_deref().ok_or("missing struct field name")?;
+                    Ok(format!("{} := {}", field_sql(key), expr.default_sql()?))
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(|fields| fields.join(", "))
+        };
+        match self {
+            Self::Pack(true, keys) => Ok(format!("struct_pack({})", named_fields(keys, args)?)),
             Self::Modify { replace, .. } => {
-                // The binder packs the named changes as a single argument.
-                if let Some(fields) = parts[1]
-                    .strip_prefix("struct_pack(")
-                    .and_then(|s| s.strip_suffix(')'))
-                {
-                    parts[1] = fields.to_owned();
-                }
-                if *replace {
+                let [base, Expr::StructCall(Self::Pack(true, keys), changes, _)] = args else {
+                    return Err("invalid struct modification".into());
+                };
+                let name = if *replace {
                     "struct_update"
                 } else {
                     "struct_insert"
+                };
+                Ok(format!(
+                    "{name}({}, {})",
+                    base.default_sql()?,
+                    named_fields(keys, changes)?
+                ))
+            }
+            Self::Field(index) => Ok(format!(
+                "struct_extract_at({}, {})",
+                args[0].default_sql()?,
+                index + 1
+            )),
+            Self::Pack(false, _) => call("row"),
+            Self::Concat(_) => call("struct_concat"),
+            Self::Search(search) if search.position => call("struct_position"),
+            Self::Search(_) => call("struct_contains"),
+            Self::Extract | Self::ExtractAt | Self::Subscript => {
+                let [base, key] = args else {
+                    return Err("expected struct and field".into());
+                };
+                let (base, key) = (base.default_sql()?, key.default_sql()?);
+                if matches!(self, Self::Subscript) {
+                    return Ok(format!("({base})[{key}]"));
                 }
+                let name = if matches!(self, Self::ExtractAt) {
+                    "struct_extract_at"
+                } else {
+                    "struct_extract"
+                };
+                Ok(format!("{name}({base}, {key})"))
             }
-            Self::Field(index) => {
-                return Ok(format!("struct_extract_at({}, {})", parts[0], index + 1));
-            }
-            Self::Concat(_) => "struct_concat",
-            _ => return Err("unbound struct default".into()),
-        };
-        Ok(format!("{name}({})", parts.join(", ")))
+        }
     }
 
     pub(super) fn bind(&mut self, args: &[Expr], columns: &[Type]) -> Result<Type> {

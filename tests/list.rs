@@ -233,3 +233,21 @@ fn windows_reject_incompatible_lists_after_an_empty_key() {
         );
     }
 }
+
+#[test]
+fn nonfinite_variable_defaults_round_trip_as_sql() {
+    for ty in ["float", "double"] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "set variable v = ['NaN'::{ty}, 'Infinity'::{ty}, '-Infinity'::{ty}];
+            set variable n = 'NaN'::{ty};
+            create table t(x {ty}[] default getvariable('v'), y {ty} default getvariable('n'))"
+        ))
+        .unwrap();
+        let schema = db.execute_one("describe t").unwrap().rows;
+        let list = &schema[0][4];
+        let scalar = &schema[1][4];
+        let result = row(&format!("select {list}, {scalar}, typeof({scalar})"));
+        assert_eq!(result, ["[NaN, inf, -inf]", "NaN", &ty.to_uppercase()]);
+    }
+}

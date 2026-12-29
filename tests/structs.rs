@@ -261,6 +261,32 @@ fn tuple_search_rejects_non_tuples_and_wrong_arity_at_bind_time() {
 }
 
 #[test]
+fn tuple_search_defaults_replay_after_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(id int,
+            hit boolean default struct_contains(row('a''b', 3), 'a''b'),
+            pos int default struct_position(row('a', 2, 2), 2));
+         insert into t(id) values (1)",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    let columns = db.execute_one("describe t").unwrap().rows;
+    assert_eq!(
+        row(&format!("select {}, {}", columns[1][4], columns[2][4])),
+        ["true", "2"]
+    );
+    db.execute_one("insert into t(id) values (2)").unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by id").unwrap().rows,
+        [
+            [Value::Int(1), Value::Bool(true), Value::Int(2)],
+            [Value::Int(2), Value::Bool(true), Value::Int(2)]
+        ]
+    );
+}
+
+#[test]
 fn boolean_needle_can_widen_through_integer_to_numeric() {
     assert_eq!(
         row("select struct_contains(row(1, 2::double), true),
@@ -285,4 +311,72 @@ fn restart_preserves_nested_timestamp_defaults() {
         "{'times': ['1970-01-01 00:00:00', infinity]}"
     );
     assert_eq!(out.rows[0][1], Value::BigInt(2));
+}
+
+#[test]
+fn described_struct_defaults_are_reusable_sql() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = {label:'a''b', times:[timestamp 'epoch']};
+        create table t(s struct(label varchar, times timestamp[]) default getvariable('v'),
+        m struct(x int) default struct_update({x:1}, x:=2))",
+    )
+    .unwrap();
+    let columns = db.execute_one("describe t").unwrap().rows;
+    assert_eq!(
+        row(&format!("select {}, {}", columns[0][4], columns[1][4])),
+        [
+            "{'label': 'a\\'b', 'times': ['1970-01-01 00:00:00']}",
+            "{'x': 2}"
+        ]
+    );
+}
+
+#[test]
+fn alias_sort_keys_see_computed_ranks() {
+    for qualify in ["", "qualify r > 0"] {
+        let sql = format!(
+            "select [i,-i] as a, row_number() over(order by i) as r
+            from (values(1),(2)) t(i) {qualify} order by a[r] limit 1"
+        );
+        assert_eq!(row(&sql), ["[2, -2]", "2"]);
+    }
+}
+
+#[test]
+fn distinct_sorts_fields_but_only_deduplicates_visible_columns() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one("select distinct {x:i} as s from (values(2),(1),(2)) t(i) order by (s).x")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0].to_string(), "{'x': 1}");
+    let rows = db
+        .execute_one(
+            "select distinct i from (values(1,{x:1}),(1,{x:3}),(2,{x:2})) t(i,s) order by s.x",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [[Value::Int(1)], [Value::Int(2)]]);
+}
+
+#[test]
+fn untyped_null_field_replays_in_described_default() {
+    let mut db = Session::default();
+    db.execute("set variable v={x:null}; create table t(s struct(x int) default getvariable('v'))")
+        .unwrap();
+    let sql = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(row(&format!("select {sql}")), ["{'x': NULL}"]);
+}
+
+#[test]
+fn typed_null_variable_keeps_schema_for_field_default() {
+    let mut db = Session::default();
+    db.execute("set variable n=null::struct(x int); create table t(x int default struct_extract(getvariable('n'),'x'))").unwrap();
+    let sql = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(
+        row(&format!("select {sql}, typeof({sql})")),
+        ["NULL", "INTEGER"]
+    );
 }
