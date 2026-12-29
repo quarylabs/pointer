@@ -371,7 +371,7 @@ enum AggregateKind {
     Max,
     Sum,
     Product,
-    List(super::list::Budget),
+    List(super::list::Budget, Option<Box<ListOrder>>),
 }
 
 pub(super) struct Aggregate {
@@ -412,6 +412,57 @@ impl Distinct {
             .try_reserve(1)
             .map_err(|_| "not enough memory for DISTINCT")?;
         Ok(self.seen.insert((group, key)))
+    }
+}
+
+struct ListOrder {
+    keys: Vec<SortKey<(Expr, Type)>>,
+    groups: Vec<Vec<(super::Row, Value)>>,
+}
+
+impl ListOrder {
+    fn push(
+        &mut self,
+        group: usize,
+        row: &[Value],
+        value: Value,
+        budget: &mut super::list::Budget,
+    ) -> Result<()> {
+        let mut keys = Vec::with_capacity(self.keys.len());
+        for key in &self.keys {
+            let (expr, ty) = &key.column;
+            let v = expr.eval(row)?.cast(*ty)?;
+            budget.charge(&v)?;
+            keys.push(v);
+        }
+        if self.groups.len() <= group {
+            self.groups.resize_with(group + 1, Vec::new);
+        }
+        let entries = &mut self.groups[group];
+        entries
+            .try_reserve(1)
+            .map_err(|_| "not enough memory for LIST")?;
+        entries.push((keys, value));
+        Ok(())
+    }
+
+    fn finish(self, rows: &mut [super::Row], slot: usize, ty: Type) -> Result<()> {
+        for (row, mut entries) in rows.iter_mut().zip(self.groups) {
+            if entries.is_empty() {
+                continue;
+            }
+            entries.sort_by(|(a, _), (b, _)| {
+                self.keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| key.compare_as(&a[i], &b[i], key.column.1))
+                    .find(|cmp| !cmp.is_eq())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let values = entries.into_iter().map(|(_, value)| value).collect();
+            row[slot] = super::List::build(ty, values)?;
+        }
+        Ok(())
     }
 }
 
@@ -515,8 +566,8 @@ impl Aggregate {
         }
         match &mut self.kind {
             Reduce(kind) => kind.bind_type(input),
-            List(_) if input.list() == Type::Mixed => Err("invalid LIST element type".into()),
-            List(_) => Ok(input.list()),
+            List(..) if input.list() == Type::Mixed => Err("invalid LIST element type".into()),
+            List(..) => Ok(input.list()),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
             Sum if let Type::Decimal(w, s) = input => Type::decimal_sum(w, s),
@@ -547,9 +598,12 @@ impl Aggregate {
         use AggregateKind::*;
         match &mut self.kind {
             Reduce(kind) => kind.update(state, value, row, group)?,
-            List(budget) => {
+            List(budget, order) => {
                 let value = value.cast(result_type.child()?)?;
                 budget.charge(&value)?;
+                if let Some(order) = order {
+                    return order.push(group, row, value, budget);
+                }
                 if *state == Value::Null {
                     *state = super::List::build(result_type, vec![])?;
                 }
@@ -918,7 +972,7 @@ impl Table {
 impl Parser {
     fn aggregate(&mut self) -> Result<Option<Aggregate>> {
         use AggregateKind::*;
-        let kind = if self.function("count") {
+        let mut kind = if self.function("count") {
             Count
         } else if self.function("min") {
             Min
@@ -927,7 +981,7 @@ impl Parser {
         } else if self.function("sum") {
             Sum
         } else if self.function("list") || self.function("array_agg") {
-            List(Default::default())
+            List(Default::default(), None)
         } else if self.function("product") {
             Product
         } else {
@@ -942,6 +996,23 @@ impl Parser {
         } else {
             self.expr(0, 0)?
         };
+        if let List(_, order) = &mut kind
+            && self.keyword("order")
+        {
+            self.require("by")?;
+            let mut keys = vec![];
+            loop {
+                let key = self.expr(0, 0)?;
+                keys.push(self.sort_key((key, Type::Null))?);
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+            *order = Some(Box::new(ListOrder {
+                keys,
+                groups: vec![],
+            }));
+        }
         self.expect(Token::RParen)?;
         Ok(Some(Aggregate {
             kind,
@@ -2249,6 +2320,24 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names, &columns)?;
+                    if let AggregateKind::List(_, Some(order)) = &mut agg.kind {
+                        for key in &mut order.keys {
+                            let (expr, ty) = &mut key.column;
+                            expr.bind(&names, &columns)?;
+                            if agg.distinct
+                                && !matches!((&agg.arg, &*expr), (Expr::Slot(a), Expr::Slot(b)) if a == b)
+                            {
+                                return Err(
+                                    "ordered DISTINCT LIST requires sorting by the argument column"
+                                        .into(),
+                                );
+                            }
+                            *ty = expr.ty(&columns);
+                            if *ty == Type::Mixed {
+                                return Err("invalid LIST order key type".into());
+                            }
+                        }
+                    }
                     if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
                     {
                         key.bind(&names, &columns)?;
@@ -2469,7 +2558,7 @@ impl Catalog {
             for (i, agg, seen) in &mut aggregates {
                 let mut value = agg.arg.eval(row)?;
                 if value == Value::Null
-                    && !matches!(agg.kind, AggregateKind::Reduce(_) | AggregateKind::List(_))
+                    && !matches!(agg.kind, AggregateKind::Reduce(_) | AggregateKind::List(..))
                 {
                     continue;
                 }
@@ -2490,6 +2579,10 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::List(_, Some(order)) = agg.kind {
+                order.finish(&mut out.rows, i, types[i])?;
+                continue;
+            }
             if matches!(agg.kind, AggregateKind::Sum) && matches!(types[i], Type::Decimal(..)) {
                 for row in &out.rows {
                     if let Value::Decimal(d) = &row[i]
