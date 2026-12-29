@@ -210,6 +210,18 @@ fn timestamp_range_rejects_invalid_bounds_and_steps() {
 
 #[test]
 fn mixed_joins_bind_local_and_earlier_comma_inputs() {
+    let out = Session::default()
+        .execute_one(
+            "from range(2) a(n), range(1) b(x) join lateral range(2) r(i) on r.i=a.n order by all",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![BigInt(0), BigInt(0), BigInt(0)],
+            vec![BigInt(1), BigInt(0), BigInt(1)]
+        ]
+    );
     let mut db = Session::default();
     let rows = db
         .execute_one("from range(2) a(n), range(1) b(x) cross join lateral range(a.n+b.x) r(i)")
@@ -320,4 +332,18 @@ fn timestamp_mixed_joins_resolve_outer_and_local_columns() {
             vec![BigInt(2), Null],
         ]
     );
+}
+
+#[test]
+fn constant_timestamp_join_can_correlate_through_on_alone() {
+    let out = Session::default()
+        .execute_one(
+            "select a.n,i from range(2) a(n), range(1) b(x)
+         join lateral range(timestamp '2020-01-01',timestamp '2020-01-03',interval 1 day) r(i)
+         on r.i=timestamp '2020-01-01'+a.n*interval 1 day order by all",
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 2);
+    assert_eq!(out.rows[0][1].to_string(), "2020-01-01 00:00:00");
+    assert_eq!(out.rows[1][1].to_string(), "2020-01-02 00:00:00");
 }
