@@ -267,3 +267,44 @@ fn narrow_reads_bind_logical_rows_and_keep_ordered_ties() {
         [vec![BigInt(6), HugeInt(14)]]
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn oversized_edit_releases_partial_page_before_reporting_error() {
+    const WORKER: &str = "POINTER_CAPPED_SELF_COPY";
+    if std::env::var_os(WORKER).is_none() {
+        let output = std::process::Command::new("prlimit")
+            .args(["--as=268435456", "--cpu=2", "--core=0", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "oversized_edit_releases_partial_page_before_reporting_error",
+                "--nocapture",
+            ])
+            .env("MALLOC_ARENA_MAX", "2")
+            .env(WORKER, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (2)")
+        .unwrap();
+    for _ in 0..22 {
+        db.execute_one("insert into t select * from t").unwrap();
+    }
+    db.execute_one("begin").unwrap();
+    assert_eq!(
+        db.execute_one("update t set i=3").unwrap_err(),
+        "not enough memory for computed rows"
+    );
+    db.execute_one("rollback").unwrap();
+    assert_eq!(
+        db.execute_one("select count(*),sum(i) from t")
+            .unwrap()
+            .rows,
+        [vec![BigInt(4_194_304), HugeInt(8_388_608)]]
+    );
+}

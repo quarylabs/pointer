@@ -1745,7 +1745,7 @@ impl Catalog {
             && let Some(stored) = self.tables.get(name)
             && stored.batch.is_some()
         {
-            return stored.page(offset, n);
+            return stored.page(offset, n).map_err(String::from);
         }
         if !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit

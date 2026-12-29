@@ -34,6 +34,8 @@ impl Batch {
     }
 }
 
+// Drop partial pages before allocating an owned error at the memory limit.
+type PageResult<T> = std::result::Result<T, &'static str>;
 const MEMORY: &str = "not enough memory for computed rows";
 
 // Only fold a constant offset into a BIGINT column. Leave other widths,
@@ -177,7 +179,8 @@ impl StoredTable {
         matches!(self.batch.as_deref(), Some(Batch::Repeat { .. }))
     }
 
-    pub(super) fn page(&self, offset: usize, count: usize) -> Result<Table> {
+    pub(super) fn page(&self, offset: usize, count: usize) -> PageResult<Table> {
+        let types = self.table.types.clone();
         let mut data = Output {
             names: self.table.data.names.clone(),
             rows: vec![],
@@ -228,10 +231,7 @@ impl StoredTable {
             }
             data.rows.push(row);
         }
-        Ok(Table {
-            types: self.table.types.clone(),
-            data,
-        })
+        Ok(Table { types, data })
     }
 
     pub(super) fn scan_table(&self, schema_only: bool) -> Result<Cow<'_, Table>> {
@@ -244,7 +244,7 @@ impl StoredTable {
         Ok(Cow::Borrowed(&self.table))
     }
 
-    pub(super) fn expand(&mut self, additional: usize) -> Result<()> {
+    pub(super) fn expand(&mut self, additional: usize) -> PageResult<()> {
         if let Some(batch) = &self.batch {
             let tail = self.page(self.table.data.rows.len(), batch.len())?;
             self.table
