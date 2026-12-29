@@ -10,9 +10,9 @@ pub(crate) struct ListSort {
 
 impl Parser {
     pub(crate) fn list_sort_start(&mut self) -> Option<bool> {
-        if self.function("list_sort") {
+        if self.function("list_sort") || self.function("array_sort") {
             Some(false)
-        } else if self.function("list_reverse_sort") {
+        } else if self.function("list_reverse_sort") || self.function("array_reverse_sort") {
             Some(true)
         } else {
             None

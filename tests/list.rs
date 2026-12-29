@@ -335,3 +335,19 @@ fn list_sort_in_execute_arguments_uses_each_statements_null_order() {
     assert_eq!(results[2].rows[0][0].to_string(), "[NULL, 1]");
     assert_eq!(results[4].rows[0][0].to_string(), "[1, NULL]");
 }
+
+#[test]
+fn array_sort_aliases_share_list_options_and_subscripts() {
+    assert_eq!(
+        row("select array_sort([2,1],'DESC','NULLS LAST')[1],
+                    array_reverse_sort([1,null,2],'NULLS FIRST')"),
+        ["2", "[NULL, 2, 1]"]
+    );
+    assert_eq!(
+        row(
+            "select array_sort(list(i)), array_reverse_sort(array_agg(i))
+             from (values (1),(null),(2)) t(i)"
+        ),
+        ["[1, 2, NULL]", "[2, 1, NULL]"]
+    );
+}
