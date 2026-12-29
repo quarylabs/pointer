@@ -90,6 +90,14 @@ fn integer_paths_are_for_extraction_only() {
 }
 
 #[test]
+fn list_cast_preserves_json_strings() {
+    assert_eq!(
+        row("select regexp_extract_all('12','[0-9]')::json"),
+        [Json(r#"["1","2"]"#.into())]
+    );
+}
+
+#[test]
 fn json_defaults_survive_restart() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
@@ -157,6 +165,11 @@ fn order_duplicates_large_numbers_and_scalar_casts() {
 
 #[test]
 fn mixed_sort_checks_every_string_against_json() {
+    let window = "select rank() over (order by j) from (values ('1'),(json '2'),('bad')) t(j)";
+    assert_eq!(
+        Session::default().execute_one(window).unwrap_err(),
+        "Malformed JSON"
+    );
     for suffix in ["", " limit 1"] {
         let sql = format!("values ('1'),(json '2'),('not-json') order by 1{suffix}");
         assert!(Session::default().execute_one(&sql).is_err());
@@ -189,6 +202,38 @@ fn path_keys_keep_non_quote_escapes_literal() {
     assert_eq!(
         row(r#"select '{"a\\n":1,"a\n":2}' -> '$."a\n"', '{"a\"b":3}' -> '$."a\"b"'"#),
         [Json("1".into()), Json("3".into())]
+    );
+}
+
+#[test]
+fn list_paths_survive_storage_and_preserve_order() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        r#"create table t as select json_array_length(j,['a']) as sizes,
+                json_exists(j,['a']) as present, json_extract(j,['a']) as items
+                from (values ('{}'),('{"a":[1]}'),('{"a":[]}'),('{}')) v(j);
+                create table d(i int, j json default json_exists('{}',['a''b'])::json)"#,
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    let info = db.execute_one("describe t").unwrap();
+    for (col, ty) in info.rows.iter().zip(["INTEGER[]", "BOOLEAN[]", "JSON[]"]) {
+        assert_eq!(col[1], Text(ty.into()));
+    }
+    assert_eq!(
+        db.execute_one("select distinct sizes from t order by sizes")
+            .unwrap()
+            .rows,
+        [
+            vec![IntList(vec![Some(0)])],
+            vec![IntList(vec![Some(1)])],
+            vec![IntList(vec![None])]
+        ]
+    );
+    db.execute_one("insert into d(i) values (1)").unwrap();
+    assert_eq!(
+        db.execute_one("select j from d").unwrap().rows,
+        [vec![Json("[false]".into())]]
     );
 }
 

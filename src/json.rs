@@ -248,17 +248,13 @@ pub(super) fn cast(input: Value, target: Type) -> Result<Value> {
             Value::TextList(v) => serde_json::to_string(&v).map_err(|e| e.to_string())?,
             Value::IntList(v) => serde_json::to_string(&v).map_err(|e| e.to_string())?,
             Value::BoolList(v) => serde_json::to_string(&v).map_err(|e| e.to_string())?,
-            Value::JsonList(v) => Node::Array(
-                v.iter()
-                    .map(|s| {
-                        s.as_deref()
-                            .map(Node::parse)
-                            .transpose()
-                            .map(|n| n.unwrap_or(Node::Null))
-                    })
-                    .collect::<std::result::Result<_, _>>()?,
-            )
-            .to_string(),
+            Value::JsonList(v) => {
+                let items = v
+                    .iter()
+                    .map(|s| s.as_deref().unwrap_or("null"))
+                    .collect::<Vec<_>>();
+                format!("[{}]", items.join(","))
+            }
             _ => input.to_string(),
         };
         Node::parse(&text)?;
