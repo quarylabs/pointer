@@ -112,9 +112,31 @@ impl Parser {
     }
 }
 
+fn predicate_value(expr: &Expr, row: &[Value]) -> Result<Option<bool>> {
+    // DuckDB evaluates both operands of a list predicate, including guarded errors.
+    match expr {
+        Expr::Not(x) => return Ok(predicate_value(x, row)?.map(|v| !v)),
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            let left = predicate_value(l, row)?;
+            let right = predicate_value(r, row)?;
+            let decisive = matches!(expr, Expr::Or(..));
+            return Ok(if left == Some(decisive) || right == Some(decisive) {
+                Some(decisive)
+            } else {
+                left.and(right)
+            });
+        }
+        _ => {}
+    }
+    let value = expr.eval(row)?;
+    if value == Value::Null {
+        return Ok(None);
+    }
+    filter_matches(value).map(Some)
+}
+
 fn filter_matches(value: Value) -> Result<bool> {
     match value {
-        Value::Null => Ok(false),
         Value::Bool(b) => Ok(b),
         Value::Text(s) => match s.to_ascii_lowercase().as_str() {
             "true" | "t" | "yes" | "y" | "on" | "1" => Ok(true),
@@ -270,7 +292,7 @@ impl ListLambda {
                     self.predicate.as_ref()
                 };
                 if let Some(predicate) = predicate
-                    && !filter_matches(predicate.eval(&frame)?)?
+                    && predicate_value(predicate, &frame)? != Some(true)
                 {
                     continue;
                 }

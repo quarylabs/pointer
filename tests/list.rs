@@ -55,6 +55,13 @@ fn comprehension_scopes_captures_and_nested_lists() {
 #[test]
 fn filter_casts_predicates_to_boolean() {
     assert_eq!(
+        row("select [x for x in [0,1,2,null] if x and x<2],
+             list_filter([0,1,2,null],lambda x:x or x=0),
+             [x for x in [0,1,2,null] if not x],
+             [x for x in [0,1,2,null] if not (x or null)]"),
+        ["[1]", "[0, 1, 2]", "[0]", "[]"]
+    );
+    assert_eq!(
         row("select [x for x in ['t','TRUE','Y','yes','1','0','f','N','NO','false','on','off'] if x],
              list_filter([1,2],lambda x:'true'), [x for x in [1] if 0.01]"),
         ["[t, TRUE, Y, yes, 1, on]", "[1, 2]", "[1]"]
