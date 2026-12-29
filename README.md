@@ -140,6 +140,9 @@ table_name (also DESC or SHOW) returns column_name, column_type, null, key,
 default and extra in declaration order. Use a parenthesized inspection as a
 source, e.g. SELECT column_name FROM (DESCRIBE items). Only named tables in
 the default schema are supported, not DESCRIBE SELECT or file paths.
+The zero-argument table function `duckdb_columns()` exposes only
+`table_name`, `column_name`, one-based `column_index` and `data_type` for
+transaction-visible user tables, not system views.
 
 ALTER TABLE can rename tables or columns, add or drop columns, change a
 column type (optionally USING an expression), and set or drop constant
