@@ -344,8 +344,38 @@ fn qualify_binds_before_sequence_bearing_derived_sources() {
     scalar(&mut s, "SELECT nextval('s')", 1);
 
     let output = s.execute_one(&format!("{query} r = 1")).unwrap();
-    assert_eq!(output.rows[0][0], BigInt(3));
-    scalar(&mut s, "SELECT currval('s')", 3);
+    assert_eq!(output.rows[0][0], BigInt(2));
+    scalar(&mut s, "SELECT currval('s')", 2);
+}
+
+#[test]
+fn qualify_keeps_live_derived_sequence_inputs() {
+    use pointer::Value::Int;
+    for (projection, window, predicate, expected) in [
+        (
+            "t.x,",
+            "",
+            "qualify r = 1",
+            vec![BigInt(1), BigInt(2), Int(1)],
+        ),
+        ("", "", "where x = 1 qualify r = 1", vec![BigInt(2), Int(1)]),
+        ("", "", "qualify x = 1", vec![BigInt(2), Int(1)]),
+        (
+            "",
+            "partition by x",
+            "qualify r = 1",
+            vec![BigInt(2), Int(1)],
+        ),
+    ] {
+        let mut s = Session::default();
+        s.execute("create sequence s").unwrap();
+        let query = format!(
+            "select {projection} nextval('s') n, row_number() over ({window}) r
+            from (select nextval('s') unused, nextval('s') x) t {predicate}"
+        );
+        assert_eq!(s.execute_one(&query).unwrap().rows, [expected]);
+        scalar(&mut s, "select currval('s')", 2);
+    }
 }
 
 #[test]

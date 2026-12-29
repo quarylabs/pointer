@@ -751,6 +751,38 @@ struct Source {
     columns: Vec<String>,
 }
 impl Source {
+    // Only plain projections have a one-to-one mapping from items to
+    // bindings, with no internal consumers such as DISTINCT or ORDER BY.
+    fn sequence_projection(&mut self) -> Option<&mut [Item]> {
+        let Relation::Derived(query) = &mut self.relation else {
+            return None;
+        };
+        let [
+            Term::Select {
+                distinct: false,
+                items,
+                group: None,
+                qualify: None,
+                ..
+            },
+        ] = query.terms.as_mut_slice()
+        else {
+            return None;
+        };
+        if query.order.is_empty()
+            && items
+                .iter()
+                .all(|item| matches!(item, Item::Expression(..)))
+            && items
+                .iter()
+                .any(|item| matches!(item, Item::Expression(expr, _) if expr.has_sequence()))
+        {
+            Some(items)
+        } else {
+            None
+        }
+    }
+
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
@@ -2158,12 +2190,22 @@ impl Catalog {
                 }
             }
         }
+        let mut deferred_source = None;
         let Input {
             names,
             columns,
-            rows,
+            mut rows,
         } = if sources.len() == 1 && sources[0].joins.is_empty() {
-            self.scan(sources.pop().unwrap().first, &mut filter)?
+            let mut source = sources.pop().unwrap().first;
+            if !self.schema_only && qualify.is_some() && source.sequence_projection().is_some() {
+                let mut scope = self.clone();
+                scope.schema_only = true;
+                let input = scope.scan(source.clone(), &mut filter)?.into_owned();
+                deferred_source = Some(source);
+                input
+            } else {
+                self.scan(source, &mut filter)?
+            }
         } else {
             let input = self.scan_sources(sources)?;
             if let Some(x) = &mut filter {
@@ -2317,6 +2359,21 @@ impl Catalog {
         }
         if self.schema_only {
             return Ok(Table { types, data: out });
+        }
+        if let Some(mut source) = deferred_source {
+            // Outer expressions, WHERE, windows and QUALIFY have now bound.
+            // Keep slot positions intact without executing discarded calls.
+            if let Some(items) = source.sequence_projection() {
+                for (item, name) in items.iter_mut().zip(&names) {
+                    if !name.referenced.get()
+                        && let Item::Expression(expr, _) = item
+                        && expr.has_sequence()
+                    {
+                        *expr = Expr::Literal(Value::Null);
+                    }
+                }
+            }
+            rows = self.scan(source, &mut None)?.rows;
         }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {

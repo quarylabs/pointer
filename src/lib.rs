@@ -261,6 +261,7 @@ impl Parser {
 }
 #[derive(Clone)]
 struct Binding {
+    referenced: std::cell::Cell<bool>,
     table: Option<String>,
     name: String,
     slot: usize,
@@ -275,6 +276,7 @@ impl Binding {
             name,
             slot,
             visible: Some(slot),
+            referenced: std::cell::Cell::new(false),
         }
     }
 
@@ -306,13 +308,17 @@ impl Binding {
     }
 
     fn resolve(&self, qualifier: &Option<String>) -> Option<usize> {
-        if qualifier.is_none() {
+        let slot = if qualifier.is_none() {
             self.visible
         } else if qualifier == &self.table {
             Some(self.slot)
         } else {
             None
+        };
+        if slot.is_some() {
+            self.referenced.set(true);
         }
+        slot
     }
 }
 
