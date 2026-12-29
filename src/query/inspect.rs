@@ -134,6 +134,7 @@ impl Type {
     pub(crate) fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Bool => "BOOLEAN",
+            Self::Date => "DATE",
             Self::TinyInt => "TINYINT",
             Self::SmallInt => "SMALLINT",
             Self::Int => "INTEGER",
@@ -164,6 +165,22 @@ impl Expr {
             Self::In(p) => p.default_sql()?,
             Self::Case(case) => case.default_sql()?,
             Self::TypeOf(x, _) => format!("typeof({})", x.default_sql()?),
+            Self::Calendar(function, args) => {
+                use crate::date::Calendar;
+                let args = args
+                    .iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ");
+                match function {
+                    Calendar::Make => format!("make_date({args})"),
+                    Calendar::Finite => format!("isfinite({args})"),
+                    Calendar::Infinite => format!("isinf({args})"),
+                    Calendar::LastDay => format!("last_day({args})"),
+                    Calendar::Part(unit) => format!("date_part('{}', {args})", unit.sql_name()),
+                    Calendar::Diff(unit) => format!("date_diff('{}', {args})", unit.sql_name()),
+                }
+            }
             Self::Numeric(function, args, _) => {
                 use crate::numeric::NumericFn;
                 let args = args
@@ -232,6 +249,7 @@ impl Expr {
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            Self::Literal(Value::Date(d)) => format!("DATE '{d}'"),
             Self::Literal(Value::Decimal(d)) => {
                 // Both leading zeros and a trailing point affect inferred precision.
                 let digits = d.coefficient.magnitude().to_string();

@@ -11,6 +11,7 @@ pub(crate) enum Type {
     Null,
     Mixed,
     Bool,
+    Date,
     // Each integer family is ordered by width for common type inference.
     TinyInt,
     SmallInt,
@@ -105,6 +106,7 @@ impl Type {
             "uhugeint" | "uint128" => Ok(Self::UHugeInt),
             "bignum" | "varint" => Ok(Self::BigNum),
             "bool" | "boolean" => Ok(Self::Bool),
+            "date" => Ok(Self::Date),
             "real" | "float" => Ok(Self::Float),
             "double" | "float8" => Ok(Self::Double),
             "varchar" | "text" | "string" => Ok(Self::Text),
@@ -115,6 +117,7 @@ impl Type {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
     Bool(bool),
+    Date(super::Date),
     Null,
     TinyInt(i8),
     SmallInt(i16),
@@ -137,6 +140,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Bool(b) => write!(f, "{b}"),
+            Self::Date(d) => d.fmt(f),
             Self::Null => write!(f, "NULL"),
             Self::TinyInt(n) => write!(f, "{n}"),
             Self::SmallInt(n) => write!(f, "{n}"),
@@ -182,6 +186,7 @@ impl Value {
         match self {
             Self::Null => Type::Null,
             Self::Bool(_) => Type::Bool,
+            Self::Date(_) => Type::Date,
             Self::TinyInt(_) => Type::TinyInt,
             Self::SmallInt(_) => Type::SmallInt,
             Self::Int(_) => Type::Int,
@@ -323,6 +328,12 @@ impl Value {
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
+        }
+        if t == Type::Date {
+            return match self {
+                Self::Text(s) => super::Date::parse(&s).map(Self::Date),
+                _ => Err("unsupported DATE cast".into()),
+            };
         }
         if t == Type::Text {
             if let Self::Decimal(d) = &self
@@ -552,6 +563,7 @@ impl Value {
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
+            (Self::Date(a), Self::Date(b)) => Ok(a.cmp(b)),
             _ => {
                 let (a, b) = (self.real()?, other.real()?);
                 // DuckDB treats all NaNs as equal and greater than +infinity.
@@ -566,7 +578,13 @@ impl Value {
             return Ok(Self::Null);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = self.compare(r)?;
+            // Coerce strings for predicates only: mixed sort keys must have
+            // a single total order, not alternate lexical and calendar order.
+            let ord = match (self, r) {
+                (Self::Date(a), Self::Text(s)) => a.cmp(&super::Date::parse(s)?),
+                (Self::Text(s), Self::Date(b)) => super::Date::parse(s)?.cmp(b),
+                _ => self.compare(r)?,
+            };
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),
@@ -576,6 +594,9 @@ impl Value {
                 LtEq => ord.is_le(),
                 _ => unreachable!(),
             }));
+        }
+        if matches!(self, Self::Date(_)) || matches!(r, Self::Date(_)) {
+            return super::Date::binary(self, op, r);
         }
         if matches!(self, Self::Decimal(_)) || matches!(r, Self::Decimal(_)) {
             match self.ty().decimal_result(r.ty(), Some(op)) {

@@ -25,6 +25,7 @@ pub(super) struct SelectAlias {
 enum GroupKey {
     Null,
     Bool(bool),
+    Date(super::Date),
     Text(Box<str>),
     TextList(Box<[Option<String>]>),
     Number(u64),
@@ -42,6 +43,7 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
+            Value::Date(d) => return Self::Date(*d),
             Value::Decimal(d) if ty != Type::Double => {
                 return Self::Decimal(Box::new(d.coefficient.clone()), d.scale);
             }
