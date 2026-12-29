@@ -2,7 +2,7 @@ mod list;
 pub use list::List;
 use list::ListFn;
 mod date;
-pub use date::{Date, Timestamp};
+pub use date::{Date, Timestamp, TimestampS};
 mod decimal;
 pub use decimal::Decimal;
 mod conditional;
@@ -100,6 +100,23 @@ impl Parser {
             Err(format!("expected {t}, got {}", self.peek()).into())
         }
     }
+    fn typed_literal(&self) -> bool {
+        match self.tokens.as_slice() {
+            [Token::Word(w), Token::SingleQuotedString(_), ..] => matches!(
+                w.value.to_ascii_lowercase().as_str(),
+                "decimal" | "numeric" | "dec" | "date" | "timestamp" | "timestamp_s" | "datetime"
+            ),
+            [
+                Token::Word(w),
+                Token::LParen,
+                Token::Number(..),
+                Token::RParen,
+                Token::SingleQuotedString(_),
+                ..,
+            ] => w.value.eq_ignore_ascii_case("timestamp"),
+            _ => false,
+        }
+    }
     fn ty(&mut self) -> Result<Type> {
         let mut ty = match self.tokens.next() {
             Some(Token::Word(w))
@@ -109,6 +126,16 @@ impl Parser {
                 ) =>
             {
                 self.decimal_type()
+            }
+            Some(Token::Word(w))
+                if w.value.eq_ignore_ascii_case("timestamp") && self.eat(Token::LParen) =>
+            {
+                let precision = self.tokens.next();
+                self.expect(Token::RParen)?;
+                match precision {
+                    Some(Token::Number(n, false)) if n == "0" => Ok(Type::TimestampS),
+                    _ => return Err("unsupported timestamp precision".into()),
+                }
             }
             Some(Token::Word(w)) => Type::parse(&w.value),
             _ => return Err("expected type".into()),
@@ -276,12 +303,7 @@ impl Parser {
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
             Expr::Cast(Box::new(x), ty, fallible)
-        } else if let [Token::Word(w), Token::SingleQuotedString(_), ..] = self.tokens.as_slice()
-            && matches!(
-                w.value.to_ascii_lowercase().as_str(),
-                "decimal" | "numeric" | "dec" | "date" | "timestamp" | "datetime"
-            )
-        {
+        } else if self.typed_literal() {
             let ty = self.ty()?;
             let Some(Token::SingleQuotedString(text)) = self.tokens.next() else {
                 unreachable!()
@@ -746,9 +768,10 @@ impl Expr {
                         op,
                         Token::Eq | Token::Neq | Token::Gt | Token::Lt | Token::GtEq | Token::LtEq
                     ) {
-                        if ![a, b].iter().all(|t| {
-                            matches!(t, Type::Null | Type::Date | Type::Timestamp | Type::Text)
-                        }) {
+                        if ![a, b]
+                            .iter()
+                            .all(|t| t.temporal() || matches!(t, Type::Null | Type::Text))
+                        {
                             return Err("incompatible temporal comparison".into());
                         }
                     } else {

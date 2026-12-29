@@ -33,14 +33,17 @@ macro_rules! sql_types {
         }
     }
 }
-// Integer families are ordered by width for common type inference.
+// Temporal and integer families are ordered by precision for common type inference.
 sql_types!(
-    Null, Bool, Date, Timestamp, TinyInt, SmallInt, Int, BigInt, HugeInt, UTinyInt, USmallInt,
-    UInt, UBigInt, UHugeInt, BigNum, Float, Double, Text
+    Null, Bool, Date, TimestampS, Timestamp, TinyInt, SmallInt, Int, BigInt, HugeInt, UTinyInt,
+    USmallInt, UInt, UBigInt, UHugeInt, BigNum, Float, Double, Text
 );
 impl Type {
     pub fn temporal(self) -> bool {
-        matches!(self, Self::Date | Self::Timestamp)
+        self == Self::Date || self.timestamp()
+    }
+    pub fn timestamp(self) -> bool {
+        matches!(self, Self::Timestamp | Self::TimestampS)
     }
     pub fn storage_name(self) -> &'static str {
         match self {
@@ -80,7 +83,7 @@ impl Type {
                 self.child().unwrap().common(other.child().unwrap()).list()
             }
             (Self::List(..), _) | (_, Self::List(..)) => Self::Mixed,
-            (a, b) if a.temporal() && b.temporal() => Self::Timestamp,
+            (a, b) if a.temporal() && b.temporal() => a.max(b),
             (Self::BigNum, Self::Decimal(..)) | (Self::Decimal(..), Self::BigNum) => Self::Double,
             (Self::Decimal(..), _) | (_, Self::Decimal(..)) => self.decimal_result(other, None),
             (Self::BigNum, t) | (t, Self::BigNum) if t.integer() => Self::BigNum,
@@ -124,6 +127,7 @@ impl Type {
             "bignum" | "varint" => Ok(Self::BigNum),
             "bool" | "boolean" => Ok(Self::Bool),
             "date" => Ok(Self::Date),
+            "timestamp_s" => Ok(Self::TimestampS),
             "timestamp" | "datetime" => Ok(Self::Timestamp),
             "real" | "float" => Ok(Self::Float),
             "double" | "float8" => Ok(Self::Double),
@@ -137,6 +141,7 @@ pub enum Value {
     Bool(bool),
     Date(super::Date),
     Timestamp(super::Timestamp),
+    TimestampS(super::TimestampS),
     Null,
     TinyInt(i8),
     SmallInt(i16),
@@ -161,6 +166,7 @@ impl fmt::Display for Value {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Date(d) => d.fmt(f),
             Self::Timestamp(t) => t.fmt(f),
+            Self::TimestampS(t) => t.fmt(f),
             Self::Null => write!(f, "NULL"),
             Self::TinyInt(n) => write!(f, "{n}"),
             Self::SmallInt(n) => write!(f, "{n}"),
@@ -188,6 +194,7 @@ impl Value {
             Self::Bool(_) => Type::Bool,
             Self::Date(_) => Type::Date,
             Self::Timestamp(_) => Type::Timestamp,
+            Self::TimestampS(_) => Type::TimestampS,
             Self::TinyInt(_) => Type::TinyInt,
             Self::SmallInt(_) => Type::SmallInt,
             Self::Int(_) => Type::Int,
@@ -329,6 +336,7 @@ impl Value {
     pub(crate) fn as_timestamp(&self) -> Result<super::Timestamp> {
         match self {
             Self::Timestamp(t) => Ok(*t),
+            Self::TimestampS(t) => Ok(t.timestamp()),
             Self::Text(s) => super::Timestamp::parse(s),
             Self::Date(d) => super::Timestamp::new(*d, 0),
             _ => Err("unsupported TIMESTAMP cast".into()),
@@ -359,11 +367,19 @@ impl Value {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
         }
+        if (t == Type::TimestampS && !(self.ty().temporal() || self.ty() == Type::Text))
+            || (self.ty() == Type::TimestampS && !(t.temporal() || t == Type::Text))
+        {
+            return Err(Error::Conversion("unsupported TIMESTAMP_S cast"));
+        }
         if matches!(t, Type::List(..)) {
             let Self::List(l) = self else {
                 return Err("expected list".into());
             };
             return super::List::build(t, Arc::unwrap_or_clone(l).values);
+        }
+        if t == Type::TimestampS {
+            return super::TimestampS::round(self.as_timestamp()?).map(Self::TimestampS);
         }
         if t == Type::Timestamp {
             return self.as_timestamp().map(Self::Timestamp);
@@ -371,6 +387,7 @@ impl Value {
         if t == Type::Date {
             return match self {
                 Self::Text(s) => super::Date::parse(&s).map(Self::Date),
+                Self::TimestampS(t) => Ok(Self::Date(t.timestamp().date())),
                 Self::Timestamp(t) => Ok(Self::Date(t.date())),
                 _ => Err("unsupported DATE cast".into()),
             };
@@ -606,6 +623,7 @@ impl Value {
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             (Self::Date(a), Self::Date(b)) => Ok(a.cmp(b)),
             (Self::Timestamp(a), Self::Timestamp(b)) => Ok(a.cmp(b)),
+            (Self::TimestampS(a), Self::TimestampS(b)) => Ok(a.cmp(b)),
             _ => {
                 let (a, b) = (self.real()?, other.real()?);
                 // DuckDB treats all NaNs as equal and greater than +infinity.
@@ -616,8 +634,9 @@ impl Value {
     }
     pub(crate) fn compare_promoted(&self, other: &Self) -> Result<std::cmp::Ordering> {
         match (self, other) {
-            (Self::Timestamp(a), Self::Date(b)) => Ok(a.cmp(&super::Timestamp::new(*b, 0)?)),
-            (Self::Date(a), Self::Timestamp(b)) => Ok(super::Timestamp::new(*a, 0)?.cmp(b)),
+            (a, b) if a.ty() != b.ty() && a.ty().temporal() && b.ty().temporal() => {
+                Ok(a.as_timestamp()?.cmp(&b.as_timestamp()?))
+            }
             _ => self.compare(other),
         }
     }
@@ -630,6 +649,12 @@ impl Value {
             // Coerce strings for predicates only: mixed sort keys must have
             // a single total order, not alternate lexical and calendar order.
             let ord = match (self, r) {
+                (Self::TimestampS(a), Self::Text(s)) => {
+                    a.cmp(&super::TimestampS::round(super::Timestamp::parse(s)?)?)
+                }
+                (Self::Text(s), Self::TimestampS(b)) => {
+                    super::TimestampS::round(super::Timestamp::parse(s)?)?.cmp(b)
+                }
                 (Self::Timestamp(a), Self::Text(s)) => a.cmp(&super::Timestamp::parse(s)?),
                 (Self::Text(s), Self::Timestamp(b)) => super::Timestamp::parse(s)?.cmp(b),
                 (Self::Date(a), Self::Text(s)) => a.cmp(&super::Date::parse(s)?),

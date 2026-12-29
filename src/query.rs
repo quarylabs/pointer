@@ -27,6 +27,7 @@ enum GroupKey {
     Date(super::Date),
     Text(Box<str>),
     Timestamp(super::Timestamp),
+    TimestampS(super::TimestampS),
     List(Box<[GroupKey]>),
     Number(u64),
     Integer([u8; 16]),
@@ -49,6 +50,7 @@ impl GroupKey {
             }
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::Timestamp(t) => return Self::Timestamp(*t),
+            Value::TimestampS(t) => return Self::TimestampS(*t),
             Value::List(l) => return Self::List(l.values.iter().map(Self::new).collect()),
             Value::Decimal(_) => value.real().expect("validated DOUBLE key"),
             Value::BigNum(n) => return Self::BigNum(n.clone()),
@@ -1479,7 +1481,7 @@ fn order_by<'a>(
         for mut slot in key.resolve(branches)? {
             let ty = types[slot];
             // Direct inserts retain exact elements; sort by a common-typed hidden key.
-            if matches!(ty, Type::List(..) | Type::Date | Type::Timestamp)
+            if (ty.temporal() || matches!(ty, Type::List(..)))
                 && untyped
                     .iter()
                     .any(|r| r[slot] != Value::Null && r[slot].ty() != ty)
@@ -1899,7 +1901,7 @@ impl Catalog {
                             }
                             *ty = ty.combine(super::InferredType::of(&expr, &[]));
                             if (!inserting || union)
-                                && (next == Type::Timestamp || previous == Type::Timestamp)
+                                && (next.timestamp() || previous.timestamp())
                                 && ty.resolve() == Type::Mixed
                             {
                                 return Err("incompatible TIMESTAMP values".into());
@@ -2002,8 +2004,7 @@ impl Catalog {
                 }
                 let ty = types[i];
                 if ty.integer()
-                    || ((!inserting || union)
-                        && matches!(ty, Type::Date | Type::Timestamp | Type::List(..)))
+                    || ((!inserting || union) && (ty.temporal() || matches!(ty, Type::List(..))))
                     || (!inserting && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!inserting
                         && ty == Type::Double
