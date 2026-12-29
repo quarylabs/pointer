@@ -397,3 +397,29 @@ fn dense_integer_key_batches_check_existing_rows_and_fallback_atomically() {
         [vec![Value::Int(5)]]
     );
 }
+
+#[test]
+fn upserts_move_only_indexed_assignments_to_local_storage() {
+    for (assignment, expected) in [
+        (
+            "j=excluded.j",
+            r#"PRIMARY KEY or UNIQUE constraint violation: duplicate key "2""#,
+        ),
+        (
+            "v=excluded.v",
+            r#"Duplicate key "j: 1" violates unique constraint."#,
+        ),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i int primary key,j int unique,v int);
+            insert into t values(1,1,1);begin;
+            insert into t values(1,2,2) on conflict(i) do update set {assignment}"
+        ))
+        .unwrap();
+        let err = db
+            .execute_one_detailed("insert into t select 2,j,3 from t")
+            .unwrap_err();
+        assert_eq!(err.to_string(), format!("Constraint Error: {expected}"));
+    }
+}

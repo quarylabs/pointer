@@ -75,6 +75,7 @@ impl StoredTable {
         clause: ConflictClause,
         rows: Vec<Row>,
         mut projection: Projection,
+        local: Option<&mut super::LocalKeys>,
     ) -> Result<PreparedInsert> {
         let mut slots = vec![];
         for col in clause.target {
@@ -180,6 +181,15 @@ impl StoredTable {
             }
         }
         projection.set_count(updates.len() + inserts.len())?;
+        if let Some(local) = local
+            && assignments
+                .iter()
+                .any(|(slot, _)| self.constraints.iter().any(|key| key.indexes(*slot)))
+        {
+            local
+                .updated
+                .extend(updates.keys().map(|&i| self.versions()[i].0));
+        }
         Ok(PreparedInsert {
             rows: inserts,
             updates,

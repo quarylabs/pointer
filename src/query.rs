@@ -1499,7 +1499,7 @@ impl Catalog {
                     data,
                     conflict,
                     returning,
-                    (&ends, local.as_deref()),
+                    (&ends, local),
                 )?;
                 if !updates.is_empty() {
                     Arc::make_mut(table).apply_upsert_updates(updates);

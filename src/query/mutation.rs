@@ -395,7 +395,7 @@ impl StoredTable {
         mut data: Output,
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
-        stream: (&[usize], Option<&LocalKeys>),
+        stream: (&[usize], Option<&mut LocalKeys>),
     ) -> Result<PreparedInsert> {
         if let Some(columns) = columns {
             if columns.len() != data.names.len() {
@@ -419,17 +419,18 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
+        let (ends, local) = stream;
         if let Some(clause) = conflict {
             if !clause.ignore_all_keys() {
                 let projection = Projection::bind(self, name, returning)?;
-                return self.upsert(name, *clause, data.rows, projection);
+                return self.upsert(name, *clause, data.rows, projection, local);
             }
             super::constraint::skip_conflicts(self, &mut data.rows)?;
         } else {
-            let (ends, local) = stream;
             let mut failure = InsertFailure::default();
             let is_local = |i| {
-                i >= self.table.data.rows.len() || local.is_some_and(|keys| keys.contains(self, i))
+                i >= self.table.data.rows.len()
+                    || local.as_ref().is_some_and(|keys| keys.contains(self, i))
             };
             for key in &self.constraints {
                 key.check_insert(self, &data.rows, ends, &is_local, &mut failure)?;
