@@ -176,7 +176,11 @@ impl Catalog {
                 .enums
                 .get(&name)
                 .ok_or_else(|| format!("unsupported type {name}"))?;
-            ty.0.get_or_init(|| def.clone());
+            if !Arc::ptr_eq(ty.0.get_or_init(|| def.clone()), def) {
+                return Err(format!(
+                    "transaction conflict: type {name} changed during EXECUTE"
+                ));
+            }
         }
         Ok(())
     }
