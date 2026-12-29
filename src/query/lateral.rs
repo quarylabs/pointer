@@ -118,17 +118,19 @@ impl Projection {
                 for (slot, item) in items.into_iter().enumerate() {
                     if let Item::Expression(_, Some(name)) | Item::Window(_, Some(name)) = &item {
                         aliases.push(SelectAlias {
-                            name: name.to_owned(),
+                            name: name.to_ascii_lowercase(),
                             slot,
                             used: false,
                         });
                     }
                     match item {
                         Item::Expression(mut expr, alias) => {
-                            names.push(alias.unwrap_or_else(|| match &expr {
-                                Expr::Column(_, name) => name.to_ascii_lowercase(),
-                                _ => format!("expr{slot}"),
-                            }));
+                            names.push(alias.map(|a| a.to_ascii_lowercase()).unwrap_or_else(
+                                || match &expr {
+                                    Expr::Column(_, name) => name.to_ascii_lowercase(),
+                                    _ => format!("expr{slot}"),
+                                },
+                            ));
                             bind(&mut expr)?;
                             types.push(expr.ty(&left.columns));
                             exprs.push(expr);
@@ -137,7 +139,11 @@ impl Projection {
                             for key in &mut window.keys {
                                 bind(&mut key.column)?;
                             }
-                            names.push(alias.unwrap_or_else(|| format!("expr{slot}")));
+                            names.push(
+                                alias
+                                    .map(|a| a.to_ascii_lowercase())
+                                    .unwrap_or_else(|| format!("expr{slot}")),
+                            );
                             plan.windows.push((slot, window));
                             plan.ranks.push(slot);
                             types.push(Type::Int);

@@ -151,3 +151,12 @@ fn product_budget_precedes_on_filter() {
             .contains("cross product limit")
     );
 }
+
+#[test]
+fn lateral_aliases_are_case_insensitive() {
+    check(
+        "select s.total, s.RN from range(1) t(i), lateral
+         (select i as Total, row_number() over () as RN qualify rn=1) s",
+        &["0,1"],
+    );
+}
