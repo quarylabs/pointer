@@ -231,6 +231,16 @@ impl Expr {
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            Self::Literal(Value::Decimal(d)) => {
+                // Both leading zeros and a trailing point affect inferred precision.
+                let digits = d.coefficient.magnitude().to_string();
+                let mut literal = format!("{digits:0>width$}", width = d.width as usize);
+                literal.insert(literal.len() - d.scale as usize, '.');
+                if d.coefficient.sign() == num_bigint::Sign::Minus {
+                    literal.insert(0, '-');
+                }
+                literal
+            }
             Self::Literal(v) => v.to_string(),
             Self::Like(op, args) => {
                 let input = args[0].default_sql()?;
