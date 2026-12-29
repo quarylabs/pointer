@@ -19,7 +19,7 @@ Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The librar
 
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
-casts and row executor are Rust. Tables support INT (i32), FLOAT, DOUBLE,
+casts and row executor are Rust. Tables support INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
@@ -64,8 +64,8 @@ project alongside expressions of the group key or constants when grouped.
 Each single-expression aggregate accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
-Range values, counts and integer sums use checked INT, not DuckDB's wider
-result types. Floating sums and all products use DOUBLE.
+Range and generate_series values and counts use BIGINT. Integer and boolean
+sums use checked HUGEINT. Floating sums and all products use DOUBLE.
 
 Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
@@ -118,8 +118,7 @@ inserted rows, final updated rows or the original deleted rows. A failed
 projection leaves the whole statement unapplied. Without RETURNING, each
 mutation returns one BIGINT named `Count`, including zero for no matches.
 UPDATE counts matches even when values do not change. UPDATE FROM counts
-every matching pair, including repeated matches for one target. BIGINT is an
-output value here, not a new SQL column type.
+every matching pair, including repeated matches for one target.
 
 CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
 and column NOT NULL. Any NULL component is invalid for primary keys and
@@ -189,8 +188,8 @@ from the test runner's concurrent connections.
 This is a materializing prototype for small trusted inputs. No durable storage,
 optimizer, multi-key grouping or extensions.
 Types are checked mostly at evaluation, not planned statically. Decimal literals
-use f64, FLOAT casts round through f32, UNION ALL checks width but does not
-infer a common type, and identifier, cast and error behavior are incomplete.
+use f64, FLOAT casts round through f32, UNION ALL checks width but only
+partially applies type promotion, and identifier, cast and error behavior are incomplete.
 Prefer AS for aliases. No performance or general SQL compatibility claim.
 
 ## Reproduce the pilot
@@ -297,6 +296,7 @@ See LICENSE.duckdb for upstream attribution.
 | Through integer series | 82/6173 | 2/905 | 84/7078 |
 | Through session variables | 86/6173 | 3/905 | 89/7078 |
 | Private temporary loads and restarts | 113/6173 | 6/905 | 119/7078 |
+| Wide integers and aggregates on current pilot | 131/6173 | 11/905 | 142/7078 |
 
 Whole-file counts are not a percentage of DuckDB functionality.
 Some files (including test_filter_pushdown_duplicate, test_rename_col and

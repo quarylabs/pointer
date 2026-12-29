@@ -807,10 +807,13 @@ impl Catalog {
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name))?;
                 let rows = &mut stored.table.data.rows;
-                let values = rows
-                    .iter()
-                    .map(|row| expr.eval(row)?.cast(ty))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(rows.len())
+                    .map_err(|_| "not enough memory for column conversion")?;
+                for row in rows.iter() {
+                    values.push(expr.eval(row)?.cast(ty)?);
+                }
                 if stored.constraints.iter().any(|key| key.requires_value(i))
                     && values.contains(&Value::Null)
                 {

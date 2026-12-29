@@ -136,6 +136,7 @@ impl Type {
             Self::Bool => "BOOLEAN",
             Self::Int => "INTEGER",
             Self::BigInt => "BIGINT",
+            Self::HugeInt => "HUGEINT",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",

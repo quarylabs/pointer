@@ -24,7 +24,7 @@ enum GroupKey {
     Text(Box<str>),
     TextList(Box<[Option<String>]>),
     Number(u64),
-    BigInt(i64),
+    Integer([u8; 16]),
 }
 
 impl GroupKey {
@@ -34,8 +34,13 @@ impl GroupKey {
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
-            Value::Int(n) => f64::from(*n),
-            Value::BigInt(n) => return Self::BigInt(*n),
+            Value::Int(_) | Value::BigInt(_) | Value::HugeInt(_) => {
+                let n = value.integer().unwrap();
+                if !(-(1_i128 << 53)..=(1_i128 << 53)).contains(&n) {
+                    return Self::Integer(n.to_ne_bytes());
+                }
+                n as f64
+            }
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
         };
@@ -143,6 +148,9 @@ impl SortKey {
 }
 impl<C> SortKey<C> {
     fn compare(&self, a: &Value, b: &Value) -> std::cmp::Ordering {
+        self.compare_as(a, b, a.ty().common(b.ty()))
+    }
+    fn compare_as(&self, a: &Value, b: &Value, ty: Type) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
             return if self.nulls_first {
@@ -151,7 +159,14 @@ impl<C> SortKey<C> {
                 a_null.cmp(&b_null)
             };
         }
-        let order = a.compare(b).expect("validated sort column");
+        // Compare mixed numeric keys at a single width without rounding stored values.
+        let order = if ty == Type::Double
+            && let (Some(a), Some(b)) = (a.integer(), b.integer())
+        {
+            (a as f64).partial_cmp(&(b as f64)).unwrap()
+        } else {
+            a.compare(b).expect("validated sort column")
+        };
         if self.descending {
             order.reverse()
         } else {
@@ -235,20 +250,39 @@ impl Aggregate {
             return Err("unsupported mixed DISTINCT types".into());
         }
         match self.kind {
-            Count => Ok(Type::Int),
+            Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
-            Sum | Product => match input {
-                Type::Int | Type::Null if self.kind == Sum => Ok(Type::Int),
-                Type::Int | Type::Null | Type::Float | Type::Double => Ok(Type::Double),
-                _ => Err("expected number in SUM or PRODUCT".into()),
-            },
+            Sum if input.integer() || matches!(input, Type::Bool | Type::Null) => Ok(Type::HugeInt),
+            Sum | Product
+                if input.integer() || matches!(input, Type::Null | Type::Float | Type::Double) =>
+            {
+                Ok(Type::Double)
+            }
+            _ => Err("expected number in SUM or PRODUCT".into()),
         }
     }
 
     fn update(&self, state: &mut Value, value: Value, result_type: Type) -> Result<()> {
         use AggregateKind::*;
         match self.kind {
-            Count => *state = state.clone().binary(&Token::Plus, Value::Int(1))?,
+            Count => {
+                let Value::BigInt(n) = state else {
+                    unreachable!()
+                };
+                *n = n.checked_add(1).ok_or("integer overflow")?;
+            }
+            Sum if result_type == Type::HugeInt => {
+                let n = match value {
+                    Value::Bool(b) => i128::from(b),
+                    _ => value.integer().ok_or("expected integer in SUM")?,
+                };
+                let total = match state {
+                    Value::Null => n,
+                    Value::HugeInt(total) => total.checked_add(n).ok_or("integer overflow")?,
+                    _ => unreachable!(),
+                };
+                *state = Value::HugeInt(total);
+            }
             Sum | Product => {
                 let value = value.cast(result_type)?;
                 *state = if *state == Value::Null {
@@ -404,7 +438,8 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
     let mut empty = false;
     for arg in args {
         match arg.eval(&[])? {
-            Value::Int(n) => bounds.push(i64::from(n)),
+            Value::Int(n) => bounds.push(i128::from(n)),
+            Value::BigInt(n) => bounds.push(i128::from(n)),
             Value::Null => empty = true,
             _ => return Err("expected integer range bound".into()),
         }
@@ -428,13 +463,13 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
         RangeKind::GenerateSeries if distance < 0 => 0,
         RangeKind::GenerateSeries => distance / step.abs() + 1,
     };
-    if len > MAX_PRODUCT_ROWS as i64 {
+    if len > MAX_PRODUCT_ROWS as i128 {
         return Err("range limit".into());
     }
     let mut rows = vec![vec![]; len as usize];
     threads.for_rows(&mut rows, |offset, chunk| {
         for (i, row) in chunk.iter_mut().enumerate() {
-            *row = vec![Value::Int((start + (offset + i) as i64 * step) as i32)];
+            *row = vec![Value::BigInt((start + (offset + i) as i128 * step) as i64)];
         }
         Ok(())
     })?;
@@ -444,7 +479,7 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
 impl Table {
     fn range(kind: RangeKind, rows: Vec<super::Row>) -> Self {
         Self {
-            types: vec![Type::Int],
+            types: vec![Type::BigInt],
             data: Output {
                 names: vec![kind.name().into()],
                 rows,
@@ -455,7 +490,9 @@ impl Table {
     fn cast_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
-                *v = v.clone().cast(*t)?;
+                if v.ty() != *t {
+                    *v = v.clone().cast(*t)?;
+                }
             }
         }
         Ok(())
@@ -1010,6 +1047,7 @@ fn order_by<'a>(
     order: &'a [SortKey],
     branches: &[Vec<String>],
     untyped: &[super::Row],
+    types: &[Type],
 ) -> Result<impl Fn(&super::Row, &super::Row) -> std::cmp::Ordering + use<'a>> {
     let mut keys = vec![];
     for key in order {
@@ -1023,12 +1061,12 @@ fn order_by<'a>(
             {
                 value.compare(sample.get_or_insert(value))?;
             }
-            keys.push((slot, key));
+            keys.push((slot, key, types[slot]));
         }
     }
     Ok(move |a: &super::Row, b: &super::Row| {
-        for &(slot, key) in &keys {
-            let ord = key.compare(&a[slot], &b[slot]);
+        for &(slot, key, ty) in &keys {
+            let ord = key.compare_as(&a[slot], &b[slot], ty);
             if !ord.is_eq() {
                 return ord;
             }
@@ -1320,7 +1358,12 @@ impl Catalog {
             if rows.len() > MAX_PRODUCT_ROWS {
                 return Err("cross product limit".into());
             }
-            let compare = order_by(&q.order, std::slice::from_ref(&table.data.names), &[])?;
+            let compare = order_by(
+                &q.order,
+                std::slice::from_ref(&table.data.names),
+                &[],
+                &table.types,
+            )?;
             return Ok(Table {
                 types: table.types.clone(),
                 data: Output {
@@ -1337,6 +1380,7 @@ impl Catalog {
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let union = q.terms.len() > 1;
+        let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         for term in q.terms {
             let Table {
                 types: branch_types,
@@ -1412,8 +1456,21 @@ impl Catalog {
                 result.rows.extend(data.rows);
             }
         }
+        // Widen integer inputs before downstream arithmetic. Leave mixed
+        // floating columns intact until a consumer chooses a destination type.
+        if union || has_values {
+            for (i, &ty) in types.iter().enumerate() {
+                if matches!(ty, Type::BigInt | Type::HugeInt) {
+                    for row in &mut result.rows {
+                        if row[i].ty() != ty {
+                            row[i] = row[i].clone().cast(ty)?;
+                        }
+                    }
+                }
+            }
+        }
         if !q.order.is_empty() {
-            let compare = order_by(&q.order, &branches, &result.rows)?;
+            let compare = order_by(&q.order, &branches, &result.rows, &types)?;
             match prefix {
                 _ if offset >= result.rows.len() => {}
                 Some(0) => {}
@@ -1448,7 +1505,19 @@ impl Catalog {
                     .ok_or_else(|| format!("unknown table {n}"))?
                     .table,
             ),
-            Relation::Derived(q) => Cow::Owned(self.query(q)?),
+            Relation::Derived(q) => {
+                let mut table = self.query(q)?;
+                for (i, &ty) in table.types.iter().enumerate() {
+                    if ty == Type::Double {
+                        for row in &mut table.data.rows {
+                            if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
+                                row[i] = row[i].clone().cast(ty)?;
+                            }
+                        }
+                    }
+                }
+                Cow::Owned(table)
+            }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
@@ -1601,7 +1670,7 @@ impl Catalog {
                     agg.arg.bind(&names)?;
                     types.push(agg.result_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
-                        Value::Int(0)
+                        Value::BigInt(0)
                     } else {
                         Value::Null
                     }));
@@ -1638,7 +1707,10 @@ impl Catalog {
             }
         }
         let project = |row: &[Value]| -> Result<super::Row> {
-            let mut values = Vec::with_capacity(exprs.len());
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(exprs.len())
+                .map_err(|_| "not enough memory for projection")?;
             for expr in &exprs {
                 values.push(expr.eval(row)?);
             }
