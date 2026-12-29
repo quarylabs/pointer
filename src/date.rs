@@ -284,6 +284,43 @@ impl Timestamp {
     }
 }
 
+/// Whole seconds from the Unix epoch; finite values must widen back to TIMESTAMP.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct TimestampS(i64);
+
+impl TimestampS {
+    pub(crate) fn round(Timestamp(us): Timestamp) -> Result<Self> {
+        if us.unsigned_abs() == i64::MAX as u64 {
+            return Ok(Self(us));
+        }
+        // Round the signed remainder, without adding a bias to a near-limit timestamp.
+        let mut seconds = us / SECOND;
+        if (us % SECOND).abs() >= SECOND / 2 {
+            seconds += us.signum();
+        }
+        seconds.checked_mul(SECOND).ok_or(Error::Conversion(
+            "timestamp can't be cast to TIMESTAMP_S: out of range",
+        ))?;
+        Ok(Self(seconds))
+    }
+
+    pub(crate) fn timestamp(self) -> Timestamp {
+        if self.0.unsigned_abs() == i64::MAX as u64 {
+            Timestamp(self.0)
+        } else {
+            Timestamp(self.0 * SECOND)
+        }
+    }
+}
+
+impl fmt::Display for TimestampS {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.timestamp().fmt(f)
+    }
+}
+
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let date = self.date();
@@ -620,7 +657,10 @@ impl Calendar {
         let parts = |value| -> Result<(Date, i64)> {
             match value {
                 Value::Date(d) => Ok((d, 0)),
-                Value::Timestamp(t) => Ok((t.date(), t.clock())),
+                Value::Timestamp(_) | Value::TimestampS(_) => {
+                    let t = value.as_timestamp()?;
+                    Ok((t.date(), t.clock()))
+                }
                 _ => Err("expected DATE or TIMESTAMP".into()),
             }
         };
