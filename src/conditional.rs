@@ -119,7 +119,7 @@ pub(super) fn result_type<'a>(
     columns: &[Type],
 ) -> Result<Type> {
     let ty = args.fold(Type::Null, |ty, x| ty.common(x.ty(columns)));
-    if ty == Type::Mixed {
+    if ty.is_mixed() {
         return Err("incompatible conditional result types".into());
     }
     Ok(ty)

@@ -129,7 +129,7 @@ pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
     // A string literal can adopt an established type, but a leading string
     // establishes VARCHAR and an explicit VARCHAR never acts as a literal.
     if matches!(expr, Expr::Literal(Value::Text(_)))
-        && (left.integer() || matches!(left, Float | Double | Bool))
+        && (left.integer() || matches!(left, Float | Double | Bool | Blob))
     {
         return left;
     }
@@ -148,7 +148,7 @@ fn typed_input(left: Type, right: Type) -> Type {
 pub(super) fn union_type(left: Type, right: Type) -> Type {
     use Type::*;
     match (left, right) {
-        (Text, t) | (t, Text) if !matches!(t, Mixed | TextList) => Text,
+        (Text, t) | (t, Text) if !t.is_mixed() && t != TextList => Text,
         _ => input_type(left, right),
     }
 }
@@ -173,7 +173,7 @@ fn comparison_with(left: Type, right: Type, common: fn(Type, Type) -> Type) -> R
         (Text, t) | (t, Text) => t,
         (a, b) => common(a, b),
     };
-    if ty == Mixed {
+    if ty.is_mixed() {
         return Err("incompatible IN types".into());
     }
     Ok(ty)

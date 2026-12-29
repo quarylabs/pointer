@@ -15,6 +15,7 @@ use std::sync::Arc;
 use window::Qualify;
 pub(super) use window::Window;
 
+#[derive(Clone)]
 pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
@@ -26,6 +27,7 @@ enum GroupKey {
     Null,
     Bool(bool),
     Text(Box<str>),
+    Blob(Box<[u8]>),
     TextList(Box<[Option<String>]>),
     Number(u64),
     Integer([u8; 16]),
@@ -41,6 +43,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
+            Value::Blob(b) => return Self::Blob(b.clone()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::Int(_) | Value::BigInt(_) | Value::HugeInt(_) => {
                 let n = value.integer().unwrap();
@@ -476,7 +479,7 @@ impl Aggregate {
 
     fn bind_type(&mut self, input: Type) -> Result<Type> {
         use AggregateKind::*;
-        if self.distinct && input == Type::Mixed {
+        if self.distinct && input.is_mixed() {
             return Err("unsupported mixed DISTINCT types".into());
         }
         match &mut self.kind {
@@ -613,7 +616,7 @@ impl Input<'_> {
                         self.names[li].visible = Some(r);
                     } else if kind == Join::Full {
                         let ty = self.columns[l].common(self.columns[r]);
-                        if ty == Type::Mixed {
+                        if ty.is_mixed() {
                             return Err(format!("incompatible USING types for {key}"));
                         }
                         self.names[li].visible = Some(self.columns.len());
@@ -1458,10 +1461,10 @@ impl Query {
 // used by predicates need a common type before sorting or projecting.
 fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
     for (i, &ty) in types.iter().enumerate() {
-        if membership && ty == Type::Mixed {
+        if membership && ty.is_mixed() {
             return Err("incompatible IN input types".into());
         }
-        if membership || matches!(ty, Type::BigInt | Type::HugeInt) {
+        if membership || matches!(ty, Type::BigInt | Type::HugeInt | Type::Blob) {
             for row in rows.iter_mut() {
                 if row[i].ty() != ty {
                     row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
@@ -1515,7 +1518,7 @@ impl Catalog {
                 .enumerate()
                 .filter(|(_, n)| *n == column);
             let (slot, _) = matches.next()?;
-            if matches.next().is_some() || table.types[slot] == Type::Mixed {
+            if matches.next().is_some() || table.types[slot].is_mixed() {
                 return None;
             }
             names.push(column.clone());
@@ -1599,7 +1602,7 @@ impl Catalog {
                 for ty in &mut table.types {
                     match ty {
                         Type::Null => *ty = Type::Int,
-                        Type::Mixed => return Err("unsupported mixed column types".into()),
+                        t if t.is_mixed() => return Err("unsupported mixed column types".into()),
                         _ => {}
                     }
                 }
@@ -1763,30 +1766,41 @@ impl Catalog {
                 }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
-                Term::Values(rows) => {
+                Term::Values(mut rows) => {
                     let width = rows[0].len();
                     let mut types = vec![Type::Null; width];
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for mut row in rows {
+                    let infer_values = (!inserting || union) && !q.membership;
+                    for row in &mut rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        for expr in &mut row {
-                            expr.bind(&[], &[])?;
-                        }
-                        if !self.schema_only {
-                            data.rows
-                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
-                        }
                         for (ty, expr) in types.iter_mut().zip(row) {
+                            expr.bind(&[], &[])?;
+                            if infer_values
+                                && *ty == Type::Blob
+                                && matches!(expr, Expr::Literal(Value::Text(_)))
+                            {
+                                let literal = std::mem::replace(expr, Expr::Literal(Value::Null));
+                                *expr = Expr::Cast(Box::new(literal), Type::Blob);
+                            }
                             *ty = if q.membership {
-                                membership::values_type(*ty, &expr)
+                                membership::values_type(*ty, expr)
                             } else {
                                 ty.common(expr.ty(&[]))
                             };
+                            if infer_values && *ty == Type::MixedWithBlob {
+                                return Err("incompatible VALUES input types".into());
+                            }
+                        }
+                    }
+                    if !self.schema_only && (!infer_values || union || limit != Some(0)) {
+                        for row in rows {
+                            data.rows
+                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                     }
                     // Resolve VALUES before UNION can widen the branch to VARCHAR.
@@ -1834,7 +1848,9 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = if q.membership {
+                    *ty = if *ty == Type::Blob || other == Type::Blob {
+                        Type::Blob
+                    } else if q.membership {
                         membership::union_type(*ty, other)
                     } else {
                         ty.common(other)
@@ -2080,7 +2096,7 @@ impl Catalog {
                             let (expr, ty) = &mut key.column;
                             expr.bind(&names, &columns)?;
                             *ty = expr.ty(&columns);
-                            if *ty == Type::Mixed {
+                            if ty.is_mixed() {
                                 return Err("invalid aggregate order key type".into());
                             }
                         }
@@ -2159,7 +2175,7 @@ impl Catalog {
             return Err("ranking over grouped results requires a derived table".into());
         }
         if let Some(slot) = group {
-            if columns[slot] == Type::Mixed {
+            if columns[slot].is_mixed() {
                 return Err("unsupported mixed GROUP BY types".into());
             }
             if !exprs.iter().all(|x| x.depends_only_on(slot)) {
