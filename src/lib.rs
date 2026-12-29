@@ -590,7 +590,10 @@ impl Expr {
             Self::NullIf(x, y) => {
                 let value = x.eval(row)?;
                 let other = y.eval(row)?;
-                if value != Value::Null && other != Value::Null && value.compare(&other)?.is_eq() {
+                if value != Value::Null
+                    && other != Value::Null
+                    && value.compare_predicate(&other)?.is_eq()
+                {
                     Ok(Value::Null)
                 } else {
                     Ok(value)

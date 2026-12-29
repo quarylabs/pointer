@@ -232,19 +232,22 @@ impl Value {
             }
         }
     }
+    // Coercion is pairwise for predicates. Sorting needs a single
+    // comparison domain for the entire column.
+    pub(crate) fn compare_predicate(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::Bit(a), Self::Text(_)) => Ok(a.cmp(&BitString::from_value(other.clone())?)),
+            (Self::Text(_), Self::Bit(b)) => Ok(BitString::from_value(self.clone())?.cmp(b)),
+            _ => self.compare(other),
+        }
+    }
     pub(crate) fn binary(self, op: &Token, r: Self) -> Result<Self> {
         use Token::*;
         if self == Self::Null || r == Self::Null {
             return Ok(Self::Null);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            // Coercion is pairwise for predicates. Sorting needs a single
-            // comparison domain for the entire column.
-            let ord = match (self, r) {
-                (Self::Bit(a), text @ Self::Text(_)) => a.cmp(&BitString::from_value(text)?),
-                (text @ Self::Text(_), Self::Bit(b)) => BitString::from_value(text)?.cmp(&b),
-                (a, b) => a.compare(&b)?,
-            };
+            let ord = self.compare_predicate(&r)?;
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),

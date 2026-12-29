@@ -69,6 +69,10 @@ fn bit_comparisons_cast_text_on_either_side() {
         row.rows,
         [vec![Bool(true), Bool(true), Bool(true), Bool(false), Null]]
     );
+    let row = db
+        .execute_one("select nullif(b, 'x1'), nullif('1', b) from bits")
+        .unwrap();
+    assert_eq!(row.rows, [vec![Null, Text("1".into())]]);
     assert!(db.execute_one("select b = '2' from bits").is_err());
 }
 
