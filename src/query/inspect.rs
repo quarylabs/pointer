@@ -286,6 +286,14 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::Literal(Value::Struct(record)) => {
+                let items = record
+                    .fields()
+                    .map(|(_, v)| Self::Literal(v.clone()).default_sql())
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ");
+                format!("CAST(row({items}) AS {})", record.schema.sql_name()?)
+            }
             Self::Literal(Value::List(list)) => {
                 let items = list
                     .as_slice()

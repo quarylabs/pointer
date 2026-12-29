@@ -221,3 +221,22 @@ fn restart_preserves_nested_timestamp_defaults() {
     );
     assert_eq!(out.rows[0][1], Value::BigInt(2));
 }
+
+#[test]
+fn described_struct_defaults_are_reusable_sql() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = {label:'a''b', times:[timestamp 'epoch']};
+        create table t(s struct(label varchar, times timestamp[]) default getvariable('v'),
+        m struct(x int) default struct_update({x:1}, x:=2))",
+    )
+    .unwrap();
+    let columns = db.execute_one("describe t").unwrap().rows;
+    assert_eq!(
+        row(&format!("select {}, {}", columns[0][4], columns[1][4])),
+        [
+            "{'label': 'a\\'b', 'times': ['1970-01-01 00:00:00']}",
+            "{'x': 2}"
+        ]
+    );
+}
