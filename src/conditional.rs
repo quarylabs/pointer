@@ -158,8 +158,13 @@ impl Case {
             bind(x)?;
         }
         for arm in &mut self.arms {
-            for (_, test) in &mut arm.tests {
+            for (op, test) in &mut arm.tests {
                 bind(test)?;
+                if let Some(operand) = &self.operand
+                    && matches!(op, Token::Lt | Token::Gt | Token::LtEq | Token::GtEq)
+                {
+                    operand.ty(columns).check_ordering(&test.ty(columns))?;
+                }
             }
             bind(&mut arm.result)?;
         }

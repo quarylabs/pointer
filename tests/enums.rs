@@ -282,6 +282,8 @@ fn ordering_numbers_against_enums_requires_an_explicit_cast() {
         "select NULL::e <= 1::double",
         "select v >= 0 from t",
         "select '1'::e < true",
+        "select case '1'::e when < 2 then 1 else 0 end",
+        "select case v when 1 then 1 when >= 2 then 2 end from t",
         "select '1'::e between 0 and 2",
         "select '1'::e between '0' and 2",
         "select 1 between '0' and '2'::e",
