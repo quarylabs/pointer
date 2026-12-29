@@ -1194,10 +1194,10 @@ impl Parser {
                         items.push(Item::QualifiedStar(table))
                     } else if (self.at_keyword(2, "list") || self.at_keyword(2, "array_agg"))
                         && matches!(self.tokens.as_slice().get(3), Some(Token::LParen))
-                        && let Some(reverse) = self.list_sort_start()
+                        && let Some(op) = self.list_sort_start()
                     {
                         let agg = self.aggregate()?.ok_or("expected list aggregate")?;
-                        let sort = self.list_sort_end(reverse)?;
+                        let sort = self.list_sort_end(op)?;
                         items.push(Item::Aggregate(agg, self.alias()?, Some(sort)))
                     } else if let Some(agg) = self.aggregate()? {
                         items.push(Item::Aggregate(agg, self.alias()?, None))
@@ -2372,6 +2372,9 @@ impl Catalog {
             }
         }
         if self.schema_only {
+            for (i, sort) in list_sorts {
+                types[i] = sort.output_type(types[i]);
+            }
             return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.
@@ -2505,6 +2508,7 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, sort) in list_sorts {
+            types[i] = sort.output_type(types[i]);
             for row in &mut out.rows {
                 sort.apply(&mut row[i])?;
             }

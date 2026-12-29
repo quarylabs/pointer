@@ -1,19 +1,31 @@
-use super::{NullPlacement, Parser, Result, SortKey, Token, Value};
+use super::{NullPlacement, Parser, Result, SortKey, Token, Type, Value};
 use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ListOrder {
+    Sort,
+    Reverse,
+    Grade,
+}
 
 #[derive(Clone)]
 pub(crate) struct ListSort {
     key: SortKey<()>,
-    reverse: bool,
+    op: ListOrder,
     null_option: bool,
 }
 
 impl Parser {
-    pub(crate) fn list_sort_start(&mut self) -> Option<bool> {
+    pub(crate) fn list_sort_start(&mut self) -> Option<ListOrder> {
         if self.function("list_sort") || self.function("array_sort") {
-            Some(false)
+            Some(ListOrder::Sort)
         } else if self.function("list_reverse_sort") || self.function("array_reverse_sort") {
-            Some(true)
+            Some(ListOrder::Reverse)
+        } else if self.function("list_grade_up")
+            || self.function("array_grade_up")
+            || self.function("grade_up")
+        {
+            Some(ListOrder::Grade)
         } else {
             None
         }
@@ -32,8 +44,8 @@ impl Parser {
         }
     }
 
-    pub(crate) fn list_sort_end(&mut self, reverse: bool) -> Result<ListSort> {
-        let direction = if reverse {
+    pub(crate) fn list_sort_end(&mut self, op: ListOrder) -> Result<ListSort> {
+        let direction = if op == ListOrder::Reverse {
             Some("desc".into())
         } else {
             self.sort_option()?
@@ -59,18 +71,39 @@ impl Parser {
                 descending,
                 null_order,
             },
-            reverse,
+            op,
             null_option: direction.is_none() || placement.is_none(),
         })
     }
 }
 
 impl ListSort {
+    pub(crate) fn output_type(&self, input: Type) -> Type {
+        if self.op == ListOrder::Grade {
+            Type::BigInt.list()
+        } else {
+            input
+        }
+    }
+
     pub(crate) fn apply(&self, value: &mut Value) -> Result<()> {
         if self.null_option {
             *value = Value::Null;
         } else if let Value::List(list) = value {
             let ty = list.ty.child()?;
+            if self.op == ListOrder::Grade {
+                let values = &list.values;
+                let mut indices: Vec<_> = (0..values.len()).collect();
+                indices.sort_by(|&i, &j| self.key.compare_as(&values[i], &values[j], ty));
+                *value = Value::List(Arc::new(crate::List {
+                    ty: self.output_type(list.ty),
+                    values: indices
+                        .into_iter()
+                        .map(|i| Value::BigInt(i as i64 + 1))
+                        .collect(),
+                }));
+                return Ok(());
+            }
             Arc::make_mut(list)
                 .values
                 .sort_by(|a, b| self.key.compare_as(a, b, ty));
@@ -79,16 +112,16 @@ impl ListSort {
     }
 
     pub(crate) fn sql(&self, arg: &str) -> String {
-        let name = if self.reverse {
-            "list_reverse_sort"
-        } else {
-            "list_sort"
+        let name = match self.op {
+            ListOrder::Sort => "list_sort",
+            ListOrder::Reverse => "list_reverse_sort",
+            ListOrder::Grade => "list_grade_up",
         };
         if self.null_option {
             return format!("{name}({arg}, NULL)");
         }
         let mut args = arg.to_string();
-        if !self.reverse {
+        if self.op != ListOrder::Reverse {
             args.push_str(if self.key.descending {
                 ", 'DESC'"
             } else {

@@ -351,3 +351,85 @@ fn array_sort_aliases_share_list_options_and_subscripts() {
         ["[1, 2, NULL]", "[2, 1, NULL]"]
     );
 }
+
+#[test]
+fn grades_preserve_ties_and_use_one_based_positions() {
+    assert_eq!(
+        row(
+            "select list_grade_up([3,1,3,1,2,3]), list_grade_up([3,1,3,1,2,3],'DESC'),
+                    grade_up(['b','a','b','a','c']), array_grade_up([true,false,true])"
+        ),
+        [
+            "[2, 4, 5, 1, 3, 6]",
+            "[1, 3, 6, 5, 2, 4]",
+            "[2, 4, 1, 3, 5]",
+            "[2, 1, 3]"
+        ]
+    );
+    assert_eq!(
+        row("select list_grade_up([[3],[2,null],[2,1],[2,null],null]),
+                    list_grade_up([1.20,0.1,1.2]::decimal(8,2)[]),
+                    list_grade_up([9007199254740993,9007199254740992,9007199254740993])"),
+        ["[3, 2, 4, 1, 5]", "[2, 1, 3]", "[2, 1, 3]"]
+    );
+}
+
+#[test]
+fn grade_nulls_follow_session_direction_or_explicit_placement() {
+    let out = Session::default()
+        .execute(
+            "set default_null_order='sqlite';
+         select list_grade_up(x), list_grade_up(x,'desc'),
+                list_grade_up(x,'asc','nulls last'), list_grade_up(x,'desc','nulls first')
+         from (values ([2,null,2,1,null])) t(x);",
+        )
+        .unwrap();
+    assert_eq!(
+        out[1].rows[0]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        [
+            "[2, 5, 4, 1, 3]",
+            "[1, 3, 4, 2, 5]",
+            "[4, 1, 3, 2, 5]",
+            "[2, 5, 1, 3, 4]"
+        ]
+    );
+}
+
+#[test]
+fn grades_return_bigint_lists_even_for_empty_or_null_input() {
+    assert_eq!(
+        row(
+            "select typeof(list_grade_up(null)), typeof(list_grade_up(null::varchar[])),
+                    typeof(list_grade_up([])), list_grade_up([]), list_grade_up([null,null]),
+                    list_grade_up(NULL), list_grade_up([2,1],NULL)"
+        ),
+        [
+            "BIGINT[]", "BIGINT[]", "BIGINT[]", "[]", "[1, 2]", "NULL", "NULL"
+        ]
+    );
+    assert_eq!(
+        row(
+            "select typeof(g), g from (select list_grade_up(list(x)) as g
+             from (values ('b'),('a'),('b')) t(x)) q"
+        ),
+        ["BIGINT[]", "[2, 1, 3]"]
+    );
+    assert_eq!(
+        row(
+            "select typeof(g), g from (select list_grade_up(array_agg(x)) as g
+             from (values ('b')) t(x) where false) q"
+        ),
+        ["BIGINT[]", "NULL"]
+    );
+    for sql in [
+        "select list_grade_up(1)",
+        "select list_grade_up('abc')",
+        "select list_grade_up([1], 'bad')",
+        "select list_grade_up([1], 'ASC', 'bad')",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}

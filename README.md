@@ -55,7 +55,9 @@ LIST_REVERSE_SORT (aliases ARRAY_SORT and ARRAY_REVERSE_SORT) sort scalar lists
 or a direct LIST/ARRAY_AGG result in the SELECT list. Both directions use
 the session NULL placement.
 LIST_SORT accepts optional literal direction and NULL order strings;
-LIST_REVERSE_SORT takes only the optional NULL order. Lists compare
+LIST_REVERSE_SORT takes only the optional NULL order. LIST_GRADE_UP
+(aliases GRADE_UP and ARRAY_GRADE_UP) takes the LIST_SORT options but returns
+one-based BIGINT positions, preserving input order among ties. Lists compare
 lexicographically with NULL children last. Nesting is limited to 64 levels;
 computed projections and individual LIST aggregates have a 32 MiB list
 payload budget. No fixed-size arrays, string-to-list parsing, UNNEST,
