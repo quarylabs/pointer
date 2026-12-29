@@ -70,3 +70,87 @@ fn binding_distinguishes_zero_arguments_from_a_bare_table() {
         .is_err()
     );
 }
+
+#[test]
+fn metadata_schemas_survive_empty_scans_and_limit_zero() {
+    let mut db = Session::default();
+    for (function, columns) in [
+        (
+            "duckdb_grammar_extensions",
+            &[
+                ("name", "VARCHAR"),
+                ("description", "VARCHAR"),
+                ("active", "BOOLEAN"),
+            ][..],
+        ),
+        (
+            "duckdb_coordinate_systems",
+            &[
+                ("database_name", "VARCHAR"),
+                ("database_oid", "BIGINT"),
+                ("schema_name", "VARCHAR"),
+                ("schema_oid", "BIGINT"),
+                ("crs_oid", "BIGINT"),
+                ("crs_name", "VARCHAR"),
+                ("auth_name", "VARCHAR"),
+                ("auth_code", "VARCHAR"),
+                ("projjson", "VARCHAR"),
+                ("wkt2_2019", "VARCHAR"),
+            ][..],
+        ),
+    ] {
+        let sql = format!("FROM {function}() LIMIT 0");
+        let empty = db.execute_one(&sql).unwrap();
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.names, columns.iter().map(|c| c.0).collect::<Vec<_>>());
+        db.execute_one(&format!("CREATE TABLE {function} AS {sql}"))
+            .unwrap();
+        let schema = db.execute_one(&format!("DESCRIBE {function}")).unwrap();
+        assert_eq!(schema.rows.len(), columns.len());
+        for (column, &(name, ty)) in schema.rows.iter().zip(columns) {
+            assert_eq!(column[..2], [text(name), text(ty)]);
+        }
+        assert!(db.execute_one(&format!("FROM {function}(1)")).is_err());
+    }
+    assert!(
+        db.execute_one("FROM duckdb_grammar_extensions()")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn embedded_coordinate_definitions() {
+    let rows = Session::default()
+        .execute_one("FROM duckdb_coordinate_systems() ORDER BY crs_oid")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 2);
+    for (row, (oid, code, name, json_len, wkt_len)) in rows.iter().zip([
+        (22396, "CRS84", "WGS 84 (CRS84)", 1402, 852),
+        (22397, "CRS83", "NAD83 (CRS83)", 1511, 1292),
+    ]) {
+        assert_eq!(
+            row[..8],
+            [
+                text("system"),
+                Value::BigInt(0),
+                text("main"),
+                Value::BigInt(20000),
+                Value::BigInt(oid),
+                text(&format!("OGC:{code}")),
+                text("OGC"),
+                text(code)
+            ]
+        );
+        let [Value::Text(json), Value::Text(wkt)] = &row[8..] else {
+            panic!("missing definitions")
+        };
+        assert_eq!((json.len(), wkt.len()), (json_len, wkt_len));
+        assert!(json.contains(&format!(r#""type":"GeographicCRS","name":"{name}""#)));
+        assert!(json.ends_with(&format!(r#""authority":"OGC","code":"{code}"}}}}"#)));
+        assert!(wkt.starts_with(&format!(r#"GEOGCRS["{name}","#)));
+        assert!(wkt.ends_with(&format!(r#"ID["OGC","{code}"]]"#)));
+    }
+}
