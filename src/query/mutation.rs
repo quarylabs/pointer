@@ -600,11 +600,14 @@ impl StoredTable {
             if updates.iter().any(|(i, _)| *i == slot) {
                 return Err(format!("duplicate assignment to {col}"));
             }
-            let mut expr = match expr {
-                Some(expr) => expr,
-                None => default_expr(&self.defaults[slot])?,
+            let expr = if let Some(mut expr) = expr {
+                expr.bind(bindings, columns)?;
+                expr
+            } else {
+                let mut expr = default_expr(&self.defaults[slot])?;
+                expr.bind(&[], &[])?;
+                expr
             };
-            expr.bind(bindings, columns)?;
             updates.push((slot, expr));
         }
         Ok(updates)

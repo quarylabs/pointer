@@ -166,6 +166,13 @@ impl Expr {
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            // Display prints "inf", which reparses as a column name.
+            Self::Literal(Value::Real(n)) if n.is_infinite() => if n.is_sign_negative() {
+                "-1e999"
+            } else {
+                "1e999"
+            }
+            .into(),
             Self::Literal(v) => v.to_string(),
             Self::Like(op, args) => {
                 let input = args[0].default_sql()?;

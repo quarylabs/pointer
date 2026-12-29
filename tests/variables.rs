@@ -471,3 +471,22 @@ fn replayed_negation_preserves_wide_operand() {
         [[BigInt(-2147483649)]]
     );
 }
+
+#[test]
+fn infinite_defaults_never_read_the_inf_column() {
+    use pointer::Value::Real;
+    let mut db = Session::default();
+    db.execute(
+        "create table t(inf double,
+        v double default coalesce(getvariable('x'),1e999),
+        w double default coalesce(getvariable('x'),-1e999));
+        insert into t values(3,1,2);
+        update t set v=default,w=default;
+        insert into t(inf) values(4)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select v,w from t").unwrap().rows,
+        vec![vec![Real(f64::INFINITY), Real(f64::NEG_INFINITY)]; 2]
+    );
+}
