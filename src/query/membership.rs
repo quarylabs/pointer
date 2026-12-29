@@ -711,9 +711,17 @@ impl Prepared {
         unused: bool,
     ) -> Result<Self> {
         use super::{Item, Term};
+        // A LIMIT outside parentheses still limits the single aggregate row.
+        let mut inner = &query;
+        while let [Term::Grouped(group)] = inner.terms.as_slice() {
+            inner = group;
+        }
+        let filtered_extreme = matches!(inner.terms.as_slice(),
+            [Term::Select { items, filter: Some(_), group: None, qualify: None, distinct: false, .. }]
+            if matches!(items.as_slice(), [Item::Aggregate(agg, _)] if agg.kind.extreme_order().is_some()));
         let mut outer_limit = usize::MAX;
         while query.order.is_empty()
-            && (query.limit.is_none() || (update && kind == Kind::Scalar))
+            && (query.limit.is_none() || ((update || filtered_extreme) && kind == Kind::Scalar))
             && query.offset.is_none()
             && let [Term::Grouped(inner)] = query.terms.as_mut_slice()
         {
@@ -731,20 +739,16 @@ impl Prepared {
             [
                 Term::Select {
                     items,
-                    filter,
                     group: None,
                     qualify: None,
                     distinct: false,
                     ..
                 },
             ] => match kind {
-                Kind::Scalar => match items.as_slice() {
-                    [Item::Expression(..)] => update,
-                    [Item::Aggregate(agg, _)] => {
-                        agg.kind.extreme_order().is_some() && filter.is_some()
-                    }
-                    _ => false,
-                },
+                Kind::Scalar => {
+                    filtered_extreme
+                        || (update && matches!(items.as_slice(), [Item::Expression(..)]))
+                }
                 Kind::Exists => items.iter().all(|item| {
                     matches!(
                         item,

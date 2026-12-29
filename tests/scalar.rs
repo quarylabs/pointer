@@ -1623,3 +1623,17 @@ fn correlated_extrema_handle_empty_null_and_coalesced_join_keys() {
         .rows;
     assert_eq!(rows, [vec![Int(1)], vec![Int(2)]]);
 }
+
+#[test]
+fn parenthesized_limit_applies_after_correlated_reduction() {
+    let rows = Session::default()
+        .execute_one(
+            "select o.k from (values (1),(2)) o(k)
+         where o.k=((select min(i.k) from (values (2),(1)) i(k) where i.k>=o.k) limit 1)
+           and ((select max(i.k) from (values (1),(2)) i(k) where i.k=o.k) limit 0) is null
+         order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1)], vec![Int(2)]]);
+}
