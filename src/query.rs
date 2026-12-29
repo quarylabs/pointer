@@ -3,6 +3,7 @@ mod inspect;
 mod mutation;
 mod reduction;
 mod storage;
+mod unnest;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -359,6 +360,7 @@ pub(super) enum Term {
 }
 pub(super) enum Item {
     Window(Window, Option<String>),
+    Unnest(Expr, Option<String>),
     Star,
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
@@ -798,6 +800,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
+            Relation::Unnest(_) => Some("unnest"),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
         })
@@ -807,6 +810,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
+    Unnest(Box<Expr>),
     Range(RangeKind, Vec<Expr>),
 }
 
@@ -1180,6 +1184,10 @@ impl Parser {
                     }
                     if self.eat(Token::Mul) {
                         items.push(Item::Star)
+                    } else if self.function("unnest") {
+                        let arg = self.expr(0, 0)?;
+                        self.expect(Token::RParen)?;
+                        items.push(Item::Unnest(arg, self.alias()?))
                     } else if matches!(
                         self.tokens.as_slice(),
                         [Token::Word(_), Token::Period, Token::Mul, ..]
@@ -1387,6 +1395,10 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("unnest") {
+            let arg = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            Relation::Unnest(Box::new(arg))
         } else if self.function("pragma_database_size") {
             self.expect(Token::RParen)?;
             Relation::DatabaseSize
@@ -2061,6 +2073,22 @@ impl Catalog {
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
+            Relation::Unnest(arg) => {
+                let mut input = Input {
+                    names: vec![],
+                    columns: vec![],
+                    rows: Cow::Owned(if self.schema_only {
+                        vec![]
+                    } else {
+                        vec![vec![]]
+                    }),
+                };
+                input.unnest(*arg, source.alias, source.columns)?;
+                if let Some(predicate) = filter {
+                    predicate.bind(&input.names, &input.columns)?;
+                }
+                return Ok(input);
+            }
             Relation::Table(n) => Cow::Borrowed(
                 &self
                     .tables
@@ -2149,8 +2177,36 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None)?;
+            // Only products can be reassociated with earlier comma sources.
+            let lateral = matches!(source.first.relation, Relation::Unnest(_))
+                || source
+                    .joins
+                    .iter()
+                    .any(|(_, right, _)| matches!(right.relation, Relation::Unnest(_)));
+            let mut chain = if lateral
+                && source.joins.iter().all(|(kind, _, _)| *kind == Join::Cross)
+                && let Some(mut left) = input.take()
+            {
+                if let Relation::Unnest(arg) = source.first.relation {
+                    left.unnest(*arg, source.first.alias, source.first.columns)?;
+                } else {
+                    left.join(
+                        Join::Cross,
+                        self.scan(source.first, &mut None)?,
+                        Condition::Cross,
+                    )?;
+                }
+                left
+            } else {
+                self.scan(source.first, &mut None)?
+            };
             for (kind, right, condition) in source.joins {
+                if kind == Join::Cross
+                    && let Relation::Unnest(arg) = right.relation
+                {
+                    chain.unnest(*arg, right.alias, right.columns)?;
+                    continue;
+                }
                 chain.join(kind, self.scan(right, &mut None)?, condition)?;
             }
             if let Some(left) = &mut input {
@@ -2218,6 +2274,7 @@ impl Catalog {
         };
         let mut out = Output::default();
         let mut exprs = vec![];
+        let mut unnests = vec![];
         let mut aggregates = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
@@ -2283,6 +2340,17 @@ impl Catalog {
                         return Err("star requires a source".into());
                     }
                 }
+                Item::Unnest(mut x, alias) => {
+                    x.bind(&names, &columns)?;
+                    types.push(unnest::element_type(x.ty(&columns))?);
+                    out.names.push(
+                        alias
+                            .map(|a| a.to_ascii_lowercase())
+                            .unwrap_or_else(|| format!("expr{}", exprs.len())),
+                    );
+                    unnests.push(exprs.len());
+                    exprs.push(x);
+                }
                 Item::Expression(mut x, alias) => {
                     out.names
                         .push(
@@ -2312,6 +2380,17 @@ impl Catalog {
                     exprs.push(expr);
                 }
             }
+        }
+        if !unnests.is_empty() {
+            if group.is_some() || !aggregates.is_empty() || !windows.is_empty() || qualify.is_some()
+            {
+                return Err("grouped or windowed UNNEST is not supported".into());
+            }
+            if !self.schema_only {
+                out.rows = unnest::expand(&rows, filter.as_ref(), &exprs, &unnests)?;
+                check_union_size(prior_rows, out.rows.len())?;
+            }
+            return Ok(Table { types, data: out });
         }
         let budget = std::sync::Mutex::new(super::list::Budget::default());
         let project = |row: &[Value]| -> Result<super::Row> {
