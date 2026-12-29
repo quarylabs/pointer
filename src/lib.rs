@@ -341,6 +341,14 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
+    fn widened_negation(value: &Value) -> Option<Type> {
+        match value {
+            Value::Int(i32::MIN) => Some(Type::BigInt),
+            Value::BigInt(i64::MIN) => Some(Type::HugeInt),
+            _ => None,
+        }
+    }
+
     fn depends_only_on(&self, slot: Option<usize>) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
@@ -427,12 +435,8 @@ impl Expr {
                 // Only a constant minimum can change the result width at bind time.
                 if x.depends_only_on(None)
                     && let Ok(value) = x.eval(&[])
+                    && let Some(wider) = Self::widened_negation(&value)
                 {
-                    let wider = match value {
-                        Value::Int(i32::MIN) => Type::BigInt,
-                        Value::BigInt(i64::MIN) => Type::HugeInt,
-                        _ => return Ok(()),
-                    };
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }

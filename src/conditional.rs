@@ -199,6 +199,10 @@ pub(super) fn result_type<'a>(
 }
 
 impl Case {
+    pub(super) fn results(&self) -> impl Iterator<Item = &Expr> {
+        self.arms.iter().map(|a| &a.result).chain([&self.fallback])
+    }
+
     pub(super) fn default_sql(&self) -> Result<String> {
         let mut sql = String::from("CASE");
         if let Some(operand) = &self.operand {
@@ -237,10 +241,8 @@ impl Case {
             bind(&mut arm.result)?;
         }
         bind(&mut self.fallback)?;
-        self.ty = result_type(
-            self.arms.iter().map(|a| &a.result).chain([&self.fallback]),
-            columns,
-        )?;
+        let ty = result_type(self.results(), columns)?;
+        self.ty = ty;
         Ok(())
     }
 

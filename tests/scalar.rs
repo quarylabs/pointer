@@ -897,3 +897,28 @@ fn first_rank_keeps_constant_siblings_live() {
         assert!(db.execute_one(&live).is_err(), "{live}");
     }
 }
+
+#[test]
+fn coalesce_respects_negation_and_conditional_fallback_widths() {
+    let mut db = Session::default();
+    for fallback in [
+        "(select -(-2147483648)::int)",
+        "-(-2147483648)::int",
+        "case when true then 1 else 2::bigint end",
+    ] {
+        let sql = format!("select coalesce(1,(select 2147483647+1),{fallback})");
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "integer overflow",
+            "{sql}"
+        );
+    }
+    for fallback in [
+        "(select -(-2147483647)::int)",
+        "(select 1)",
+        "case when true then 1 else 2 end",
+    ] {
+        let sql = format!("select coalesce(1,(select 2147483647+1),{fallback})");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]], "{sql}");
+    }
+}

@@ -38,7 +38,16 @@ impl ProjectionScope<'_> {
         match expr {
             Expr::Literal(v) => Some(v.ty()),
             Expr::Cast(_, ty) => Some(*ty),
+            Expr::Neg(x) if x.literal_expression() => x
+                .eval(&[])
+                .ok()
+                .as_ref()
+                .and_then(Expr::widened_negation)
+                .or_else(|| self.projection_type(x)),
             Expr::Abs(x) | Expr::Neg(x) => self.projection_type(x),
+            Expr::Case(case) => case.results().try_fold(Type::Null, |ty, result| {
+                Some(ty.common(self.projection_type(result)?))
+            }),
             Expr::Binary(l, op, r) => Some(Expr::binary_type(
                 self.projection_type(l)?,
                 op,
@@ -82,7 +91,13 @@ impl Fallback {
                         .projection_type(expr)
                         .is_some_and(|ty| self.ty.common(ty) == self.ty)
             }),
-            _ if expr.literal_expression() => self.ty.common(expr.ty(&[])) == self.ty,
+            Expr::Case(_) => scope
+                .projection_type(expr)
+                .is_some_and(|ty| self.ty.common(ty) == self.ty),
+            _ if expr.literal_expression() => {
+                let ty = scope.projection_type(expr).unwrap_or_else(|| expr.ty(&[]));
+                self.ty.common(ty) == self.ty
+            }
             Expr::Cast(_, ty) => self.ty.common(*ty) == self.ty,
             Expr::Abs(x) | Expr::Neg(x) => self.fits(x, scope),
             Expr::Binary(l, Token::Plus | Token::Minus | Token::Mul, r) if self.ty.integer() => {
