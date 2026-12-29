@@ -635,3 +635,71 @@ fn constant_nullif_preserves_coalesce_short_circuit() {
             .is_err()
     );
 }
+
+#[test]
+fn set_operation_pagination_rejects_subquery_inputs() {
+    let mut db = Session::default();
+    for page in [
+        "limit (select 1)",
+        "offset (select 1)",
+        "limit if(1 in (select 1),1,0)",
+    ] {
+        let sql = format!("select 1 union all select 2 {page}");
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "Subquery in LIMIT/OFFSET not supported in set operation"
+        );
+    }
+    assert_eq!(
+        db.execute_one("select (select 1) union all select 2 limit 1")
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+}
+
+#[test]
+fn scalar_where_precedes_projection_within_each_union_branch() {
+    let mut db = Session::default();
+    for condition in ["false", "(select false)", "(select 1=2)"] {
+        let sql = format!("select (select 'bad'::int) where {condition}");
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+        assert_eq!(
+            db.execute_one(&format!("{sql} union all select 1"))
+                .unwrap()
+                .rows,
+            [[Int(1)]]
+        );
+    }
+    let err = db
+        .execute_one("select (select 'bad'::int) where (select (values(true),(false)))")
+        .unwrap_err();
+    assert!(err.contains("More than one row"), "{err}");
+    for sql in [
+        "select (select missing) where (select false)",
+        "select (select 1,2) where false",
+        "select (select 'bad'::int) where (select true)",
+        "select count(*),(select 1 from range(2)) where false",
+        "select (select 1 from range(2)) where (select false from range(1))",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn qualify_first_row_number_only_needs_derived_row_presence() {
+    let mut db = Session::default();
+    for expr in ["(select 'bad'::int)", "(values (1),(2))"] {
+        let sql = format!(
+            "select row_number() over(order by i) as r from (select {expr} as i) t qualify r=1"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]]);
+        for live in [
+            sql.replace("r=1", "r=2"),
+            sql.replace("by i", "by missing"),
+            sql.replace("r=1", "r>0"),
+        ] {
+            assert!(db.execute_one(&live).is_err(), "{live}");
+        }
+    }
+}

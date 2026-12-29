@@ -1152,8 +1152,11 @@ impl Parser {
                         break;
                     }
                 }
+                let projection_end = self.inputs.len();
                 let sources = self.parse_from_clause(depth)?;
+                let filter_start = self.inputs.len();
                 let filter = self.filter()?;
+                let filter_end = self.inputs.len();
                 let sources = match (leading.is_empty(), sources.is_empty()) {
                     (true, _) => sources,
                     (false, true) => leading,
@@ -1185,6 +1188,29 @@ impl Parser {
                     if remaining > self.tokens.len() {
                         self.inputs[index].projected = None;
                     }
+                }
+                // Evaluate a scalar WHERE input before SELECT inputs. A folded
+                // false predicate skips this term's projections, not its siblings.
+                let predicate = &self.inputs[filter_start..filter_end];
+                let scalar_filter = matches!(filter, Some(Expr::Scalar(_)))
+                    && matches!(predicate, [input] if input.is_scalar());
+                let empty = if scalar_filter {
+                    predicate[0]
+                        .inline_projection()
+                        .and_then(Expr::constant_filter)
+                } else {
+                    filter.as_ref().and_then(Expr::constant_filter)
+                };
+                if empty == Some(false)
+                    && (group.is_some()
+                        || !items.iter().any(|item| matches!(item, Item::Aggregate(..))))
+                {
+                    for input in &mut self.inputs[projection_start..projection_end] {
+                        input.unused = true;
+                    }
+                }
+                if scalar_filter {
+                    self.inputs[projection_start..=filter_start].rotate_right(1);
                 }
                 terms.push(Term::Select {
                     distinct,
@@ -1218,6 +1244,7 @@ impl Parser {
                 }
             }
         }
+        let page_start = self.inputs.len();
         let mut limit = None;
         let mut offset = None;
         loop {
@@ -1228,6 +1255,9 @@ impl Parser {
             } else {
                 break;
             }
+        }
+        if terms.len() > 1 && self.inputs.len() != page_start {
+            return Err("Subquery in LIMIT/OFFSET not supported in set operation".into());
         }
         self.query_depth = previous_depth;
         Ok(Query {
@@ -2175,6 +2205,10 @@ impl Catalog {
         } = if sources.len() == 1 && sources[0].joins.is_empty() {
             // A single derived source can discard values when the outer
             // EXISTS needs only its row count, not any input columns.
+            let source = sources.pop().unwrap().first;
+            let top_rank = qualify
+                .as_ref()
+                .is_some_and(|q| q.only_first_rank(&items, &source));
             let destination = if matches!(projection, Projection::Exists([]))
                 && filter
                     .as_ref()
@@ -2182,12 +2216,13 @@ impl Catalog {
                 && group.is_none()
                 && qualify.is_none()
                 && !items.iter().any(|item| matches!(item, Item::Window(..)))
+                || (top_rank && filter.is_none() && group.is_none())
             {
                 Destination::exists()
             } else {
                 Destination::Read
             };
-            self.scan(sources.pop().unwrap().first, &mut filter, destination)?
+            self.scan(source, &mut filter, destination)?
         } else {
             let input = self.scan_sources(sources)?;
             if let Some(x) = &mut filter {

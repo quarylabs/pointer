@@ -60,16 +60,33 @@ impl ProjectionScope<'_> {
 }
 
 impl Input {
-    fn inline_arithmetic(&self) -> bool {
+    pub(super) fn is_scalar(&self) -> bool {
+        matches!(self.target, Target::Scalar(_))
+    }
+
+    pub(super) fn inline_projection(&self) -> Option<&Expr> {
         use super::{Item, Term};
         let q = &self.query;
-        matches!(self.target, Target::Scalar(_))
+        if self.is_scalar()
             && q.order.is_empty()
             && q.offset.is_none()
-            && matches!(q.terms.as_slice(), [Term::Select {
-                distinct: false, sources, items, filter: None, group: None, qualify: None,
-            }] if sources.is_empty() && matches!(items.as_slice(),
-                [Item::Expression(Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_), _)]))
+            && let [
+                Term::Select {
+                    distinct: false,
+                    sources,
+                    items,
+                    filter: None,
+                    group: None,
+                    qualify: None,
+                },
+            ] = q.terms.as_slice()
+            && sources.is_empty()
+            && let [Item::Expression(expr, _)] = items.as_slice()
+        {
+            Some(expr)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn prune_coalesce(inputs: &mut [Self], args: &[Expr], index: usize) {
@@ -77,7 +94,12 @@ impl Input {
         // Arithmetic can be skipped in the argument itself, or in a scalar
         // projection inlined from a single dummy row.
         match arg {
-            Expr::Scalar(_) if inputs.len() == 1 && inputs[0].inline_arithmetic() => (),
+            Expr::Scalar(_)
+                if inputs.len() == 1
+                    && matches!(
+                        inputs[0].inline_projection(),
+                        Some(Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_))
+                    ) => {}
             Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_) => (),
             _ => return,
         }

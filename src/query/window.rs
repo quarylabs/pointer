@@ -86,6 +86,46 @@ impl Parser {
 }
 
 impl Qualify {
+    // The first unpartitioned row number is always 1 on nonempty input.
+    // Its order keys must bind but need not be evaluated when no row data escapes.
+    pub(super) fn only_first_rank(&self, items: &[super::Item], source: &super::Source) -> bool {
+        use super::{Item, Relation, Term};
+        let [Item::Window(window, Some(alias))] = items else {
+            return false;
+        };
+        let Relation::Derived(query) = &source.relation else {
+            return false;
+        };
+        let [Term::Select { items, .. }] = query.terms.as_slice() else {
+            return false;
+        };
+        if !matches!(window.function, Function::RowNumber)
+            || window.partition_len != 0
+            || !window
+                .keys
+                .iter()
+                .all(|key| matches!(key.column, Expr::Column(..)))
+            || !items.iter().enumerate().all(|(i, item)| {
+                source
+                    .columns
+                    .get(i)
+                    .map(String::as_str)
+                    .or_else(|| item.alias())
+                    .is_some_and(|name| !name.eq_ignore_ascii_case(alias))
+            })
+        {
+            return false;
+        }
+        let Predicate::Leaf(Expr::Binary(l, op, r), _) = &self.predicate else {
+            return false;
+        };
+        let rank =
+            |x: &Expr| matches!(x, Expr::Column(None, name) if name.eq_ignore_ascii_case(alias));
+        let one = |x: &Expr| matches!(x, Expr::Literal(Value::Int(1)));
+        (rank(l) && one(r) && matches!(op, Token::Eq | Token::LtEq))
+            || (rank(r) && one(l) && matches!(op, Token::Eq | Token::GtEq))
+    }
+
     pub(super) fn bind(
         &mut self,
         names: &[crate::Binding],
