@@ -282,11 +282,7 @@ impl Input {
         Ok(())
     }
 
-    pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
-        self.prepare(catalog, false)
-    }
-
-    pub(super) fn prepare(self, catalog: &Catalog, update: bool) -> Result<()> {
+    pub(super) fn prepare(self, catalog: &Catalog, allow_scalar: bool) -> Result<()> {
         let column = match self.target {
             Target::Subquery(cell, kind) => {
                 return cell
@@ -294,7 +290,7 @@ impl Input {
                         catalog,
                         self.query,
                         kind,
-                        update,
+                        allow_scalar,
                         self.unused,
                     )?)
                     .map_err(|_| "repeated subquery input".into());
@@ -649,7 +645,7 @@ const TOO_MANY: &str = "More than one row returned by a subquery used as an expr
 // A COALESCE fallback can depend on a column in an enclosing probe.
 // Keep its inputs intact until all their widths can be resolved together.
 pub(crate) struct Pending {
-    update: bool,
+    allow_scalar: bool,
     catalog: Catalog,
     inputs: Vec<Input>,
     error: Option<String>,
@@ -668,7 +664,7 @@ fn check_fallbacks(inputs: &[Input], names: &[crate::Binding]) -> Result<()> {
 }
 
 fn resolve_inputs(
-    update: bool,
+    allow_scalar: bool,
     inputs: &mut Vec<Input>,
     catalog: &Catalog,
     names: &[crate::Binding],
@@ -676,7 +672,7 @@ fn resolve_inputs(
 ) -> Result<()> {
     for mut input in inputs.drain(..) {
         input.resolve_fallback(names, types)?;
-        input.prepare(catalog, update)?;
+        input.prepare(catalog, allow_scalar)?;
     }
     Ok(())
 }
@@ -706,18 +702,18 @@ impl Prepared {
         catalog: &Catalog,
         mut query: Query,
         kind: Kind,
-        update: bool,
+        allow_scalar: bool,
         unused: bool,
     ) -> Result<Self> {
         use super::{Item, Term};
         let mut outer_limit = usize::MAX;
         while query.order.is_empty()
-            && (query.limit.is_none() || (update && kind == Kind::Scalar))
+            && (query.limit.is_none() || (allow_scalar && kind == Kind::Scalar))
             && query.offset.is_none()
             && let [Term::Grouped(inner)] = query.terms.as_mut_slice()
         {
             for input in query.inputs {
-                input.prepare(catalog, update)?;
+                input.prepare(catalog, allow_scalar)?;
             }
             if let Some(limit) = query.limit {
                 outer_limit = outer_limit.min(limit.count(usize::MAX, catalog.schema_only)?);
@@ -736,7 +732,7 @@ impl Prepared {
                     ..
                 },
             ] => match kind {
-                Kind::Scalar => update && matches!(items.as_slice(), [Item::Expression(..)]),
+                Kind::Scalar => allow_scalar && matches!(items.as_slice(), [Item::Expression(..)]),
                 Kind::Exists => items.iter().all(|item| {
                     matches!(
                         item,
@@ -777,7 +773,7 @@ impl Prepared {
         if !catalog.schema_only && (outer_limit == 0 || query.guaranteed_empty()) {
             let mut scope = catalog.clone();
             scope.schema_only = true;
-            return Self::new(&scope, query, kind, update, unused);
+            return Self::new(&scope, query, kind, allow_scalar, unused);
         }
         let mut deferred = vec![];
         for mut input in query.inputs {
@@ -785,7 +781,7 @@ impl Prepared {
             if input.fallback_scope().is_some() {
                 deferred.push(input);
             } else {
-                input.prepare(catalog, update)?;
+                input.prepare(catalog, allow_scalar)?;
             }
         }
         let Some(Term::Select {
@@ -849,7 +845,7 @@ impl Prepared {
         // A failed local bind is retried with the enclosing scope at bind time.
         let skip_scan = probe.limit == 0;
         if check_fallbacks(&deferred, &names).is_ok() {
-            resolve_inputs(update, &mut deferred, catalog, &names, &columns)?;
+            resolve_inputs(allow_scalar, &mut deferred, catalog, &names, &columns)?;
         }
         if deferred.is_empty()
             && let Ok(local) = probe.bound(&names, &columns)
@@ -876,7 +872,7 @@ impl Prepared {
             probe,
             pending: (!deferred.is_empty()).then(|| {
                 Box::new(Mutex::new(Pending {
-                    update,
+                    allow_scalar,
                     catalog: catalog.clone(),
                     inputs: deferred,
                     error: None,
@@ -934,14 +930,14 @@ impl Prepared {
         if let Some(pending) = pending {
             let mut pending = pending.lock().map_err(|_| "poisoned subquery inputs")?;
             let Pending {
-                update,
+                allow_scalar,
                 catalog,
                 inputs,
                 error,
             } = &mut *pending;
             check_fallbacks(inputs, &scope)?;
             if !inputs.is_empty() {
-                *error = resolve_inputs(*update, inputs, catalog, &scope, &columns).err();
+                *error = resolve_inputs(*allow_scalar, inputs, catalog, &scope, &columns).err();
             }
             if let Some(err) = error {
                 return Err(err.clone());

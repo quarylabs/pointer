@@ -1991,7 +1991,7 @@ impl Catalog {
             if let Some(term) = input.fallback_scope() {
                 deferred.entry(term).or_default().push(input);
             } else {
-                input.materialize(self)?;
+                input.prepare(self, true)?;
             }
         }
         let limit = q
@@ -2217,7 +2217,7 @@ impl Catalog {
     ) -> Result<()> {
         for mut input in deferred {
             input.resolve_fallback(names, types)?;
-            input.materialize(self)?;
+            input.prepare(self, true)?;
         }
         if let Some(predicate) = filter {
             predicate.bind(names, types)?;
