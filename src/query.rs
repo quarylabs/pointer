@@ -623,6 +623,10 @@ impl Input<'_> {
                         Box::new(Expr::Slot(r)),
                     ));
                     right.names[ri].visible = None;
+                    if kind == Join::Right || (kind == Join::Full && self.columns[l] == Type::Null)
+                    {
+                        self.names[li].shape = right.names[ri].shape.clone();
+                    }
                     if kind == Join::Right {
                         self.names[li].visible = Some(r);
                     } else if kind == Join::Full {

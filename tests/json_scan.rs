@@ -223,3 +223,16 @@ fn scalar_projections_retain_inferred_types() {
     let out=session.execute_one("select coalesce(obj.n,0) from read_json('data/json/input.json',map_inference_threshold=1)").unwrap();
     assert_eq!(out.rows, [vec![Value::BigInt(3)], vec![Value::BigInt(0)]]);
 }
+
+#[test]
+fn using_joins_bind_the_visible_nested_key() {
+    let mut session = Session::with_json_fixtures([
+        ("data/json/a.json".into(), r#"{"k":null}"#.into()),
+        ("data/json/b.json".into(), r#"{"k":{"v":42}}"#.into()),
+    ])
+    .unwrap();
+    for join in ["right", "full"] {
+        let result=session.execute_one(&format!("select k.v from read_json('data/json/a.json') a {join} join read_json('data/json/b.json') b using (k) where k.v is not null")).unwrap();
+        assert_eq!(result.rows, [vec![Value::BigInt(42)]]);
+    }
+}
