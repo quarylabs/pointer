@@ -15,6 +15,14 @@ pub(crate) struct PendingUpdates {
 }
 
 impl PendingUpdates {
+    fn changed(old: &Value, new: &Value) -> bool {
+        match (old, new) {
+            (Value::Float(a), Value::Float(b)) => a != b && !(a.is_nan() && b.is_nan()),
+            (Value::Real(a), Value::Real(b)) => a != b && !(a.is_nan() && b.is_nan()),
+            _ => old != new,
+        }
+    }
+
     fn record(&mut self, table: &StoredTable, slot: usize) {
         let column = &table.column_updates[slot];
         if !self
@@ -688,8 +696,10 @@ impl PendingAppend {
                     for (offset, &slot) in slots.iter().enumerate() {
                         if indices.iter().enumerate().any(|(i, &row)| {
                             row < table.table.data.rows.len()
-                                && table.table.data.rows[row][slot]
-                                    != values[i * slots.len() + offset]
+                                && PendingUpdates::changed(
+                                    &table.table.data.rows[row][slot],
+                                    &values[i * slots.len() + offset],
+                                )
                         }) {
                             pending.record(table, slot);
                         }
@@ -857,8 +867,10 @@ impl Catalog {
                     for (offset, (slot, _)) in updates.iter().enumerate() {
                         if indices.iter().enumerate().any(|(i, &row)| {
                             stored.versions()[row].0 < pending.first_private_id
-                                && stored.table.data.rows[row][*slot]
-                                    != values[i * updates.len() + offset]
+                                && PendingUpdates::changed(
+                                    &stored.table.data.rows[row][*slot],
+                                    &values[i * updates.len() + offset],
+                                )
                         }) {
                             pending.record(stored, *slot);
                         }
