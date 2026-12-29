@@ -195,7 +195,7 @@ impl Parser {
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
-                        Expr::Column(Some(name), self.ident()?)
+                        Expr::Column(Some(name), self.declared_name()?)
                     } else {
                         Expr::Column(None, name)
                     }
@@ -420,17 +420,22 @@ impl Expr {
                 }
             }
             Self::Column(qualifier, name) => {
-                let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
+                let slot = if let Some((_, i)) =
+                    Binding::lookup(names, qualifier, &name.to_ascii_lowercase())?
+                {
                     i
                 } else if let Some(parent) = qualifier
-                    && !(parent == "alias" && aliases.iter().any(|a| a.name == *name))
+                    && !(parent == "alias"
+                        && aliases.iter().any(|a| a.name.eq_ignore_ascii_case(name)))
                     && let Some((_, i)) = Binding::lookup(names, &None, parent)?
                     && matches!(columns[offset + i], Type::Struct | Type::Map)
                 {
                     *self = Self::Field(offset + i, name.clone());
                     return Ok(());
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
-                    let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
+                    let mut matches = aliases
+                        .iter_mut()
+                        .filter(|a| a.name.eq_ignore_ascii_case(name));
                     let alias = matches
                         .next()
                         .ok_or_else(|| format!("unknown column {name}"))?;

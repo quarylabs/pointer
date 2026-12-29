@@ -876,7 +876,7 @@ impl Parser {
     pub(super) fn ident(&mut self) -> Result<String> {
         Ok(self.declared_name()?.to_ascii_lowercase())
     }
-    fn declared_name(&mut self) -> Result<String> {
+    pub(super) fn declared_name(&mut self) -> Result<String> {
         match self.tokens.next() {
             Some(Token::Word(w)) => Ok(w.value),
             _ => Err("expected identifier".into()),
@@ -2145,7 +2145,7 @@ impl Catalog {
                             alias
                                 .map(|a| a.to_ascii_lowercase())
                                 .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
+                                    Expr::Column(_, n) => n.to_ascii_lowercase(),
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );

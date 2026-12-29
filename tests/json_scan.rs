@@ -176,3 +176,18 @@ fn qualify_alias_precedes_nested_fields() {
     let result=session.execute_one("select true as keep, row_number() over () as r from read_json('data/json/input.json') qualify alias.keep").unwrap();
     assert_eq!(result.rows.len(), 1);
 }
+
+#[test]
+fn map_keys_retain_spelling_while_table_columns_fold_case() {
+    let mut session = fixture(r#"{"id":1,"attrs":{"SomeKey":4}}"#);
+    let result=session.execute_one("select t.ID, attrs.SomeKey, attrs.\"SomeKey\", attrs.somekey from read_json('data/json/input.json',map_inference_threshold=1) t").unwrap();
+    assert_eq!(
+        result.rows[0],
+        [
+            Value::BigInt(1),
+            Value::BigInt(4),
+            Value::BigInt(4),
+            Value::Null
+        ]
+    );
+}
