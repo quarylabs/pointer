@@ -349,10 +349,18 @@ impl StoredTable {
         &self,
         name: &str,
         columns: Option<Vec<String>>,
-        mut data: Output,
+        Table { types, mut data }: Table,
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
     ) -> Result<PreparedInsert> {
+        // Even an empty input can carry an incompatible state signature.
+        let check_state = |source: Type, slot: usize| -> Result<()> {
+            if matches!((source, self.table.types[slot]), (Type::State(a), Type::State(b)) if a != b)
+            {
+                return Err("cannot insert a different aggregate state".into());
+            }
+            Ok(())
+        };
         if let Some(columns) = columns {
             if columns.len() != data.names.len() {
                 return Err("wrong insert width".into());
@@ -363,6 +371,7 @@ impl StoredTable {
                 if slots.contains(&slot) {
                     return Err(format!("duplicate column {column}"));
                 }
+                check_state(types[slots.len()], slot)?;
                 slots.push(slot);
             }
             for row in &mut data.rows {
@@ -373,6 +382,10 @@ impl StoredTable {
             }
         } else if self.table.types.len() != data.names.len() {
             return Err("wrong insert width".into());
+        } else {
+            for (i, ty) in types.into_iter().enumerate() {
+                check_state(ty, i)?;
+            }
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
         if let Some(clause) = conflict {

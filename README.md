@@ -92,6 +92,12 @@ Each of these single-expression aggregates accepts DISTINCT independently, per g
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
 
+PRODUCT, BOOL_AND and BOOL_OR support EXPORT_STATE without DISTINCT.
+COMBINE merges two matching states, COMBINE_AGGR merges a column of states,
+and FINALIZE returns the scalar result. Empty states contribute nothing.
+Subqueries and CREATE TABLE AS preserve the aggregate signature; top-level
+rows expose the underlying DOUBLE or BOOLEAN, not serialized state bytes.
+
 Grouped and ungrouped queries also support numeric AVG (DOUBLE),
 BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
 These return NULL on empty input. FIRST and LAST include NULLs; ANY_VALUE

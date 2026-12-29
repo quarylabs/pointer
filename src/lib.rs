@@ -4,6 +4,7 @@ mod like;
 mod prepared;
 mod query;
 mod regexp;
+mod state;
 mod threads;
 mod transaction;
 mod value;
@@ -160,6 +161,16 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
+        } else if self.function("finalize") {
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Finalize(Box::new(x))
+        } else if self.function("combine") {
+            let left = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let right = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Combine(Box::new(left), Box::new(right))
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -328,6 +339,8 @@ enum Expr {
     Literal(Value),
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
+    Finalize(Box<Expr>),
+    Combine(Box<Expr>, Box<Expr>),
     Abs(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
@@ -349,6 +362,8 @@ impl Expr {
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => Some(*i) == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Finalize(x) => x.depends_only_on(slot),
+            Self::Combine(l, r) => l.depends_only_on(slot) && r.depends_only_on(slot),
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -372,6 +387,20 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::Finalize(x) => {
+                x.bind_scope(names, aliases, map, input_width, columns)?;
+                if !matches!(x.ty(columns), Type::State(_)) {
+                    return Err("FINALIZE requires an aggregate state".into());
+                }
+            }
+            Self::Combine(l, r) => {
+                l.bind_scope(names, aliases, map, input_width, columns)?;
+                r.bind_scope(names, aliases, map, input_width, columns)?;
+                let ty = l.ty(columns);
+                if !matches!(ty, Type::State(_)) || ty != r.ty(columns) {
+                    return Err("COMBINE requires matching aggregate states".into());
+                }
+            }
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, map, input_width, columns),
                 columns,
@@ -448,6 +477,11 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
+            Self::Combine(l, _) => l.ty(columns),
+            Self::Finalize(x) => match x.ty(columns) {
+                Type::State(kind) => kind.result(),
+                _ => Type::Mixed,
+            },
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
@@ -613,6 +647,12 @@ impl Expr {
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
+            Self::Combine(l, r) => state::State::combine(l.eval(row)?, r.eval(row)?),
+            Self::Finalize(x) => match x.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::State(s) => Ok(s.finalize()),
+                _ => Err("expected aggregate state".into()),
+            },
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),

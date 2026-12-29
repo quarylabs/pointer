@@ -140,6 +140,7 @@ impl Type {
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
+            Self::State(_) => "AGGREGATE_STATE",
             Self::TextList => "VARCHAR[]",
             Self::Null | Self::Mixed => return Err("invalid stored type".into()),
         }
@@ -151,6 +152,8 @@ impl Expr {
     // Store the expression, not its evaluated insert value (including DEFAULT NULL).
     pub(crate) fn default_sql(&self) -> Result<String> {
         Ok(match self {
+            Self::Finalize(x) => format!("finalize({})", x.default_sql()?),
+            Self::Combine(l, r) => format!("combine({}, {})", l.default_sql()?, r.default_sql()?),
             Self::In(p) => p.default_sql()?,
             Self::Case(case) => case.default_sql()?,
             Self::Concat(args) | Self::Coalesce(args, _) => {

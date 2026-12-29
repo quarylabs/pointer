@@ -12,6 +12,7 @@ pub(crate) enum Type {
     Double,
     Text,
     TextList,
+    State(crate::state::StateKind),
 }
 impl Type {
     pub fn integer(self) -> bool {
@@ -61,6 +62,7 @@ pub enum Value {
     Real(f64),
     Text(String),
     TextList(Vec<Option<String>>),
+    State(crate::state::State),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -73,6 +75,7 @@ impl fmt::Display for Value {
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
+            Self::State(s) => s.finalize().fmt(f),
             Self::TextList(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -108,6 +111,7 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
+            Self::State(s) => Type::State(s.kind()),
             Self::TextList(_) => Type::TextList,
         }
     }
@@ -151,6 +155,15 @@ impl Value {
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
+        }
+        if let Type::State(kind) = t {
+            if matches!(self, Self::State(_)) {
+                return Err("cannot cast between different aggregate states".into());
+            }
+            return kind.export(crate::query::membership::coerce(self, kind.result())?);
+        }
+        if let Self::State(s) = self {
+            return crate::query::membership::coerce(s.finalize(), t);
         }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
