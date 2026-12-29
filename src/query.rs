@@ -2040,6 +2040,16 @@ impl Catalog {
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     let mut types = vec![Type::Null; width];
+                    // An untyped parameter can establish the column type before
+                    // a string literal. A NULL stand-in cannot model that order.
+                    let mut unresolved = vec![
+                        false;
+                        if self.schema_only && q.membership {
+                            width
+                        } else {
+                            0
+                        }
+                    ];
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
@@ -2047,6 +2057,9 @@ impl Catalog {
                     for mut row in rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
+                        }
+                        for (unknown, expr) in unresolved.iter_mut().zip(&row) {
+                            *unknown |= matches!(expr, Expr::Parameter(_));
                         }
                         for expr in &mut row {
                             expr.bind(&[], &[])?;
@@ -2065,6 +2078,11 @@ impl Catalog {
                     }
                     // Resolve VALUES before UNION can widen the branch to VARCHAR.
                     if q.membership {
+                        for (ty, unknown) in types.iter_mut().zip(unresolved) {
+                            if unknown {
+                                *ty = Type::Null;
+                            }
+                        }
                         coerce_input_rows(&types, &mut data.rows, true)?;
                     }
                     Table { types, data }

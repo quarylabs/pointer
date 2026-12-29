@@ -418,6 +418,30 @@ fn returning_rebinds_when_a_source_parameter_is_also_in_the_filter() {
 }
 
 #[test]
+fn membership_values_resolve_untyped_parameters_at_execution() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(b bool);
+        prepare p as insert into t select 1 in (values (?), ('1'), (2)) returning b",
+    )
+    .unwrap();
+    for first in ["NULL", "?::varchar"] {
+        assert!(
+            db.execute_one(&format!(
+                "prepare p as insert into t select 1 in (values ({first}), ('1'), (2))"
+            ))
+            .is_err()
+        );
+    }
+    assert!(db.execute_one("execute p('1')").is_err());
+    assert_eq!(db.execute_one("execute p(3)").unwrap().rows, [[Bool(true)]]);
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [[Bool(true)]]
+    );
+}
+
+#[test]
 fn membership_binds_before_replacing_an_insert() {
     let mut db = Session::default();
     db.execute(
