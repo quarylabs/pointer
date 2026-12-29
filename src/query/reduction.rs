@@ -2,6 +2,11 @@ use super::{Aggregate, Expr, Parser, Result, Token, Type, Value};
 use num_bigint::BigInt;
 use num_traits::Signed;
 
+fn compare_float<T: num_traits::Float>(a: &T, b: &T) -> std::cmp::Ordering {
+    a.partial_cmp(b)
+        .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+}
+
 fn median<T: Clone>(
     values: &mut [T],
     compare: impl Fn(&T, &T) -> std::cmp::Ordering,
@@ -88,7 +93,7 @@ impl Mad {
             Self::Float(groups) => deviation(
                 groups,
                 group,
-                f32::total_cmp,
+                compare_float,
                 |lo, hi| (f64::from(*lo) + (f64::from(*hi) - f64::from(*lo)) * 0.5) as f32,
                 |x, center| (x - center).abs(),
             )
@@ -96,7 +101,7 @@ impl Mad {
             Self::Double(groups) => deviation(
                 groups,
                 group,
-                f64::total_cmp,
+                compare_float,
                 |lo, hi| lo * 0.5 + hi * 0.5,
                 |x, center| (x - center).abs(),
             )

@@ -319,3 +319,15 @@ fn mad_keeps_numeric_precision_and_skips_null_groups() {
         "select mad(v::float), mad(v::double) from (values (16777216),(16777218),(16777220),(16777230)) t(v)"
     ).unwrap().rows, [vec![Float(3.), Real(2.)]]);
 }
+
+#[test]
+fn mad_orders_both_nan_signs_after_numbers() {
+    for nan in ["'NaN'::double", "-'NaN'::double"] {
+        let result = Session::default()
+            .execute_one(&format!(
+                "select mad(x), mad(x::float) from (values (0::double),(1),(2),(100),({nan})) t(x)"
+            ))
+            .unwrap();
+        assert_eq!(result.rows, [vec![Real(2.), Float(2.)]]);
+    }
+}
