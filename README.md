@@ -192,8 +192,12 @@ errors abort the transaction; COMMIT then rolls back, as does disconnecting.
 connections. `USE name` selects it for unqualified statements and
 `current_database()` (alias `current_catalog()`) on this connection only. New connections start in the
 original catalog (`memory`, or `temporary` after a temporary load).
-ATTACH and USE are supported outside transactions only. File attachments,
-options, qualified table names and DETACH are unsupported. Database size
+`DETACH [DATABASE] [IF EXISTS] name` removes an attachment unless it is
+selected on this connection. Peers using that name keep an open transaction's
+snapshot; outside it, catalog access fails until USE or reattachment.
+ATTACH, USE and DETACH are supported outside transactions only. Detaching
+the original catalog, file attachments, options and qualified table names
+are unsupported. Database size
 reports only the active catalog. Restart retains only the original temporary
 database.
 

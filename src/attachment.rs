@@ -4,13 +4,9 @@ use std::sync::Arc;
 pub(super) type SharedCatalog = Arc<Mutex<Catalog>>;
 pub(super) type Attachments = Arc<Mutex<HashMap<String, SharedCatalog>>>;
 
-pub(super) struct Selection {
-    name: String,
-    catalog: SharedCatalog,
-}
-
 pub(super) enum Action {
     Attach(String),
+    Detach { name: String, if_exists: bool },
     Use(String),
 }
 
@@ -34,6 +30,15 @@ impl Parser {
             self.require("as")?;
             return Ok(Some(Action::Attach(self.catalog_name()?)));
         }
+        if self.keyword("detach") {
+            self.keyword("database");
+            let if_exists =
+                self.keyword_at(1, "exists") && self.keyword("if") && self.keyword("exists");
+            return Ok(Some(Action::Detach {
+                name: self.catalog_name()?,
+                if_exists,
+            }));
+        }
         if self.keyword("use") {
             let name = if let Token::SingleQuotedString(name) = self.peek() {
                 let name = name.clone();
@@ -49,17 +54,31 @@ impl Parser {
 }
 
 impl Session {
-    pub(super) fn active_catalog(&self) -> &SharedCatalog {
-        self.selected
-            .as_ref()
-            .map_or(&self.committed, |s| &s.catalog)
+    fn resolve_catalog(&self, name: &str) -> Result<SharedCatalog> {
+        if name.eq_ignore_ascii_case(self.committed.lock().unwrap().database_name()) {
+            return Ok(self.committed.clone());
+        }
+        self.attachments
+            .lock()
+            .unwrap()
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+            .ok_or_else(|| format!("Catalog \"{name}\" does not exist!"))
+    }
+
+    // USE selects a name, not a permanent handle: peers can replace the attachment.
+    pub(super) fn active_catalog(&self) -> Result<SharedCatalog> {
+        self.selected.as_deref().map_or_else(
+            || Ok(self.committed.clone()),
+            |name| self.resolve_catalog(name),
+        )
     }
 
     pub(super) fn current_database(&self) -> String {
         // DuckDB preserves the spelling in USE, not the original ATTACH.
         self.selected.as_ref().map_or_else(
             || self.committed.lock().unwrap().database_name().into(),
-            |s| s.name.clone(),
+            Clone::clone,
         )
     }
 
@@ -82,19 +101,29 @@ impl Session {
                 };
                 attached.insert(key, Arc::new(Mutex::new(catalog)));
             }
+            Action::Detach { name, if_exists } => {
+                if self.current_database().eq_ignore_ascii_case(&name) {
+                    return Err(format!(
+                        "Cannot detach database \"{name}\" because it is the default database. Select a different database using `USE` to allow detaching this database"
+                    ));
+                }
+                if name.eq_ignore_ascii_case(self.committed.lock().unwrap().database_name()) {
+                    return Err("detaching the original database is unsupported".into());
+                }
+                let removed = self
+                    .attachments
+                    .lock()
+                    .unwrap()
+                    .remove(&name.to_ascii_lowercase());
+                if removed.is_none() && !if_exists {
+                    return Err(format!(
+                        "Failed to detach database with name \"{name}\": database not found"
+                    ));
+                }
+            }
             Action::Use(name) => {
-                let catalog =
-                    if name.eq_ignore_ascii_case(self.committed.lock().unwrap().database_name()) {
-                        self.committed.clone()
-                    } else {
-                        self.attachments
-                            .lock()
-                            .unwrap()
-                            .get(&name.to_ascii_lowercase())
-                            .cloned()
-                            .ok_or_else(|| format!("unknown database {name}"))?
-                    };
-                self.selected = Some(Selection { name, catalog });
+                self.resolve_catalog(&name)?;
+                self.selected = Some(name);
             }
         }
         Ok(())

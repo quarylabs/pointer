@@ -73,7 +73,7 @@ impl Parser {
         Some(text)
     }
 
-    fn keyword_at(&self, offset: usize, keyword: &str) -> bool {
+    pub(super) fn keyword_at(&self, offset: usize, keyword: &str) -> bool {
         matches!(self.tokens.as_slice().get(offset), Some(Token::Word(w))
             if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(keyword))
     }
@@ -166,6 +166,9 @@ impl Session {
         for lookup in lookups {
             let (mut name, required, slot) = match lookup {
                 Lookup::CurrentDatabase(slot) => {
+                    if self.transaction.is_none() {
+                        self.active_catalog()?;
+                    }
                     slot.get_or_init(|| (Type::Text, Value::Text(self.current_database())));
                     continue;
                 }
@@ -200,10 +203,11 @@ impl Session {
         match action {
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
-                    });
+                return self.with_catalog(
+                    matches!(stmt, Statement::Read(_)),
+                    matches!(&stmt, Statement::Read(q) if q.source_free()),
+                    |catalog, pending| catalog.run(stmt, pending),
+                );
             }
             Action::Reset(name) => {
                 self.variables.remove(&name);
@@ -213,7 +217,8 @@ impl Session {
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
+                let mut table = self
+                    .with_catalog(true, query.source_free(), |catalog, _| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());

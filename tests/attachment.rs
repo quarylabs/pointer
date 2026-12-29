@@ -96,6 +96,92 @@ fn invalid_commands_leave_the_selected_catalog_intact() {
 }
 
 #[test]
+fn detach_respects_the_local_default_and_releases_inactive_names() {
+    let mut db = Session::default();
+    db.execute("ATTACH DATABASE ':memory:' AS varchar; DETACH varchar")
+        .unwrap();
+    assert!(
+        db.execute_one("DETACH varchar")
+            .unwrap_err()
+            .contains("database not found")
+    );
+    db.execute(
+        "DETACH DATABASE IF EXISTS varchar;
+                ATTACH ':memory:' AS \"Side DB\"; USE \"Side DB\"",
+    )
+    .unwrap();
+    for sql in [
+        "DETACH \"side DB\"",
+        "DETACH DATABASE IF EXISTS \"Side DB\"",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .contains("default database")
+        );
+    }
+    assert!(db.execute_one("DETACH memory").is_err());
+    db.execute_one("USE memory").unwrap();
+    for sql in [
+        "DETACH 'Side DB'",
+        "DETACH \"Side DB\"; SELECT 1",
+        "DETACH IF missing",
+    ] {
+        assert!(db.execute_one(sql).is_err());
+    }
+    db.execute("BEGIN").unwrap();
+    assert!(db.execute_one("DETACH \"Side DB\"").is_err());
+    db.execute("ROLLBACK; DETACH DATABASE \"SIDE db\"").unwrap();
+    assert!(db.execute_one("USE \"Side DB\"").is_err());
+}
+
+#[test]
+fn peer_selection_tracks_the_name_not_the_detached_tables() {
+    let mut db = Session::default();
+    let mut peer = db.connect();
+    db.execute("ATTACH ':memory:' AS x").unwrap();
+    peer.execute(
+        "USE X; CREATE TABLE t(i INT); INSERT INTO t VALUES (1);
+                  PREPARE p AS SELECT current_database(), i FROM t",
+    )
+    .unwrap();
+    db.execute_one("DETACH x").unwrap();
+    for sql in [
+        "FROM t",
+        "EXECUTE p",
+        "SELECT current_database()",
+        "CREATE TABLE v(i INT)",
+        "USE x",
+    ] {
+        assert!(peer.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(peer.execute_one("SELECT 42").unwrap().rows, [[Int(42)]]);
+    db.execute("ATTACH ':memory:' AS x; USE x; CREATE TABLE t(i INT); INSERT INTO t VALUES (2)")
+        .unwrap();
+    assert_eq!(
+        peer.execute_one("EXECUTE p").unwrap().rows,
+        [[Text("X".into()), Int(2)]]
+    );
+    db.execute("USE memory; DETACH x").unwrap();
+    peer.execute_one("USE memory").unwrap();
+    assert!(peer.execute_one("FROM t").is_err());
+}
+
+#[test]
+fn pending_writes_never_publish_into_a_replacement_attachment() {
+    let mut db = Session::default();
+    let mut peer = db.connect();
+    db.execute_one("ATTACH ':memory:' AS x").unwrap();
+    peer.execute("USE x; CREATE TABLE t(i INT); BEGIN; INSERT INTO t VALUES (1)")
+        .unwrap();
+    db.execute("DETACH x; ATTACH ':memory:' AS x; USE x; CREATE TABLE t(i INT)")
+        .unwrap();
+    assert_eq!(peer.execute_one("FROM t").unwrap().rows, [[Int(1)]]);
+    peer.execute_one("COMMIT").unwrap();
+    assert!(peer.execute_one("FROM t").unwrap().rows.is_empty());
+}
+
+#[test]
 fn restart_keeps_only_the_temporary_root() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(

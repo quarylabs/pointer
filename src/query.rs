@@ -194,6 +194,18 @@ pub(super) struct Query {
     offset: Option<RowCount>,
 }
 
+impl Query {
+    pub(super) fn source_free(&self) -> bool {
+        self.inputs.is_empty()
+            && self.terms.iter().all(|term| match term {
+                Term::Values(_) => true,
+                Term::Select { sources, .. } => sources.is_empty(),
+                Term::Grouped(inner) => inner.source_free(),
+                _ => false,
+            })
+    }
+}
+
 enum RowCount {
     Literal(usize),
     Expression(Box<Expr>),

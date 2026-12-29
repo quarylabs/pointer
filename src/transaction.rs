@@ -52,6 +52,7 @@ impl Parser {
 }
 
 pub(super) struct Transaction {
+    target: super::attachment::SharedCatalog,
     base: Catalog,
     working: Catalog,
     pending: Option<super::query::PendingAppend>,
@@ -123,7 +124,9 @@ impl Session {
             Command::Catalog(action) => {
                 if self.transaction.is_some() {
                     self.abort();
-                    return Err("cannot attach or switch catalogs inside a transaction".into());
+                    return Err(
+                        "cannot attach, detach or switch catalogs inside a transaction".into(),
+                    );
                 }
                 self.change_catalog(action)?;
             }
@@ -145,8 +148,10 @@ impl Session {
                     self.abort();
                     return Err("transaction already active".into());
                 }
-                let base = self.active_catalog().lock().unwrap().clone();
+                let target = self.active_catalog()?;
+                let base = target.lock().unwrap().clone();
                 self.transaction = Some(Transaction {
+                    target,
                     working: base.clone(),
                     base,
                     pending: None,
@@ -159,7 +164,9 @@ impl Session {
                     if let Some(batch) = tx.pending.take() {
                         batch.flush(&mut tx.working);
                     }
-                    tx.publish(&mut self.active_catalog().lock().unwrap())?;
+                    // A replacement attached under the same name must never receive these writes.
+                    let target = tx.target.clone();
+                    tx.publish(&mut target.lock().unwrap())?;
                 }
             }
             Command::Sql(action, current_threads, current_null_order, lookups) => {
@@ -171,7 +178,7 @@ impl Session {
                     value.get_or_init(|| self.default_null_order);
                 }
                 if let Some(value) = current_threads {
-                    value.get_or_init(|| self.active_catalog().lock().unwrap().threads.count());
+                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
                 }
                 return self
                     .execute_action(action, lookups)
@@ -184,15 +191,21 @@ impl Session {
     pub(super) fn with_catalog<T>(
         &mut self,
         read_only: bool,
+        catalog_optional: bool,
         run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
     ) -> Result<T> {
         let Some(tx) = &mut self.transaction else {
-            if read_only && Arc::strong_count(self.active_catalog()) > 1 {
+            let active = match self.active_catalog() {
+                Ok(active) => active,
+                Err(_) if catalog_optional => return run(&mut Catalog::default(), None),
+                Err(err) => return Err(err),
+            };
+            if read_only && Arc::strong_count(&active) > 2 {
                 // Keep a consistent view without locking out other connections during evaluation.
-                let mut snapshot = self.active_catalog().lock().unwrap().clone();
+                let mut snapshot = active.lock().unwrap().clone();
                 return run(&mut snapshot, None);
             }
-            return run(&mut self.active_catalog().lock().unwrap(), None);
+            return run(&mut active.lock().unwrap(), None);
         };
         if read_only && let Some(batch) = tx.pending.take() {
             batch.flush(&mut tx.working);
