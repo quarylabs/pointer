@@ -1,11 +1,13 @@
 mod constraint;
 mod inspect;
 mod mutation;
+mod reduction;
 mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
+use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
@@ -333,8 +335,8 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
-#[derive(Clone, Copy, PartialEq)]
 enum AggregateKind {
+    Reduce(Reduction),
     Count,
     Min,
     Max,
@@ -398,12 +400,14 @@ impl Aggregate {
                 }
                 Value::BigInt(n)
             }
-            (AggregateKind::Sum, Expr::Slot(i), false)
-                if matches!(columns[*i], Type::Int | Type::BigInt) =>
-            {
+            (
+                AggregateKind::Sum | AggregateKind::Reduce(Reduction::Avg { .. }),
+                Expr::Slot(i),
+                false,
+            ) if matches!(columns[*i], Type::Int | Type::BigInt | Type::Null) => {
                 // Even a million i64 values fit in i128.
                 let mut sum = 0i128;
-                let mut any = false;
+                let mut count = 0;
                 for row in rows {
                     match row[*i] {
                         Value::Null => continue,
@@ -411,19 +415,37 @@ impl Aggregate {
                         Value::BigInt(n) => sum += i128::from(n),
                         _ => return None,
                     }
-                    any = true;
+                    count += 1;
                 }
-                if any {
+                if count == 0 {
+                    Value::Null
+                } else if matches!(self.kind, AggregateKind::Sum) {
                     Value::HugeInt(sum)
                 } else {
-                    Value::Null
+                    Value::Real(reduction::integer_average(sum, count))
                 }
+            }
+            (AggregateKind::Min | AggregateKind::Max, Expr::Slot(i), _)
+                if columns[*i].integer() || columns[*i] == Type::Null =>
+            {
+                let mut best = None;
+                let less = matches!(self.kind, AggregateKind::Min);
+                for row in rows {
+                    if matches!(row[*i], Value::Null) {
+                        continue;
+                    }
+                    let n = row[*i].integer()?;
+                    if best.is_none_or(|(b, _)| if less { n < b } else { n > b }) {
+                        best = Some((n, &row[*i]));
+                    }
+                }
+                best.map_or(Value::Null, |(_, value)| value.clone())
             }
             (AggregateKind::Min | AggregateKind::Max, Expr::Slot(i), _)
                 if columns[*i] == Type::Text =>
             {
                 let mut best: Option<&str> = None;
-                let less = self.kind == AggregateKind::Min;
+                let less = matches!(self.kind, AggregateKind::Min);
                 for row in rows {
                     if let Value::Text(text) = &row[*i] {
                         let s = text.as_str();
@@ -448,12 +470,13 @@ impl Aggregate {
         Some(result)
     }
 
-    fn result_type(&self, input: Type) -> Result<Type> {
+    fn bind_type(&mut self, input: Type) -> Result<Type> {
         use AggregateKind::*;
         if self.distinct && input == Type::Mixed {
             return Err("unsupported mixed DISTINCT types".into());
         }
-        match self.kind {
+        match &mut self.kind {
+            Reduce(kind) => kind.bind_type(input),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
             Sum if input.integer() || matches!(input, Type::Bool | Type::Null) => Ok(Type::HugeInt),
@@ -466,9 +489,17 @@ impl Aggregate {
         }
     }
 
-    fn update(&self, state: &mut Value, value: Value, result_type: Type) -> Result<()> {
+    fn update(
+        &mut self,
+        state: &mut Value,
+        value: Value,
+        result_type: Type,
+        row: &[Value],
+        group: usize,
+    ) -> Result<()> {
         use AggregateKind::*;
-        match self.kind {
+        match &mut self.kind {
+            Reduce(kind) => kind.update(state, value, row, group)?,
             Count => {
                 let Value::BigInt(n) = state else {
                     unreachable!()
@@ -492,7 +523,7 @@ impl Aggregate {
                 *state = if *state == Value::Null {
                     value
                 } else {
-                    let op = if self.kind == Sum {
+                    let op = if matches!(self.kind, Sum) {
                         Token::Plus
                     } else {
                         Token::Mul
@@ -501,7 +532,7 @@ impl Aggregate {
                 };
             }
             Min | Max => {
-                let better = if self.kind == Min {
+                let better = if matches!(self.kind, Min) {
                     std::cmp::Ordering::Less
                 } else {
                     std::cmp::Ordering::Greater
@@ -792,10 +823,10 @@ impl Parser {
         } else if self.function("product") {
             Product
         } else {
-            return Ok(None);
+            return self.reduction();
         };
         let distinct = self.keyword("distinct");
-        let arg = if kind == Count
+        let arg = if matches!(kind, Count)
             && !distinct
             && (self.eat(Token::Mul) || self.peek() == &Token::RParen)
         {
@@ -1981,8 +2012,12 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names, &columns)?;
-                    types.push(agg.result_type(agg.arg.ty(&columns))?);
-                    exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
+                    if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
+                    {
+                        key.bind(&names, &columns)?;
+                    }
+                    types.push(agg.bind_type(agg.arg.ty(&columns))?);
+                    exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
                         Value::BigInt(0)
                     } else {
                         Value::Null
@@ -2149,23 +2184,26 @@ impl Catalog {
             return Ok(Table { types, data: out });
         }
         let mut groups = HashMap::new();
-        for mut row in rows.into_owned() {
+        let mut visit = |row: &super::Row| -> Result<()> {
             if let Some(x) = &filter
-                && !x.matches_filter(&row, true)?
+                && !x.matches_filter(row, true)?
             {
-                continue;
+                return Ok(());
             }
             let index = if let Some(slot) = group {
                 match groups.entry(GroupKey::new(&row[slot])) {
                     Entry::Occupied(e) => *e.get(),
                     Entry::Vacant(e) => {
                         // Widen only the projected key, not filter or aggregate inputs.
-                        let key = row[slot].clone();
-                        if columns[slot] == Type::Double {
-                            row[slot] = key.clone().cast(Type::Double)?;
+                        if columns[slot] == Type::Double
+                            && !matches!(row[slot], Value::Real(_) | Value::Null)
+                        {
+                            let mut widened = row.clone();
+                            widened[slot] = row[slot].clone().cast(Type::Double)?;
+                            out.rows.push(project(&widened)?);
+                        } else {
+                            out.rows.push(project(row)?);
                         }
-                        out.rows.push(project(&row)?);
-                        row[slot] = key;
                         *e.insert(out.rows.len() - 1)
                     }
                 }
@@ -2173,8 +2211,8 @@ impl Catalog {
                 0
             };
             for (i, agg, seen) in &mut aggregates {
-                let mut value = agg.arg.eval(&row)?;
-                if value == Value::Null {
+                let mut value = agg.arg.eval(row)?;
+                if value == Value::Null && !matches!(agg.kind, AggregateKind::Reduce(_)) {
                     continue;
                 }
                 if let Some((seen, input)) = seen {
@@ -2185,12 +2223,32 @@ impl Catalog {
                         continue;
                     }
                 }
-                agg.update(&mut out.rows[index][*i], value, types[*i])?;
+                agg.update(&mut out.rows[index][*i], value, types[*i], row, index)?;
             }
+            Ok(())
+        };
+        match rows {
+            Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
+            Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    row[i] = match row[i] {
+                        Value::Null => continue,
+                        Value::HugeInt(sum) => {
+                            Value::Real(reduction::integer_average(sum, counts[group]))
+                        }
+                        Value::Real(sum) => Value::Real(sum / counts[group] as f64),
+                        _ => unreachable!(),
+                    };
+                }
+                continue;
+            }
             if types[i] == Type::Double
-                && (group.is_some() || agg.distinct || agg.kind == AggregateKind::Max)
+                && (group.is_some()
+                    || agg.distinct
+                    || matches!(agg.kind, AggregateKind::Max | AggregateKind::Reduce(_)))
             {
                 for row in &mut out.rows {
                     row[i] = row[i].clone().cast(Type::Double)?;
