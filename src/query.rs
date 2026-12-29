@@ -1258,7 +1258,7 @@ impl Parser {
                 .chain(&offset)
                 .any(|count| matches!(count, RowCount::Expression(expr) if !expr.1.is_empty()))
         {
-            return Err("Subquery in LIMIT/OFFSET not supported in set operation".into());
+            self.bind_error = Some("Subquery in LIMIT/OFFSET not supported in set operation");
         }
         self.query_depth = previous_depth;
         Ok(Query {

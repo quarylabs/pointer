@@ -52,6 +52,8 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    // Batches parse up front, but binding failures belong to one statement.
+    bind_error: Option<&'static str>,
     sequence_calls: Vec<Arc<sequence::Call>>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
@@ -709,7 +711,7 @@ impl Session {
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }
-            results.push(stmt);
+            results.push(parser.bind_error.take().map_or(stmt, Command::BindError));
         }
         Ok(results)
     }

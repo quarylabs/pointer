@@ -3,6 +3,7 @@ use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    BindError(&'static str),
     Prepared(super::prepared::Action),
     Begin,
     Checkpoint,
@@ -122,6 +123,10 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::BindError(message) => {
+                self.abort();
+                return Err(message.into());
+            }
             Command::Checkpoint => {
                 if self.transaction.is_some() {
                     self.abort();

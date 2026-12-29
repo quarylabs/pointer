@@ -504,3 +504,20 @@ fn set_operation_rejects_row_count_subqueries_before_execution() {
     );
     scalar(&mut s, "select nextval('s')", 1);
 }
+
+#[test]
+fn invalid_set_pagination_does_not_cancel_earlier_commit() {
+    let invalid = "select 1 union all select 2 limit if(1 in (select 1),1,0)";
+    for prefix in ["", "prepare p as "] {
+        let mut s = Session::default();
+        let mut peer = s.connect();
+        s.execute("create table t(i int); begin; insert into t values (1)")
+            .unwrap();
+        assert!(
+            s.execute(&format!("commit; {prefix}{invalid}"))
+                .unwrap_err()
+                .contains("Subquery in LIMIT/OFFSET")
+        );
+        scalar(&mut peer, "select count(*) from t", 1);
+    }
+}
