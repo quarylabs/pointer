@@ -557,6 +557,167 @@ fn repeated_source_parameters_force_returning_to_rebind() {
 }
 
 #[test]
+fn nullif_reuses_returning_only_for_matching_literal_types() {
+    for (left, matching, different) in [
+        ("1.0", "3.0", "3::double"),
+        ("-1.0", "3.0", "30.0"),
+        ("1.00", "3.00", "3.0"),
+        ("1.0::double", "3::double", "3.0"),
+        ("1.0::double", "3e0", "3.0 + 2"),
+        ("1.0", "3.0", "3.0 + NULL"),
+        ("1e0", "3::double", "3.0"),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i double);
+             prepare p as insert into t values (nullif({left}, $1)) returning getvariable('x');
+             set variable x=7"
+        ))
+        .unwrap();
+        for (arg, expected) in [(different, Int(7)), (matching, Null)] {
+            assert_eq!(
+                db.execute_one(&format!("execute p({arg})")).unwrap().rows,
+                [[expected]],
+                "{left}, {arg}"
+            );
+        }
+    }
+}
+
+#[test]
+fn returning_matches_decimal_arithmetic_and_branch_types() {
+    for (target, source, matching, different) in [
+        ("double", "nullif(1.0+2.0, $1)", "30.0", "3.0"),
+        (
+            "double",
+            "nullif(1.0+2::double, $1)",
+            "3.0+2::double",
+            "3.0",
+        ),
+        ("double", "nullif(1.0*2.0, $1)", "30.00", "3.00"),
+        ("double", "coalesce($1,1.0)", "3.0", "3::double"),
+        (
+            "double",
+            "case when true then $1 else 1.0 end",
+            "3.0",
+            "3.00",
+        ),
+        ("bool", "$1 in (1.0,2.0)", "3.0", "3::double"),
+        ("bool", "$1 in [1.0,2.0]", "3.0", "30.0"),
+        ("bool", "1.0 in [$1,2]", "3", "3000000000.0"),
+        ("bool", "1.0 in [$1,2.00]", "3.00", "3.0"),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i {target});
+             prepare p as insert into t values ({source}) returning getvariable('x');
+             set variable x=7"
+        ))
+        .unwrap();
+        for (arg, expected) in [(matching, Null), (different, Int(7))] {
+            assert_eq!(
+                db.execute_one(&format!("execute p({arg})")).unwrap().rows,
+                [[expected]],
+                "{source}, {arg}"
+            );
+        }
+    }
+}
+
+#[test]
+fn named_decimal_arguments_preserve_precision_across_queries_and_conditionals() {
+    for (arg, first) in [
+        ("(select 3.0)", Int(1)),
+        ("(select 3.0 from range(1))", Int(1)),
+        ("(select -3.0)", Int(1)),
+        ("case when true then 3.0 else 2.0 end", Int(1)),
+        ("coalesce(3.0,2.0)", Int(1)),
+        ("(select 3.00)", Int(7)),
+        ("(select 30.0)", Int(7)),
+        ("(select 3::double)", Int(7)),
+        ("case when true then 3.0 else 2.00 end", Int(7)),
+        ("coalesce(3.0,20.0)", Int(7)),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i double);
+             set variable x=1;
+             set variable arg={arg};
+             prepare p as insert into t values (nullif(1.0,$arg)) returning getvariable('x');
+             set variable x=7"
+        ))
+        .unwrap();
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [[first]],
+            "{arg}"
+        );
+        db.execute_one("set variable arg=3.0").unwrap();
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [[Int(1)]],
+            "{arg}"
+        );
+    }
+}
+
+#[test]
+fn direct_decimal_conditionals_match_named_and_positional_parameters() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i double);
+        set variable x=1;
+        prepare p as insert into t values (nullif(1.0,$arg)) returning getvariable('x');
+        prepare q as insert into t values (nullif(1.0,$1)) returning getvariable('x');
+        set variable x=7",
+    )
+    .unwrap();
+    for (arg, expected) in [
+        ("case when true then 3.0 else 2.0 end", Int(1)),
+        ("coalesce(3.0,2.0)", Int(1)),
+        ("case when true then 3.0 else 2.00 end", Int(7)),
+        ("coalesce(3.0,20.0)", Int(7)),
+    ] {
+        for call in [
+            format!("execute p(arg := {arg})"),
+            format!("execute q({arg})"),
+        ] {
+            assert_eq!(
+                db.execute_one(&call).unwrap().rows,
+                [[expected.clone()]],
+                "{call}"
+            );
+        }
+    }
+}
+
+#[test]
+fn returning_matches_named_decimal_variables_after_reassignment() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i double);
+        set variable arg=3.0;
+        prepare p as insert into t values (nullif(1.0,$arg)) returning getvariable('x');
+        prepare q as insert into t values (nullif(1::double,$arg)) returning getvariable('x');
+        set variable x=7",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Null]]);
+    for (arg, expected) in [
+        ("3::double", Int(7)),
+        ("30.0", Int(7)),
+        ("4.0", Null),
+        ("(select 3.0)", Null),
+        ("(values (30.0))", Int(7)),
+    ] {
+        db.execute_one(&format!("set variable arg={arg}")).unwrap();
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [[expected]]);
+        let expected = if arg == "3::double" { Null } else { Int(7) };
+        assert_eq!(db.execute_one("execute q").unwrap().rows, [[expected]]);
+    }
+}
+
+#[test]
 fn conditional_source_parameters_bind_in_expression_order() {
     for (source, integer, bigint) in [
         ("case when true then $1 else $1::int end", Null, Int(7)),
@@ -624,6 +785,53 @@ fn returning_rebinds_when_a_source_parameter_is_also_in_the_filter() {
             "{filter}"
         );
     }
+}
+
+#[test]
+fn membership_union_defers_only_untyped_input_comparisons() {
+    let mut db = Session::default();
+    db.execute_one("create table t(b bool)").unwrap();
+    let prepare = |input: &str| {
+        format!(
+            "prepare p as insert into t select 1::double in ({input} union all select true) returning b"
+        )
+    };
+    for input in [
+        "values (?), (1)",
+        "values (1), (?)",
+        "values (?)",
+        "select ?",
+    ] {
+        db.execute_one(&prepare(input)).unwrap();
+        assert_eq!(db.execute_one("execute p(3)").unwrap().rows, [[Bool(true)]]);
+    }
+    for input in ["values (NULL)", "values (?::bool)", "values (?, 1)"] {
+        assert!(db.execute_one(&prepare(input)).is_err());
+    }
+}
+
+#[test]
+fn membership_values_resolve_untyped_parameters_at_execution() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(b bool);
+        prepare p as insert into t select 1 in (values (?), ('1'), (2)) returning b",
+    )
+    .unwrap();
+    for first in ["NULL", "?::varchar"] {
+        assert!(
+            db.execute_one(&format!(
+                "prepare p as insert into t select 1 in (values ({first}), ('1'), (2))"
+            ))
+            .is_err()
+        );
+    }
+    assert!(db.execute_one("execute p('1')").is_err());
+    assert_eq!(db.execute_one("execute p(3)").unwrap().rows, [[Bool(true)]]);
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [[Bool(true)]]
+    );
 }
 
 #[test]

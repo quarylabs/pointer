@@ -5,6 +5,7 @@ mod mutation;
 mod reduction;
 mod storage;
 mod window;
+use super::prepared::InputType;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{ConflictClause, PendingAppend, Returning, StoredTable};
@@ -275,6 +276,19 @@ impl Query {
         }
     }
 
+    pub(super) fn scalar_input(&self) -> Option<InputType> {
+        let expr = match self.terms.as_slice() {
+            [Term::Grouped(query)] => return query.scalar_input(),
+            [Term::Select { items, .. }] => match items.as_slice() {
+                [Item::Expression(expr, _)] => expr,
+                _ => return None,
+            },
+            [Term::Values(rows)] if rows.len() == 1 && rows[0].len() == 1 => &rows[0][0],
+            _ => return None,
+        };
+        Some(InputType::of(expr, Type::Double))
+    }
+
     pub(super) fn reads_table(&self) -> bool {
         self.inputs.iter().any(membership::Input::reads_table)
             || self.terms.iter().any(|term| {
@@ -302,7 +316,7 @@ impl Query {
         let mut scope = catalog.clone();
         scope.schema_only = true;
         for input in std::mem::take(&mut self.inputs) {
-            input.materialize(&scope)?;
+            input.bind_schema(&scope)?;
         }
         let signature = self.insert_parameter_types(slots);
         let width = self.insert_width(signature.is_some())?;
@@ -361,13 +375,16 @@ impl Query {
 // that RETURNING can reuse values bound at PREPARE.
 #[derive(Default)]
 pub(super) struct SourceSignature {
-    types: Vec<(String, usize, Option<Type>)>,
+    types: Vec<(String, usize, Option<InputType>)>,
     rebind: bool,
     occurrences: usize,
 }
 
 impl SourceSignature {
-    pub(super) fn reusable(self, tokens: &[Token]) -> Option<Vec<(String, usize, Option<Type>)>> {
+    pub(super) fn reusable(
+        self,
+        tokens: &[Token],
+    ) -> Option<Vec<(String, usize, Option<InputType>)>> {
         // A slot can also occur outside the expressions we inferred (e.g. WHERE).
         let total = tokens
             .iter()
@@ -386,11 +403,11 @@ struct SourceParameters {
     index: usize,
     rebind: bool,
     occurrences: usize,
-    types: HashMap<SlotId, (usize, Option<Type>)>,
+    types: HashMap<SlotId, (usize, Option<InputType>)>,
 }
 
 impl SourceParameters {
-    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<Type>) {
+    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<InputType>) {
         self.occurrences += 1;
         self.rebind |= self
             .types
@@ -407,6 +424,7 @@ impl SourceParameters {
         // parameters to the common type. Explicit casts bind immediately.
         let mut pending = Vec::new();
         let mut common = Type::Null;
+        let mut input = InputType::Native(Type::Null);
         for (expr, role) in children {
             if role != BranchRole::Comparison
                 && let Expr::Parameter(slot) = expr
@@ -417,16 +435,17 @@ impl SourceParameters {
                 let ty = self.infer(expr)?;
                 if role == BranchRole::Result {
                     common = common.common(ty);
+                    input = input.combine(InputType::of(expr, ty), None);
                 }
             }
         }
         for (slot, role) in pending {
-            let common = if role == BranchRole::Predicate {
-                Type::Bool
+            let ty = if role == BranchRole::Predicate {
+                InputType::Native(Type::Bool)
             } else {
-                common
+                input
             };
-            self.coerce(slot, common)?;
+            self.coerce(slot, ty)?;
         }
         Some(common)
     }
@@ -436,8 +455,8 @@ impl SourceParameters {
         self.rebind |= self.types.contains_key(&Arc::as_ptr(slot));
     }
 
-    fn coerce(&mut self, slot: &crate::prepared::Slot, common: Type) -> Option<()> {
-        if matches!(common, Type::Mixed | Type::Null) {
+    fn coerce(&mut self, slot: &crate::prepared::Slot, common: InputType) -> Option<()> {
+        if matches!(common, InputType::Native(Type::Mixed | Type::Null)) {
             return None;
         }
         let (_, ty) = self
@@ -454,7 +473,7 @@ impl SourceParameters {
             Expr::In(predicate) => predicate.infer_parameters(self)?,
             Expr::Cast(inner, ty) => {
                 if let Expr::Parameter(slot) = inner.as_ref() {
-                    self.bind(slot, Some(*ty));
+                    self.bind(slot, Some(InputType::Native(*ty)));
                 } else {
                     self.infer(inner)?;
                 }
@@ -465,7 +484,7 @@ impl SourceParameters {
                 args.iter()
                     .map(|expr| (expr, super::conditional::BranchRole::Result)),
             )?,
-            Expr::Literal(value) => value.ty(),
+            Expr::Literal(value) | Expr::Decimal(value, ..) => value.ty(),
             Expr::Neg(x) | Expr::Abs(x) => self.infer(x)?,
             Expr::NullIf(left, right) => {
                 // DuckDB expands the left argument twice.
@@ -476,7 +495,7 @@ impl SourceParameters {
                     if matches!(ty, Type::Null | Type::Mixed) {
                         return None;
                     }
-                    self.bind(slot, Some(ty));
+                    self.bind(slot, Some(InputType::of(left, ty)));
                 } else {
                     self.infer(right)?;
                 }
@@ -2122,6 +2141,16 @@ impl Catalog {
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     let mut types = vec![Type::Null; width];
+                    // An untyped parameter can establish the column type before
+                    // a string literal. A NULL stand-in cannot model that order.
+                    let mut unresolved = vec![
+                        false;
+                        if self.schema_only && q.membership {
+                            width
+                        } else {
+                            0
+                        }
+                    ];
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
@@ -2129,6 +2158,9 @@ impl Catalog {
                     for mut row in rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
+                        }
+                        for (unknown, expr) in unresolved.iter_mut().zip(&row) {
+                            *unknown |= matches!(expr, Expr::Parameter(_));
                         }
                         for expr in &mut row {
                             expr.bind(&[], &[])?;
@@ -2147,6 +2179,11 @@ impl Catalog {
                     }
                     // Resolve VALUES before UNION can widen the branch to VARCHAR.
                     if q.membership {
+                        for (ty, unknown) in types.iter_mut().zip(unresolved) {
+                            if unknown {
+                                *ty = Type::Null;
+                            }
+                        }
                         coerce_input_rows(&types, &mut data.rows, true)?;
                     }
                     Table { types, data }

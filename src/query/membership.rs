@@ -1,4 +1,6 @@
-use super::{Catalog, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value};
+use super::{
+    Catalog, Expr, GroupKey, HashSet, InputType, Parser, Query, Result, Token, Type, Value,
+};
 use std::sync::{Arc, OnceLock};
 
 type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
@@ -15,14 +17,42 @@ impl Input {
     }
 
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
+        self.resolve(catalog, false)
+    }
+
+    pub(super) fn bind_schema(self, catalog: &Catalog) -> Result<()> {
+        // A sibling UNION branch must not determine an unresolved input's
+        // comparison type. Still bind every branch and validate its width.
+        let unresolved = self.query.untyped_input();
+        self.resolve(catalog, unresolved)
+    }
+
+    fn resolve(self, catalog: &Catalog, unresolved: bool) -> Result<()> {
         let table = catalog.query(self.query)?;
         let [ty] = table.types.as_slice() else {
             return Err("IN query must return one column".into());
         };
+        let ty = if unresolved { Type::Null } else { *ty };
         let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
         self.column
-            .set((*ty, data))
+            .set((ty, data))
             .map_err(|_| "repeated IN input".into())
+    }
+}
+
+impl Query {
+    fn untyped_input(&self) -> bool {
+        self.terms.iter().any(|term| match term {
+            super::Term::Grouped(query) => query.untyped_input(),
+            super::Term::Values(rows) => rows
+                .iter()
+                .any(|row| matches!(row.as_slice(), [Expr::Parameter(_)])),
+            super::Term::Select { items, .. } => matches!(
+                items.as_slice(),
+                [super::Item::Expression(Expr::Parameter(_), _)]
+            ),
+            _ => false,
+        })
     }
 }
 
@@ -201,39 +231,48 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
 impl Predicate {
     pub(super) fn infer_parameters(&self, binder: &mut super::SourceParameters) -> Option<Type> {
         let mut pending = Vec::new();
-        let mut operand = |expr: &Expr| {
+        let mut input = InputType::Native(Type::Null);
+        let mut operand = |expr: &Expr, input: &mut InputType| {
             if let Expr::Parameter(slot) = expr {
                 binder.defer(slot);
                 pending.push(slot.clone());
                 Some(Type::Null)
             } else {
-                binder.infer(expr)
+                let ty = binder.infer(expr)?;
+                *input = input.combine(InputType::of(expr, ty), None);
+                Some(ty)
             }
         };
-        let probe = operand(&self.probe)?;
+        let probe = operand(&self.probe, &mut input)?;
         let ty = match &self.candidates {
             Candidates::Query(column) => comparison_type(probe, column.get()?.0).ok()?,
             Candidates::Expressions(xs) => {
                 let mut ty = probe;
                 for x in xs {
-                    ty = comparison_with(ty, operand(x)?, input_type).ok()?;
+                    ty = comparison_with(ty, operand(x, &mut input)?, input_type).ok()?;
                 }
                 ty
             }
             Candidates::List(xs, _) => {
+                // A list binds its elements before comparing them with the probe.
+                input = InputType::Native(Type::Null);
                 let mut element = Type::Null;
                 for x in xs {
-                    element = comparison_type(element, operand(x)?).ok()?;
+                    element = comparison_type(element, operand(x, &mut input)?).ok()?;
                 }
                 if element == Type::Null && !pending.is_empty() {
                     return None;
                 }
-                comparison_type(probe, element).ok()?
+                comparison_type(probe, element).ok()?;
+                element
             }
             Candidates::Bound(_) => return None,
         };
+        if ty != Type::Double || !matches!(input, InputType::Decimal(..)) {
+            input = InputType::Native(ty);
+        }
         for slot in pending {
-            binder.coerce(&slot, ty)?;
+            binder.coerce(&slot, input)?;
         }
         Some(Type::Bool)
     }
@@ -351,7 +390,7 @@ impl Predicate {
                     } else if probe != Value::Null {
                         matched |= probe.compare(&value)?.is_eq();
                         // Constant probes and filters can stop at the first match.
-                        if (filter || matches!(self.probe, Expr::Literal(_)))
+                        if (filter || matches!(self.probe, Expr::Literal(_) | Expr::Decimal(..)))
                             && matched
                             && matches!(self.candidates, Candidates::Expressions(_))
                         {
