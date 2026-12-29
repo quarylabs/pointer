@@ -100,6 +100,7 @@ pub(super) fn bind_lookup(args: &mut [Expr], columns: &[Type]) -> Result<Type> {
     let Type::Map(types) = args[0].ty(columns) else {
         return Err("expected map".into());
     };
+    args[1].bind_integer_literal(types.0.clone());
     let needle = args[1].ty(columns);
     let key = if matches!(args[1], Expr::Literal(Value::Text(_))) && types.0 != Type::Null {
         types.0.clone()

@@ -43,6 +43,15 @@ fn subscript_promotes_keys_without_rounding_the_needle() {
 }
 
 #[test]
+fn fitting_literal_keeps_uhugeint_keys_exact() {
+    assert_eq!(
+        row("select map([9007199254740993::uhugeint],[42])[9007199254740992],
+             map([9007199254740993::uhugeint,9007199254740992::uhugeint],[42,43])[9007199254740992]"),
+        ["NULL", "43"]
+    );
+}
+
+#[test]
 fn subscript_preserves_nested_key_and_value_types() {
     assert_eq!(
         row("select map([[1,null]],[42])[[1::bigint,null]],
