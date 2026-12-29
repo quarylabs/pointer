@@ -403,6 +403,14 @@ pub(crate) struct Probe {
 impl Prepared {
     fn new(catalog: &Catalog, mut query: Query) -> Result<Self> {
         use super::{Item, Term};
+        if query.inputs.is_empty()
+            && query.order.is_empty()
+            && query.limit.is_none()
+            && query.offset.is_none()
+            && let [Term::Grouped(inner)] = query.terms.as_mut_slice()
+        {
+            return Self::new(catalog, std::mem::take(inner.as_mut()));
+        }
         // Keep the full executor for shapes where grouping or set operations
         // can change cardinality, or ORDER BY needs output-name resolution.
         let plain_select = match query.terms.as_slice() {

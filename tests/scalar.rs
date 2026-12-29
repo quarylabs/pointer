@@ -146,6 +146,25 @@ fn skipped_create_binds_exists_without_evaluating_it() {
 }
 
 #[test]
+fn parentheses_preserve_exists_correlation() {
+    let rows = Session::default()
+        .execute_one(
+            "select i, exists(((select 1 where t.i=1))), not exists((select 1 where t.i=0)),
+                    exists((select 1) limit 0)
+             from range(2) t(i) order by i",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![BigInt(0), Bool(false), Bool(false), Bool(false)],
+            vec![BigInt(1), Bool(true), Bool(true), Bool(false)],
+        ]
+    );
+}
+
+#[test]
 fn exists_filters_unknown_comparisons() {
     let mut db = Session::default();
     db.execute("create table integers(i int); insert into integers values (1),(2),(3),(null);")
