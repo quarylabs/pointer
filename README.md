@@ -49,7 +49,7 @@ accept numeric predicates (zero is false); JOIN ON requires booleans.
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
-Step defaults to one and can be negative but not zero. Ranges and intermediate
+Step defaults to one and can be negative but not zero. Materialized ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.
@@ -127,13 +127,21 @@ QUALIFY row_number() OVER (PARTITION BY i % 2 ORDER BY i DESC) = 1
 ORDER BY i;
 ```
 
-CREATE TABLE AS SELECT materializes the query with its output names and
+CREATE TABLE AS SELECT stores the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL
 columns default to INT. Successful creation returns one BIGINT `Count` row
 with the number of rows stored (zero for an empty result). With CREATE TABLE
 IF NOT EXISTS ... AS, an existing table skips execution after binding and
 returns the Count column with no rows. Plain column definitions emit no rows.
+
+For a single BIGINT range or generate_series above one million rows, direct
+CREATE TABLE AS can store up to 64 million rows as bounds and an optional
+NULL bitmap. Identity copies share the snapshot. A projection of the form
+`CASE WHEN predicate THEN NULL ELSE i END` or an `UPDATE ... SET i=NULL`
+creates a new bitmap. These tables support direct COUNT and SUM, and
+`SELECT *` pages with a bounded LIMIT. Other scans and edits that require
+expansion still fail rather than bypassing the materialization limit.
 
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,

@@ -3,6 +3,7 @@ mod constraint;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
+mod range_storage;
 mod reduction;
 mod storage;
 mod window;
@@ -734,10 +735,10 @@ impl RangeKind {
     }
 }
 
-fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+fn range_bounds(kind: RangeKind, args: &mut [Expr]) -> Result<(i128, i128, i128)> {
     let mut bounds = vec![];
     let mut empty = false;
-    for mut arg in args {
+    for arg in args {
         arg.bind(&[], &[])?;
         match arg.eval(&[])? {
             Value::Int(n) => bounds.push(i128::from(n)),
@@ -747,7 +748,7 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
         }
     }
     if empty {
-        return Ok(Table::range(kind, vec![]));
+        return Ok((0, 1, 0));
     }
     let (start, end, step) = match *bounds.as_slice() {
         [end] => (0, end, 1),
@@ -765,6 +766,11 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
         RangeKind::GenerateSeries if distance < 0 => 0,
         RangeKind::GenerateSeries => distance / step.abs() + 1,
     };
+    Ok((start, step, len))
+}
+
+fn range(kind: RangeKind, mut args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+    let (start, step, len) = range_bounds(kind, &mut args)?;
     if len > MAX_PRODUCT_ROWS as i128 {
         return Err("range limit".into());
     }
@@ -1577,7 +1583,7 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(display_name, q, if_missing) => {
+            Statement::CreateAs(display_name, mut q, if_missing) => {
                 let mut result = Output {
                     names: vec!["Count".into()],
                     rows: vec![],
@@ -1592,6 +1598,11 @@ impl Catalog {
                         return Ok(result);
                     }
                     return Err(format!("table {name} already exists"));
+                }
+                if let Some(stored) = self.range_ctas(&display_name, &mut q)? {
+                    result.rows.push(vec![Value::BigInt(stored.len() as i64)]);
+                    self.tables.insert(name, Arc::new(stored));
+                    return Ok(result);
                 }
                 let aliases = q.declared_aliases(self);
                 let mut table = self.query(q)?;
@@ -2041,11 +2052,33 @@ impl Catalog {
                 }
             }
         }
+        let range = if !self.schema_only
+            && filter.is_none()
+            && group.is_none()
+            && qualify.is_none()
+            && items.iter().all(|item| matches!(item, Item::Aggregate(..)))
+            && let [from] = sources.as_slice()
+            && from.joins.is_empty()
+            && from.first.columns.is_empty()
+            && let Relation::Table(name) = &from.first.relation
+            && let Some(table) = self.tables.get(name)
+            && let Some(range) = table.range_batch()
+        {
+            Some((table, range))
+        } else {
+            None
+        };
         let Input {
             names,
             columns,
             rows,
-        } = if sources.len() == 1 && sources[0].joins.is_empty() {
+        } = if let Some((table, _)) = range {
+            Input {
+                names: table.bindings(sources[0].first.qualifier().unwrap()),
+                columns: table.table.types.clone(),
+                rows: Cow::Owned(vec![]),
+            }
+        } else if sources.len() == 1 && sources[0].joins.is_empty() {
             self.scan(sources.pop().unwrap().first, &mut filter)?
         } else {
             let input = self.scan_sources(sources)?;
@@ -2198,6 +2231,12 @@ impl Catalog {
             }
         }
         if self.schema_only {
+            return Ok(Table { types, data: out });
+        }
+        if let Some((_, range)) = range {
+            for (slot, agg, _) in &aggregates {
+                out.rows[0][*slot] = range.reduce(agg)?;
+            }
             return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.

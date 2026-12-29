@@ -182,6 +182,19 @@ impl Case {
             })
     }
 
+    pub(super) fn null_mask(&self) -> Option<&Expr> {
+        if self.operand.is_none()
+            && matches!(self.fallback, Expr::Slot(0))
+            && let [arm] = self.arms.as_slice()
+            && matches!(arm.result, Expr::Literal(Value::Null))
+            && let [(_, predicate)] = arm.tests.as_slice()
+        {
+            Some(predicate)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
         let operand = self.operand.as_ref().map(|x| x.eval(row)).transpose()?;
         for arm in &self.arms {

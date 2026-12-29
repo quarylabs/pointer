@@ -245,8 +245,41 @@ impl StoredTable {
     }
 
     pub(super) fn install_batch(&mut self, batch: Arc<super::compact::Batch>) {
-        self.next_id += batch.len as u64;
+        self.next_id += batch.len() as u64;
         self.batch = Some(batch);
+    }
+
+    fn update_range(&mut self, name: &str, change: Mutation) -> Result<Output> {
+        let Mutation::Update {
+            assignments,
+            alias,
+            mut filter,
+            returning,
+            ..
+        } = change
+        else {
+            return Err("cross product limit".into());
+        };
+        let [(column, Expr::Literal(Value::Null))] = assignments.as_slice() else {
+            return Err("cross product limit".into());
+        };
+        self.slot(column)?;
+        if !returning.is_empty() {
+            return Err("cross product limit".into());
+        }
+        let target = alias.as_deref().unwrap_or(name);
+        if let Some(expr) = &mut filter {
+            expr.bind(&self.bindings(target), &self.table.types)?;
+        }
+        let (batch, count) = self.range_batch().unwrap().with_nulls(filter.as_ref())?;
+        if count != 0 {
+            // Range edits replace an immutable snapshot; never merge them as row edits.
+            self.schema = Arc::new(());
+            self.batch = Some(batch);
+        }
+        let mut projection = Projection::bind(self, target, returning)?;
+        projection.set_count(count)?;
+        Ok(projection.result)
     }
 
     // Until the first edit, row IDs are dense and all revisions are zero.
@@ -669,6 +702,9 @@ impl Catalog {
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
+        if stored.range_batch().is_some() && source.is_none() {
+            return stored.update_range(&name, change);
+        }
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;

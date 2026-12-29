@@ -8,16 +8,28 @@ use crate::{Binding, Token};
 use std::{borrow::Cow, collections::HashMap, fmt::Write, sync::Arc};
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Column {
+pub(super) struct Column {
     prefix: Option<String>,
     vector: usize,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct Batch {
-    vectors: Vec<Vec<i64>>,
-    columns: Vec<Column>,
-    pub(super) len: usize,
+pub(super) enum Batch {
+    Computed {
+        vectors: Vec<Vec<i64>>,
+        columns: Vec<Column>,
+        len: usize,
+    },
+    Range(super::range_storage::RangeColumn),
+}
+
+impl Batch {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Computed { len, .. } => *len,
+            Self::Range(range) => range.len,
+        }
+    }
 }
 
 const MEMORY: &str = "not enough memory for computed rows";
@@ -143,7 +155,7 @@ impl Catalog {
             names: vec!["Count".into()],
             rows: vec![vec![Value::BigInt(len as i64)]],
         };
-        let batch = Arc::new(Batch {
+        let batch = Arc::new(Batch::Computed {
             columns,
             vectors,
             len,
@@ -156,7 +168,7 @@ impl Catalog {
 
 impl StoredTable {
     pub(super) fn len(&self) -> usize {
-        self.table.data.rows.len() + self.batch.as_ref().map_or(0, |b| b.len)
+        self.table.data.rows.len() + self.batch.as_ref().map_or(0, |b| b.len())
     }
 
     pub(super) fn page(&self, offset: usize, count: usize) -> Result<Table> {
@@ -186,19 +198,26 @@ impl StoredTable {
                     });
                 }
             } else {
-                let batch = self.batch.as_ref().unwrap();
-                for column in &batch.columns {
-                    let n = batch.vectors[column.vector][index - base.len()];
-                    row.push(if let Some(prefix) = &column.prefix {
-                        let mut text = String::new();
-                        text.try_reserve_exact(prefix.len() + 20)
-                            .map_err(|_| MEMORY)?;
-                        text.push_str(prefix);
-                        write!(text, "{n}").unwrap();
-                        Value::Text(text)
-                    } else {
-                        Value::BigInt(n)
-                    });
+                let offset = index - base.len();
+                match self.batch.as_deref().unwrap() {
+                    Batch::Range(range) => row.push(range.value(offset)),
+                    Batch::Computed {
+                        columns, vectors, ..
+                    } => {
+                        for column in columns {
+                            let n = vectors[column.vector][offset];
+                            row.push(if let Some(prefix) = &column.prefix {
+                                let mut text = String::new();
+                                text.try_reserve_exact(prefix.len() + 20)
+                                    .map_err(|_| MEMORY)?;
+                                text.push_str(prefix);
+                                write!(text, "{n}").unwrap();
+                                Value::Text(text)
+                            } else {
+                                Value::BigInt(n)
+                            });
+                        }
+                    }
                 }
             }
             data.rows.push(row);
@@ -221,11 +240,14 @@ impl StoredTable {
 
     pub(super) fn expand(&mut self, additional: usize) -> Result<()> {
         if let Some(batch) = &self.batch {
-            let tail = self.page(self.table.data.rows.len(), batch.len)?;
+            if matches!(**batch, Batch::Range(_)) {
+                return Err("cross product limit".into());
+            }
+            let tail = self.page(self.table.data.rows.len(), batch.len())?;
             self.table
                 .data
                 .rows
-                .try_reserve_exact(batch.len.saturating_add(additional))
+                .try_reserve_exact(batch.len().saturating_add(additional))
                 .map_err(|_| MEMORY)?;
             self.table.data.rows.extend(tail.data.rows);
             self.batch = None;
