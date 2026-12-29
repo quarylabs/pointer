@@ -51,6 +51,18 @@ impl Expr {
         }
     }
 
+    fn plan_operand(&self, column: &str) -> Result<String> {
+        let label = self.plan_label(column)?;
+        if matches!(
+            self,
+            Self::Binary(..) | Self::And(..) | Self::Or(..) | Self::IsNull(..) | Self::Between(..)
+        ) {
+            Ok(format!("({label})"))
+        } else {
+            Ok(label)
+        }
+    }
+
     fn plan_label(&self, column: &str) -> Result<String> {
         match self {
             Self::Slot(0) => Ok(column.into()),
@@ -61,15 +73,39 @@ impl Expr {
             )),
             Self::IsNull(x, not) => Ok(format!(
                 "{} IS {}NULL",
-                x.plan_label(column)?,
+                x.plan_operand(column)?,
                 if *not { "NOT " } else { "" }
             )),
             Self::Literal(Value::Null) => Ok("NULL".into()),
             Self::Literal(Value::Bool(b)) => Ok(b.to_string()),
+            Self::Not(x) => Ok(format!("NOT {}", x.plan_operand(column)?)),
+            Self::Neg(x) => Ok(format!("-({})", x.plan_label(column)?)),
+            Self::Abs(x) => Ok(format!("abs({})", x.plan_label(column)?)),
+            Self::And(l, r) | Self::Or(l, r) => {
+                let op = if matches!(self, Self::And(..)) {
+                    "AND"
+                } else {
+                    "OR"
+                };
+                Ok(format!(
+                    "{} {op} {}",
+                    l.plan_operand(column)?,
+                    r.plan_operand(column)?
+                ))
+            }
+            Self::Between(args) => {
+                let [v, l, r] = args.as_ref();
+                Ok(format!(
+                    "{} BETWEEN {} AND {}",
+                    v.plan_operand(column)?,
+                    l.plan_operand(column)?,
+                    r.plan_operand(column)?
+                ))
+            }
             Self::Binary(l, op, r) => Ok(format!(
                 "{} {op} {}",
-                l.plan_label(column)?,
-                r.plan_label(column)?
+                l.plan_operand(column)?,
+                r.plan_operand(column)?
             )),
             _ => self.default_sql(),
         }
@@ -87,7 +123,7 @@ impl Expr {
         {
             let common = l.ty(types).common(r.ty(types));
             let operand = |x: &Expr| -> Result<String> {
-                let label = x.plan_label(column)?;
+                let label = x.plan_operand(column)?;
                 if matches!(x, Expr::Literal(_)) && common.integer() {
                     Ok(format!("CAST({label} AS {})", common.sql_name()?))
                 } else {

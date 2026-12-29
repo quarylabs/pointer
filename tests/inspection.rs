@@ -446,3 +446,17 @@ fn explain_output_is_connection_local_and_validated() {
         assert_eq!(explain(&mut db, query), default);
     }
 }
+
+#[test]
+fn explain_preserves_grouping_with_bound_operands() {
+    let mut db = Session::default();
+    db.execute_one("set explain_output='all'").unwrap();
+    let plans = explain(
+        &mut db,
+        "select (i+1)*2 from range(5) t(i) where i>0 and i<4",
+    );
+    for (_, plan) in plans {
+        assert!(plan.contains("(i + 1) * 2"), "{plan}");
+        assert!(plan.contains("(i > 0) AND (i < 4)"), "{plan}");
+    }
+}
