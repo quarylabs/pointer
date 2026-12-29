@@ -22,7 +22,7 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
 UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), BIGNUM (VARINT), DECIMAL, FLOAT, DOUBLE,
-DATE, TIMESTAMP, TIMESTAMP_S, TIMESTAMP_MS, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+DATE, TIMESTAMP, TIMESTAMP_S, TIMESTAMP_MS, TIMESTAMP_NS, VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (zero divisor errors for unsigned pairs, DECIMAL and BIGNUM integer arithmetic, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
@@ -167,11 +167,14 @@ from the Unix epoch. Excess fractional digits round to nearest, ties to even.
 TIMESTAMP_S (TIMESTAMP(0)) stores whole seconds and TIMESTAMP_MS (TIMESTAMP(1)
 through TIMESTAMP(3)) stores whole milliseconds. Both round to nearest, ties
 away from the epoch, reject results outside TIMESTAMP range and preserve
-infinity. Text first parses at TIMESTAMP precision. Mixed timestamp types
+infinity. For both, text first parses at TIMESTAMP precision (TIMESTAMP(4)
+through TIMESTAMP(6)). TIMESTAMP_NS (TIMESTAMP(7) through TIMESTAMP(9)) stores
+signed nanoseconds, parsing directly at nine digits. Conversions to coarser
+types round once, ties away from the epoch. Mixed timestamp types
 promote to the finer precision.
 The local clock is preserved for accepted zone suffixes such as Z or +05:30.
 DATE converts to midnight; converting back drops the time. Calendar functions
-also accept all three timestamp types. TIME, TIMESTAMPTZ, other timestamp precisions and
+also accept all four timestamp types. TIME, TIMESTAMPTZ and
 INTERVAL arithmetic aren't supported.
 
 In fixed-width integer arithmetic a
