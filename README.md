@@ -101,7 +101,9 @@ per group sets n (a BIGINT from 1 through 999999). Duplicates are kept
 unless DISTINCT is specified, which deduplicates (expr, n) pairs.
 ARG_MIN(expr, key, n) and ARG_MAX(expr, key, n) rank by key and return
 lists of expr with the same capacity rules. Rows with a NULL expr or key
-are skipped before setting n. DISTINCT applies to all three arguments.
+are skipped before setting n. ARG_MIN_NULLS_LAST and ARG_MAX_NULLS_LAST
+instead keep NULL payloads, rank NULL keys last in both directions, and
+set n on the first row. DISTINCT applies to all three arguments.
 Ties follow heap order, not input order.
 Range and generate_series values and counts use BIGINT. UHUGEINT sums use
 checked UHUGEINT; other integer and boolean sums use checked HUGEINT.

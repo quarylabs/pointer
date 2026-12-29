@@ -2,7 +2,13 @@ use super::{Expr, GroupKey, HashSet, Result, Type, Value};
 use crate::{List, Row, list::Budget};
 use std::{cmp::Ordering, sync::Arc};
 
+pub(super) enum RankNulls {
+    Skip,
+    Last,
+}
+
 struct Ranking {
+    nulls: RankNulls,
     expr: Expr,
     ty: Type,
     keys: Vec<Vec<Value>>,
@@ -20,10 +26,16 @@ pub(super) struct Counted {
 }
 
 impl Counted {
-    pub(super) fn new(key: Option<Expr>, count: Expr, max: bool, distinct: bool) -> Self {
+    pub(super) fn new(
+        key: Option<(Expr, RankNulls)>,
+        count: Expr,
+        max: bool,
+        distinct: bool,
+    ) -> Self {
         Self {
             key_budget: Budget::default(),
-            ranking: key.map(|expr| Ranking {
+            ranking: key.map(|(expr, nulls)| Ranking {
+                nulls,
                 expr,
                 ty: Type::Null,
                 keys: vec![],
@@ -88,11 +100,16 @@ impl Counted {
             Value::Null => None,
             _ => unreachable!(),
         };
-        if value == Value::Null || matches!(key, Some(Value::Null)) {
+        if (value == Value::Null || matches!(key, Some(Value::Null)))
+            && !self
+                .ranking
+                .as_ref()
+                .is_some_and(|rank| matches!(rank.nulls, RankNulls::Last))
+        {
             return Ok(());
         }
         let value = value.cast(ty.child()?)?;
-        // Only the first non-NULL input establishes the group's capacity.
+        // Only the first eligible input establishes the group's capacity.
         if *state == Value::Null {
             let name = if self.ranking.is_some() {
                 "arg_min/arg_max"
@@ -156,7 +173,7 @@ impl Counted {
                 keys.push(key);
             }
             heap.push(end)?;
-        } else if key.as_ref().unwrap_or(&value).compare(heap.key(0))? == self.better {
+        } else if heap.outranks(key.as_ref().unwrap_or(&value), heap.key(0))? {
             heap.pop(end - 1)?;
             budget.replace(&heap.values[end - 1], &value)?;
             heap.values[end - 1] = value;
@@ -197,6 +214,14 @@ impl Heap<'_> {
         &self.keys.as_deref().unwrap_or(self.values)[i]
     }
 
+    fn outranks(&self, a: &Value, b: &Value) -> Result<bool> {
+        match (a, b) {
+            (Value::Null, _) => Ok(false),
+            (_, Value::Null) => Ok(true),
+            _ => Ok(a.compare(b)? == self.better),
+        }
+    }
+
     fn swap(&mut self, i: usize, j: usize) {
         self.values.swap(i, j);
         if let Some(keys) = &mut self.keys {
@@ -207,7 +232,7 @@ impl Heap<'_> {
     fn push(&mut self, mut i: usize) -> Result<()> {
         while i > 0 {
             let parent = (i - 1) / 2;
-            if self.key(parent).compare(self.key(i))? != self.better {
+            if !self.outranks(self.key(parent), self.key(i))? {
                 break;
             }
             self.swap(parent, i);
@@ -223,7 +248,7 @@ impl Heap<'_> {
         let mut i = 0;
         while 2 * i + 1 < end {
             let mut child = 2 * i + 1;
-            if child + 1 < end && self.key(child + 1).compare(self.key(child))? != self.better {
+            if child + 1 < end && !self.outranks(self.key(child + 1), self.key(child))? {
                 child += 1;
             }
             self.swap(i, child);

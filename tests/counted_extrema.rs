@@ -176,3 +176,63 @@ fn ranked_payload_type_is_independent_of_full_width_unsigned_key() {
         ["[nan, 1.5]"]
     );
 }
+
+#[test]
+fn nulls_last_preserves_payloads_in_both_directions() {
+    assert_eq!(
+        rows(
+            "select typeof(lo),lo,hi from (select arg_min_nulls_last(a,v,4) lo,
+            arg_max_nulls_last(a,v,4) hi from (values (null::uinteger,2147483648::uinteger),
+            (10::uinteger,0::uinteger),(20::uinteger,4294967295::uinteger),
+            (30::uinteger,null::uinteger)) t(a,v)) q"
+        ),
+        ["UINTEGER[]|[10, NULL, 20, 30]|[20, NULL, 10, 30]"]
+    );
+    assert_eq!(
+        rows(
+            "select arg_min_nulls_last(a,v,4),arg_max_nulls_last(a,v,4)
+            from (values (null::hugeint,0::ubigint),(1::hugeint,18446744073709551615::ubigint),
+            (-1::hugeint,9223372036854775808::ubigint),(2::hugeint,null::ubigint)) t(a,v)"
+        ),
+        ["[NULL, -1, 1, 2]|[1, -1, NULL, 2]"]
+    );
+}
+
+#[test]
+fn nulls_last_uses_first_row_capacity_even_for_nulls() {
+    assert_eq!(
+        rows(
+            "select g,arg_min_nulls_last(a,k,n),arg_max_nulls_last(a,k,n) from (values
+            (1,null,null,2),(2,null,0,1),(3,7,null,2),(1,2,1,0),(1,3,2,null),
+            (1,4,3,3),(2,5,1,2),(3,8,null,1))t(g,a,k,n) group by g order by g"
+        ),
+        ["1|[2, 3]|[4, 3]", "2|[NULL]|[5]", "3|[8, 7]|[8, 7]"]
+    );
+    assert_eq!(
+        rows("select arg_min_nulls_last(i,i,0),arg_max_nulls_last(i,i,null) from range(0)t(i)"),
+        ["NULL|NULL"]
+    );
+    for n in ["null", "0", "-1", "1000000"] {
+        assert!(
+            Session::default()
+                .execute_one(&format!("select arg_max_nulls_last(null,null,{n})"))
+                .unwrap_err()
+                .contains("n value")
+        );
+    }
+}
+
+#[test]
+fn nulls_last_heap_ties_and_distinct_null_triples() {
+    assert_eq!(
+        rows("select arg_min_nulls_last(i,null,4),arg_max_nulls_last(i,null,5) from range(8)t(i)"),
+        ["[3, 1, 2, 0]|[3, 1, 4, 2, 0]"]
+    );
+    assert_eq!(
+        rows(
+            "select arg_min_nulls_last(distinct a,k,5),arg_max_nulls_last(distinct a,k,5)
+            from (values (null,1),(null,1),(3,null),(3,null),(1,0)) t(a,k)"
+        ),
+        ["[1, NULL, 3]|[NULL, 1, 3]"]
+    );
+}
