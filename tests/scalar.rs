@@ -726,3 +726,12 @@ fn coalesce_comparisons_and_negated_scalars_are_live() {
         "integer overflow"
     );
 }
+
+#[test]
+fn trailing_integer_literals_must_fit_the_scalar_width() {
+    let mut db = Session::default();
+    let sql = "select coalesce(1,(select 2147483647+1),2147483647)";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(1)]]);
+    let sql = "select coalesce(1,(select 2147483647+1),2147483648)";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
+}

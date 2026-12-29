@@ -126,7 +126,11 @@ impl Input {
             }
             prior => prior.iter().all(fits),
         };
-        if inline && args[index + 1..].iter().all(fits) {
+        let later_fits = |arg: &Expr| match arg {
+            Expr::Literal(v) if ty.integer() && v.integer().is_some() => v.clone().cast(ty).is_ok(),
+            _ => fits(arg),
+        };
+        if inline && args[index + 1..].iter().all(later_fits) {
             for input in inputs {
                 input.unused = true;
             }
