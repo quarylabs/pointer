@@ -12,7 +12,7 @@ pub(crate) struct StoredTable {
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
     pub(super) table: Table,
-    pub(super) defaults: Vec<Value>,
+    pub(super) defaults: Vec<DefaultConstant>,
     pub(super) constraints: Vec<Constraint>,
     pub(super) display_name: String,
     pub(super) column_names: Vec<String>,
@@ -199,18 +199,39 @@ impl Parser {
     }
 }
 
-pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Option<String>)> {
+// Keep the original constant across ALTER TYPE. Non-null values carry
+// their own type; NULL needs its bound type to select a UNION member.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) enum DefaultConstant {
+    Null(Type),
+    Value(Value),
+}
+
+impl DefaultConstant {
+    fn for_column(&self, ty: &Type) -> Result<Value> {
+        match self {
+            Self::Null(source) => Value::Null.cast_child(source, ty, false),
+            Self::Value(value) => Ok(value.clone()),
+        }
+    }
+}
+
+pub(super) fn default_value(
+    expr: Option<Expr>,
+    ty: Type,
+) -> Result<(DefaultConstant, Option<String>)> {
     match expr {
         Some(mut x) => {
-            // Binding can fold away casts needed to replay the default.
             let sql = x.default_sql();
             x.bind(&[], &[])?;
-            let value = x.eval(&[])?;
-            // Validate now, but preserve the constant if the column later changes type.
-            value.clone().cast(ty)?;
-            Ok((value, Some(sql?)))
+            let constant = match x.eval(&[])? {
+                Value::Null => DefaultConstant::Null(x.ty(&[])),
+                value => DefaultConstant::Value(value),
+            };
+            constant.for_column(&ty)?.cast(ty)?;
+            Ok((constant, Some(sql?)))
         }
-        None => Ok((Value::Null, None)),
+        None => Ok((DefaultConstant::Null(Type::Null), None)),
     }
 }
 
@@ -218,7 +239,7 @@ impl StoredTable {
     pub(super) fn new(
         display_name: String,
         mut table: Table,
-        defaults: Vec<(Value, Option<String>)>,
+        defaults: Vec<(DefaultConstant, Option<String>)>,
     ) -> Self {
         let (defaults, default_sql) = defaults.into_iter().unzip();
         // Bindings use folded names; inspection preserves the spelling in the DDL.
@@ -374,8 +395,14 @@ impl StoredTable {
             if slots.len() != data.names.len() {
                 return Err("wrong insert width".into());
             }
+            let defaults = self
+                .defaults
+                .iter()
+                .zip(&self.table.types)
+                .map(|(constant, ty)| constant.for_column(ty))
+                .collect::<Result<Vec<_>>>()?;
             for row in &mut data.rows {
-                let values = std::mem::replace(row, self.defaults.clone());
+                let values = std::mem::replace(row, defaults.clone());
                 for (&slot, value) in slots.iter().zip(values) {
                     row[slot] = value;
                 }
@@ -504,6 +531,7 @@ impl StoredTable {
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}").into());
                     }
+                    expr.assign_union(&self.table.types[slot]);
                     expr.bind(&bindings, &self.table.types)?;
                     updates.push((slot, expr));
                 }
@@ -698,6 +726,7 @@ impl Catalog {
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}").into());
                     }
+                    expr.assign_union(&stored.table.types[slot]);
                     expr.bind(&bindings, &columns)?;
                     updates.push((slot, expr));
                 }
@@ -781,7 +810,7 @@ impl Catalog {
                     return Err(format!("duplicate column {column}").into());
                 }
                 let (default, sql) = default_value(default, ty.clone())?;
-                let value = default.clone().cast(ty.clone())?;
+                let value = default.for_column(&ty)?.cast(ty.clone())?;
                 for row in &mut stored.table.data.rows {
                     row.push(value.clone());
                 }
@@ -819,8 +848,9 @@ impl Catalog {
                 if stored.constraints.iter().any(|key| key.indexes(i)) {
                     return Err("cannot change type of a key column".into());
                 }
-                stored.defaults[i].clone().cast(ty.clone())?;
+                stored.defaults[i].for_column(&ty)?.cast(ty.clone())?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
+                expr.assign_union(&ty);
                 expr.bind(&stored.bindings(&name), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;
                 let mut values = Vec::new();

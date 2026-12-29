@@ -442,6 +442,7 @@ impl Budget {
     pub(super) fn charge(&mut self, value: &Value) -> Result<()> {
         self.0 += size_of::<Value>();
         match value {
+            Value::Union(u) => self.charge(&u.payload)?,
             Value::Struct(s) => {
                 for child in &s.values {
                     self.charge(child)?

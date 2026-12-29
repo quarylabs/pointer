@@ -65,6 +65,14 @@ fields with NULL; tuple casts match by position. LISTs and STRUCTs can nest
 within the same depth and computed payload limits. No dynamic field keys,
 string-to-struct parsing, star expansion of structs or UNNEST.
 
+Tagged values such as `UNION(i INTEGER, s VARCHAR)` store one active member.
+Use `union_tag(u)` for its name (returned as VARCHAR), and `u.i` or
+`union_extract(u, 'i')` for its value. Inactive members return NULL.
+Bare NULL has no tag; `NULL::INTEGER` selects `i` with a NULL payload.
+Assignments support exact types, common numeric widenings and nested UNIONs.
+Ambiguous matches fail. No UNION_VALUE constructor, ENUM tag type or
+general conversion between different UNION schemas.
+
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
 `CASE i WHEN < 0, 2 THEN 1 ELSE 0 END`. IF, IFNULL, COALESCE and NULLIF are

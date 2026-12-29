@@ -152,6 +152,7 @@ impl Type {
             Self::Text => "VARCHAR",
             Self::Timestamp => "TIMESTAMP",
             Self::Struct(schema) => return schema.sql_name(),
+            Self::Union(schema) => return schema.named_sql("UNION"),
             Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("invalid stored type".into()),
@@ -286,6 +287,15 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::Literal(Value::Union(u)) => {
+                let member = &u.schema.fields[u.index].1;
+                let payload = Self::Literal(u.payload.clone()).default_sql()?;
+                format!(
+                    "CAST(CAST({payload} AS {}) AS {})",
+                    member.sql_name()?,
+                    u.schema.named_sql("UNION")?
+                )
+            }
             Self::Literal(Value::Struct(record)) => {
                 let items = record
                     .fields()
@@ -356,6 +366,12 @@ impl Expr {
                 }
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
+            Self::UnionCast(x, _, schema, trying) => format!(
+                "{}CAST({} AS {})",
+                if *trying { "TRY_" } else { "" },
+                x.default_sql()?,
+                schema.named_sql("UNION")?
+            ),
             Self::Cast(x, ty, fallible) => format!(
                 "{}CAST({} AS {})",
                 if *fallible { "TRY_" } else { "" },
@@ -383,7 +399,9 @@ impl Expr {
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
                 let (ty, value) = slot.get().ok_or("invalid column default")?;
-                if matches!(value, Value::Null) && matches!(ty, Type::Struct(_) | Type::List(_)) {
+                if matches!(value, Value::Null)
+                    && matches!(ty, Type::Struct(_) | Type::Union(_) | Type::List(_))
+                {
                     return Ok(format!("CAST(NULL AS {})", ty.sql_name()?));
                 }
                 match ty {

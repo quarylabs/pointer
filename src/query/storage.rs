@@ -17,7 +17,7 @@ struct Schema {
     display_name: String,
     names: Vec<String>,
     types: Vec<Type>,
-    defaults: Vec<(Value, Option<String>)>,
+    defaults: Vec<(super::mutation::DefaultConstant, Option<String>)>,
     constraints: Vec<super::constraint::Definition>,
     count: usize,
 }

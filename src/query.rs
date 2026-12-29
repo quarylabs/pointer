@@ -29,6 +29,7 @@ enum GroupKey {
     Timestamp(super::Timestamp),
     List(Box<[GroupKey]>),
     Struct(Box<[GroupKey]>),
+    Union(usize, Box<GroupKey>),
     Number(u64),
     Integer([u8; 16]),
     BigNum(Box<num_bigint::BigInt>),
@@ -50,6 +51,7 @@ impl GroupKey {
             }
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::Timestamp(t) => return Self::Timestamp(*t),
+            Value::Union(u) => return Self::Union(u.index, Box::new(Self::new(&u.payload))),
             Value::Struct(l) => return Self::Struct(l.values.iter().map(Self::new).collect()),
             Value::List(l) => return Self::List(l.values.iter().map(Self::new).collect()),
             Value::Decimal(_) => value.real().expect("validated DOUBLE key"),
@@ -1250,7 +1252,9 @@ impl Parser {
                     if !matches!(
                         expr,
                         Expr::StructCall(
-                            super::StructFn::Extract
+                            super::StructFn::Dot
+                                | super::StructFn::UnionExtract
+                                | super::StructFn::Extract
                                 | super::StructFn::ExtractAt
                                 | super::StructFn::Subscript,
                             ..
@@ -1734,7 +1738,8 @@ impl Catalog {
                 let count = i64::try_from(table.data.rows.len())
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
-                let defaults = vec![(Value::Null, None); table.types.len()];
+                let defaults =
+                    vec![(mutation::DefaultConstant::Null(Type::Null), None); table.types.len()];
                 self.tables.insert(
                     name,
                     Arc::new(StoredTable::new(display_name, table, defaults)),
@@ -1765,13 +1770,41 @@ impl Catalog {
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => return self.mutate(name, change),
-            Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let slots = self
+            Statement::Insert(name, columns, mut q, alias, conflict, returning) => {
+                let table = self
                     .tables
                     .get(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?
-                    .insert_slots(columns)?;
-                let data = self.query_for_destination(q, true)?.data;
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = table.insert_slots(columns)?;
+                let columns = &table.table.types;
+                let width = slots.as_ref().map_or(columns.len(), Vec::len);
+                let targets = (0..width)
+                    .map(|i| &columns[slots.as_ref().map_or(i, |slots| slots[i])])
+                    .enumerate()
+                    .filter(|(_, ty)| matches!(ty, Type::Union(_)));
+                // Direct VALUES can have a different input type in each row.
+                // SELECT (including bounded scans) has one bound type per column.
+                if let [Term::Values(rows)] = q.terms.as_mut_slice() {
+                    for (i, target) in targets.clone() {
+                        for row in rows.iter_mut() {
+                            if let Some(expr) = row.get_mut(i) {
+                                expr.assign_union(target);
+                            }
+                        }
+                    }
+                }
+                let Table { types, mut data } = self.query_for_destination(q, true)?;
+                for (i, target) in targets {
+                    if let Some(source) = types.get(i)
+                        && source != target
+                        && let Type::Union(schema) = target
+                    {
+                        for row in &mut data.rows {
+                            let value = std::mem::replace(&mut row[i], Value::Null);
+                            row[i] = super::Union::convert(value, source, schema.clone())?;
+                        }
+                    }
+                }
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -2396,7 +2429,7 @@ impl Catalog {
             for (i, expr) in exprs.iter().enumerate() {
                 let value = expr.eval(if i < input_end { row } else { &values })?;
                 if !matches!(expr, Expr::Slot(_))
-                    && matches!(value, Value::List(_) | Value::Struct(_))
+                    && matches!(value, Value::List(_) | Value::Struct(_) | Value::Union(_))
                 {
                     budget.lock().unwrap().charge(&value)?;
                 }
@@ -2470,7 +2503,7 @@ impl Catalog {
             for expr in after_ranking {
                 for row in &mut out.rows {
                     let value = expr.eval(row)?;
-                    if matches!(value, Value::List(_) | Value::Struct(_)) {
+                    if matches!(value, Value::List(_) | Value::Struct(_) | Value::Union(_)) {
                         budget.lock().unwrap().charge(&value)?;
                     }
                     row.push(value);
