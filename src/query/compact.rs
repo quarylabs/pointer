@@ -261,13 +261,15 @@ fn compact_delete_defers_expansion_until_an_ordinary_write() {
     let mut db = crate::Session::default();
     db.execute(
         "create table t as select * from range(1000001) r(i);
-                delete from t where i = 0",
+                delete from t where i = 0;
+                create table masked as select case when i%2=0 then null else i end as i from t",
     )
     .unwrap();
     let catalog = db.committed.lock().unwrap();
     let stored = &catalog.tables["t"];
     assert_eq!(stored.range_batch().unwrap().len, MAX_PRODUCT_ROWS);
     assert!(stored.table.data.rows.is_empty());
+    assert!(catalog.tables["masked"].range_batch().is_some());
 }
 
 #[test]
