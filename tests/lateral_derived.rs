@@ -127,7 +127,7 @@ fn schema_checks_do_not_depend_on_left_cardinality() {
         "from range(0) t(i), lateral (select i) u(a,b)",
         "from range(0) t(i), lateral (values(i),(1,2))",
         "from range(0) t(i), lateral (select i qualify true)",
-        "from range(0) t(i), lateral (select i from range(1))",
+        "from range(0) t(i), lateral (select missing from range(1))",
         "from range(0) t(i) full join lateral (values(i)) u(x) on true",
         "from range(0) t(i), lateral (select i limit 1)",
         "from range(0) t(i), lateral (select j), range(1) s(j)",
@@ -200,4 +200,52 @@ fn qualify_prefers_an_outer_table_named_alias() {
            cross join lateral (select row_number() over () as rn qualify alias.rn=1) s"#,
         &[],
     );
+}
+
+#[test]
+fn dependent_chains_preserve_prefix_rows_and_local_stars() {
+    for chain in [
+        "(values(2)) b(k) left join (values(3)) c(l) on i+k=l",
+        "lateral (select * from (values(2)) b(k) left join (values(3)) c(l) on i+k=l) t(x)",
+    ] {
+        check(
+            &format!(
+                "select * from (values(1),(2),(2),(null)) a(i), {chain} order by all nulls last"
+            ),
+            &["1,2,3", "2,2,NULL", "2,2,NULL", "NULL,2,NULL"],
+        );
+    }
+    check(
+        "select a.i,t.x,t.l from (values(1),(2),(2),(null)) a(i)
+        left join lateral (select k+a.i, l from (values(2)) b(k)
+        join (values(3),(4)) c(l) on i+k=l where l=4) t(x)
+        on true order by all nulls last",
+        &["1,NULL,NULL", "2,4,4", "2,4,4", "NULL,NULL,NULL"],
+    );
+    check(
+        "select count(*) from range(0) t(i), lateral (select i from range(1))",
+        &["0"],
+    );
+}
+
+#[test]
+fn ordinary_join_uses_local_names_before_the_prefix() {
+    check(
+        "select a.i,b.i,c.j from (values(9)) a(i), (values(2)) b(i)
+        join (values(11)) c(j) on i+a.i=j",
+        &["9,2,11"],
+    );
+    check(
+        "select count(*) from range(1001) a(i), range(1001) b(i)
+        join (values(-1)) c(j) on i=j",
+        &["0"],
+    );
+    for sql in [
+        "select i from (values(9)) a(i), (values(2)) b(i) join (values(11)) c(j) on i+a.i=j",
+        "from range(0) a(i), (values(2)) b(k) join (values(3)) c(l) on missing+k=l",
+        "from (values(1)) a(i), lateral (select b.* from (values(2)) b(k)) t(x,y)",
+        "select b.k from (values(1)) a(i), lateral (select * from (values(2)) b(k)) t(x)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
 }

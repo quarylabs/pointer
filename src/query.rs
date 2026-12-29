@@ -340,6 +340,34 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
+
+fn expand_star(
+    item: Item,
+    names: &[super::Binding],
+    columns: &[Type],
+    output: &mut Vec<String>,
+    types: &mut Vec<Type>,
+    exprs: &mut Vec<Expr>,
+) -> Result<()> {
+    let qualifier = if let Item::QualifiedStar(table) = item {
+        Some(table)
+    } else {
+        None
+    };
+    let start = exprs.len();
+    for binding in names {
+        if let Some(i) = binding.resolve(&qualifier) {
+            output.push(binding.name.clone());
+            exprs.push(Expr::Slot(i));
+            types.push(columns[i]);
+        }
+    }
+    if exprs.len() == start {
+        return Err("star requires a source".into());
+    }
+    Ok(())
+}
+
 enum AggregateKind {
     Reduce(Reduction),
     Count,
@@ -579,7 +607,14 @@ struct Input<'a> {
     rows: Cow<'a, [super::Row]>,
 }
 
-impl Input<'_> {
+impl<'a> Input<'a> {
+    fn prepend(&mut self, prefix: Input<'a>) -> Result<usize> {
+        let outer = prefix.names.len();
+        let local = std::mem::replace(self, prefix);
+        self.join(0, Join::Cross, local, Condition::Cross, None)?;
+        Ok(outer)
+    }
+
     fn into_owned(self) -> Input<'static> {
         Input {
             names: self.names,
@@ -616,7 +651,7 @@ impl Input<'_> {
         kind: Join,
         mut right: Input<'_>,
         condition: Condition,
-        lateral: Option<Lateral<'_>>,
+        lateral: Option<Lateral>,
     ) -> Result<()> {
         if outer > 0 && matches!(kind, Join::Right | Join::Full) {
             return Err("unsupported outer join after correlated source".into());
@@ -666,27 +701,36 @@ impl Input<'_> {
             self.names.truncate(left_names);
             self.columns.truncate(left_width);
         }
-        let (plan, range) = match lateral {
-            Some(Lateral::Range(kind, args)) => (None, Some((kind, args))),
-            Some(Lateral::Projection(plan)) => (Some(plan), None),
-            None => (None, None),
+        let (plan, range, groups) = match lateral {
+            Some(Lateral::Range(kind, args)) => (None, Some((kind, args)), None),
+            Some(Lateral::Projection(plan)) => (Some(plan), None, None),
+            Some(Lateral::Groups(groups)) => (None, None, Some(groups)),
+            None => (None, None, None),
         };
-        if self
-            .rows
-            .len()
-            .saturating_mul(plan.map_or(right.rows.len(), lateral::Projection::len))
-            > MAX_PRODUCT_ROWS
+        if self.rows.len().saturating_mul(
+            plan.as_deref()
+                .map_or(right.rows.len(), lateral::Projection::len),
+        ) > MAX_PRODUCT_ROWS
         {
             return Err("cross product limit".into());
         }
         let mut rows = vec![];
         let mut remaining = MAX_PRODUCT_ROWS;
         let mut matched_right = vec![false; right.rows.len()];
-        for mut left in std::mem::take(&mut self.rows).into_owned() {
+        for (index, mut left) in std::mem::take(&mut self.rows)
+            .into_owned()
+            .into_iter()
+            .enumerate()
+        {
             let projected = plan
+                .as_ref()
                 .map(|p| p.evaluate(&left, &self.columns[..left_width]))
                 .transpose()?;
-            let candidates = projected.as_deref().unwrap_or(&right.rows);
+            let candidates = groups
+                .as_ref()
+                .map(|g| g[index].as_slice())
+                .or(projected.as_deref())
+                .unwrap_or(&right.rows);
             let mut matched = false;
             let series = range
                 .as_ref()
@@ -757,9 +801,10 @@ impl Input<'_> {
     }
 }
 
-enum Lateral<'a> {
+enum Lateral {
+    Groups(Vec<Vec<super::Row>>),
     Range(RangeKind, Vec<Expr>),
-    Projection(&'a lateral::Projection),
+    Projection(Box<lateral::Projection>),
 }
 
 struct Source {
@@ -2125,7 +2170,7 @@ impl Catalog {
         condition: Condition,
     ) -> Result<()> {
         if matches!(source.relation, Relation::Lateral(_)) {
-            return left.join_lateral(outer, join, source, condition);
+            return left.join_lateral(self, outer, join, source, condition);
         }
         if !source.lateral_range() {
             return left.join(outer, join, self.scan(source, &mut None)?, condition, None);
@@ -2173,13 +2218,26 @@ impl Catalog {
                 self.scan(source.first, &mut None)?
             };
             for (kind, right, condition) in source.joins {
-                // Defer the comma product until a lateral source needs it.
-                if let Some(mut left) =
+                // Check both local sides before bringing the comma prefix into scope.
+                // Independent chains can still filter before the product.
+                if input.is_some()
+                    && let Condition::On(expr) = &condition
+                    && !matches!(right.relation, Relation::Lateral(_))
+                    && !right.lateral_range()
+                {
+                    let right = self.scan(right, &mut None)?;
+                    let mut local = chain.names.clone();
+                    local.extend_from_slice(&right.names);
+                    if !expr.depends_only_on(None, &local) {
+                        outer = chain.prepend(input.take().unwrap())?;
+                    }
+                    chain.join(outer, kind, right, condition, None)?;
+                    continue;
+                }
+                if let Some(left) =
                     input.take_if(|left| right.needs_prefix(&left.names, &chain.names, &condition))
                 {
-                    outer = left.names.len();
-                    left.join(0, Join::Cross, chain, Condition::Cross, None)?;
-                    chain = left;
+                    outer = chain.prepend(left)?;
                 }
                 self.join_source(&mut chain, outer, kind, right, condition)?;
             }
@@ -2309,22 +2367,14 @@ impl Catalog {
                     aggregates.push((exprs.len() - 1, agg, seen));
                 }
                 Item::Star | Item::QualifiedStar(_) => {
-                    let qualifier = if let Item::QualifiedStar(table) = item {
-                        Some(table)
-                    } else {
-                        None
-                    };
-                    let start = exprs.len();
-                    for binding in &names {
-                        if let Some(i) = binding.resolve(&qualifier) {
-                            out.names.push(binding.name.clone());
-                            exprs.push(Expr::Slot(i));
-                            types.push(columns[i]);
-                        }
-                    }
-                    if exprs.len() == start {
-                        return Err("star requires a source".into());
-                    }
+                    expand_star(
+                        item,
+                        &names,
+                        &columns,
+                        &mut out.names,
+                        &mut types,
+                        &mut exprs,
+                    )?;
                 }
                 Item::Expression(mut x, alias) => {
                     out.names
