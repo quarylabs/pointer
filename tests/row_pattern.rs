@@ -134,3 +134,10 @@ fn case_insensitive_variables() {
     let out = Session::default().execute_one("from range(2) t(i) match_recognize(order by i measures A.i as x,classifier() as c pattern(A B) define a as true,b as i>last(A.i))").unwrap();
     assert_eq!(out.rows, [vec![BigInt(0), Text("b".into())]]);
 }
+
+#[test]
+fn measure_and_input_names() {
+    let out = Session::default().execute_one("from (values(1,5,9)) t(i,n,n_1) match_recognize(order by i measures count(*) as n all rows per match pattern(A) define A as true)").unwrap();
+    assert_eq!(out.rows, [vec![Int(1), BigInt(1), Int(5), Int(9)]]);
+    assert_eq!(out.names, ["i", "n", "n_1", "n_1_1"]);
+}

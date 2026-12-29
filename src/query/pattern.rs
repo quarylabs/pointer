@@ -107,7 +107,11 @@ impl Parser {
             }
             let m = self.pattern_measure()?;
             self.require("as")?;
-            measures.push((self.ident()?, m));
+            let alias = self.ident()?;
+            if measures.iter().any(|(name, _)| name == &alias) {
+                return Err("duplicate measure alias".into());
+            }
+            measures.push((alias, m));
             if !self.eat(Token::Comma) {
                 break;
             }
@@ -284,9 +288,12 @@ impl Pattern {
         let mut fields = vec![];
         let mut data = Output::default();
         let mut types = vec![];
-        let mut add = |name: &str, field: Field| -> Result<()> {
-            if data.names.iter().any(|n| n == name) {
-                return Err("duplicate pattern output".into());
+        let mut add = |name: &str, field: Field| {
+            let mut output_name = name.to_owned();
+            let mut suffix = 1;
+            while data.names.contains(&output_name) {
+                output_name = format!("{name}_{suffix}");
+                suffix += 1;
             }
             types.push(match field {
                 Field::Input(i) | Field::First(i) | Field::Last(i) | Field::Tail(i) => {
@@ -296,15 +303,14 @@ impl Pattern {
                 Field::Number => Type::UBigInt,
                 Field::Classifier => Type::Text,
             });
-            data.names.push(name.to_owned());
+            data.names.push(output_name);
             fields.push(field);
-            Ok(())
         };
         if let Some(i) = part {
-            add(&input.names[i].name, Field::Input(i))?;
+            add(&input.names[i].name, Field::Input(i));
         }
         if self.all {
-            add(&input.names[key].name, Field::Input(key))?;
+            add(&input.names[key].name, Field::Input(key));
         }
         for (name, m) in &self.measures {
             add(
@@ -335,12 +341,12 @@ impl Pattern {
                     Measure::Number => Field::Number,
                     Measure::Classifier => Field::Classifier,
                 },
-            )?;
+            );
         }
         if self.all {
             for (i, binding) in input.names.iter().enumerate() {
                 if Some(i) != part && i != key {
-                    add(&binding.name, Field::Input(i))?;
+                    add(&binding.name, Field::Input(i));
                 }
             }
         }
