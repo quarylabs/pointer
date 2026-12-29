@@ -38,6 +38,7 @@ fn comparisons_cast_string_literals_to_the_integer_operand() {
     for sql in [
         "select 'bad' <> 2",
         "select 'bad' = null::int",
+        "select (4 in (select key from t))::int = 'bad'",
         "select key < '2147483648' from t",
         "select 1::bigint = '9223372036854775808'",
     ] {
