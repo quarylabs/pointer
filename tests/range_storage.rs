@@ -167,6 +167,12 @@ fn small_delete_survivors_resume_ordinary_table_operations() {
         db.execute_one("select min(i) from t").unwrap().rows,
         [vec![BigInt(0)]]
     );
+    db.execute_one("create table c as select i+1 as x from t")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select x from c").unwrap().rows,
+        [vec![BigInt(1)]]
+    );
     db.execute_one("insert into t values (2)").unwrap();
     assert_eq!(
         db.execute_one("select min(i),max(i) from t").unwrap().rows,

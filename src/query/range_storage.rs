@@ -197,6 +197,9 @@ impl Catalog {
             [Item::Star] => (column, batch),
             [Item::QualifiedStar(q)] if Some(&*q) == qualifier.as_ref() => (column, batch),
             [Item::Expression(expr, alias)] => {
+                if batch.len() <= MAX_PRODUCT_ROWS && !matches!(expr, Expr::Column(..)) {
+                    return Ok(None);
+                }
                 let bindings = [Binding::new(qualifier, column.to_ascii_lowercase(), 0)];
                 expr.bind(&bindings, &[Type::BigInt])?;
                 match expr {
