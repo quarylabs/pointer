@@ -151,6 +151,7 @@ impl Expr {
     // Store the expression, not its evaluated insert value (including DEFAULT NULL).
     pub(crate) fn default_sql(&self) -> Result<String> {
         Ok(match self {
+            Self::In(p) => p.default_sql()?,
             Self::Case(case) => case.default_sql()?,
             Self::Concat(args) | Self::Coalesce(args, _) => {
                 let name = if matches!(self, Self::Concat(_)) {
@@ -195,7 +196,7 @@ impl Expr {
                 }
             }
             Self::ComparisonKey(x, _) => x.default_sql()?,
-            Self::Collate(x, c) => format!("({} COLLATE {})", x.default_sql()?, c.name()),
+            Self::Collate(x, _, name) => format!("({} COLLATE {name})", x.default_sql()?),
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),

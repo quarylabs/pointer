@@ -15,6 +15,10 @@ pub(crate) enum Type {
     Collated(crate::Collation),
 }
 impl Type {
+    pub fn is_text(self) -> bool {
+        matches!(self, Self::Text | Self::Collated(_))
+    }
+
     pub fn integer(self) -> bool {
         matches!(self, Self::Int | Self::BigInt | Self::HugeInt)
     }

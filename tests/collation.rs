@@ -255,3 +255,43 @@ fn declared_collation_does_not_change_which_expression_is_grouped() {
         [["A"], ["a"]]
     );
 }
+
+#[test]
+fn grouping_checks_both_sides_of_membership_and_subquery_scopes() {
+    let mut db = Session::default();
+    db.execute("CREATE TABLE t(s VARCHAR); INSERT INTO t VALUES ('A'), ('a')")
+        .unwrap();
+    for projection in [
+        "s IN ('a')",
+        "'a' IN (s)",
+        "'a' IN [s]",
+        "s IN (SELECT 'a')",
+        "s COLLATE NOCASE IN ('a')",
+    ] {
+        let sql = format!("SELECT {projection} FROM t GROUP BY s COLLATE nocase");
+        assert!(
+            db.execute_one(&sql)
+                .unwrap_err()
+                .contains("ungrouped column"),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s COLLATE nocase IN ('a'), 'a' IN (s COLLATE nocase), 'a' IN [s COLLATE nocase], s COLLATE nocase IN (SELECT 'a'), 'a' IN (SELECT s FROM t) FROM t GROUP BY s COLLATE nocase"
+        ),
+        [["true", "true", "true", "true", "true"]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT 'a' IN (SELECT s COLLATE nocase FROM t GROUP BY s COLLATE nocase)"
+        ),
+        [["true"]]
+    );
+    assert!(
+        db.execute_one("SELECT 'a' IN (SELECT s FROM t GROUP BY s COLLATE nocase)")
+            .is_err()
+    );
+}

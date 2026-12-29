@@ -10,7 +10,7 @@ mod transaction;
 mod value;
 use collation::Collation;
 mod variables;
-use query::StoredTable;
+use query::{StoredTable, membership};
 use sqlparser::{
     dialect::DuckDbDialect,
     tokenizer::{Token, Tokenizer},
@@ -52,6 +52,9 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    inputs: Vec<membership::Input>,
+    query_depth: u8,
+    outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
@@ -96,7 +99,7 @@ impl Parser {
         }
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
-        if depth > 64 {
+        if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
         let mut left = if let Some(slot) = self.qualify_window()? {
@@ -194,11 +197,17 @@ impl Parser {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
             } else if self.keyword("collate") {
-                left = Expr::Collate(Box::new(left), self.collation()?);
+                let (c, name) = self.named_collation()?;
+                left = Expr::Collate(Box::new(left), c, name);
             } else if min <= 1 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
+            } else if min <= 4
+                && (self.at_keyword(0, "in")
+                    || self.at_keyword(0, "not") && self.at_keyword(1, "in"))
+            {
+                left = self.membership(left, depth)?;
             } else if min <= 4
                 && let Some(op) = self.like_operator()?
             {
@@ -315,7 +324,7 @@ enum Expr {
     Column(Option<String>, String),
     Slot(usize),
     ComparisonKey(Box<Expr>, Collation),
-    Collate(Box<Expr>, Collation),
+    Collate(Box<Expr>, Collation, String),
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
@@ -325,6 +334,7 @@ enum Expr {
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
+    In(Box<membership::Predicate>),
     Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
@@ -334,7 +344,7 @@ impl Expr {
     fn matches_group_key(&self, key: &Expr) -> bool {
         match (self, key) {
             (Self::Slot(i), Self::Slot(j)) => i == j,
-            (Self::Collate(x, a), Self::Collate(y, b)) => a == b && x.matches_group_key(y),
+            (Self::Collate(x, _, a), Self::Collate(y, _, b)) => a == b && x.matches_group_key(y),
             _ => false,
         }
     }
@@ -349,12 +359,13 @@ impl Expr {
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(key)),
             Self::Slot(_) => self.matches_group_key(key),
             Self::Collate(..) if self.matches_group_key(key) => true,
-            Self::ComparisonKey(x, _) | Self::Collate(x, _) => x.depends_only_on(key),
+            Self::ComparisonKey(x, _) | Self::Collate(x, ..) => x.depends_only_on(key),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(key)
             }
+            Self::In(p) => p.depends_only_on(key),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(key)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r, _) => {
                 l.depends_only_on(key) && r.depends_only_on(key)
@@ -373,6 +384,10 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::In(p) => p.bind(
+                |x| x.bind_scope(names, aliases, offset, input_width, columns),
+                columns,
+            )?,
             Self::Case(case) => case.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -415,7 +430,7 @@ impl Expr {
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
-            Self::Collate(x, c) => {
+            Self::Collate(x, c, _) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 c.apply(x.ty(columns))?;
             }
@@ -456,11 +471,11 @@ impl Expr {
             Self::NullIf(x, ..) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::ComparisonKey(..) => Type::Text,
-            Self::Collate(_, c) => Type::Collated(*c),
+            Self::Collate(_, c, _) => Type::Collated(*c),
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::Like(..) => Type::Bool,
+            Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
@@ -533,6 +548,9 @@ impl Expr {
     }
 
     fn matches_filter(&self, row: &[Value], allow_numeric: bool) -> Result<bool> {
+        if let Self::In(p) = self {
+            return Ok(p.eval(row, true)? == Value::Bool(true));
+        }
         if let Some((slot, key)) = self.integer_equality()
             && let Value::Int(value) = row[slot]
         {
@@ -576,7 +594,7 @@ impl Expr {
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
             Self::ComparisonKey(x, c) => Ok(c.key(x.eval(row)?)),
-            Self::Collate(x, _) => x.eval(row),
+            Self::Collate(x, ..) => x.eval(row),
             Self::Concat(args) => {
                 use std::fmt::Write;
                 let mut text = String::with_capacity(24);
@@ -624,6 +642,7 @@ impl Expr {
             }
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::In(p) => p.eval(row, false),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Variable(slot) | Self::Parameter(slot) => {
@@ -705,6 +724,9 @@ impl Session {
                 continue;
             }
             let stmt = parser.command()?;
+            if !parser.inputs.is_empty() {
+                return Err("IN subqueries require a query or mutation".into());
+            }
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }

@@ -11,24 +11,38 @@ pub(crate) enum Collation {
 
 impl Parser {
     pub(super) fn collation(&mut self) -> Result<Collation> {
+        Ok(self.named_collation()?.0)
+    }
+
+    // GROUP BY matches the spelling of the expression, not just the folding rules.
+    pub(super) fn named_collation(&mut self) -> Result<(Collation, String)> {
+        let mut name = String::new();
         let mut case = false;
         let mut accent = false;
         loop {
-            match self.ident()?.as_str() {
+            let part = self.declared_name()?;
+            name.push_str(&part);
+            match part.to_ascii_lowercase().as_str() {
                 "nocase" => case = true,
                 "noaccent" => accent = true,
-                "c" | "posix" | "binary" if !case && !accent => return Ok(Collation::Binary),
+                "c" | "posix" | "binary" if !case && !accent => {
+                    return Ok((Collation::Binary, name));
+                }
                 other => return Err(format!("unsupported collation {other}")),
             }
             if !self.eat(Token::Period) {
                 break;
             }
+            name.push('.');
         }
-        Ok(match (case, accent) {
-            (true, true) => Collation::Both,
-            (true, false) => Collation::NoCase,
-            _ => Collation::NoAccent,
-        })
+        Ok((
+            match (case, accent) {
+                (true, true) => Collation::Both,
+                (true, false) => Collation::NoCase,
+                _ => Collation::NoAccent,
+            },
+            name,
+        ))
     }
 
     pub(super) fn column_type(&mut self) -> Result<Type> {
@@ -56,15 +70,6 @@ impl Collation {
         match ty {
             Type::Text | Type::Collated(_) | Type::Null => Ok(Type::Collated(self)),
             _ => Err("COLLATE requires VARCHAR".into()),
-        }
-    }
-
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Binary => "C",
-            Self::NoCase => "NOCASE",
-            Self::NoAccent => "NOACCENT",
-            Self::Both => "NOCASE.NOACCENT",
         }
     }
 
