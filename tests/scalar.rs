@@ -1652,6 +1652,19 @@ fn derived_union_sum_coerces_values_before_reducing() {
 }
 
 #[test]
+fn discarded_sum_still_executes_independent_union_inputs() {
+    let mut db = Session::default();
+    for arm in ["select 1 where 'bad'::int = 1", "select 'bad'::int"] {
+        assert!(db.execute_one(&format!(
+            "select case when false then (select sum(x) from ({arm} union all select 2) u(x)) else 0 end"
+        )).unwrap_err().to_string().contains("invalid numeric cast"));
+    }
+    assert_eq!(db.execute_one(
+        "select case when false then (select sum('bad'::int+x) from (select 1 union all select 2) u(x)) else 0 end"
+    ).unwrap().rows,[vec![HugeInt(0)]]);
+}
+
+#[test]
 fn derived_union_sum_binds_every_arm_per_row() {
     let mut db = Session::default();
     for arms in [

@@ -140,6 +140,12 @@ impl Plan {
             return Prepared::scalar(
                 local.ty(),
                 if unused {
+                    // Discard only the SUM projection, not its input query.
+                    if limit != 0
+                        && let Some(input) = &local.union
+                    {
+                        input.visit(&[], |_| Ok(()))?;
+                    }
                     Value::Null
                 } else {
                     local.eval(&[])?
@@ -201,6 +207,17 @@ impl Bound {
         result_type: Type,
     ) -> Result<Value> {
         let mut state = Value::Null;
+        self.visit(outer, |row| {
+            let value = arg.eval(row)?;
+            if value != Value::Null {
+                kind.update(&mut state, value, result_type, row, 0)?;
+            }
+            Ok(())
+        })?;
+        Ok(state)
+    }
+
+    fn visit(&self, outer: &[Value], mut visit: impl FnMut(&[Value]) -> Result<()>) -> Result<()> {
         let mut count = 0;
         let mut joined = vec![];
         for arm in &self.arms {
@@ -216,12 +233,9 @@ impl Bound {
                 check_union_size(count, 1)?;
                 count += 1;
                 let row = [super::coerce(arm.projection.eval(&joined)?, self.ty)?];
-                let value = arg.eval(&row)?;
-                if value != Value::Null {
-                    kind.update(&mut state, value, result_type, &row, 0)?;
-                }
+                visit(&row)?;
             }
         }
-        Ok(state)
+        Ok(())
     }
 }
