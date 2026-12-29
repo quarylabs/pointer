@@ -46,9 +46,64 @@ pub(super) enum Action {
     Deallocate(String),
 }
 
+// Execution represents fixed-point literals as DOUBLE. RETURNING reuse must
+// still distinguish DuckDB's DECIMAL widths and scales from each other and DOUBLE.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum InputType {
+    Native(Type),
+    Decimal(usize, usize),
+}
+
+impl InputType {
+    pub(super) fn of(expr: &Expr, runtime: Type) -> Self {
+        match expr {
+            Expr::Decimal(_, width, scale) => Self::Decimal(*width, *scale),
+            Expr::Literal(value) => Self::Native(value.ty()),
+            Expr::Cast(_, ty) => Self::Native(*ty),
+            Expr::Neg(x) | Expr::Abs(x) | Expr::NullIf(x, _) => Self::of(x, runtime),
+            Expr::Binary(l, op @ (Token::Plus | Token::Minus | Token::Mul | Token::Mod), r)
+                if runtime == Type::Double =>
+            {
+                Self::of(l, runtime).combine(Self::of(r, runtime), Some(op))
+            }
+            _ => Self::Native(runtime),
+        }
+    }
+
+    fn decimal_parts(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Decimal(w, s) => Some((w, s)),
+            Self::Native(Type::Int) => Some((10, 0)),
+            Self::Native(Type::BigInt) => Some((19, 0)),
+            Self::Native(Type::HugeInt) => Some((38, 0)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn combine(self, other: Self, op: Option<&Token>) -> Self {
+        use InputType::*;
+        match (self, other) {
+            (Native(Type::Null), t) | (t, Native(Type::Null)) => t,
+            (Native(a), Native(b)) => Native(a.common(b)),
+            (Native(t), _) | (_, Native(t)) if !t.integer() => Native(t),
+            _ => {
+                let (lw, ls) = self.decimal_parts().unwrap();
+                let (rw, rs) = other.decimal_parts().unwrap();
+                if matches!(op, Some(Token::Mul)) {
+                    return Decimal(lw + rw, ls + rs);
+                }
+                // Align the decimal points and allow for carry on addition/subtraction.
+                let scale = ls.max(rs);
+                let carry = usize::from(matches!(op, Some(Token::Plus | Token::Minus)));
+                Decimal((lw - ls).max(rw - rs) + scale + carry, scale)
+            }
+        }
+    }
+}
+
 struct BoundReturning {
     schema: Arc<()>,
-    types: HashMap<String, Type>,
+    types: HashMap<String, InputType>,
     values: Vec<Slot>,
 }
 
@@ -296,7 +351,7 @@ impl Session {
                     None => index,
                 };
                 let ty = cast
-                    .or_else(|| table.column_type(slot))
+                    .or_else(|| table.column_type(slot).map(InputType::Native))
                     .ok_or("wrong insert width")?;
                 if types.insert(key, ty).is_some_and(|prev| prev != ty) {
                     return Ok(None);
@@ -351,7 +406,7 @@ impl Session {
                         .ok_or("unknown or duplicate parameter")?;
                     let value = expr.eval_constant()?;
                     let ty = expr.ty(&[]);
-                    bound = bound.filter(|b| b.types.get(&key) == Some(&ty));
+                    bound = bound.filter(|b| b.types.get(&key) == Some(&InputType::of(&expr, ty)));
                     slot.get_or_init(|| (ty, value));
                 }
                 for (name, slot) in params.slots {
@@ -359,8 +414,8 @@ impl Session {
                         .variables
                         .get(&name)
                         .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
-                    bound = bound.filter(|b| b.types.get(&name) == Some(&value.0));
-                    slot.get_or_init(|| value.clone());
+                    bound = bound.filter(|b| b.types.get(&name) == Some(&value.input));
+                    slot.get_or_init(|| value.data.clone());
                 }
                 // A changed argument type or target schema forces a fresh bind.
                 if let Some(bound) = bound
