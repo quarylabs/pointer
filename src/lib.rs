@@ -634,39 +634,54 @@ fn and(left: Value, right: Value) -> Result<Value> {
 impl Session {
     /// Execute a semicolon-separated batch against this in-memory catalog.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
-        self.commands(sql)?
-            .into_iter()
-            .map(|s| self.run(s))
-            .collect()
+        self.map_commands(sql, Self::run)
     }
     /// Enforce the one-statement contract before evaluating a test record.
     pub fn execute_one(&mut self, sql: &str) -> Result<Output> {
-        let mut statements = self.commands(sql)?;
+        let mut statements = self.map_commands(sql, |_, command| Ok(command))?;
         if statements.len() != 1 {
             return Err("expected exactly one statement".into());
         }
         self.run(statements.remove(0))
     }
-    fn parse(sql: &str) -> Result<Vec<Command>> {
+
+    fn map_commands<T>(
+        &mut self,
+        sql: &str,
+        mut map: impl FnMut(&mut Self, Command) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut results = Vec::new();
+        // Lexical errors reject the whole input. Syntax errors belong to the
+        // transaction active when we reach the offending statement.
+        let mut parser = Parser::new(sql).inspect_err(|_| self.abort())?;
+        while let Some(command) = parser.next_command().inspect_err(|_| self.abort())? {
+            results.push(map(self, command)?);
+        }
+        Ok(results)
+    }
+}
+
+impl Parser {
+    fn new(sql: &str) -> Result<Self> {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
             .tokenize()
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
-        let mut parser = Parser {
+        Ok(Self {
             tokens: tokens.into_iter(),
             ..Default::default()
-        };
-        let mut results = vec![];
-        while parser.peek() != &Token::EOF {
-            if parser.eat(Token::SemiColon) {
-                continue;
-            }
-            let stmt = parser.command()?;
-            if parser.peek() != &Token::EOF {
-                parser.expect(Token::SemiColon)?
-            }
-            results.push(stmt);
+        })
+    }
+
+    fn next_command(&mut self) -> Result<Option<Command>> {
+        while self.eat(Token::SemiColon) {}
+        if self.peek() == &Token::EOF {
+            return Ok(None);
         }
-        Ok(results)
+        let command = self.command()?;
+        if self.peek() != &Token::EOF {
+            self.expect(Token::SemiColon)?;
+        }
+        Ok(Some(command))
     }
 }
