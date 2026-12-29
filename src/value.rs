@@ -275,6 +275,14 @@ impl Value {
         }
         if let Self::Text(s) = &self {
             let s = s.trim();
+            // Only shortcut exact successes. Keep rounding, wider unsigned values
+            // and error classification in the full numeric parser.
+            if t.integer()
+                && let Ok(n) = s.parse::<i128>()
+                && let Some(value) = Self::from_integer(n, t)
+            {
+                return Ok(value);
+            }
             // DuckDB accepts digit separators and radix prefixes not handled here.
             // Don't report those parser limitations as conversion errors.
             let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);

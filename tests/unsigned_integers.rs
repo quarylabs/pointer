@@ -1,6 +1,38 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn plain_text_casts_preserve_extremes_and_conversion_errors() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select '  +42  '::integer, '-000'::utinyint,
+             '-170141183460469231731687303715884105728'::hugeint,
+             '340282366920938463463374607431768211455'::uhugeint"
+        )
+        .unwrap()
+        .rows,
+        [vec![
+            Int(42),
+            UTinyInt(0),
+            HugeInt(i128::MIN),
+            UHugeInt(u128::MAX)
+        ]]
+    );
+    for (sql, detail) in [
+        ("select '128'::tinyint", "integer out of range"),
+        ("select '256'::utinyint", "Could not convert string"),
+        ("select '-1'::ubigint", "Could not convert string"),
+    ] {
+        assert_eq!(
+            db.execute_one_detailed(sql)
+                .unwrap_err()
+                .numeric_diagnostic(),
+            Some(("Conversion Error", detail))
+        );
+    }
+}
+
+#[test]
 fn unsigned_text_rounds_before_narrowing_without_float_loss() {
     let mut db = Session::default();
     for (ty, max, value) in [
