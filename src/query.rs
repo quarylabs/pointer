@@ -1539,13 +1539,11 @@ impl Query {
 struct Inputs {
     unsigned: bool,
     bignum: bool,
-    floating: bool,
 }
 impl Inputs {
     fn include(&mut self, ty: Type) {
         self.unsigned |= ty.unsigned();
         self.bignum |= ty == Type::BigNum;
-        self.floating |= matches!(ty, Type::Float | Type::Double);
     }
 }
 
@@ -1992,17 +1990,13 @@ impl Catalog {
         // Parentheses preserve branch aliases for an enclosing ORDER BY.
         branches.extend(grouped_aliases);
         if union || (has_values && !q.membership) {
-            if !q.membership {
-                for (ty, input) in types.iter_mut().zip(&inputs) {
-                    if !inserting && input.bignum && *ty == Type::Mixed {
-                        return Err("incompatible BIGNUM column types".into());
-                    }
-                    // A signed/UHUGEINT pair can select DOUBLE before a BIGNUM
-                    // that covers both ranges. Preserve exact integer inputs.
-                    if *ty == Type::Double && input.bignum && !input.floating {
-                        *ty = Type::BigNum;
-                    }
-                }
+            if !inserting
+                && types
+                    .iter()
+                    .zip(&inputs)
+                    .any(|(&ty, input)| input.bignum && ty == Type::Mixed)
+            {
+                return Err("incompatible BIGNUM column types".into());
             }
             // Direct inserts avoid intermediate DOUBLE and BIGNUM casts.
             coerce_input_rows(

@@ -39,18 +39,35 @@ fn mixed_derived_rows_use_the_bound_float_type() {
 }
 
 #[test]
-fn bignum_covers_signed_and_unsigned_inputs_in_any_order() {
-    for source in [
-        "values (-1),(340282366920938463463374607431768211455),(0::bignum)",
-        "values (0::bignum),(340282366920938463463374607431768211455),(-1)",
-        "select -1 union all select 340282366920938463463374607431768211455 union all select 0::bignum",
-    ] {
-        let sql =
-            format!("select typeof(x), x::varchar from ({source}) t(x) order by x desc limit 1");
-        assert_eq!(
-            Session::default().execute_one(&sql).unwrap().rows,
-            [vec![Text("BIGNUM".into()), Text(u128::MAX.to_string())]]
-        );
+fn mixed_integers_preserve_the_left_to_right_common_type() {
+    let max = u128::MAX.to_string();
+    let mut db = Session::default();
+    for pair in [["-1", max.as_str()], [max.as_str(), "-1"]] {
+        for position in 0..3 {
+            let mut terms = pair.to_vec();
+            terms.insert(position, "0::bignum");
+            let [a, b, c] = terms.as_slice() else {
+                unreachable!()
+            };
+            for source in [
+                format!("values ({a}),({b}),({c})"),
+                format!("select {a} union all select {b} union all select {c}"),
+            ] {
+                let sql =
+                    format!("select typeof(x), x from ({source}) t(x) order by x desc limit 1");
+                let result = db.execute_one(&sql).unwrap();
+                if position == 2 {
+                    assert_eq!(
+                        result.rows,
+                        [vec![Text("DOUBLE".into()), Real(u128::MAX as f64)]],
+                        "{source}"
+                    );
+                } else {
+                    assert_eq!(result.rows[0][0], Text("BIGNUM".into()), "{source}");
+                    assert_eq!(result.rows[0][1].to_string(), max, "{source}");
+                }
+            }
+        }
     }
 }
 
