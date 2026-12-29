@@ -38,10 +38,24 @@ pub(super) enum Action {
     Deallocate(String),
 }
 
-struct BoundReturning {
-    schema: Arc<()>,
+pub(super) struct BoundReturning {
+    version: Arc<()>,
     types: HashMap<String, Type>,
     values: Vec<Slot>,
+}
+
+impl BoundReturning {
+    pub(super) fn reuse(&self, catalog: &super::Catalog, lookups: &mut Vec<Lookup>) {
+        if Arc::ptr_eq(&self.version, &catalog.version) {
+            // Only templates without source lookups cache RETURNING values.
+            debug_assert_eq!(lookups.len(), self.values.len());
+            for (lookup, saved) in lookups.drain(..).zip(&self.values) {
+                lookup
+                    .value
+                    .get_or_init(|| saved.get().expect("resolved RETURNING lookup").clone());
+            }
+        }
+    }
 }
 
 pub(super) struct Template {
@@ -217,7 +231,7 @@ impl Session {
             .map(|lookup| lookup.value.clone())
             .collect();
         self.resolve_variables(insert.lookups)?;
-        self.with_catalog(true, |catalog, _| {
+        self.with_catalog(true, |catalog, _, _| {
             let table = catalog
                 .tables
                 .get(&insert.table)
@@ -243,7 +257,7 @@ impl Session {
                 }
             }
             Ok(Some(Arc::new(BoundReturning {
-                schema: table.schema.clone(),
+                version: catalog.version.clone(),
                 types,
                 values,
             })))
@@ -267,7 +281,7 @@ impl Session {
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (mut command, mut params) = template.instantiate()?;
+                let (command, mut params) = template.instantiate()?;
                 let mut bound = template.returning.clone();
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
@@ -298,31 +312,7 @@ impl Session {
                     bound = bound.filter(|b| b.types.get(&name) == Some(&value.0));
                     slot.get_or_init(|| value.clone());
                 }
-                // A changed argument type or target schema forces a fresh bind.
-                if let Some(bound) = bound
-                    && let Command::Sql(
-                        SqlAction::Statement(Statement::Insert(name, ..)),
-                        _,
-                        _,
-                        lookups,
-                    ) = &mut command
-                    && self.with_catalog(true, |catalog, _| {
-                        Ok(catalog
-                            .tables
-                            .get(name)
-                            .is_some_and(|table| Arc::ptr_eq(&table.schema, &bound.schema)))
-                    })?
-                {
-                    for (lookup, saved) in lookups
-                        .drain(params.returning_lookup_start..)
-                        .zip(&bound.values)
-                    {
-                        lookup.value.get_or_init(|| {
-                            saved.get().expect("resolved RETURNING lookup").clone()
-                        });
-                    }
-                }
-                return self.run(command);
+                return self.run_with_binding(command, bound.as_deref());
             }
         }
         Ok(Output::default())

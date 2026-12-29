@@ -609,7 +609,7 @@ impl PendingAppend {
             }
     }
 
-    pub(super) fn stage(&mut self, catalog: &Catalog, change: Mutation) -> Result<Output> {
+    pub(super) fn stage(&mut self, catalog: &mut Catalog, change: Mutation) -> Result<Output> {
         let table = &catalog.tables[&self.name];
         let edit = table.prepare_edit(&self.name, change, &self.rows)?;
         let mut projection = Projection::bind(table, &self.name, vec![])?;
@@ -617,7 +617,7 @@ impl PendingAppend {
             Edit::Delete(indices) | Edit::Update { indices, .. } => {
                 projection.set_count(indices.len())?
             }
-            Edit::DropColumn(_) => {}
+            Edit::DropColumn(_) => catalog.version = Arc::new(()),
         }
         self.edit = Some(edit);
         Ok(projection.result)
@@ -636,7 +636,9 @@ impl Catalog {
     pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
-            if self.tables.remove(&name).is_none() && !if_exists {
+            if self.tables.remove(&name).is_some() {
+                self.version = Arc::new(());
+            } else if !if_exists {
                 return Err(missing());
             }
             return Ok(Output::default());
@@ -651,6 +653,7 @@ impl Catalog {
             stored.display_name = display_name;
             stored.schema = Arc::new(());
             self.tables.insert(new, table);
+            self.version = Arc::new(());
             return Ok(Output::default());
         }
         // Finish scanning before borrowing the target for writes, including self joins.
@@ -841,6 +844,7 @@ impl Catalog {
             }
         }
         stored.schema = Arc::new(());
+        self.version = Arc::new(());
         Ok(Output::default())
     }
 }

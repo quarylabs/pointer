@@ -4,6 +4,8 @@ use super::{
 };
 use std::sync::{Arc, OnceLock};
 
+pub(super) type Variables = std::collections::HashMap<String, (Type, Value)>;
+
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
@@ -159,10 +161,10 @@ impl Parser {
 }
 
 impl Session {
-    pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
+    fn resolve(variables: &Variables, lookups: Vec<Lookup>) -> Result<()> {
         for mut lookup in lookups {
             let value = match lookup.name.eval_constant()? {
-                Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
+                Value::Text(name) => match variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
                     None if lookup.required => {
                         return Err(format!("Values were not provided for parameter {name}"));
@@ -177,29 +179,42 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
+        Self::resolve(&self.variables, lookups)
+    }
+
     pub(super) fn execute_action(
         &mut self,
         action: Action,
-        lookups: Vec<Lookup>,
+        mut lookups: Vec<Lookup>,
+        bound: Option<&super::prepared::BoundReturning>,
     ) -> Result<Output> {
-        self.resolve_variables(lookups)?;
         match action {
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
+                return self.with_catalog(
+                    matches!(stmt, Statement::Read(_)),
+                    |catalog, pending, variables| {
+                        // Check the version under the same lock as the insert.
+                        if let Some(bound) = bound {
+                            bound.reuse(catalog, &mut lookups);
+                        }
+                        Self::resolve(variables, lookups)?;
                         catalog.run(stmt, pending)
-                    });
+                    },
+                );
             }
             Action::Reset(name) => {
                 self.variables.remove(&name);
             }
             Action::Set(name, mut expr) => {
+                self.resolve_variables(lookups)?;
                 let value = expr.eval_constant()?;
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
+                self.resolve_variables(lookups)?;
+                let mut table = self.with_catalog(true, |catalog, _, _| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());

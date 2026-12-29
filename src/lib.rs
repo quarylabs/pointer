@@ -34,7 +34,7 @@ pub struct Output {
 pub struct Session {
     default_null_order: query::NullOrder,
     temporary_owner: bool,
-    variables: HashMap<String, (Type, Value)>,
+    variables: variables::Variables,
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
@@ -42,6 +42,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    version: Arc<()>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
