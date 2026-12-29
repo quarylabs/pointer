@@ -116,12 +116,14 @@ fn statement_binding_and_columns() {
     let mut db = Session::default();
     db.execute(
         "prepare p as select 4/0; prepare typed as select $1::int/0;
+        prepare dynamic as select current_setting('threads')/0,4/0;
         prepare late as select $1/0; prepare echo as select $1;
         set ieee_floating_point_ops=false; set error_on_division_by_zero=1=2;
         create table t(i int); insert into t values (1),(null),(2)",
     )
     .unwrap();
     assert_eq!(row(&mut db, "execute p"), [Real(f64::INFINITY)]);
+    assert_eq!(row(&mut db, "execute dynamic"), [Null, Null]);
     assert_eq!(row(&mut db, "execute typed(1)"), [Real(f64::INFINITY)]);
     assert_eq!(row(&mut db, "execute late(1)"), [Null]);
     assert_eq!(row(&mut db, "execute echo(1/0)"), [Null]);

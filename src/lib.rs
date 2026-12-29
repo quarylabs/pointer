@@ -156,10 +156,10 @@ impl Parser {
                 return Err("expected setting name".into());
             };
             self.expect(Token::RParen)?;
+            if let Some(params) = &mut self.parameters {
+                params.rebind_policy = true;
+            }
             if let Some(key) = policy::Setting::parse(&name) {
-                if let Some(params) = &mut self.parameters {
-                    params.rebind_policy = true;
-                }
                 Expr::NumericSetting(key, self.policy.get_or_insert_default().clone())
             } else {
                 threads::check_name(&name)?;
