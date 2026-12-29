@@ -322,6 +322,7 @@ impl Binding {
 }
 
 struct ProjectionAlias {
+    scalar: bool,
     item: usize,
     slot: Option<usize>,
 }
@@ -480,8 +481,12 @@ impl Expr {
                     && let Aliases::Projection(slots, exprs) = aliases
                     && let Some(alias) = slots.get(name)
                 {
+                    if !alias.scalar {
+                        return Err(format!("expected scalar alias {name}"));
+                    }
                     let i = alias
                         .slot
+                        .filter(|&slot| slot < exprs.len())
                         .ok_or_else(|| format!("alias {name} referenced before definition"))?;
                     *self = exprs[i].alias_reference(name)?;
                     return Ok(());

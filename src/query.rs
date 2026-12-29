@@ -220,6 +220,7 @@ impl RowCount {
 struct SelectContext<'a> {
     prior_rows: usize,
     order: &'a mut [SortKey],
+    distinct: bool,
 }
 
 struct SortKey<C = SortColumn> {
@@ -1825,11 +1826,7 @@ impl Catalog {
                 } => {
                     // For DISTINCT the UNION size is only known after deduplication.
                     let prior = if distinct { 0 } else { result.rows.len() };
-                    let order = if union || distinct {
-                        &mut [][..]
-                    } else {
-                        &mut q.order[..]
-                    };
+                    let order = if union { &mut [][..] } else { &mut q.order[..] };
                     let mut table = self.select(
                         items,
                         sources,
@@ -1838,6 +1835,7 @@ impl Catalog {
                         qualify,
                         SelectContext {
                             prior_rows: prior,
+                            distinct,
                             order,
                         },
                     )?;
@@ -2036,7 +2034,11 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        SelectContext { prior_rows, order }: SelectContext<'_>,
+        SelectContext {
+            prior_rows,
+            order,
+            distinct,
+        }: SelectContext<'_>,
     ) -> Result<Table> {
         let mut types = vec![];
         for item in &items {
@@ -2090,6 +2092,9 @@ impl Catalog {
         let mut projections = HashMap::new();
         // The last declaration shadows earlier ones even before it can be referenced.
         if deferred.is_some()
+            || order
+                .iter()
+                .any(|key| matches!(key.column, SortColumn::Alias(_)))
             || items
                 .iter()
                 .any(|item| matches!(item, Item::Expression(x, _) if x.references_alias()))
@@ -2101,7 +2106,11 @@ impl Catalog {
                 {
                     projections.insert(
                         name.to_ascii_lowercase(),
-                        crate::ProjectionAlias { item, slot: None },
+                        crate::ProjectionAlias {
+                            item,
+                            slot: None,
+                            scalar: matches!(projection, Item::Expression(..)),
+                        },
                     );
                 }
             }
@@ -2116,6 +2125,14 @@ impl Catalog {
                     used: false,
                     volatile: matches!(&item, Item::Expression(x, _) if x.is_volatile()),
                 });
+            }
+            if let Item::Expression(_, Some(name))
+            | Item::Window(_, Some(name))
+            | Item::Aggregate(_, Some(name)) = &item
+                && let Some(target) = projections.get_mut(&name.to_ascii_lowercase())
+                && target.item == index
+            {
+                target.slot = Some(exprs.len());
             }
             match item {
                 Item::Window(mut window, alias) => {
@@ -2197,11 +2214,6 @@ impl Catalog {
                         columns.len(),
                         &columns,
                     )?;
-                    if let Some(target) = projections.get_mut(&name)
-                        && target.item == index
-                    {
-                        target.slot = Some(exprs.len());
-                    }
                     out.names.push(name);
                     types.push(x.ty(&columns));
                     exprs.push(x);
@@ -2219,8 +2231,16 @@ impl Catalog {
             predicate.initialize_random();
             filter = Some(predicate);
         }
+        // Explicit aliases take precedence over identically named columns from * or bare inputs.
+        for key in &mut *order {
+            if let SortColumn::Alias(name) = &key.column
+                && let Some(slot) = projections.get(name).and_then(|target| target.slot)
+            {
+                key.column = SortColumn::Position(slot + 1);
+            }
+        }
         // Keep input sort keys out of the visible schema and positional ORDER BY.
-        if group.is_none() && aggregates.is_empty() {
+        if !distinct && group.is_none() && aggregates.is_empty() {
             for key in order {
                 if let SortColumn::Name(name) | SortColumn::Alias(name) = &key.column
                     && !out.names.iter().any(|n| n.eq_ignore_ascii_case(name))

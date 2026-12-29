@@ -114,3 +114,16 @@ fn bound_repeated_alias_expansion() {
             .contains("expansion limit")
     );
 }
+
+#[test]
+fn explicit_alias_wins_over_later_input_names() {
+    for sql in [
+        "select -x as x,x from (values (1),(2)) t(x) order by alias.x limit 1",
+        "select distinct -x as x,* from (values (1),(2)) t(x) order by alias.x limit 1",
+    ] {
+        assert_eq!(
+            Session::default().execute_one(sql).unwrap().rows,
+            [vec![Int(-2), Int(2)]]
+        );
+    }
+}
