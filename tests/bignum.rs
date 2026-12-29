@@ -260,3 +260,15 @@ fn mixed_text_inserts_use_the_bignum_destination() {
         [vec![Int(1)], vec![Int(2)]]
     );
 }
+
+#[test]
+fn membership_values_coerce_strings_and_unsigned_to_bignum() {
+    let result = Session::default()
+        .execute_one(
+            "select 1::bignum in (values (2::bignum), ('1')),
+         340282366920938463463374607431768211456 in
+         (values (340282366920938463463374607431768211456), (2::uhugeint))",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+}
