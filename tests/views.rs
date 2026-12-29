@@ -484,3 +484,14 @@ fn rename_checks_dependencies_without_resolving_variables() {
         [vec![Int(2)]]
     );
 }
+
+#[test]
+fn view_order_by_matches_declared_window_alias_case_insensitively() {
+    let mut db = Session::default();
+    db.execute_one("create view v as select row_number() over () as Pos order by Pos")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select pos from v").unwrap().rows,
+        [vec![Int(1)]]
+    );
+}
