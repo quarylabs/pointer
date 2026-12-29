@@ -535,6 +535,18 @@ impl Prepared {
                 skip_projection,
             );
         }
+        // A discarded scalar may reference the outer row only in its
+        // projection. Its independent predicate still runs on the local scan.
+        if unused
+            && kind == Kind::Scalar
+            && !catalog.schema_only
+            && let Some(mut filter) = probe.filter.clone()
+            && filter.bind(&names, &columns).is_ok()
+        {
+            for row in rows.iter() {
+                filter.matches_filter(row, true)?;
+            }
+        }
         // Only correlated probes need a snapshot that outlives this scan.
         probe.rows = Arc::new(rows.into_owned());
         Ok(Self::Select {

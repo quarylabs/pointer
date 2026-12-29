@@ -521,6 +521,15 @@ fn update_skips_unused_scalar_projections_but_binds_them() {
         db.execute_one("update t set x=if(false,(select missing),x)")
             .is_err()
     );
+    assert!(
+        db.execute_one("update t set x=if(false,(select x where cast('bad' as int)=1),2)")
+            .is_err()
+    );
+    db.execute_one(
+        "update t set x=if(false,
+            (select (select 1 where cast(s as int)=1) from (values ('bad')) a(s)),2)",
+    )
+    .unwrap();
 }
 
 #[test]
