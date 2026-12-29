@@ -89,10 +89,37 @@ fn direct_reductions_respect_independent_numeric_filters() {
     let out = Session::default()
         .execute_one(
             "SELECT count(*) FILTER (x), sum(x) FILTER (x > 1), max(x) FILTER (x < 2)
-         FROM (VALUES (0), (1), (2)) t(x)",
+             FROM (VALUES (0), (1), (2)) t(x)",
         )
         .unwrap();
     assert_eq!(out.rows, [vec![BigInt(2), HugeInt(2), Int(1)]]);
+}
+
+#[test]
+fn filtered_reductions_can_start_in_any_group_order() {
+    let out = Session::default()
+        .execute_one(
+            "SELECT k, avg(x) FILTER (p), arg_max(x,y) FILTER (p)
+             FROM (VALUES (1,8,9,false), (2,NULL,4,true), (2,6,1,true),
+                          (1,2,3,true), (1,4,2,true), (3,7,5,false)) t(k,x,y,p)
+             GROUP BY k ORDER BY k",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), Real(3.0), Int(2)],
+            vec![Int(2), Real(6.0), Int(6)],
+            vec![Int(3), Null, Null]
+        ]
+    );
+}
+
+#[test]
+fn filtered_arg_min_evaluates_excluded_keys() {
+    let sql = "SELECT arg_min(x, CAST(y AS INTEGER)) FILTER (x > 0)
+               FROM (VALUES (0,'bad'), (1,'2')) t(x,y)";
+    assert!(Session::default().execute_one(sql).is_err());
 }
 
 #[test]

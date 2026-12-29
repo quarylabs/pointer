@@ -25,7 +25,14 @@ arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NUL
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
-NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
+NULLS FIRST/LAST (default last). Use `SET default_null_order='nulls_first'`
+or `RESET default_null_order` to change the session default. The alias
+`null_order`, SET SESSION, PRAGMA assignments and direction-dependent modes
+(`sqlite`/`mysql` and `postgres`) are supported. Explicit NULLS clauses
+override the setting per key. This also applies to window ORDER BY.
+Pointer has only a session default, so unlike DuckDB, unqualified assignments
+and resets affect the same setting as SET SESSION and RESET SESSION.
+Quote "all" to sort by a column of that name.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
@@ -52,9 +59,13 @@ and optional ESCAPE. Patterns match the entire value: `_` consumes one
 Unicode scalar, `%` any sequence. ESCAPE takes one byte or an empty string
 to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
-FULL, SEMI and ANTI JOIN with ON. Nested loops test candidate pairs before
+FULL, SEMI and ANTI JOIN with ON or USING (key, ...). Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
-columns. No USING, lateral references, hash joins or filter pushdown.
+columns. USING matches all listed keys by equality and emits each key once
+in its left position for * and bare references (right value for RIGHT,
+coalesced for FULL). Qualified columns and table.* retain both inputs.
+No lateral references, hash joins or filter pushdown.
+
 String filters support NOT, regexp_matches (search) and regexp_full_match.
 regexp_extract returns one capture (default 0, constant index 0–9);
 regexp_extract_all returns a VARCHAR list, with NULL for unmatched groups.
@@ -69,12 +80,24 @@ or general list operations.
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
 project alongside expressions of the group key or constants when grouped.
-Each aggregate can apply FILTER (WHERE predicate) or FILTER (predicate)
-after evaluating its argument but before checking DISTINCT. False and NULL skip
-that aggregate only; groups remain even if no rows match.
-Each single-expression aggregate accepts DISTINCT independently, per group
+Each of these single-expression aggregates accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
+
+Grouped and ungrouped queries also support numeric AVG (DOUBLE),
+BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
+These return NULL on empty input. FIRST and LAST include NULLs in encounter
+order; ANY_VALUE takes the first non-NULL value. ARG_MIN and ARG_MAX ignore
+rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
+values and accepts a literal separator (default comma, NULL yields NULL);
+output is limited to 64 MiB per aggregate across groups. No aggregate-local
+ORDER BY or DISTINCT for these additional functions.
+
+Except for FIRST, LAST and ANY_VALUE, aggregates can apply
+FILTER (WHERE predicate) or FILTER (predicate)
+after evaluating their arguments but before checking DISTINCT. False and NULL
+skip that aggregate only; groups remain even if no rows match.
+
 Range and generate_series values and counts use BIGINT. Integer and boolean
 sums use checked HUGEINT. Floating sums and all products use DOUBLE.
 
