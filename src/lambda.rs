@@ -1,7 +1,14 @@
 use super::{Binding, Expr, Parser, Result, Token, Type, Value, list::Budget, query::SelectAlias};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Op {
+    Reduce,
+    Transform,
+}
+
 #[derive(Clone)]
-pub(super) struct Reduce {
+pub(super) struct ListLambda {
+    op: Op,
     list: Expr,
     params: Vec<String>,
     body: Expr,
@@ -11,13 +18,15 @@ pub(super) struct Reduce {
 }
 
 impl Parser {
-    pub(super) fn reduce(&mut self, depth: u8) -> Result<Expr> {
+    pub(super) fn list_lambda(&mut self, depth: u8, op: Op) -> Result<Expr> {
         let list = self.expr(0, depth)?;
         self.expect(Token::Comma)?;
         self.require("lambda")?;
         let mut params = vec![self.ident()?];
-        self.expect(Token::Comma)?;
-        params.push(self.ident()?);
+        if op == Op::Reduce {
+            self.expect(Token::Comma)?;
+            params.push(self.ident()?);
+        }
         if self.eat(Token::Comma) {
             params.push(self.ident()?);
         }
@@ -40,12 +49,12 @@ impl Parser {
         self.qualify_windows = windows;
         self.lambda_depth -= 1;
         let body = body?;
-        let seed = self
-            .eat(Token::Comma)
+        let seed = (op == Op::Reduce && self.eat(Token::Comma))
             .then(|| self.expr(0, depth))
             .transpose()?;
         self.expect(Token::RParen)?;
-        Ok(Expr::Reduce(Box::new(Reduce {
+        Ok(Expr::ListLambda(Box::new(ListLambda {
+            op,
             list,
             params,
             body,
@@ -56,7 +65,7 @@ impl Parser {
     }
 }
 
-impl Reduce {
+impl ListLambda {
     pub(super) fn depends_only_on(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
         self.list.depends_only_on(allowed)
             && self
@@ -100,9 +109,27 @@ impl Reduce {
             }
         }
         let mut types = columns.to_vec();
-        for (name, ty) in self.params.iter().zip([initial, child, Type::BigInt]) {
+        for (name, ty) in self.params.iter().zip(
+            (self.op == Op::Reduce)
+                .then_some(initial)
+                .into_iter()
+                .chain([child, Type::BigInt]),
+        ) {
             scope.push(Binding::new(None, name.clone(), types.len() - offset));
             types.push(ty);
+        }
+        if self.op == Op::Transform {
+            self.body
+                .bind_scope(&scope, aliases, offset, input_width, &types)?;
+            self.ty = if list == Type::Null {
+                Type::Null
+            } else {
+                self.body.ty(&types).list()
+            };
+            if self.ty == Type::Mixed {
+                return Err("invalid list result type or depth".into());
+            }
+            return Ok(());
         }
         let mut first = self.body.clone();
         first.bind_scope(&scope, aliases, offset, input_width, &types)?;
@@ -132,6 +159,28 @@ impl Reduce {
             _ => return Err("expected list".into()),
         };
         let mut items = list.as_slice().iter().enumerate();
+        // Constant folding can evaluate without an input row.
+        let mut frame = row.to_vec();
+        frame.resize(self.width, Value::Null);
+        let mut apply = |acc: Option<Value>, item: &Value, i: usize| {
+            frame.truncate(self.width);
+            frame.extend(acc);
+            frame.push(item.clone());
+            if frame.len() < self.width + self.params.len() {
+                frame.push(Value::BigInt(i as i64 + 1));
+            }
+            self.body.eval(&frame)
+        };
+        if self.op == Op::Transform {
+            let mut budget = Budget::default();
+            let mut values = Vec::new();
+            for (i, item) in items {
+                let value = apply(None, item, i)?;
+                budget.charge(&value)?;
+                values.push(value);
+            }
+            return super::List::build(self.ty, values);
+        }
         let initial = match &self.seed {
             Some(seed) => seed.eval(row)?,
             None => items
@@ -141,20 +190,8 @@ impl Reduce {
                 .clone(),
         };
         let mut acc = initial.cast(self.ty)?;
-        if items.len() == 0 {
-            return Ok(acc);
-        }
-        // Constant folding can evaluate without an input row.
-        let mut frame = row.to_vec();
-        frame.resize(self.width, Value::Null);
         for (i, item) in items {
-            frame.truncate(self.width);
-            frame.push(acc);
-            frame.push(item.clone());
-            if self.params.len() == 3 {
-                frame.push(Value::BigInt(i as i64 + 1));
-            }
-            acc = self.body.eval(&frame)?.cast(self.ty)?;
+            acc = apply(Some(acc), item, i)?.cast(self.ty)?;
             Budget::default().charge(&acc)?;
         }
         Ok(acc)

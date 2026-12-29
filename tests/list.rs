@@ -7,6 +7,69 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn transform_preserves_positions_and_binds_result_types_without_rows() {
+    assert_eq!(
+        row("select list_apply([null,5,2],lambda x,i:coalesce(x,10)+i),
+             typeof(array_apply([],lambda x,i:i)), array_transform([],lambda x:1),
+             apply(null,lambda x:42), typeof(list_transform(null::int[],lambda x:'a')),
+             typeof(list_apply(null,lambda x:42)), typeof(list_apply([],lambda x:x)),
+             list_apply([1,2],lambda x:null)"),
+        [
+            "[11, 7, 5]",
+            "BIGINT[]",
+            "[]",
+            "NULL",
+            "VARCHAR[]",
+            r#""NULL""#,
+            r#""NULL"[]"#,
+            "[NULL, NULL]"
+        ]
+    );
+}
+
+#[test]
+fn transform_nests_with_other_lambdas() {
+    assert_eq!(
+        row(
+            "select list_apply([[3,1],[],NULL,[2]],lambda xs:list_apply(xs,lambda x:[x,x+1])),
+             list_apply([[2,3],[4]],lambda xs:reduce(xs,lambda a,b:a+b))"
+        ),
+        ["[[[3, 4], [1, 2]], [], NULL, [[2, 3]]]", "[5, 4]"]
+    );
+}
+
+#[test]
+fn transform_resets_indices_and_captures_per_filtered_row() {
+    let out = Session::default()
+        .execute_one(
+            "select list_apply(xs,lambda x,i:x+t.x+i)
+         from (values ([9],0),([1,null],10),([4],30)) t(xs,x) where x>0 order by x",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows
+            .iter()
+            .map(|r| r[0].to_string())
+            .collect::<Vec<_>>(),
+        ["[12, NULL]", "[35]"]
+    );
+}
+
+#[test]
+fn transform_checks_parameter_and_capture_scope_at_bind_time() {
+    for sql in [
+        "select list_apply([1],lambda x,x:x)",
+        "select list_apply([1],lambda x,i,j:x)",
+        "select list_apply([1],lambda x:x,0)",
+        "select list_apply(1,lambda x:x)",
+        "select list_apply([],lambda x:missing)",
+        "select list_apply([1],lambda x:x+v) from (values(1,2)) t(k,v) group by k",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn reduce_does_not_hoist_windows_out_of_lambda_scope() {
     assert!(
         Session::default()

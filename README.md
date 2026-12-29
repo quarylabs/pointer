@@ -57,6 +57,9 @@ payload budget. LIST_REDUCE (aliases REDUCE and ARRAY_REDUCE) folds a list
 left to right: `list_reduce(xs, lambda acc, x, i: acc + x * i, 0)`.
 The one-based index parameter and initial value are optional. Without an
 initial value the first element starts the fold and empty lists error.
+LIST_TRANSFORM (aliases LIST_APPLY, ARRAY_TRANSFORM, ARRAY_APPLY and APPLY)
+evaluates a lambda for every element including NULLs, preserving order:
+`list_apply(xs, lambda x, i: x + i)`. The one-based index is optional.
 Lambda bodies can capture columns and nest up to eight levels. No fixed-size
 arrays, string-to-list parsing, UNNEST, other lambda functions or
 aggregate-local ordering.
