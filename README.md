@@ -49,9 +49,12 @@ accept numeric predicates (zero is false); JOIN ON requires booleans.
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
-Step defaults to one and can be negative but not zero. Ranges and intermediate
-join products, and materialized UNION ALL results before LIMIT, are capped at
-one million rows. Expressions support three-valued AND and OR, with AND
+Step defaults to one and can be negative but not zero. Ranges, materialized
+join products and materialized UNION ALL results before LIMIT are capped at
+one million rows. Unfiltered global aggregates over two inputs joined by comma
+or CROSS JOIN can avoid materializing pairs when each aggregate reduces one
+input directly (for example, COUNT(*) and SUM of an INT or BIGINT column).
+Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.
 IN and NOT IN accept parenthesized scalar expressions, bracketed list literals
 and uncorrelated single-column SELECT or VALUES queries. A match wins over a NULL
