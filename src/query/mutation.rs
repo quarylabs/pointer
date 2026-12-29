@@ -38,6 +38,40 @@ pub(crate) struct StoredTable {
     pub(super) default_sql: Vec<Option<String>>,
 }
 
+#[test]
+fn direct_ctas_shares_only_data_until_a_write() {
+    let mut db = crate::Session::default();
+    db.execute(
+        "create table src(i int primary key, v varchar default 'source');
+         insert into src values (1,'a'), (2,'b');
+         delete from src where i=1;
+         create table dst as select * from src",
+    )
+    .unwrap();
+    {
+        let catalog = db.committed.lock().unwrap();
+        let src = &catalog.tables["src"];
+        let dst = &catalog.tables["dst"];
+        assert!(Arc::ptr_eq(&src.table.0, &dst.table.0));
+        assert!(!Arc::ptr_eq(&src.schema, &dst.schema));
+        assert_eq!(dst.versions(), [(0, 0)]);
+    }
+    db.execute(
+        "update src set v='changed';
+         insert into dst(i) values (2);
+         alter table dst rename column v to label",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select v from src").unwrap().rows,
+        [vec![Value::Text("changed".into())]]
+    );
+    assert_eq!(
+        db.execute_one("select label from dst").unwrap().rows,
+        [vec![Value::Text("b".into())], vec![Value::Null]]
+    );
+}
+
 pub(crate) enum Returning {
     Star(Option<String>),
     Expression(Expr, Option<String>),
@@ -878,45 +912,5 @@ impl Catalog {
         }
         stored.schema = Arc::new(());
         Ok(Output::default())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Session;
-
-    #[test]
-    fn direct_ctas_shares_only_data_until_a_write() {
-        let mut db = Session::default();
-        db.execute(
-            "create table src(i int primary key, v varchar default 'source');
-             insert into src values (1,'a'), (2,'b');
-             delete from src where i=1;
-             create table dst as select * from src",
-        )
-        .unwrap();
-        {
-            let catalog = db.committed.lock().unwrap();
-            let src = &catalog.tables["src"];
-            let dst = &catalog.tables["dst"];
-            assert!(Arc::ptr_eq(&src.table.0, &dst.table.0));
-            assert!(!Arc::ptr_eq(&src.schema, &dst.schema));
-            assert_eq!(dst.versions(), [(0, 0)]);
-        }
-        db.execute(
-            "update src set v='changed';
-             insert into dst(i) values (2);
-             alter table dst rename column v to label",
-        )
-        .unwrap();
-        assert_eq!(
-            db.execute_one("select v from src").unwrap().rows,
-            [vec![Value::Text("changed".into())]]
-        );
-        assert_eq!(
-            db.execute_one("select label from dst").unwrap().rows,
-            [vec![Value::Text("b".into())], vec![Value::Null]]
-        );
     }
 }
