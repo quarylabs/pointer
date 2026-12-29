@@ -132,3 +132,14 @@ fn mixed_scalar_and_exists_inputs_are_coerced_before_sorting() {
         .unwrap();
     assert_eq!(result.rows, [vec![Int(1), Bool(true)]]);
 }
+
+#[test]
+fn from_first_scalar_keeps_qualify_windows_local() {
+    let result = Session::default()
+        .execute_one(
+            "select row_number() over(order by i) as rn from range(3) t(i)
+             qualify rn = (from range(3) u(j) select j qualify row_number() over(order by j)=2)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(1)]]);
+}

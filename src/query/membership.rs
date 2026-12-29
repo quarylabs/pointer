@@ -19,7 +19,7 @@ pub(crate) struct Input {
 
 impl Input {
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
-        let table = catalog.query_input(self.query, true)?;
+        let table = catalog.query(self.query)?;
         let column = match self.target {
             Target::Exists(cell) => {
                 return cell
@@ -78,12 +78,16 @@ pub(crate) struct Predicate {
 
 impl Parser {
     pub(crate) fn starts_query(&self, offset: usize) -> bool {
-        self.at_keyword(offset, "select") || self.at_keyword(offset, "values")
+        self.at_keyword(offset, "select")
+            || self.at_keyword(offset, "from")
+            || self.at_keyword(offset, "values")
     }
 
     fn nested_input(&mut self, depth: u8) -> Result<Query> {
         self.outer_depth += depth + 1;
+        let windows = self.qualify_windows.take();
         let query = self.query(self.query_depth + 1)?;
+        self.qualify_windows = windows;
         self.outer_depth -= depth + 1;
         self.expect(Token::RParen)?;
         Ok(query)
@@ -119,7 +123,7 @@ impl Parser {
         } else {
             let end = if list { Token::RBracket } else { Token::RParen };
             let mut items = vec![];
-            if !list || self.peek() != &end {
+            if self.peek() != &end {
                 loop {
                     items.push(self.expr(0, depth + 1)?);
                     if !self.eat(Token::Comma) || self.peek() == &end {
@@ -143,11 +147,28 @@ impl Parser {
     }
 }
 
-pub(super) fn input_type(left: Type, right: Type) -> Type {
+// VALUES combines rows in order, unlike the more permissive UNION and comparison casts.
+pub(super) fn values_type(left: Type, right: Type) -> Type {
     use Type::*;
     match (left, right) {
-        (Bool, t) | (t, Bool) if matches!(t, Int | Float | Double) => t,
-        (Float, Int) | (Int, Float) => Float,
+        (Bool, Float | Double) | (Float | Double, Bool) => Mixed,
+        _ => input_type(left, right),
+    }
+}
+
+pub(super) fn union_type(left: Type, right: Type) -> Type {
+    use Type::*;
+    match (left, right) {
+        (Text, t) | (t, Text) if !matches!(t, Mixed | TextList) => Text,
+        _ => input_type(left, right),
+    }
+}
+
+fn input_type(left: Type, right: Type) -> Type {
+    use Type::*;
+    match (left, right) {
+        (Bool, t) | (t, Bool) if t.integer() || matches!(t, Float | Double) => t,
+        (Float, t) | (t, Float) if t.integer() => Float,
         (a, b) => a.common(b),
     }
 }
@@ -167,7 +188,9 @@ fn comparison_type(left: Type, right: Type) -> Result<Type> {
 
 pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
     match value {
-        Value::Bool(b) if ty != Type::Bool => Value::Int(i32::from(b)).cast(ty),
+        Value::Bool(b) if ty.integer() || matches!(ty, Type::Float | Type::Double) => {
+            Value::Int(i32::from(b)).cast(ty)
+        }
         Value::Text(s) if ty == Type::Bool => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "t" | "yes" | "y" | "1" => Ok(Value::Bool(true)),
             "false" | "f" | "no" | "n" | "0" => Ok(Value::Bool(false)),
@@ -178,6 +201,24 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
 }
 
 impl Predicate {
+    pub(super) fn default_sql(&self) -> Result<String> {
+        let (items, open, close) = match &self.candidates {
+            Candidates::Expressions(xs) => (xs, "(", ")"),
+            Candidates::List(xs, _) => (xs, "[", "]"),
+            _ => return Err("subquery in DEFAULT".into()),
+        };
+        let args = items
+            .iter()
+            .map(Expr::default_sql)
+            .collect::<Result<Vec<_>>>()?
+            .join(", ");
+        let op = if self.negated { "NOT IN" } else { "IN" };
+        Ok(format!(
+            "({} {op} {open}{args}{close})",
+            self.probe.default_sql()?
+        ))
+    }
+
     pub(crate) fn depends_only_on(&self, slot: usize) -> bool {
         self.probe.depends_only_on(slot)
             && match &self.candidates {
@@ -190,10 +231,10 @@ impl Predicate {
 
     pub(crate) fn bind(
         &mut self,
-        names: &[(Option<String>, String)],
+        mut bind: impl FnMut(&mut Expr) -> Result<()>,
         columns: &[Type],
     ) -> Result<()> {
-        self.probe.bind(names, columns)?;
+        bind(&mut self.probe)?;
         let mut ty = self.probe.ty(columns);
         match &mut self.candidates {
             Candidates::Query(column) => {
@@ -219,7 +260,7 @@ impl Predicate {
                 // List construction coerces literals before list_contains sees the probe.
                 let mut has_strings = false;
                 for x in xs {
-                    x.bind(names, columns)?;
+                    bind(x)?;
                     if matches!(x, Expr::Literal(Value::Text(_))) {
                         has_strings = true;
                         continue;
@@ -240,7 +281,7 @@ impl Predicate {
             }
             Candidates::Expressions(xs) => {
                 for x in xs {
-                    x.bind(names, columns)?;
+                    bind(x)?;
                     ty = comparison_type(ty, x.ty(columns))?;
                 }
             }
@@ -259,7 +300,8 @@ impl Predicate {
             ),
             Candidates::Expressions(xs) | Candidates::List(xs, _) => {
                 let mut matched = false;
-                let mut unknown = !xs.is_empty() && probe == Value::Null;
+                let mut unknown = probe == Value::Null
+                    && (!xs.is_empty() || matches!(self.candidates, Candidates::Expressions(_)));
                 for x in xs {
                     let mut value = x.eval(row)?;
                     if let Candidates::List(_, element) = &self.candidates {
@@ -271,8 +313,8 @@ impl Predicate {
                         unknown |= matches!(self.candidates, Candidates::Expressions(_));
                     } else if probe != Value::Null {
                         matched |= probe.compare(&value)?.is_eq();
-                        // In a filter, a matching disjunct settles the row.
-                        if filter
+                        // Constant probes and filters can stop at the first match.
+                        if (filter || matches!(self.probe, Expr::Literal(_)))
                             && matched
                             && matches!(self.candidates, Candidates::Expressions(_))
                         {
