@@ -1574,7 +1574,7 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(display_name, q, if_missing) => {
+            Statement::CreateAs(display_name, mut q, if_missing) => {
                 let mut result = Output {
                     names: vec!["Count".into()],
                     rows: vec![],
@@ -1590,11 +1590,12 @@ impl Catalog {
                     }
                     return Err(format!("table {name} already exists"));
                 }
+                q.name_cast_columns();
                 let aliases = q.declared_aliases(self);
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
-                    if !seen.insert(col.to_ascii_lowercase()) {
+                    if !seen.insert(col) {
                         return Err(format!("duplicate column {col}"));
                     }
                 }
@@ -2126,14 +2127,9 @@ impl Catalog {
                         .push(alias.map(|a| a.to_ascii_lowercase()).unwrap_or_else(|| {
                             match &x {
                                 Expr::Column(_, n) => n.clone(),
-                                Expr::Cast(input, _, Some(name)) => match input.as_ref() {
-                                    Expr::Column(Some(t), n) => format!("CAST({t}.{n} AS {name})"),
-                                    Expr::Column(None, n) => format!("CAST({n} AS {name})"),
-                                    _ => x
-                                        .default_sql()
-                                        .unwrap_or_else(|_| format!("expr{}", exprs.len())),
-                                },
-                                _ => format!("expr{}", exprs.len()),
+                                _ => x
+                                    .cast_label()
+                                    .unwrap_or_else(|| format!("expr{}", exprs.len())),
                             }
                         }));
                     x.bind(&names, &columns)?;

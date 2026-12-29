@@ -1,6 +1,21 @@
 use super::{Catalog, Expr, Item, Output, Parser, Query, Result, Table, Term, Token, Type, Value};
 
 impl Query {
+    // Give generated cast labels the same storage and collision rules as aliases.
+    pub(super) fn name_cast_columns(&mut self) {
+        match self.terms.first_mut() {
+            Some(Term::Grouped(q)) => q.name_cast_columns(),
+            Some(Term::Select { items, .. }) => {
+                for item in items {
+                    if let Item::Expression(expr, alias @ None) = item {
+                        *alias = expr.cast_label();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     // CTAS binds folded aliases but stores their declared spelling.
     pub(super) fn declared_aliases(
         &self,
@@ -148,6 +163,17 @@ impl Type {
 }
 
 impl Expr {
+    pub(super) fn cast_label(&self) -> Option<String> {
+        let Self::Cast(input, _, Some(name)) = self else {
+            return None;
+        };
+        match input.as_ref() {
+            Self::Column(Some(t), n) => Some(format!("CAST({t}.{n} AS {name})")),
+            Self::Column(None, n) => Some(format!("CAST({n} AS {name})")),
+            _ => self.default_sql().ok(),
+        }
+    }
+
     // Store the expression, not its evaluated insert value (including DEFAULT NULL).
     pub(crate) fn default_sql(&self) -> Result<String> {
         Ok(match self {
