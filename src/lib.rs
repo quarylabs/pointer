@@ -32,6 +32,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    immediate_override: Option<transaction::Mode>,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
@@ -42,6 +43,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    transaction_mode: transaction::Mode,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -54,7 +56,7 @@ struct Parser {
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
-    current_threads: Option<Arc<OnceLock<i32>>>,
+    settings: variables::CurrentSettings,
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
@@ -149,9 +151,13 @@ impl Parser {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
             };
-            threads::check_name(&name)?;
             self.expect(Token::RParen)?;
-            Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            if name.eq_ignore_ascii_case("immediate_transaction_mode") {
+                Expr::ImmediateMode(self.settings.immediate.get_or_insert_default().clone())
+            } else {
+                threads::check_name(&name)?;
+                Expr::Threads(self.settings.threads.get_or_insert_default().clone())
+            }
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -307,6 +313,7 @@ enum Expr {
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
+    ImmediateMode(Arc<OnceLock<transaction::Mode>>),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -334,7 +341,11 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::Threads(_)
+            | Self::ImmediateMode(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -422,7 +433,7 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::Like(..) => Type::Bool,
+            Self::ImmediateMode(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
@@ -587,6 +598,7 @@ impl Expr {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
+            Self::ImmediateMode(mode) => Ok(mode.get().expect("statement initialized").value()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),

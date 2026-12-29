@@ -18,7 +18,7 @@ pub(super) enum Action {
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
-        Option<Arc<OnceLock<i32>>>,
+        super::variables::CurrentSettings,
         Vec<Lookup>,
     ),
     Deallocate(String),
@@ -134,7 +134,7 @@ impl Parser {
         Ok(Some(Action::Execute(
             name,
             args,
-            self.current_threads.take(),
+            std::mem::take(&mut self.settings),
             std::mem::take(&mut self.lookups),
         )))
     }
@@ -149,7 +149,7 @@ impl Session {
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads, lookups) => {
+            Action::Execute(name, args, settings, lookups) => {
                 let template = self
                     .prepared
                     .get(&name)
@@ -158,9 +158,7 @@ impl Session {
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
-                if let Some(value) = threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
-                }
+                settings.resolve(self);
                 self.resolve_variables(lookups)?;
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
                     if key.is_some() != params.named() {

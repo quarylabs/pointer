@@ -199,3 +199,92 @@ fn first_write_uses_the_latest_committed_schema_and_rows() {
     a.execute_one("commit").unwrap();
     assert_eq!(rows(&mut b), [vec![Value::Int(2)]]);
 }
+
+fn mode(db: &mut Session) -> Value {
+    db.execute_one("select current_setting('IMMEDIATE_TRANSACTION_MODE')")
+        .unwrap()
+        .rows[0][0]
+        .clone()
+}
+
+#[test]
+fn immediate_mode_is_shared_but_session_overrides_are_private() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    assert_eq!(mode(&mut a), Value::Bool(false));
+    a.execute("begin; set immediate_transaction_mode=true; rollback")
+        .unwrap();
+    assert_eq!(mode(&mut b), Value::Bool(true));
+    b.execute_one("set session immediate_transaction_mode to false")
+        .unwrap();
+    assert_eq!(mode(&mut b), Value::Bool(false));
+    assert_eq!(mode(&mut b.connect()), Value::Bool(true));
+    assert_eq!(mode(&mut Session::default()), Value::Bool(false));
+    b.execute_one("reset session immediate_transaction_mode")
+        .unwrap();
+    assert_eq!(mode(&mut b), Value::Bool(true));
+    b.execute("set session immediate_transaction_mode='yes'; reset immediate_transaction_mode")
+        .unwrap();
+    assert_eq!(mode(&mut b), Value::Bool(true));
+    assert_eq!(mode(&mut a), Value::Bool(false));
+    b.execute_one("set session immediate_transaction_mode=default")
+        .unwrap();
+    assert_eq!(mode(&mut b), Value::Bool(false));
+}
+
+#[test]
+fn begin_samples_mode_once_even_if_another_connection_changes_it() {
+    let mut writer = Session::default();
+    let mut reader = writer.connect();
+    writer.execute("create table t(i int); insert into t values(1); set global immediate_transaction_mode=true").unwrap();
+    reader.execute_one("begin").unwrap();
+    writer
+        .execute("reset global immediate_transaction_mode; insert into t values(2)")
+        .unwrap();
+    assert_eq!(rows(&mut reader), [vec![Value::Int(1)]]);
+    assert_eq!(mode(&mut reader), Value::Bool(false));
+    reader.execute("commit; begin").unwrap();
+    writer
+        .execute("set immediate_transaction_mode=true; insert into t values(3)")
+        .unwrap();
+    assert_eq!(rows(&mut reader).len(), 3);
+    reader
+        .execute("rollback; set session immediate_transaction_mode=false; begin")
+        .unwrap();
+    writer.execute_one("insert into t values(4)").unwrap();
+    assert_eq!(rows(&mut reader).len(), 4);
+}
+
+#[test]
+fn mode_lookups_follow_statement_order_and_reject_invalid_values() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "prepare p as select current_setting('immediate_transaction_mode');
+        pragma immediate_transaction_mode=on; execute p;
+        set immediate_transaction_mode=null; execute p;
+        set immediate_transaction_mode=default; execute p",
+        )
+        .unwrap();
+    assert_eq!(out[2].rows, [vec![Value::Bool(true)]]);
+    assert_eq!(out[4].rows, [vec![Value::Null]]);
+    assert_eq!(out[6].rows, [vec![Value::Bool(false)]]);
+    for sql in [
+        "set immediate_transaction_mode='invalid'",
+        "set local immediate_transaction_mode=true",
+    ] {
+        assert!(db.execute_one(sql).is_err());
+    }
+    assert_eq!(mode(&mut db), Value::Bool(false));
+}
+
+#[test]
+fn restart_keeps_shared_mode_and_the_main_connections_override() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute("set immediate_transaction_mode=1; set session immediate_transaction_mode=off")
+        .unwrap();
+    let mut db = db.restart().unwrap();
+    assert_eq!(mode(&mut db), Value::Bool(false));
+    assert_eq!(mode(&mut db.connect()), Value::Bool(true));
+    assert_eq!(mode(&mut db.load_temporary().unwrap()), Value::Bool(false));
+}

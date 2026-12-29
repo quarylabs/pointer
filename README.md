@@ -172,11 +172,16 @@ Explicit targets also work with DO NOTHING; partial indexes are unsupported.
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
 state. Statements autocommit individually unless enclosed in BEGIN and COMMIT
-or ROLLBACK (each optionally followed by TRANSACTION). The first catalog access
+or ROLLBACK (each optionally followed by TRANSACTION). By default, the first catalog access
 after BEGIN snapshots the catalog and rows, not BEGIN itself. For example,
 `SELECT 1` does not start a snapshot, but reading a table or resolving a
-catalog function fixes it until COMMIT or ROLLBACK. Explicit
-`immediate_transaction_mode` is not supported. Writes copy affected tables on
+catalog function fixes it until COMMIT or ROLLBACK.
+`SET immediate_transaction_mode = true` instead snapshots at BEGIN. SET and
+RESET target the shared database by default (also GLOBAL); SET SESSION overrides
+it for one connection until RESET SESSION. Changes survive rollback and affect
+future transactions, not the current snapshot. Use
+`current_setting('immediate_transaction_mode')` to read the effective value.
+Writes copy affected tables on
 demand. Parse and execution errors abort the transaction; COMMIT then rolls
 back, as does disconnecting.
 
@@ -265,7 +270,7 @@ are accepted. Storage is a private anonymous temporary file.
 `restart` requires such a load. It disconnects named sessions, clears variables
 and prepared statements, discards open transactions and writes committed tables (including
 declared names, types, default values and expressions, constraints and rows).
-It rebuilds a new catalog from the file and restores the thread limit. Clean
+It rebuilds a new catalog from the file and restores the thread limit and transaction mode settings. Clean
 completion also flushes before disposal. This is a private paged snapshot
 (MessagePack metadata and typed values, packed INT, non-null BIGINT and all-NULL pages),
 not a DuckDB file, WAL or crash recovery. No existing files, modes, storage
