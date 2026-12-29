@@ -195,6 +195,9 @@ impl Scan {
                 continue;
             }
             if !blank || self.columns.len() == 1 || records.first().is_some_and(|r| r.len() == 1) {
+                if !self.columns.is_empty() && row.len() != self.columns.len() {
+                    return Err("wrong CSV column count".into());
+                }
                 if records
                     .first()
                     .is_some_and(|first| first.len() != row.len())
@@ -270,9 +273,6 @@ impl Scan {
             return Err("missing CSV header".into());
         }
         let (names, types): (Vec<_>, Vec<_>) = if !self.columns.is_empty() {
-            if width != self.columns.len() {
-                return Err("wrong CSV column count".into());
-            }
             self.columns.iter().cloned().unzip()
         } else {
             let mut seen = std::collections::HashMap::new();

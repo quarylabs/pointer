@@ -184,6 +184,23 @@ fn rejects_invalid_input_without_partial_results() {
 }
 
 #[test]
+fn detected_delimiter_must_match_declared_width() {
+    let sql = "from read_csv('test', header=false, columns={'a':'varchar','b':'int','c':'int'})";
+    for (input, first) in [
+        ("a,b;c|1|2\nd;e|3|4\n", "a,b;c"),
+        ("a;b|1|2\nd;e|3|4\n", "a;b"),
+    ] {
+        assert_eq!(
+            csv(input).execute_one(sql).unwrap().rows,
+            vec![
+                vec![Text(first.into()), Int(1), Int(2)],
+                vec![Text("d;e".into()), Int(3), Int(4)],
+            ]
+        );
+    }
+}
+
+#[test]
 fn consistent_delimiter_takes_priority_over_skipping_a_preamble() {
     let rows = csv("a,b;c\nd;e|x\nf;g|y")
         .execute_one("from read_csv_auto('test', header=false)")
