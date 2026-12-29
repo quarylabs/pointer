@@ -85,6 +85,11 @@ fn truncation_distinguishes_constant_sources_from_dynamic_units() {
             format!("select date_trunc(p, date 'infinity') from (values ('era')) v(p) {clause}");
         assert!(db.execute_one(&sql).unwrap().rows.is_empty());
     }
+    assert!(db.execute_one("select * from (select date_trunc(p,date 'infinity') from (values ('era')) v(p)) t limit 0").unwrap().rows.is_empty());
+    assert!(
+        db.execute_one("select * from (select missing from (values ('era')) v(p)) t limit 0")
+            .is_err()
+    );
     db.execute("create table units(p varchar); insert into units values ('era')")
         .unwrap();
     let out = db

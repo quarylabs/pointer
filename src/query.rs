@@ -240,7 +240,6 @@ impl RowCount {
 struct SelectContext<'a> {
     prior_rows: usize,
     order: &'a mut [SortKey],
-    schema_only: bool,
 }
 
 struct SortKey<C = SortColumn> {
@@ -1715,6 +1714,14 @@ impl Catalog {
             .offset
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
+        // Bind nested sources too, without evaluating their projections.
+        if !self.schema_only && limit == Some(0) {
+            let mut scope = self.clone();
+            scope.schema_only = true;
+            let mut table = scope.query_for_destination(q, inserting)?;
+            table.data.rows.clear();
+            return Ok(table);
+        }
         if !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
@@ -1860,7 +1867,6 @@ impl Catalog {
                         SelectContext {
                             prior_rows: prior,
                             order,
-                            schema_only: self.schema_only || limit == Some(0),
                         },
                     )?;
                     if distinct {
@@ -2090,11 +2096,7 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        SelectContext {
-            prior_rows,
-            order,
-            schema_only,
-        }: SelectContext<'_>,
+        SelectContext { prior_rows, order }: SelectContext<'_>,
     ) -> Result<Table> {
         let mut types = vec![];
         let constant =
@@ -2280,11 +2282,11 @@ impl Catalog {
             if aggregates.len() != exprs.len() {
                 return Err("mixed aggregate and scalar projections not supported".into());
             }
-            if !schema_only {
+            if !self.schema_only {
                 out.rows.push(project(&[])?);
             }
         }
-        if schema_only {
+        if self.schema_only {
             return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.
