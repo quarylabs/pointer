@@ -348,6 +348,12 @@ fn segmented_ctas_binds_before_publish_and_rolls_back() {
         db.execute_one("select count(*) from u").unwrap().rows,
         [vec![BigInt(1999991)]]
     );
+    db.execute("alter table u rename column x to n; alter table u alter column n set default 42")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select count(n) from u").unwrap().rows,
+        [vec![BigInt(1999991)]]
+    );
     db.execute_one("rollback").unwrap();
     assert!(db.execute_one("select count(*) from u").is_err());
 }
