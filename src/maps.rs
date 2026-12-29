@@ -5,7 +5,7 @@ use super::{
 };
 use std::{cmp::Ordering, collections::HashSet, fmt, sync::Arc};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Map {
     pub(crate) types: Arc<(Type, Type)>,
     pub(crate) entries: Vec<(Value, Value)>,
@@ -132,7 +132,7 @@ impl Map {
             let key = cast(key, &types.0)?;
             let invalid = if key == Value::Null {
                 Some(NULL_KEY)
-            } else if !seen.insert(GroupKey::new(&key, types.0.clone())) {
+            } else if !seen.insert(GroupKey::typed(&key, types.0.clone())) {
                 Some("Map keys must be unique")
             } else {
                 None

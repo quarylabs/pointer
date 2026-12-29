@@ -170,9 +170,17 @@ fn sorting_does_not_change_direct_insert_casts() {
 
 #[test]
 fn values_adopt_timestamp_only_for_bare_strings() {
+    assert_eq!(
+        row("select count(distinct d) from (values (date 'epoch'), ('epoch')) t(d)"),
+        ["1"]
+    );
     let mut db = Session::default();
+    assert!(
+        db.execute_one("values ('2001-02-01'),(timestamp 'epoch')")
+            .is_err()
+    );
     let out = db
-        .execute_one("values ('2001-02-01'),(timestamp 'epoch'),(null) order by 1")
+        .execute_one("values (timestamp 'epoch'),('2001-02-01'),(null) order by 1")
         .unwrap();
     assert_eq!(out.rows[0][0].to_string(), "1970-01-01 00:00:00");
     assert_eq!(out.rows[1][0].to_string(), "2001-02-01 00:00:00");
@@ -212,4 +220,36 @@ fn union_promotes_dates_before_destination_casts() {
     assert_eq!(out.rows.len(), 1);
     assert_eq!(out.rows[0][0].to_string(), "1970-01-01 00:00:00");
     assert_eq!(out.rows[0][1].to_string(), "4");
+}
+
+#[test]
+fn restart_preserves_timestamp_list_defaults() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute("create table events(id int, times timestamp[] default [timestamp 'epoch',timestamp 'infinity']); insert into events(id) values (1)").unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute_one("insert into events(id) values (2)").unwrap();
+    let out = db
+        .execute_one("select times, count(*) from events group by times")
+        .unwrap();
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(
+        out.rows[0][0].to_string(),
+        "['1970-01-01 00:00:00', infinity]"
+    );
+    assert_eq!(out.rows[0][1].to_string(), "2");
+}
+
+#[test]
+fn described_variable_list_default_is_reusable_sql() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = [[timestamp 'infinity', timestamp 'epoch'],[]];
+        create table t(x timestamp[][] default getvariable('v'))",
+    )
+    .unwrap();
+    let default = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(
+        row(&format!("select {default}, typeof({default})")),
+        ["[[infinity, '1970-01-01 00:00:00'], []]", "TIMESTAMP[][]"]
+    );
 }

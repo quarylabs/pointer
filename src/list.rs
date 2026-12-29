@@ -1,7 +1,7 @@
 use super::{Expr, Parser, Result, Token, Type, Value};
 use std::{cmp::Ordering, fmt, sync::Arc};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct List {
     pub(crate) ty: Type,
     pub(crate) values: Vec<Value>,
@@ -489,6 +489,10 @@ pub(super) fn display_child(f: &mut fmt::Formatter, v: &Value) -> fmt::Result {
             || s.contains([',', '=', '{', '}', '(', ')', ':', '[', ']', '\'', '"', '\\']))
     {
         write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?;
+    } else if let Value::Timestamp(t) = v
+        && t.date().finite()
+    {
+        write!(f, "'{t}'")?;
     } else {
         write!(f, "{v}")?;
     }
