@@ -345,25 +345,32 @@ impl StoredTable {
         !self.table.data.rows.is_empty() && self.constraints.is_empty()
     }
 
+    pub(super) fn insert_slots(&self, columns: Option<Vec<String>>) -> Result<Option<Vec<usize>>> {
+        let Some(columns) = columns else {
+            return Ok(None);
+        };
+        let mut slots = vec![];
+        for column in columns {
+            let slot = self.slot(&column)?;
+            if slots.contains(&slot) {
+                return Err(format!("duplicate column {column}"));
+            }
+            slots.push(slot);
+        }
+        Ok(Some(slots))
+    }
+
     pub(super) fn prepare_insert(
         &self,
         name: &str,
-        columns: Option<Vec<String>>,
+        slots: Option<Vec<usize>>,
         mut data: Output,
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
     ) -> Result<PreparedInsert> {
-        if let Some(columns) = columns {
-            if columns.len() != data.names.len() {
+        if let Some(slots) = slots {
+            if slots.len() != data.names.len() {
                 return Err("wrong insert width".into());
-            }
-            let mut slots = vec![];
-            for column in columns {
-                let slot = self.slot(&column)?;
-                if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}"));
-                }
-                slots.push(slot);
             }
             for row in &mut data.rows {
                 let values = std::mem::replace(row, self.defaults.clone());
