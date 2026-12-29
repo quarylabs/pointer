@@ -33,6 +33,18 @@ fn case_preserving_window_aliases_are_also_shared_keys() {
 }
 
 #[test]
+fn order_by_resolves_the_merged_key_without_changing_its_spelling() {
+    let out = Session::default()
+        .execute_one(
+            "select * from (select row_number() over (order by i) as RN from range(2) t(i)) a
+             natural join range(3) b(rn) order by rn desc",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["RN"]);
+    assert_eq!(out.rows, [vec![Int(2)], vec![Int(1)]]);
+}
+
+#[test]
 fn full_join_keeps_both_null_rows_and_qualified_keys() {
     let out = Session::default()
         .execute_one(
