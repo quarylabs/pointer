@@ -1313,6 +1313,24 @@ impl Query {
     }
 }
 
+// Ordinary queries defer floating casts to their destination. Subqueries
+// used by predicates need a common type before sorting or projecting.
+fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
+    for (i, &ty) in types.iter().enumerate() {
+        if membership && ty == Type::Mixed {
+            return Err("incompatible IN input types".into());
+        }
+        if membership || matches!(ty, Type::BigInt | Type::HugeInt) {
+            for row in rows.iter_mut() {
+                if row[i].ty() != ty {
+                    row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Catalog {
     // Page a simple column projection by row index, cloning only the winners.
     fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
@@ -1533,11 +1551,6 @@ impl Catalog {
         for input in std::mem::take(&mut q.inputs) {
             input.materialize(self)?;
         }
-        let combine_values = if q.membership {
-            membership::values_type
-        } else {
-            Type::common
-        };
         let limit = q
             .limit
             .take()
@@ -1619,8 +1632,16 @@ impl Catalog {
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = combine_values(*ty, expr.ty(&[]));
+                            *ty = if q.membership {
+                                membership::values_type(*ty, &expr)
+                            } else {
+                                ty.common(expr.ty(&[]))
+                            };
                         }
+                    }
+                    // Resolve VALUES before UNION can widen the branch to VARCHAR.
+                    if q.membership {
+                        coerce_input_rows(&types, &mut data.rows, true)?;
                     }
                     Table { types, data }
                 }
@@ -1677,24 +1698,8 @@ impl Catalog {
                 result.rows.extend(data.rows);
             }
         }
-        // Widen integer inputs before downstream arithmetic. Leave mixed
-        // floating columns intact until a consumer chooses a destination type.
-        if union || has_values {
-            for (i, &ty) in types.iter().enumerate() {
-                if q.membership && ty == Type::Mixed {
-                    return Err("incompatible IN input types".into());
-                }
-                if matches!(ty, Type::BigInt | Type::HugeInt)
-                    || q.membership
-                        && matches!(ty, Type::Int | Type::Float | Type::Double | Type::Text)
-                {
-                    for row in &mut result.rows {
-                        if row[i].ty() != ty {
-                            row[i] = membership::coerce(row[i].clone(), ty)?;
-                        }
-                    }
-                }
-            }
+        if union || (has_values && !q.membership) {
+            coerce_input_rows(&types, &mut result.rows, q.membership)?;
         }
         if !q.order.is_empty() {
             let compare = order_by(&q.order, &branches, &result.rows, &types)?;

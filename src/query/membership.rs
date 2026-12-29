@@ -89,11 +89,18 @@ impl Parser {
 }
 
 // VALUES combines rows in order, unlike the more permissive UNION and comparison casts.
-pub(super) fn values_type(left: Type, right: Type) -> Type {
+pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
     use Type::*;
-    match (left, right) {
+    // A string literal can adopt an established type, but a leading string
+    // establishes VARCHAR and an explicit VARCHAR never acts as a literal.
+    if matches!(expr, Expr::Literal(Value::Text(_)))
+        && (left.integer() || matches!(left, Float | Double | Bool))
+    {
+        return left;
+    }
+    match (left, expr.ty(&[])) {
         (Bool, Float | Double) | (Float | Double, Bool) => Mixed,
-        _ => input_type(left, right),
+        (a, b) => input_type(a, b),
     }
 }
 
