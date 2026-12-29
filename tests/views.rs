@@ -509,3 +509,17 @@ fn view_sort_prefers_last_explicit_alias_without_hiding_ambiguous_sources() {
             .is_err()
     );
 }
+
+#[test]
+fn view_membership_subqueries_use_their_own_with_scope() {
+    let mut db = Session::default();
+    db.execute_one(
+        "create view v as with ids(i) as (values (2))
+        select i from (values (1), (2)) t(i) where i in (select i from ids)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("with ids(i) as (values (1)) select * from v")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(2)]]);
+}

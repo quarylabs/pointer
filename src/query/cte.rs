@@ -55,7 +55,9 @@ impl Query {
             if let Term::Describe(name, _) = term {
                 inspected.insert(name.clone());
             }
-            if let Term::Select { sources, .. } = term {
+            if let Term::Grouped(q) = term {
+                names.extend(q.scoped_dependencies(inspected).0);
+            } else if let Term::Select { sources, .. } = term {
                 for chain in sources {
                     for source in
                         std::iter::once(&chain.first).chain(chain.joins.iter().map(|j| &j.1))
@@ -65,7 +67,7 @@ impl Query {
                                 names.insert(name.clone());
                             }
                             Relation::Derived(q) => {
-                                names.extend(q.dependencies_for(&q.terms, inspected).0)
+                                names.extend(q.scoped_dependencies(inspected).0)
                             }
                             Relation::Range(..) | Relation::DatabaseSize => {}
                         }
@@ -79,26 +81,40 @@ impl Query {
     pub(super) fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
         // DESCRIBE always targets the catalog, even under a same-named CTE.
         let mut inspected = HashSet::new();
-        let (mut names, used) = self.dependencies_for(&self.terms, &mut inspected);
+        let (mut names, used) = self.scoped_dependencies(&mut inspected);
         names.extend(inspected);
         (names, used)
+    }
+
+    fn scoped_dependencies(
+        &self,
+        inspected: &mut HashSet<String>,
+    ) -> (HashSet<String>, Vec<usize>) {
+        self.dependencies_for(&self.terms, &self.inputs, inspected)
     }
 
     fn dependencies_for(
         &self,
         terms: &[Term],
+        inputs: &[super::membership::Input],
         inspected: &mut HashSet<String>,
     ) -> (HashSet<String>, Vec<usize>) {
         let mut names = Self::source_names(terms, inspected);
+        for input in inputs {
+            names.extend(input.query.scoped_dependencies(inspected).0);
+        }
         let mut used = vec![];
         for (index, cte) in self.ctes.iter().enumerate().rev() {
             if names.remove(&cte.name) {
                 used.push(index);
-                let (mut inputs, _) = cte.query.dependencies_for(&cte.query.terms, inspected);
+                let (mut inputs, _) = cte.query.scoped_dependencies(inspected);
                 if cte.recursive && cte.query.terms.len() > 1 && cte.query.ctes.is_empty() {
                     inputs.remove(&cte.name);
                     // Only the recursive member shadows an outer seed with the same name.
                     inputs.extend(Self::source_names(&cte.query.terms[..1], inspected));
+                    for input in &cte.query.inputs[..cte.query.anchor_inputs] {
+                        inputs.extend(input.query.scoped_dependencies(inspected).0);
+                    }
                 }
                 names.extend(inputs);
             }
@@ -135,7 +151,11 @@ impl Cte {
             && self.query.terms.len() > 1
             && self
                 .query
-                .dependencies_for(&self.query.terms[1..], &mut HashSet::new())
+                .dependencies_for(
+                    &self.query.terms[1..],
+                    &self.query.inputs[self.query.anchor_inputs..],
+                    &mut HashSet::new(),
+                )
                 .0
                 .contains(&self.name);
         let step = if recursive {
@@ -148,14 +168,19 @@ impl Cte {
                 return Err("expected anchor UNION ALL recursive member".into());
             }
             let member = self.query.terms.pop().unwrap();
+            let mut inputs = std::mem::take(&mut self.query.inputs).into_vec();
+            let step_inputs = inputs.split_off(self.query.anchor_inputs);
+            self.query.inputs = inputs.into();
             Some(Query {
                 terms: vec![member],
+                inputs: step_inputs.into(),
+                membership: self.query.membership,
                 ..Query::default()
             })
         } else {
             None
         };
-        let mut result = scope.scoped_query(self.query, catalog, false)?;
+        let mut result = scope.scoped_query(self.query, catalog, false, None)?;
         let names = &mut result.data.names;
         if self.columns.len() > names.len() {
             return Err("too many column aliases".into());
@@ -178,7 +203,7 @@ impl Cte {
             // Each reference reads only the preceding iteration, never the
             // accumulated output. An anti join can emit rows even on an empty anchor.
             local.bind_cte(self.name.clone(), frontier);
-            let mut next = local.scoped_query(step.clone(), catalog, true)?;
+            let mut next = local.scoped_query(step.clone(), catalog, true, None)?;
             if next.types.len() != result.types.len() {
                 return Err("UNION width mismatch".into());
             }
