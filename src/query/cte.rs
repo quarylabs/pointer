@@ -55,7 +55,9 @@ impl Query {
     fn source_names(terms: &[Term]) -> HashSet<String> {
         let mut names = HashSet::new();
         for term in terms {
-            if let Term::Select { sources, .. } = term {
+            if let Term::Grouped(q) = term {
+                names.extend(q.dependencies().0);
+            } else if let Term::Select { sources, .. } = term {
                 for chain in sources {
                     for source in
                         std::iter::once(&chain.first).chain(chain.joins.iter().map(|j| &j.1))
@@ -75,11 +77,18 @@ impl Query {
     }
 
     fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
-        self.dependencies_for(&self.terms)
+        self.dependencies_for(&self.terms, &self.inputs)
     }
 
-    fn dependencies_for(&self, terms: &[Term]) -> (HashSet<String>, Vec<usize>) {
+    fn dependencies_for(
+        &self,
+        terms: &[Term],
+        inputs: &[super::membership::Input],
+    ) -> (HashSet<String>, Vec<usize>) {
         let mut names = Self::source_names(terms);
+        for input in inputs {
+            names.extend(input.query.dependencies().0);
+        }
         let mut used = vec![];
         for (index, cte) in self.ctes.iter().enumerate().rev() {
             if names.remove(&cte.name) {
@@ -89,6 +98,9 @@ impl Query {
                     inputs.remove(&cte.name);
                     // Only the recursive member shadows an outer seed with the same name.
                     inputs.extend(Self::source_names(&cte.query.terms[..1]));
+                    for input in &cte.query.inputs[..cte.query.anchor_inputs] {
+                        inputs.extend(input.query.dependencies().0);
+                    }
                 }
                 names.extend(inputs);
             }
@@ -129,7 +141,10 @@ impl Cte {
             && self.query.terms.len() > 1
             && self
                 .query
-                .dependencies_for(&self.query.terms[1..])
+                .dependencies_for(
+                    &self.query.terms[1..],
+                    &self.query.inputs[self.query.anchor_inputs..],
+                )
                 .0
                 .contains(&self.name);
         let step = if recursive {
@@ -142,14 +157,19 @@ impl Cte {
                 return Err("expected anchor UNION ALL recursive member".into());
             }
             let member = self.query.terms.pop().unwrap();
+            let mut inputs = std::mem::take(&mut self.query.inputs).into_vec();
+            let step_inputs = inputs.split_off(self.query.anchor_inputs);
+            self.query.inputs = inputs.into();
             Some(Query {
                 terms: vec![member],
+                inputs: step_inputs.into(),
+                membership: self.query.membership,
                 ..Query::default()
             })
         } else {
             None
         };
-        let mut result = scope.scoped_query(self.query, catalog, false)?;
+        let mut result = scope.scoped_query(self.query, catalog, false, None)?;
         let names = &mut result.data.names;
         if self.columns.len() > names.len() {
             return Err("too many column aliases".into());
@@ -172,7 +192,7 @@ impl Cte {
             // Each reference reads only the preceding iteration, never the
             // accumulated output. An anti join can emit rows even on an empty anchor.
             local.bind_cte(self.name.clone(), frontier);
-            let mut next = local.scoped_query(step.clone(), catalog, true)?;
+            let mut next = local.scoped_query(step.clone(), catalog, true, None)?;
             if next.types.len() != result.types.len() {
                 return Err("UNION width mismatch".into());
             }

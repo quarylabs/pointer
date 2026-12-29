@@ -1,6 +1,7 @@
 mod constraint;
 mod cte;
 mod inspect;
+pub(super) mod membership;
 mod mutation;
 mod reduction;
 mod storage;
@@ -21,7 +22,7 @@ pub(super) struct SelectAlias {
     pub(super) used: bool,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 enum GroupKey {
     Null,
     Bool(bool),
@@ -181,12 +182,15 @@ pub(super) enum Statement {
         Option<Box<mutation::ConflictClause>>,
         Vec<mutation::Returning>,
     ),
-    Mutate(String, Mutation),
+    Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
 #[derive(Clone, Default)]
 pub(super) struct Query {
-    ctes: Vec<cte::Cte>,
+    ctes: Box<[cte::Cte]>,
+    inputs: Box<[membership::Input]>,
+    anchor_inputs: usize,
+    membership: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
     limit: Option<RowCount>,
@@ -323,6 +327,7 @@ impl<C> SortKey<C> {
 }
 #[derive(Clone)]
 pub(super) enum Term {
+    Grouped(Box<Query>),
     ShowTables,
     Describe(String),
     Values(Vec<Vec<Expr>>),
@@ -1025,16 +1030,18 @@ impl Parser {
                     filter: self.filter()?,
                     returning: self.returning()?,
                 },
+                std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
             Ok(Statement::Mutate(
                 self.ident()?,
                 Mutation::Delete(self.filter()?, self.returning()?),
+                std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("alter") {
             self.require("table")?;
-            Ok(Statement::Mutate(self.ident()?, self.alter()?))
+            Ok(Statement::Mutate(self.ident()?, self.alter()?, vec![]))
         } else if self.keyword("drop") {
             self.require("table")?;
             let if_exists = self.keyword("if");
@@ -1044,6 +1051,7 @@ impl Parser {
             Ok(Statement::Mutate(
                 self.ident()?,
                 Mutation::DropTable { if_exists },
+                vec![],
             ))
         } else {
             Ok(Statement::Read(self.query(0)?))
@@ -1063,9 +1071,15 @@ impl Parser {
             });
         }
         let ctes = self.with_clause(depth)?;
+        let previous_depth = std::mem::replace(&mut self.query_depth, depth);
+        let start = self.inputs.len();
+        let mut anchor_inputs = 0;
         let mut terms = vec![];
         loop {
-            if self.keyword("values") {
+            if self.outer_depth > 0 && self.eat(Token::LParen) {
+                terms.push(Term::Grouped(Box::new(self.query(depth + 1)?)));
+                self.expect(Token::RParen)?;
+            } else if self.keyword("values") {
                 terms.push(self.values()?)
             } else {
                 let leading = self.parse_from_clause(depth)?;
@@ -1128,6 +1142,9 @@ impl Parser {
                     qualify: self.qualify()?,
                 });
             }
+            if terms.len() == 1 {
+                anchor_inputs = self.inputs.len() - start;
+            }
             if !self.keyword("union") {
                 break;
             }
@@ -1162,8 +1179,12 @@ impl Parser {
                 break;
             }
         }
+        self.query_depth = previous_depth;
         Ok(Query {
-            ctes,
+            ctes: ctes.into(),
+            inputs: self.inputs.split_off(start).into(),
+            anchor_inputs,
+            membership: self.outer_depth > 0,
             terms,
             order,
             limit,
@@ -1311,6 +1332,7 @@ impl Parser {
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
+                membership: self.outer_depth > 0,
                 ..Query::default()
             })
         } else {
@@ -1462,6 +1484,24 @@ impl Query {
     }
 }
 
+// Ordinary queries defer floating casts to their destination. Subqueries
+// used by predicates need a common type before sorting or projecting.
+fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
+    for (i, &ty) in types.iter().enumerate() {
+        if membership && ty == Type::Mixed {
+            return Err("incompatible IN input types".into());
+        }
+        if membership || matches!(ty, Type::BigInt | Type::HugeInt) {
+            for row in rows.iter_mut() {
+                if row[i].ty() != ty {
+                    row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Catalog {
     // Page a simple column projection by row index, cloning only the winners.
     fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
@@ -1549,7 +1589,9 @@ impl Catalog {
             && let Some(mut batch) = slot.take()
         {
             match stmt {
-                Statement::Mutate(name, change) if batch.accepts(&name, &change) => {
+                Statement::Mutate(name, change, inputs)
+                    if inputs.is_empty() && batch.accepts(&name, &change) =>
+                {
                     let output = batch.stage(self, change)?;
                     **slot = Some(batch);
                     return Ok(output);
@@ -1630,9 +1672,14 @@ impl Catalog {
                 }
                 self.tables.insert(name, Arc::new(stored));
             }
-            Statement::Mutate(name, change) => return self.mutate(name, change),
+            Statement::Mutate(name, change, inputs) => {
+                for input in inputs {
+                    input.materialize(self, self)?;
+                }
+                return self.mutate(name, change);
+            }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let data = self.scoped_query(q, self, true)?.data;
+                let data = self.scoped_query(q, self, true, None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1668,15 +1715,26 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.scoped_query(q, self, false)
+        self.scoped_query(q, self, false, None)
     }
 
-    // Scans use the lexical scope; catalog inspection always sees stored tables.
-    fn scoped_query(&self, mut q: Query, catalog: &Catalog, inserting: bool) -> Result<Table> {
+    fn scoped_query(
+        &self,
+        mut q: Query,
+        catalog: &Catalog,
+        inserting: bool,
+        outer_aliases: Option<&mut Vec<Vec<String>>>,
+    ) -> Result<Table> {
         if !q.ctes.is_empty() {
-            return self
-                .with_scope(&mut q, catalog)?
-                .scoped_query(q, catalog, inserting);
+            return self.with_scope(&mut q, catalog)?.scoped_query(
+                q,
+                catalog,
+                inserting,
+                outer_aliases,
+            );
+        }
+        for input in std::mem::take(&mut q.inputs) {
+            input.materialize(self, catalog)?;
         }
         let limit = q
             .limit
@@ -1732,6 +1790,7 @@ impl Catalog {
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
+        let mut grouped_aliases = vec![];
         let union = q.terms.len() > 1;
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
@@ -1740,6 +1799,9 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
+                Term::Grouped(query) => {
+                    self.scoped_query(*query, catalog, false, Some(&mut grouped_aliases))?
+                }
                 Term::ShowTables => catalog.show_tables(),
                 Term::Describe(name) => catalog.describe(&name)?,
                 Term::Values(rows) => {
@@ -1761,8 +1823,16 @@ impl Catalog {
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = ty.common(expr.ty(&[]));
+                            *ty = if q.membership {
+                                membership::values_type(*ty, &expr)
+                            } else {
+                                ty.common(expr.ty(&[]))
+                            };
                         }
+                    }
+                    // Resolve VALUES before UNION can widen the branch to VARCHAR.
+                    if q.membership {
+                        coerce_input_rows(&types, &mut data.rows, true)?;
                     }
                     Table { types, data }
                 }
@@ -1806,7 +1876,11 @@ impl Catalog {
                 types = branch_types;
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = ty.common(other);
+                    *ty = if q.membership {
+                        membership::union_type(*ty, other)
+                    } else {
+                        ty.common(other)
+                    };
                 }
             }
             branches.push(data.names);
@@ -1816,18 +1890,10 @@ impl Catalog {
                 result.rows.extend(data.rows);
             }
         }
-        // Widen integer inputs before downstream arithmetic. Leave mixed
-        // floating columns intact until a consumer chooses a destination type.
-        if union || has_values {
-            for (i, &ty) in types.iter().enumerate() {
-                if matches!(ty, Type::BigInt | Type::HugeInt) {
-                    for row in &mut result.rows {
-                        if row[i].ty() != ty {
-                            row[i] = row[i].clone().cast(ty)?;
-                        }
-                    }
-                }
-            }
+        // Parentheses preserve branch aliases for an enclosing ORDER BY.
+        branches.extend(grouped_aliases);
+        if union || (has_values && !q.membership) {
+            coerce_input_rows(&types, &mut result.rows, q.membership)?;
         }
         if !q.order.is_empty() {
             let compare = order_by(&q.order, &branches, &result.rows, &types)?;
@@ -1849,6 +1915,9 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        if let Some(aliases) = outer_aliases {
+            aliases.extend(branches);
+        }
         let mut table = Table {
             types,
             data: result,
@@ -1875,7 +1944,7 @@ impl Catalog {
                     .table,
             ),
             Relation::Derived(q) => {
-                let mut table = self.scoped_query(q, catalog, false)?;
+                let mut table = self.scoped_query(q, catalog, false, None)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
@@ -2058,6 +2127,19 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names, &columns)?;
+                    if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
+                        if let Some(predicate) = &mut position.filter {
+                            predicate.bind(&names, &columns)?;
+                        }
+                        for key in &mut position.keys {
+                            let (expr, ty) = &mut key.column;
+                            expr.bind(&names, &columns)?;
+                            *ty = expr.ty(&columns);
+                            if *ty == Type::Mixed {
+                                return Err("invalid aggregate order key type".into());
+                            }
+                        }
+                    }
                     if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
                     {
                         key.bind(&names, &columns)?;

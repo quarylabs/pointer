@@ -228,3 +228,22 @@ fn cte_filter_compares_double_values_like_a_derived_table() {
         .unwrap();
     assert_eq!(out.rows, [vec![BigInt(2)]]);
 }
+
+#[test]
+fn membership_reads_local_bindings_and_each_recursive_frontier() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("with t(i) as (values (1),(2)) select 1 in (select i from t)")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    let out = db
+        .execute_one(
+            "with recursive r(i) as (select 1 union all
+        select i+1 from r where i in (select i from r) and i<3)
+        select * from r order by i",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1)], vec![Int(2)], vec![Int(3)]]);
+}
