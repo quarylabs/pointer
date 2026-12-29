@@ -701,6 +701,29 @@ struct Source {
     alias: Option<String>,
     columns: Vec<String>,
 }
+fn validate_star_sources(items: &[Item], sources: &[FromItem]) -> Result<()> {
+    for item in items {
+        if let Item::QualifiedStar(table) = item {
+            let mut matches = sources
+                .iter()
+                .flat_map(|chain| {
+                    std::iter::once(&chain.first).chain(
+                        chain
+                            .joins
+                            .iter()
+                            .filter(|(kind, _, _)| !matches!(kind, Join::Semi | Join::Anti))
+                            .map(|(_, source, _)| source),
+                    )
+                })
+                .filter(|source| source.qualifier() == Some(table));
+            if matches.nth(1).is_some() {
+                return Err(format!("ambiguous table {table}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Source {
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
@@ -1998,25 +2021,7 @@ impl Catalog {
         prior_rows: usize,
     ) -> Result<Table> {
         let mut types = vec![];
-        for item in &items {
-            if let Item::QualifiedStar(table) = item {
-                let mut matches = sources
-                    .iter()
-                    .flat_map(|chain| {
-                        std::iter::once(&chain.first).chain(
-                            chain
-                                .joins
-                                .iter()
-                                .filter(|(kind, _, _)| !matches!(kind, Join::Semi | Join::Anti))
-                                .map(|(_, source, _)| source),
-                        )
-                    })
-                    .filter(|source| source.qualifier() == Some(table));
-                if matches.nth(1).is_some() {
-                    return Err(format!("ambiguous table {table}"));
-                }
-            }
-        }
+        validate_star_sources(&items, &sources)?;
         let Input {
             names,
             columns,
