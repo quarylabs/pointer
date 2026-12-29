@@ -395,7 +395,7 @@ impl StoredTable {
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
     ) -> Result<PreparedInsert> {
-        if let Some(slots) = slots {
+        if let Some(slots) = &slots {
             if slots.len() != data.names.len() {
                 return Err("wrong insert width".into());
             }
@@ -417,7 +417,7 @@ impl StoredTable {
         if let Some(clause) = conflict {
             if !clause.ignore_all_keys() {
                 let projection = Projection::bind(self, name, returning)?;
-                return self.upsert(name, *clause, data.rows, projection);
+                return self.upsert(name, *clause, slots.as_deref(), data.rows, projection);
             }
             super::constraint::skip_conflicts(
                 &self.constraints,

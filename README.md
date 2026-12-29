@@ -190,6 +190,12 @@ or NULL condition skips the update, never a new insert. All assignments see
 the same original row. All constraints are checked before publishing changes.
 Explicit targets also work with DO NOTHING; partial indexes are unsupported.
 
+`INSERT OR REPLACE` uses the same single-key inference and first-row rule.
+On a match it updates only supplied non-key columns; omitted values retain
+their old values rather than receiving insert defaults. Even a key-only
+match counts as an update. RETURNING sees the final rows, including generated
+columns. The shorthand cannot be combined with an ON CONFLICT clause.
+
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
 state. Statements autocommit individually unless enclosed in BEGIN and COMMIT
