@@ -1,3 +1,4 @@
+mod blob;
 mod conditional;
 use conditional::Case;
 mod numeric;
@@ -226,6 +227,19 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
+        } else if self.function("octet_length") {
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::OctetLength(Box::new(x))
+        } else if matches!(
+            self.tokens.as_slice().get(1),
+            Some(Token::SingleQuotedString(_))
+        ) && (self.keyword("blob") || self.keyword("bytea"))
+        {
+            let Some(Token::SingleQuotedString(s)) = self.tokens.next() else {
+                unreachable!()
+            };
+            Expr::Cast(Box::new(Expr::Literal(Value::Text(s))), Type::Blob)
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -293,9 +307,9 @@ impl Parser {
                 let negated = self.keyword("not");
                 self.require("between")?;
                 self.keyword("asymmetric");
-                let lower = self.expr(5, depth + 1)?;
+                let lower = self.expr(4, depth + 1)?;
                 self.require("and")?;
-                let upper = self.expr(5, depth + 1)?;
+                let upper = self.expr(4, depth + 1)?;
                 left = Expr::Between(Box::new([left, lower, upper]));
                 if negated {
                     left = Expr::Not(Box::new(left));
@@ -391,6 +405,7 @@ impl Binding {
 }
 
 enum Expr {
+    OctetLength(Box<Expr>),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
@@ -467,7 +482,7 @@ impl Expr {
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => Some(*i) == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::TypeOf(x, _) => x.depends_only_on(slot),
+            Self::OctetLength(x) | Self::TypeOf(x, _) => x.depends_only_on(slot),
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -491,6 +506,12 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::OctetLength(x) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                if x.ty(columns) != Type::Blob {
+                    return Err("octet_length expects a BLOB".into());
+                }
+            }
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -646,14 +667,20 @@ impl Expr {
             {
                 Type::Null
             }
+            Self::TextCall(TextFn::Concat, args)
+                if args.iter().all(|x| x.ty(columns) == Type::Blob) =>
+            {
+                Type::Blob
+            }
             Self::TextCall(function, _) => function.ty(),
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::In(_) | Self::Like(..) => Type::Bool,
+            Self::OctetLength(_) => Type::BigInt,
             Self::Concat(_) => Type::Text,
+            Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
@@ -669,7 +696,7 @@ impl Expr {
                     _ if *op == Token::Div => Type::Double,
                     (a, b) if a.integer() && b.integer() => a.common(b),
                     (Type::Null, t) | (t, Type::Null) => t,
-                    (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
+                    (a, b) if a.is_mixed() || b.is_mixed() => Type::Mixed,
                     _ => Type::Double,
                 },
             },
@@ -770,6 +797,13 @@ impl Expr {
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::OctetLength(x) => match x.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Blob(bytes) => Ok(Value::BigInt(
+                    bytes.len().try_into().map_err(|_| "integer overflow")?,
+                )),
+                _ => Err("octet_length expects a BLOB".into()),
+            },
             Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?)),
             Self::Numeric(function, args, ty) => function.eval(args, *ty, row),
             Self::TextCall(function, args) => function.eval(args, row),

@@ -22,7 +22,13 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
 UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), FLOAT, DOUBLE,
-VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+VARCHAR, BLOB (BYTEA), BOOLEAN and NULL; inserts cast all rows before appending.
+BLOB literals and casts accept ASCII with `\xHH` byte escapes. Casting back to
+VARCHAR escapes nonprintable bytes, quotes and backslashes. OCTET_LENGTH counts
+bytes (BIGINT). `||` preserves two BLOB inputs and propagates NULL;
+mixed text concatenation and CONCAT return VARCHAR, with CONCAT skipping NULLs.
+TYPEOF reports the bound type. OCTET_LENGTH requires a typed BLOB argument.
+Queries support
 arithmetic, / vs //, % (zero divisor errors for unsigned pairs, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based

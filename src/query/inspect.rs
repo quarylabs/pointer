@@ -149,7 +149,8 @@ impl Type {
             Self::Text => "VARCHAR",
             Self::TextList => "VARCHAR[]",
             Self::Null => r#""NULL""#,
-            Self::Mixed => return Err("invalid stored type".into()),
+            Self::Blob => "BLOB",
+            Self::Mixed | Self::MixedWithBlob => return Err("invalid stored type".into()),
         }
         .into())
     }
@@ -228,6 +229,7 @@ impl Expr {
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            Self::Literal(v @ Value::Blob(_)) => format!("BLOB '{v}'"),
             Self::Literal(v) => v.to_string(),
             Self::Like(op, args) => {
                 let input = args[0].default_sql()?;
@@ -255,6 +257,7 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::OctetLength(x) => format!("octet_length({})", x.default_sql()?),
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),

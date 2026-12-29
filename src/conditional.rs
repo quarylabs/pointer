@@ -131,7 +131,7 @@ pub(super) fn result_type<'a>(
     if ty == Type::Mixed {
         ty = infer(true);
     }
-    if ty == Type::Mixed {
+    if ty.is_mixed() {
         return Err("incompatible conditional result types".into());
     }
     Ok(ty)

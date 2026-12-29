@@ -61,7 +61,9 @@ impl TextFn {
     }
 
     pub fn check_type(self, i: usize, ty: Type) -> Result<()> {
-        let valid = if matches!(self, Self::Repeat) && i == 1 {
+        let valid = if matches!(self, Self::Concat) {
+            true
+        } else if matches!(self, Self::Repeat) && i == 1 {
             ty.integer() && ty != Type::HugeInt
         } else {
             ty == Type::Text
@@ -125,6 +127,13 @@ impl TextFn {
                 s.push_str(&pattern);
                 Text(s)
             }
+            (Self::Concat, [Value::Blob(a), Value::Blob(b), _]) => {
+                if a.len() + b.len() > MAX_BYTES {
+                    return Err("concatenation result too large".into());
+                }
+                Value::Blob([a, b].concat().into())
+            }
+            (Self::Concat, [a, b, _]) => Text(format!("{a}{b}")),
             (Self::Replace, [Text(s), Text(pattern), Text(replacement)]) => {
                 if pattern.is_empty() {
                     return Ok(Text(s));
