@@ -205,7 +205,7 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::Calendar(function, args) => {
-                use crate::date::Calendar;
+                use crate::date::{Calendar, TruncUnit};
                 let rendered = args
                     .iter()
                     .map(Self::default_sql)
@@ -231,10 +231,10 @@ impl Expr {
                     }
                     Calendar::Compare(..) => return Err("column comparison in default".into()),
                     Calendar::Part(unit) => format!("date_part('{}', {args})", unit.sql_name()),
-                    Calendar::Trunc(Some(unit)) => {
+                    Calendar::Trunc(TruncUnit::Literal(unit)) => {
                         format!("date_trunc('{}', {args})", unit.sql_name())
                     }
-                    Calendar::Trunc(None) => {
+                    Calendar::Trunc(_) => {
                         format!("date_trunc({}, {})", rendered[1], rendered[0])
                     }
                     Calendar::Diff(unit) => format!("date_diff('{}', {args})", unit.sql_name()),

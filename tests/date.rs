@@ -63,6 +63,37 @@ fn truncation_clock_and_nulls() {
 }
 
 #[test]
+fn truncation_distinguishes_constant_sources_from_dynamic_units() {
+    let mut db = Session::default();
+    for sql in [
+        "select date_trunc(p, date 'infinity') from (values ('era')) v(p)",
+        "select datetrunc(lower(p), d) from (values ('TIMEZONE', timestamp '-infinity')) v(p,d)",
+        "select date_trunc(p, date 'infinity') from (select 'era') v(p)",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .contains("Specifier type not implemented")
+        );
+    }
+    assert_eq!(
+        row("select date_trunc(p,d) from (values ('era',null::date)) v(p,d)"),
+        ["NULL"]
+    );
+    for clause in ["where false", "limit 0"] {
+        let sql =
+            format!("select date_trunc(p, date 'infinity') from (values ('era')) v(p) {clause}");
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+    }
+    db.execute("create table units(p varchar); insert into units values ('era')")
+        .unwrap();
+    let out = db
+        .execute_one("select date_trunc(p, date 'infinity') from units")
+        .unwrap();
+    assert_eq!(out.rows[0][0].to_string(), "infinity");
+}
+
+#[test]
 fn truncation_errors() {
     for expr in ["date_trunc(null,d)", "date_trunc(p,null::date)"] {
         let sql = format!("select {expr} from (values (1,date 'epoch','day')) t(k,d,p) group by k");

@@ -240,6 +240,7 @@ impl RowCount {
 struct SelectContext<'a> {
     prior_rows: usize,
     order: &'a mut [SortKey],
+    schema_only: bool,
 }
 
 struct SortKey<C = SortColumn> {
@@ -713,6 +714,17 @@ struct Source {
     columns: Vec<String>,
 }
 impl Source {
+    fn constant_row(&self) -> bool {
+        let Relation::Derived(query) = &self.relation else {
+            return false;
+        };
+        match query.terms.as_slice() {
+            [Term::Values(rows)] => rows.len() == 1,
+            [Term::Select { sources, .. }] => sources.is_empty(),
+            _ => false,
+        }
+    }
+
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
@@ -1848,6 +1860,7 @@ impl Catalog {
                         SelectContext {
                             prior_rows: prior,
                             order,
+                            schema_only: self.schema_only || limit == Some(0),
                         },
                     )?;
                     if distinct {
@@ -1969,6 +1982,7 @@ impl Catalog {
         Ok(table)
     }
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
+        let constant = source.constant_row();
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
@@ -2011,7 +2025,7 @@ impl Catalog {
             })
             .collect();
         if let Some(predicate) = filter {
-            predicate.bind(&names, &table.types)?;
+            predicate.bind_input(&names, &table.types, constant)?;
         }
         if self.schema_only {
             return Ok(Input {
@@ -2076,9 +2090,15 @@ impl Catalog {
         mut filter: Option<Expr>,
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
-        SelectContext { prior_rows, order }: SelectContext<'_>,
+        SelectContext {
+            prior_rows,
+            order,
+            schema_only,
+        }: SelectContext<'_>,
     ) -> Result<Table> {
         let mut types = vec![];
+        let constant =
+            sources.len() == 1 && sources[0].joins.is_empty() && sources[0].first.constant_row();
         let Input {
             names,
             columns,
@@ -2119,7 +2139,7 @@ impl Catalog {
             match item {
                 Item::Window(mut window, alias) => {
                     for key in &mut window.keys {
-                        key.column.bind(&names, &columns)?;
+                        key.column.bind_input(&names, &columns, constant)?;
                     }
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
@@ -2133,7 +2153,7 @@ impl Catalog {
                             .map(|a| a.to_ascii_lowercase())
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
-                    agg.arg.bind(&names, &columns)?;
+                    agg.arg.bind_input(&names, &columns, constant)?;
                     types.push(agg.result_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if agg.kind == AggregateKind::Count {
                         Value::BigInt(0)
@@ -2166,7 +2186,7 @@ impl Catalog {
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
-                    x.bind(&names, &columns)?;
+                    x.bind_input(&names, &columns, constant)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -2199,7 +2219,7 @@ impl Catalog {
                     }
                     _ => continue,
                 };
-                expr.bind(&names, &columns)?;
+                expr.bind_input(&names, &columns, constant)?;
                 key.column = SortColumn::Hidden(exprs.len());
                 types.push(expr.ty(&columns));
                 exprs.push(expr);
@@ -2260,11 +2280,11 @@ impl Catalog {
             if aggregates.len() != exprs.len() {
                 return Err("mixed aggregate and scalar projections not supported".into());
             }
-            if !self.schema_only {
+            if !schema_only {
                 out.rows.push(project(&[])?);
             }
         }
-        if self.schema_only {
+        if schema_only {
             return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.

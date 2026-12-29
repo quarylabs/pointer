@@ -450,8 +450,15 @@ pub(super) enum Calendar {
     DayName,
     Strftime(Option<String>),
     Part(Part),
-    Trunc(Option<Part>),
+    Trunc(TruncUnit),
     Diff(Part),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TruncUnit {
+    Literal(Part),
+    ConstantRow,
+    Dynamic,
 }
 
 #[derive(Clone, Copy)]
@@ -749,7 +756,10 @@ impl Parser {
                 }
                 if trunc {
                     self.expect(Token::RParen)?;
-                    return Ok(Some(Expr::Calendar(Trunc(None), vec![second, first])));
+                    return Ok(Some(Expr::Calendar(
+                        Trunc(TruncUnit::Dynamic),
+                        vec![second, first],
+                    )));
                 }
                 let (pattern, date) = match (text_literal(first), text_literal(second)) {
                     (date, Expr::Literal(Value::Text(pattern)))
@@ -920,7 +930,7 @@ impl Fields {
 }
 
 impl Calendar {
-    pub(super) fn bind_trunc(&mut self, args: &mut Vec<Expr>) -> Result<()> {
+    pub(super) fn bind_trunc(&mut self, args: &mut Vec<Expr>, constant_row: bool) -> Result<()> {
         let Self::Trunc(unit) = self else {
             return Ok(());
         };
@@ -937,8 +947,11 @@ impl Calendar {
         if !matches!(args[0], Expr::Literal(Value::Null))
             && let Some(Expr::Literal(Value::Text(name))) = args.get(1)
         {
-            *unit = Some(Part::trunc_unit(name)?.ok_or(Part::UNSUPPORTED_TRUNC)?);
+            *unit = TruncUnit::Literal(Part::trunc_unit(name)?.ok_or(Part::UNSUPPORTED_TRUNC)?);
             args.pop();
+        } else if constant_row && args.len() == 2 {
+            // Keep slots for grouping checks and defer validation until a row survives WHERE.
+            *unit = TruncUnit::ConstantRow;
         }
         Ok(())
     }
@@ -1077,15 +1090,15 @@ impl Calendar {
         Ok(match self {
             Self::Trunc(unit) => {
                 let part = match unit {
-                    Some(part) => Some(*part),
-                    None => match args[1].eval(row)? {
+                    TruncUnit::Literal(part) => Some(*part),
+                    TruncUnit::ConstantRow | TruncUnit::Dynamic => match args[1].eval(row)? {
                         Value::Null => return Ok(Value::Null),
                         Value::Text(s) => Part::trunc_unit(&s)?,
                         _ => return Err("expected VARCHAR date part".into()),
                     },
                 };
                 // Dynamic units must be recognized, but infinity needs no truncation operator.
-                if !date.finite() {
+                if !date.finite() && (part.is_some() || matches!(unit, TruncUnit::Dynamic)) {
                     return Timestamp::new(date, 0).map(Value::Timestamp);
                 }
                 Value::Timestamp(

@@ -96,7 +96,12 @@ impl StoredTable {
             bindings.extend(self.bindings("excluded"));
             let mut columns = self.table.types.clone();
             columns.extend_from_within(..);
-            let bind = |expr: &mut Expr| expr.bind_visible(&bindings, &mut [], 0, width, &columns);
+            let visible = crate::VisibleColumns {
+                width,
+                constant: false,
+            };
+            let bind =
+                |expr: &mut Expr| expr.bind_visible(&bindings, &mut [], 0, visible, &columns);
             for (col, expr) in update.assignments {
                 let slot = self.slot(&col)?;
                 if assignments.iter().any(|(i, _)| *i == slot) {

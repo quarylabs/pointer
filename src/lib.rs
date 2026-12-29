@@ -499,6 +499,12 @@ impl InferredType {
     }
 }
 
+#[derive(Clone, Copy)]
+struct VisibleColumns {
+    width: usize,
+    constant: bool,
+}
+
 impl Expr {
     fn depends_only_on(&self, slot: Option<usize>) -> bool {
         match self {
@@ -535,7 +541,33 @@ impl Expr {
         offset: usize,
         columns: &[Type],
     ) -> Result<()> {
-        self.bind_visible(names, aliases, offset, names.len(), columns)
+        self.bind_visible(
+            names,
+            aliases,
+            offset,
+            VisibleColumns {
+                width: names.len(),
+                constant: false,
+            },
+            columns,
+        )
+    }
+    fn bind_input(
+        &mut self,
+        names: &[(Option<String>, String)],
+        columns: &[Type],
+        constant: bool,
+    ) -> Result<()> {
+        self.bind_visible(
+            names,
+            &mut [],
+            0,
+            VisibleColumns {
+                width: names.len(),
+                constant,
+            },
+            columns,
+        )
     }
 
     // Qualified references can also access slots hidden from bare names.
@@ -544,7 +576,7 @@ impl Expr {
         names: &[(Option<String>, String)],
         aliases: &mut [query::SelectAlias],
         offset: usize,
-        visible: usize,
+        visible: VisibleColumns,
         columns: &[Type],
     ) -> Result<()> {
         match self {
@@ -562,7 +594,7 @@ impl Expr {
                     arg.bind_visible(names, aliases, offset, visible, columns)?;
                     function.check(index, arg.ty(columns))?;
                 }
-                function.bind_trunc(args)?;
+                function.bind_trunc(args, visible.constant)?;
             }
             Self::StructCall(function, args, ty) => {
                 for arg in args.iter_mut() {
@@ -654,7 +686,7 @@ impl Expr {
                 let mut slots = names.iter().enumerate().filter(|(i, (q, n))| {
                     n == name
                         && if qualifier.is_none() {
-                            *i < visible
+                            *i < visible.width
                         } else {
                             q == qualifier
                         }
