@@ -261,6 +261,30 @@ fn direct_insert_sorts_exact_keys_before_destination_cast() {
 }
 
 #[test]
+fn mad_preserves_extreme_coefficients_and_interpolates_at_input_scale() {
+    let max = "99999999999999999999999999999999999999";
+    assert_eq!(
+        row(&format!(
+            "select mad(x) from (values ({max}::decimal(38,0)),(-{max}::decimal(38,0))) t(x)"
+        )),
+        [max]
+    );
+    assert_eq!(
+        row(&format!(
+            "select mad(x) from (values ({max}::decimal(38,0)),(-{max}::decimal(38,0)),(-{max}::decimal(38,0))) t(x)"
+        )),
+        ["0"]
+    );
+    assert_eq!(
+        row(
+            "select mad(i::decimal(18,0)), mad(i::decimal(38,0)), mad(i::decimal(39,0))
+         from (values (-10),(-4),(-1),(1)) t(i)"
+        ),
+        ["2", "3", "3"]
+    );
+}
+
+#[test]
 fn grouped_average_only_rewrites_for_a_matching_sum_or_count() {
     let input = "from (values (9007199254740993::decimal(38,0),1),(0,1),(0,1),(null,1)) t(i,g)";
     let native = "3002399751580331.0";

@@ -2605,6 +2605,13 @@ impl Catalog {
                 }
             }
         }
+        for (i, mut agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::Mad(mad)) = &mut agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    row[i] = mad.finish(group).unwrap_or(Value::Null);
+                }
+            }
+        }
         Ok(Table { types, data: out })
     }
 }

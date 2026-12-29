@@ -292,3 +292,42 @@ fn ordered_scalar_endpoints() {
         "select first(i order by i), last(i order by i), any_value(i order by i) from range(0) t(i)"
     ).unwrap().rows, [vec![Null,Null,Null]]);
 }
+
+#[test]
+fn mad_keeps_numeric_precision_and_skips_null_groups() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select k, mad(v), mad(v::float), mad(v::decimal(38,2)), count(v)
+         from (values (1,null),(2,1),(3,3),(2,4),(4,null),(3,null),(2,null)) t(k,v)
+         group by k order by k",
+        )
+        .unwrap();
+    assert_eq!(result.rows[0], [Int(1), Null, Null, Null, BigInt(0)]);
+    assert_eq!(result.rows[1][1..3], [Real(1.5), Float(1.5)]);
+    assert_eq!(result.rows[1][3].to_string(), "1.50");
+    assert_eq!(result.rows[2][3].to_string(), "0.00");
+    assert_eq!(result.rows[3], [Int(4), Null, Null, Null, BigInt(0)]);
+    assert_eq!(
+        db.execute_one("select mad(i), mad(i::decimal(38,0)) from range(0) t(i)")
+            .unwrap()
+            .rows,
+        [vec![Null, Null]]
+    );
+    assert!(db.execute_one("select mad('text') from range(0)").is_err());
+    assert_eq!(db.execute_one(
+        "select mad(v::float), mad(v::double) from (values (16777216),(16777218),(16777220),(16777230)) t(v)"
+    ).unwrap().rows, [vec![Float(3.), Real(2.)]]);
+}
+
+#[test]
+fn mad_orders_both_nan_signs_after_numbers() {
+    for nan in ["'NaN'::double", "-'NaN'::double"] {
+        let result = Session::default()
+            .execute_one(&format!(
+                "select mad(x), mad(x::float) from (values (0::double),(1),(2),(100),({nan})) t(x)"
+            ))
+            .unwrap();
+        assert_eq!(result.rows, [vec![Real(2.), Float(2.)]]);
+    }
+}
