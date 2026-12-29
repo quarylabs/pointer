@@ -263,7 +263,7 @@ Missing or unsupported inputs are not verified SQL errors.
 
 The Rust Parquet decoder materializes all row groups, without pushdown.
 Flat required or optional columns can contain booleans, floats, doubles,
-integers fitting the pilot's INT (signed up to INT64, unsigned 8/16-bit),
+signed INT64 as BIGINT, signed 8/16/32-bit and unsigned 8/16-bit as INT,
 UTF-8 strings or binary blobs. Uncompressed, Snappy and gzip are supported.
 Limits are 2,048 columns, one million cells, 16 MiB per declared uncompressed
 column chunk and 16 MiB total decoded text and binary data. Nested types,
