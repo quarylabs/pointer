@@ -814,6 +814,8 @@ impl Table {
 }
 
 impl Parser {
+    const MAX_QUERY_DEPTH: u8 = 24;
+
     fn aggregate(&mut self) -> Result<Option<Aggregate>> {
         use AggregateKind::*;
         let kind = if self.function("count") {
@@ -1046,7 +1048,7 @@ impl Parser {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
     pub(super) fn query(&mut self, depth: u8) -> Result<Query> {
-        if depth > 24 {
+        if depth > Self::MAX_QUERY_DEPTH {
             return Err("query depth limit".into());
         }
         if self.keyword("show") || self.keyword("describe") || self.keyword("desc") {
@@ -1274,20 +1276,59 @@ impl Parser {
         let mut sources = vec![];
         if self.keyword("from") {
             loop {
-                let first = self.source(depth)?;
-                let mut joins = vec![];
-                while let Some(kind) = self.join_kind()? {
-                    let right = self.source(depth)?;
-                    let condition = self.join_condition(kind)?;
-                    joins.push((kind, right, condition));
-                }
-                sources.push(FromItem { first, joins });
+                sources.push(self.join_chain(depth, false)?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
             }
         }
         Ok(sources)
+    }
+    fn join_chain(&mut self, depth: u8, require_join: bool) -> Result<FromItem> {
+        // Only left-side groups preserve the evaluation order of a flat join chain.
+        let grouped = self.peek() == &Token::LParen
+            && !["select", "from", "values", "show", "describe", "desc"]
+                .iter()
+                .any(|kw| self.at_keyword(1, kw))
+            && !(self.outer_depth > 0
+                && matches!(self.tokens.as_slice().get(1), Some(Token::LParen)));
+        let mut chain = if grouped {
+            if depth >= Self::MAX_QUERY_DEPTH {
+                return Err("query depth limit".into());
+            }
+            self.tokens.next();
+            let previous_depth = std::mem::replace(&mut self.query_depth, depth + 1);
+            let chain = self.join_chain(depth + 1, true)?;
+            self.query_depth = previous_depth;
+            self.expect(Token::RParen)?;
+            chain
+        } else {
+            FromItem {
+                first: self.source(depth)?,
+                joins: vec![],
+            }
+        };
+        let start = chain.joins.len();
+        while let Some(kind) = self.join_kind()? {
+            let right = self.source(depth)?;
+            let condition = self.join_condition(kind)?;
+            chain.joins.push((kind, right, condition));
+        }
+        if require_join && chain.joins.len() == start {
+            return Err("expected join".into());
+        }
+        Ok(chain)
+    }
+    fn series_call(&mut self) -> Option<RangeKind> {
+        let [Token::Word(name), Token::LParen, ..] = self.tokens.as_slice() else {
+            return None;
+        };
+        let kind = [RangeKind::Range, RangeKind::GenerateSeries]
+            .into_iter()
+            .find(|kind| name.value.eq_ignore_ascii_case(kind.name()))?;
+        self.tokens.next();
+        self.tokens.next();
+        Some(kind)
     }
     fn source(&mut self, depth: u8) -> Result<Source> {
         let relation = if self.eat(Token::LParen) {
@@ -1297,10 +1338,7 @@ impl Parser {
         } else if self.function("pragma_database_size") {
             self.expect(Token::RParen)?;
             Relation::DatabaseSize
-        } else if let Some(kind) = [RangeKind::Range, RangeKind::GenerateSeries]
-            .into_iter()
-            .find(|kind| self.function(kind.name()))
-        {
+        } else if let Some(kind) = self.series_call() {
             let mut args = vec![self.expr(0, 0)?];
             while args.len() < 3 && self.eat(Token::Comma) {
                 args.push(self.expr(0, 0)?);

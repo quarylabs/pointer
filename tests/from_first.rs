@@ -1,4 +1,4 @@
-use pointer::Session;
+use pointer::{Session, Value::Int};
 
 #[test]
 fn from_first_matches_select_first() {
@@ -41,5 +41,102 @@ fn from_first_requires_one_source_list_and_a_complete_projection() {
         "from range(1) select missing",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn replay_quoted_series_and_grouped_joins() {
+    let mut db = Session::default();
+    db.execute("create table u(i int); insert into u values (6); create table t(i int)")
+        .unwrap();
+    for source in [
+        r#"SELECT 1 FROM "range"(1)"#,
+        r#"SELECT i FROM ("range"(1) CROSS JOIN (SELECT i FROM u) AS d)"#,
+    ] {
+        for suffix in ["", " returning i"] {
+            let insert = format!("insert into t(i) {source}{suffix}");
+            let direct = db.execute_one(&insert).unwrap();
+            db.execute_one(&format!("prepare p as {insert}")).unwrap();
+            assert_eq!(db.execute_one("execute p").unwrap().rows, direct.rows);
+        }
+    }
+    assert_eq!(
+        db.execute_one("select distinct i from t order by i")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(6)]]
+    );
+}
+
+#[test]
+fn series_names_and_left_groups_preserve_source_semantics() {
+    let mut db = Session::default();
+    db.execute("create table u(i int); insert into u values (6)")
+        .unwrap();
+    for (source, plain) in [
+        (r#""RaNgE"(3) r(x)"#, "range(3) r(x)"),
+        (
+            r#""generate_series"(1, 3) g(x)"#,
+            "generate_series(1, 3) g(x)",
+        ),
+        (
+            "(u cross join range(2) r(x)) left join range(1) s(y) on x=y",
+            "u cross join range(2) r(x) left join range(1) s(y) on x=y",
+        ),
+    ] {
+        let a = db
+            .execute_one(&format!("from {source} order by all"))
+            .unwrap();
+        let b = db
+            .execute_one(&format!("from {plain} order by all"))
+            .unwrap();
+        assert_eq!(a.names, b.names);
+        assert_eq!(a.rows, b.rows);
+    }
+    db.execute_one(r#"create table "range"(i int)"#).unwrap();
+    db.execute_one(r#"select i from "range""#).unwrap();
+    db.execute_one("select i from range").unwrap();
+    db.execute_one("select 1 in (select * from ((select 1) union all select 2) q)")
+        .unwrap();
+}
+
+#[test]
+fn invalid_sources_do_not_replace_a_prepared_statement() {
+    let mut db = Session::default();
+    db.execute_one("create table u(i int)").unwrap();
+    db.execute_one("prepare p as select 7").unwrap();
+    for sql in [
+        r#"from ("range"(1))"#,
+        "from (u cross join range(1)",
+        "from (u cross join )",
+        r#"from "range"()"#,
+        r#"from "ran ge"(1)"#,
+        "from ((u cross join range(1)))",
+        "from u cross join (range(1) cross join range(1))",
+        "from (u cross join range(1)) as g",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+        assert!(
+            db.execute_one(&format!("prepare p as select * {sql}"))
+                .is_err(),
+            "{sql}"
+        );
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(7)]]);
+    }
+}
+
+#[test]
+fn left_groups_share_the_query_depth_limit() {
+    let mut db = Session::default();
+    let mut source = "range(1) a".to_string();
+    for i in 0..24 {
+        source = format!("({source} cross join range(1) r{i})");
+    }
+    db.execute_one(&format!("from {source}")).unwrap();
+    for sql in [
+        format!("from ({source} cross join range(1) b)"),
+        format!("from (select * from {source}) d"),
+    ] {
+        assert_eq!(db.execute_one(&sql).unwrap_err(), "query depth limit");
     }
 }
