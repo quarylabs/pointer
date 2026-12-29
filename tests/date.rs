@@ -212,3 +212,49 @@ fn calendar_calls_bind_visible_aliases() {
         ["1970-01-01"]
     );
 }
+
+#[test]
+fn date_cast_validates_unpadded_clocks_and_utc_suffixes() {
+    for clock in [
+        "1:00:00",
+        "12:00:00Z",
+        "1:2:3.456Z",
+        "1:2 Z",
+        "0000000001:02",
+        "24:00:00Z",
+        "1:",
+        "1:2:",
+        "1:2:3.Z",
+    ] {
+        let sql = format!("select '2000-01-01 {clock}'::date");
+        assert_eq!(row(&sql), ["2000-01-01"], "{clock}");
+    }
+    for clock in [
+        "1::3",
+        ":00:00",
+        "00000000001:00",
+        "1:002",
+        "1:2:003",
+        "25:00Z",
+        "1:60:00Z",
+        "1:00:60Z",
+        "24:00:00.1Z",
+        "12:00:00ZZ",
+        "12:00:00Zx",
+        "12:00:00z",
+        "1:2:.3Z",
+    ] {
+        let text = format!("2000-01-01 {clock}");
+        assert_eq!(
+            row(&format!("select try_cast('{text}' as date)")),
+            ["NULL"],
+            "{clock}"
+        );
+        assert!(
+            Session::default()
+                .execute_one(&format!("select '{text}'::date"))
+                .is_err(),
+            "{clock}"
+        );
+    }
+}

@@ -205,6 +205,38 @@ fn zone_names_preserve_local_time_and_offsets_require_two_digits() {
 }
 
 #[test]
+fn union_validates_date_clocks_before_widening_to_midnight() {
+    for clock in ["1:00:00", "12:00:00Z", "1:2 Z", "24:00:00Z"] {
+        let sql = format!(
+            "select max(d) from (values (date 'epoch'), ('2000-01-01 {clock}')
+             union all select timestamp 'epoch') t(d)"
+        );
+        assert_eq!(row(&sql), ["2000-01-01 00:00:00"], "{clock}");
+    }
+}
+
+#[test]
+fn union_resolves_strings_at_the_final_values_precision() {
+    let values = "values (date 'epoch'), ('1970-01-02 12:34:56')";
+    let mut db = Session::default();
+    db.execute_one("create table t(x timestamp)").unwrap();
+    for (suffix, expected) in [
+        ("", "1970-01-02 12:34:56"),
+        (" union all select timestamp 'epoch'", "1970-01-02 00:00:00"),
+        (
+            ", (timestamp 'epoch') union all select timestamp 'epoch'",
+            "1970-01-02 12:34:56",
+        ),
+    ] {
+        db.execute_one(&format!("insert into t {values}{suffix}"))
+            .unwrap();
+        let out = db.execute_one("select max(x) from t").unwrap();
+        assert_eq!(out.rows[0][0].to_string(), expected);
+        db.execute_one("delete from t").unwrap();
+    }
+}
+
+#[test]
 fn union_promotes_dates_before_destination_casts() {
     let mut db = Session::default();
     db.execute_one("create table t(s varchar)").unwrap();

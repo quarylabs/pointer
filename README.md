@@ -161,8 +161,11 @@ Adding or subtracting INTEGER days checks the finite range; subtracting dates
 returns BIGINT days. MAKE_DATE, LAST_DAY, ISFINITE, ISINF, EXTRACT and
 constant-unit DATE_PART support calendar queries, including ISO weeks.
 DATE_DIFF counts year, quarter and month boundaries, whole weeks, or fixed
-units from days through microseconds. A text cast can include a local clock
-(HH:MM[:SS[.fraction]]). TIMESTAMP (alias DATETIME) stores signed microseconds
+units from days through microseconds. DATE casts validate an optional clock
+(e.g. 1:00:00 or 12:00:00Z) and retain the written day. Numeric offsets and
+named zones aren't supported for DATE.
+
+TIMESTAMP (alias DATETIME) stores signed microseconds
 from the Unix epoch. Excess fractional digits round to nearest, ties to even.
 The local clock is preserved for accepted zone suffixes such as Z or +05:30.
 DATE converts to midnight; converting back drops the time. Calendar functions
