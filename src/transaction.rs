@@ -333,6 +333,7 @@ impl Session {
                 // A write may target a later catalog. Route it before choosing
                 // the transaction writer, using the same order as reads.
                 dest = name
+                    .clone()
                     .bind_path(&path, |db, key| match &self.transaction {
                         Some(tx) if db == selected => tx.active.working.tables.contains_key(key),
                         Some(tx) => tx.others[db].1.working.tables.contains_key(key),
@@ -404,6 +405,45 @@ impl Session {
         }
         evaluate(&mut tx.active.working, Some(&mut tx.pending))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_path_write_rebinds_against_the_statement_snapshot() {
+    let mut db = Session::default();
+    db.execute(
+        "attach ':memory:' as d; create schema d.first_s;
+        create table d.main.t as select 1 i;
+        set search_path='main,d.first_s,d.main'",
+    )
+    .unwrap();
+    let Command::Sql(action, _, _, _, prefixes) = db
+        .commands("insert into t select * from t")
+        .unwrap()
+        .pop()
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Action::Statement(mut stmt) = *action else {
+        panic!()
+    };
+    let scope = db
+        .resolve_catalogs(prefixes, stmt.target(), None, true, false)
+        .unwrap();
+    db.connect()
+        .execute_one("create table d.first_s.t as select 2 i")
+        .unwrap();
+    db.with_catalog(false, scope, |catalog, pending| catalog.run(stmt, pending))
+        .unwrap();
+    assert_eq!(
+        db.execute_one("from d.main.t").unwrap().rows,
+        [[crate::Value::Int(1)]]
+    );
+    assert_eq!(
+        db.execute_one("from d.first_s.t").unwrap().rows,
+        vec![vec![crate::Value::Int(2)]; 2]
+    );
 }
 
 #[cfg(test)]

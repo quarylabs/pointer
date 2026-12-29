@@ -1753,8 +1753,12 @@ impl Catalog {
         mut pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
         let create = matches!(stmt, Statement::Create(..) | Statement::CreateAs(..));
-        if let Some(name) = stmt.target() {
-            self.bind_schema(name, create);
+        // Routing precedes snapshot acquisition. Bind again alongside the
+        // sources, and never write through a different catalog's snapshot.
+        if let Some(name) = stmt.target()
+            && !std::ptr::eq(self.bind_schema(name, create), self)
+        {
+            return Err("catalog changed during search path resolution".into());
         }
         if let Some(slot) = &mut pending
             && let Some(mut batch) = slot.take()
