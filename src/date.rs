@@ -930,7 +930,11 @@ impl Fields {
 }
 
 impl Calendar {
-    pub(super) fn bind_trunc(&mut self, args: &mut Vec<Expr>, constant_row: bool) -> Result<()> {
+    pub(super) fn bind_trunc(
+        &mut self,
+        args: &mut Vec<Expr>,
+        names: &[super::Binding],
+    ) -> Result<()> {
         let Self::Trunc(unit) = self else {
             return Ok(());
         };
@@ -949,7 +953,7 @@ impl Calendar {
         {
             *unit = TruncUnit::Literal(Part::trunc_unit(name)?.ok_or(Part::UNSUPPORTED_TRUNC)?);
             args.pop();
-        } else if constant_row && args.len() == 2 {
+        } else if args.len() == 2 && !names.is_empty() && names.iter().all(|b| b.constant) {
             // Keep slots for grouping checks and defer validation until a row survives WHERE.
             *unit = TruncUnit::ConstantRow;
         }

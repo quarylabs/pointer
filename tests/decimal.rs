@@ -194,3 +194,34 @@ fn described_defaults_preserve_decimal_literal_precision() {
     assert_eq!(defaults, ["decimal_division(1, 3.)", "002.30", ".5"]);
     assert_eq!(row(&format!("select {}", defaults[0])), ["0.333333"]);
 }
+
+#[test]
+fn decimal_average_and_mixed_between_use_double() {
+    assert_eq!(
+        row("select avg(x) from (values (1.5),(1.5),(3.0)) t(x)"),
+        ["2.0"]
+    );
+    assert_eq!(
+        row("select 9007199254740993.0 between 0e0 and 9007199254740992"),
+        ["true"]
+    );
+}
+
+#[test]
+fn decimal_average_accumulates_before_rounding() {
+    assert_eq!(
+        row("select avg(x) from (values (9007199254740992.0),(1.0),(-9007199254740992.0)) t(x)"),
+        ["0.3333333333333333"]
+    );
+}
+
+#[test]
+fn decimal_between_uses_float_bounds_at_single_precision() {
+    assert_eq!(
+        row(
+            "select 16777217.0000000001 between 0::float and 16777216.9999999999,
+                        16777216.1 between 0::float and 16777216.0"
+        ),
+        ["false", "true"]
+    );
+}
