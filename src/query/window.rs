@@ -90,7 +90,13 @@ impl Qualify {
     // Its order keys must bind but need not be evaluated when no row data escapes.
     pub(super) fn only_first_rank(&self, items: &[super::Item], source: &super::Source) -> bool {
         use super::{Item, Relation, Term};
-        let [Item::Window(window, Some(alias))] = items else {
+        let mut outputs = items
+            .iter()
+            .filter(|item| !matches!(item, Item::Expression(Expr::Literal(_), _)));
+        let Some(Item::Window(window, Some(alias))) = outputs.next() else {
+            return false;
+        };
+        if outputs.next().is_some() {
             return false;
         };
         let Relation::Derived(query) = &source.relation else {
@@ -99,7 +105,11 @@ impl Qualify {
         let [Term::Select { items, .. }] = query.terms.as_slice() else {
             return false;
         };
-        if !matches!(window.function, Function::RowNumber)
+        if query
+            .inputs
+            .iter()
+            .any(super::membership::Input::is_membership)
+            || !matches!(window.function, Function::RowNumber)
             || window.partition_len != 0
             || !window
                 .keys

@@ -769,3 +769,41 @@ fn invalid_set_pagination_does_not_cancel_a_preceding_commit() {
         }
     }
 }
+
+#[test]
+fn scalar_filter_conjunctions_skip_only_folded_projections() {
+    let mut db = Session::default();
+    for condition in [
+        "(select false) and true",
+        "(select false) and (select true)",
+        "(select true) and (select false)",
+        "(select false limit 1)",
+    ] {
+        let sql = format!("select (select 'bad'::int) where {condition}");
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+        assert!(
+            db.execute_one(&sql.replace("'bad'::int", "missing"))
+                .is_err()
+        );
+    }
+    for condition in [
+        "(select false limit 0)",
+        "(select false limit 2)",
+        "(select true) and true",
+    ] {
+        let sql = format!("select (select 'bad'::int) where {condition}");
+        assert_eq!(db.execute_one(&sql).unwrap_err(), "invalid numeric cast");
+    }
+}
+
+#[test]
+fn first_rank_allows_literals_but_retains_membership_inputs() {
+    let mut db = Session::default();
+    let sql = "select 7,row_number() over(order by i) r from (select (select 'bad'::int) as i) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(7), Int(1)]]);
+    assert!(db.execute_one(&sql.replace("7,", "i,")).is_err());
+    assert!(
+        db.execute_one(&sql.replace("(select 'bad'", "1 in (select 'bad'"))
+            .is_err()
+    );
+}

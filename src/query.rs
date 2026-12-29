@@ -1192,15 +1192,12 @@ impl Parser {
                 // Evaluate a scalar WHERE input before SELECT inputs. A folded
                 // false predicate skips this term's projections, not its siblings.
                 let predicate = &self.inputs[filter_start..filter_end];
-                let scalar_filter = matches!(filter, Some(Expr::Scalar(_)))
-                    && matches!(predicate, [input] if input.is_scalar());
-                let empty = if scalar_filter {
-                    predicate[0]
-                        .inline_projection()
-                        .and_then(Expr::constant_filter)
-                } else {
-                    filter.as_ref().and_then(Expr::constant_filter)
-                };
+                let scalar_filter = !predicate.is_empty()
+                    && predicate.iter().all(membership::Input::is_scalar)
+                    && matches!(filter, Some(Expr::Scalar(_) | Expr::And(..)));
+                let empty = filter
+                    .as_ref()
+                    .and_then(|expr| membership::Input::folded_predicate(expr, predicate));
                 if empty == Some(false)
                     && (group.is_some()
                         || !items.iter().any(|item| matches!(item, Item::Aggregate(..))))
@@ -1210,7 +1207,8 @@ impl Parser {
                     }
                 }
                 if scalar_filter {
-                    self.inputs[projection_start..=filter_start].rotate_right(1);
+                    self.inputs[projection_start..filter_end]
+                        .rotate_right(filter_end - filter_start);
                 }
                 terms.push(Term::Select {
                     distinct,

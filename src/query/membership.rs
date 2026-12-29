@@ -64,12 +64,42 @@ impl Input {
         matches!(self.target, Target::Scalar(_))
     }
 
-    pub(super) fn inline_projection(&self) -> Option<&Expr> {
+    pub(super) fn is_membership(&self) -> bool {
+        matches!(self.target, Target::Membership(_))
+    }
+
+    pub(super) fn folded_predicate(expr: &Expr, inputs: &[Self]) -> Option<bool> {
+        match expr {
+            Expr::And(l, r) => match (
+                Self::folded_predicate(l, inputs),
+                Self::folded_predicate(r, inputs),
+            ) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            Expr::Scalar(cell) => inputs
+                .iter()
+                .find(|i| matches!(&i.target, Target::Scalar(c) if Arc::ptr_eq(c, cell)))?
+                .inline_projection()?
+                .constant_filter(),
+            _ => expr.constant_filter(),
+        }
+    }
+
+    fn inline_projection(&self) -> Option<&Expr> {
         use super::{Item, Term};
         let q = &self.query;
         if self.is_scalar()
             && q.order.is_empty()
             && q.offset.is_none()
+            && match &q.limit {
+                None | Some(super::RowCount::Literal(1)) => true,
+                Some(super::RowCount::Expression(x)) if x.literal_expression() => {
+                    x.eval(&[]).is_ok_and(|v| v.integer() == Some(1))
+                }
+                _ => false,
+            }
             && let [
                 Term::Select {
                     distinct: false,
