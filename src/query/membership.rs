@@ -1,4 +1,5 @@
 use super::{Catalog, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 type QueryResult = Arc<OnceLock<super::Table>>;
@@ -28,8 +29,65 @@ enum Candidates {
 
 struct RowKeys {
     types: Vec<Type>,
-    complete: HashSet<Vec<GroupKey>>,
-    partial: Vec<Vec<GroupKey>>,
+    complete: RowIndex,
+    partial: HashMap<Vec<usize>, RowIndex>,
+}
+
+// Each index contains only the non-NULL columns shared by one RHS pattern.
+#[derive(Default)]
+struct RowIndex {
+    keys: HashSet<Vec<GroupKey>>,
+    postings: OnceLock<Vec<HashMap<GroupKey, Vec<usize>>>>,
+}
+
+fn present(key: &[GroupKey]) -> Vec<usize> {
+    key.iter()
+        .enumerate()
+        .filter_map(|(i, v)| (*v != GroupKey::Null).then_some(i))
+        .collect()
+}
+
+fn project(key: &[GroupKey], columns: &[usize]) -> Vec<GroupKey> {
+    columns.iter().map(|&i| key[i].clone()).collect()
+}
+
+impl RowIndex {
+    fn compatible(&self, probe: &[GroupKey]) -> bool {
+        if self.keys.is_empty() {
+            return false;
+        }
+        if !probe.contains(&GroupKey::Null) {
+            return self.keys.contains(probe);
+        }
+        if probe.iter().all(|v| *v == GroupKey::Null) {
+            return true;
+        }
+        // Only nullable probes need subset lookups. Index each field once
+        // rather than materializing every possible subset of a wide key.
+        let postings = self.postings.get_or_init(|| {
+            let mut columns = vec![HashMap::<_, Vec<usize>>::new(); probe.len()];
+            for (id, key) in self.keys.iter().enumerate() {
+                for (column, value) in columns.iter_mut().zip(key) {
+                    column.entry(value.clone()).or_default().push(id);
+                }
+            }
+            columns
+        });
+        let mut matches = Vec::new();
+        for (value, column) in probe.iter().zip(postings) {
+            if *value != GroupKey::Null {
+                let Some(ids) = column.get(value) else {
+                    return false;
+                };
+                matches.push(ids);
+            }
+        }
+        // IDs are appended in order. Intersect starting with the rarest value.
+        matches.sort_unstable_by_key(|ids| ids.len());
+        matches[0]
+            .iter()
+            .any(|id| matches[1..].iter().all(|ids| ids.binary_search(id).is_ok()))
+    }
 }
 
 pub(crate) struct Predicate {
@@ -233,18 +291,20 @@ impl RowKeys {
             .zip(&table.types)
             .map(|(field, &other)| query_type(field, columns, other))
             .collect::<Result<Vec<_>>>()?;
-        let mut complete = HashSet::new();
-        let mut partial = vec![];
+        let mut complete = RowIndex::default();
+        let mut partial = HashMap::<_, RowIndex>::new();
         for row in &table.data.rows {
-            let key = row
+            let mut key = row
                 .iter()
                 .zip(&types)
                 .map(|(v, &ty)| Ok(GroupKey::new(&coerce(v.clone(), ty)?)))
                 .collect::<Result<Vec<_>>>()?;
             if key.contains(&GroupKey::Null) {
-                partial.push(key);
+                let columns = present(&key);
+                key.retain(|v| *v != GroupKey::Null);
+                partial.entry(columns).or_default().keys.insert(key);
             } else {
-                complete.insert(key);
+                complete.keys.insert(key);
             }
         }
         Ok(Self {
@@ -260,18 +320,17 @@ impl RowKeys {
             .zip(&self.types)
             .map(|(field, &ty)| Ok(GroupKey::new(&coerce(field.eval(row)?, ty)?)))
             .collect::<Result<Vec<_>>>()?;
-        let has_null = probe.contains(&GroupKey::Null);
-        if !has_null && self.complete.contains(&probe) {
-            return Ok(Value::Bool(!negated));
+        if self.complete.compatible(&probe) {
+            return Ok(if probe.contains(&GroupKey::Null) {
+                Value::Null
+            } else {
+                Value::Bool(!negated)
+            });
         }
-        // A NULL comparison yields unknown only if no other field rules out that row.
-        let compatible = |key: &Vec<GroupKey>| {
-            probe
-                .iter()
-                .zip(key)
-                .all(|(a, b)| *a == GroupKey::Null || *b == GroupKey::Null || a == b)
-        };
-        if self.partial.iter().any(compatible) || (has_null && self.complete.iter().any(compatible))
+        if self
+            .partial
+            .iter()
+            .any(|(columns, index)| index.compatible(&project(&probe, columns)))
         {
             Ok(Value::Null)
         } else {

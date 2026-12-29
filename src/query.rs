@@ -21,7 +21,7 @@ pub(super) struct SelectAlias {
     pub(super) used: bool,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 enum GroupKey {
     Null,
     Bool(bool),

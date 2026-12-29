@@ -154,6 +154,45 @@ fn row_subqueries_only_propagate_null_for_compatible_rows() {
 }
 
 #[test]
+fn nullable_probes_require_the_same_candidate_for_every_known_field() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select (a,b,c,d) in (values (1,2,3,4),(2,3,4,5),(1,3,5,null),(2,2,4,null))
+         from (values (1,null,4,4),(1,null,3,4),(1,null,5,9),
+                      (1,2,null,9),(1,3,5,9),(2,3,4,5)) t(a,b,c,d)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Bool(false)],
+            vec![Null],
+            vec![Null],
+            vec![Bool(false)],
+            vec![Null],
+            vec![Bool(true)]
+        ]
+    );
+}
+
+#[test]
+fn disjoint_nullable_rows_are_decisively_unequal() {
+    let mut db = Session::default();
+    for (probe, candidate) in [
+        ("i,1", "j+10000,null::int"),
+        ("i,null::int", "j+10000,1"),
+        ("i,null::int,2", "j+10000,1,null::int"),
+    ] {
+        let sql = format!(
+            "select count(*) from range(10000) l(i)
+             where ({probe}) not in (select {candidate} from range(10000) r(j))"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![BigInt(10000)]]);
+    }
+}
+
+#[test]
 fn row_subqueries_bind_each_field_and_check_width_before_lookup() {
     let mut db = Session::default();
     assert_eq!(
