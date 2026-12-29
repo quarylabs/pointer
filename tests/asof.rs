@@ -121,6 +121,49 @@ fn conditional_keys_after_full_join_using() {
 }
 
 #[test]
+fn existence_checks_residuals_even_when_the_nearest_row_fails() {
+    for (kind, expected) in [
+        ("semi", vec![vec![Int(5), Int(1)]; 2]),
+        (
+            "anti",
+            vec![
+                vec![Int(3), Int(1)],
+                vec![Int(5), Int(2)],
+                vec![Null, Int(1)],
+            ],
+        ),
+    ] {
+        let sql = format!(
+            "select * from (values (5,1),(5,1),(3,1),(5,2),(null,1)) l(x,k)
+             asof {kind} join (values (5,1,0),(4,1,5),(4,1,6),(3,1,null),
+                                      (null,2,9),(6,2,9)) r(y,g,v)
+             on k=g and y<=x and x+v>8 order by 1,2"
+        );
+        let result = Session::default().execute_one(&sql).unwrap();
+        assert_eq!(result.names, ["x", "k"]);
+        assert_eq!(result.rows, expected);
+    }
+}
+
+#[test]
+fn existence_binds_both_inputs_but_exposes_only_the_left() {
+    for kind in ["semi", "anti"] {
+        let sql = format!(
+            "select * from (select 1 as x) l
+             asof {kind} join (select 1 as y limit 0) r on x > y"
+        );
+        let mut db = Session::default();
+        let result = db.execute_one(&sql).unwrap();
+        assert_eq!(result.names, ["x"]);
+        assert_eq!(result.rows, vec![vec![Int(1)]; usize::from(kind == "anti")]);
+        assert!(db.execute_one(&sql.replace('*', "r.y")).is_err());
+        for invalid in ["x = y", "x > y and x < y", "x > y and missing"] {
+            assert!(db.execute_one(&sql.replace("x > y", invalid)).is_err());
+        }
+    }
+}
+
+#[test]
 fn require_one_cross_input_ordering_even_without_rows() {
     for condition in ["x = y", "x > 0 and y <= 1", "x + y < 1", "x > y and y < x"] {
         let sql = format!(

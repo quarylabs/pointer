@@ -566,12 +566,23 @@ enum Join {
     Cross,
     AsofInner,
     AsofLeft,
+    AsofSemi,
+    AsofAnti,
     Inner,
     Left,
     Right,
     Full,
     Semi,
     Anti,
+}
+
+impl Join {
+    fn is_asof(self) -> bool {
+        matches!(
+            self,
+            Self::AsofInner | Self::AsofLeft | Self::AsofSemi | Self::AsofAnti
+        )
+    }
 }
 
 struct AsofKey<'a> {
@@ -660,11 +671,12 @@ impl<'a> AsofKey<'a> {
         Ok(true)
     }
 
-    fn nearest<'r>(
+    fn find_match<'r>(
         &self,
         left: &mut super::Row,
         right: &'r [super::Row],
         keys: &mut [Option<Value>],
+        existence: bool,
     ) -> Result<Option<&'r super::Row>> {
         fn cached<'a>(
             slot: &'a mut Option<Value>,
@@ -689,6 +701,10 @@ impl<'a> AsofKey<'a> {
                 if bound.clone().binary(&self.op, candidate.clone())? == Value::Bool(true)
                     && Self::matches(&self.after, left)?
                 {
+                    if existence {
+                        left.truncate(width);
+                        return Ok(Some(row));
+                    }
                     let better = match best {
                         None => true,
                         Some((current, _)) => candidate.compare(current)? == self.prefer,
@@ -723,7 +739,10 @@ impl Input<'_> {
         let left_width = self.columns.len();
         let right_width = right.columns.len();
         let left_names = self.names.len();
-        let existence = matches!(kind, Join::Semi | Join::Anti);
+        let existence = matches!(
+            kind,
+            Join::Semi | Join::Anti | Join::AsofSemi | Join::AsofAnti
+        );
         let mut predicates = vec![];
         let mut coalesce = vec![];
         self.columns.extend_from_slice(&right.columns);
@@ -767,7 +786,7 @@ impl Input<'_> {
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
-        if matches!(kind, Join::AsofInner | Join::AsofLeft) {
+        if kind.is_asof() {
             let predicate = predicates.first().ok_or("ASOF requires ON")?;
             let key = AsofKey::bind(predicate, left_width)?;
             if self.rows.is_empty() {
@@ -776,12 +795,12 @@ impl Input<'_> {
             let mut keys = vec![None; right.rows.len()];
             let mut rows = vec![];
             for mut left in std::mem::take(&mut self.rows).into_owned() {
-                if let Some(r) = key.nearest(&mut left, &right.rows, &mut keys)? {
-                    left.extend_from_slice(r);
-                } else if kind == Join::AsofLeft {
-                    left.resize(left_width + right_width, Value::Null);
-                } else {
-                    continue;
+                let hit = key.find_match(&mut left, &right.rows, &mut keys, existence)?;
+                match (kind, hit) {
+                    (Join::AsofSemi, Some(_)) | (Join::AsofAnti, None) => (),
+                    (Join::AsofInner | Join::AsofLeft, Some(r)) => left.extend_from_slice(r),
+                    (Join::AsofLeft, None) => left.resize(left_width + right_width, Value::Null),
+                    _ => continue,
                 }
                 rows.push(left);
             }
@@ -1380,7 +1399,7 @@ impl Parser {
     fn join_condition(&mut self, kind: Join) -> Result<Condition> {
         Ok(if kind == Join::Cross {
             Condition::Cross
-        } else if !matches!(kind, Join::AsofInner | Join::AsofLeft) && self.keyword("using") {
+        } else if !kind.is_asof() && self.keyword("using") {
             self.expect(Token::LParen)?;
             let mut keys = vec![];
             let mut seen = HashSet::new();
@@ -1405,6 +1424,10 @@ impl Parser {
             let kind = if self.keyword("left") {
                 self.keyword("outer");
                 Join::AsofLeft
+            } else if self.keyword("semi") {
+                Join::AsofSemi
+            } else if self.keyword("anti") {
+                Join::AsofAnti
             } else {
                 self.keyword("inner");
                 Join::AsofInner
