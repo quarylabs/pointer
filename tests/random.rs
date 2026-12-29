@@ -98,3 +98,19 @@ fn invalid_calls_do_not_reset_the_stream() {
         [vec![Real(0.31631418908424774)]]
     );
 }
+
+#[test]
+fn qualify_cannot_re_evaluate_a_volatile_alias() {
+    let mut db = Session::default();
+    for expr in [
+        "random()",
+        "abs(random())",
+        "if(true, random(), 0)",
+        "setseed(0)",
+    ] {
+        let sql = format!("select {expr} r, row_number() over() from range(10) qualify r<0.5");
+        assert!(db.execute_one(&sql).unwrap_err().contains("side effects"));
+    }
+    db.execute_one("select random() r, row_number() over() n from range(10) qualify n=1")
+        .unwrap();
+}

@@ -347,25 +347,36 @@ enum Expr {
 }
 impl Expr {
     fn depends_only_on(&self, slot: usize) -> bool {
-        match self {
-            Self::Case(case) => case.depends_only_on(slot),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().all(|arg| arg.depends_only_on(slot))
-            }
-            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
+        self.all_nodes(&|node| match node {
             Self::Slot(i) => *i == slot,
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::Random(_) => true,
-            Self::SetSeed(_, seed) => seed.depends_only_on(slot),
+            _ => true,
+        })
+    }
+
+    fn is_volatile(&self) -> bool {
+        !self.all_nodes(&|node| !matches!(node, Self::Random(_) | Self::SetSeed(..)))
+    }
+
+    fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        if !check(self) {
+            return false;
+        }
+        match self {
+            Self::Case(case) => case.all_nodes(check),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
+            Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
+            Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Column(..) | Self::Slot(_) | Self::Random(_) => true,
+            Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(slot)
+                x.all_nodes(check)
             }
-            Self::In(p) => p.depends_only_on(slot),
-            Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
+            Self::In(p) => p.all_nodes(check),
+            Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
+                l.all_nodes(check) && r.all_nodes(check)
             }
         }
     }
@@ -422,6 +433,9 @@ impl Expr {
                         .ok_or_else(|| format!("unknown column {name}"))?;
                     if matches.next().is_some() {
                         return Err(format!("ambiguous alias {name}"));
+                    }
+                    if alias.volatile {
+                        return Err(format!("alias {name} has side effects"));
                     }
                     alias.used = true;
                     input_width + alias.slot
