@@ -135,10 +135,39 @@ impl Parser {
 }
 
 type Record = Vec<Option<String>>;
+const DELIMITERS: [char; 4] = [',', ';', '|', '\t'];
 
 impl Scan {
     fn records(&self, input: &str) -> Result<(usize, Vec<Record>)> {
-        let mut delim = self.delimiter;
+        let result = self.scan_records(input, None);
+        // A single-field preamble can mislead first-record detection. Require
+        // two consistent multi-column records before accepting another dialect.
+        if result.is_err()
+            && self.delimiter.is_none()
+            && self.header != Some(true)
+            && self.skip == 0
+            && self.columns.is_empty()
+        {
+            for candidate in DELIMITERS {
+                if self.separator(candidate, None)
+                    && let Ok((0, rows)) = self.scan_records(input, Some(candidate))
+                    && rows.len() >= 2
+                    && rows[0].len() > 1
+                {
+                    return Ok((0, rows));
+                }
+            }
+        }
+        result
+    }
+
+    fn scan_records(
+        &self,
+        input: &str,
+        preamble_delim: Option<char>,
+    ) -> Result<(usize, Vec<Record>)> {
+        let mut delim = preamble_delim.or(self.delimiter);
+        let mut preamble = preamble_delim.is_some();
         let mut leading_blanks = 0;
         let mut chars = input.chars().peekable();
         let mut records: Vec<Record> = Vec::new();
@@ -152,10 +181,9 @@ impl Scan {
                     return Err("CSV field limit".into());
                 }
                 let mut value = String::new();
-                if delim != Some(' ') && self.quote != Some(' ') {
-                    while chars.next_if_eq(&' ').is_some() {
-                        value.push(' ');
-                    }
+                if delim != Some(' ') && self.quote != Some(' ') && chars.next_if_eq(&' ').is_some()
+                {
+                    value.push(' ');
                 }
                 let quoted = chars.next_if(|&c| Some(c) == self.quote).is_some();
                 if quoted {
@@ -211,9 +239,14 @@ impl Scan {
             }
             if !blank && delim.is_none() {
                 // A single-field first record still fixes the dialect for later rows.
-                delim = [',', ';', '|', '\t']
-                    .into_iter()
-                    .find(|&c| self.separator(c, None));
+                delim = DELIMITERS.into_iter().find(|&c| self.separator(c, None));
+            }
+            if preamble {
+                preamble = false;
+                if blank || row.len() != 1 {
+                    return Err("expected single-field CSV preamble".into());
+                }
+                continue;
             }
             if !blank || self.columns.len() == 1 || records.first().is_some_and(|r| r.len() == 1) {
                 if records
@@ -234,11 +267,7 @@ impl Scan {
     fn separator(&self, c: char, delim: Option<char>) -> bool {
         match delim {
             Some(d) => c == d,
-            None => {
-                matches!(c, ',' | ';' | '|' | '\t')
-                    && Some(c) != self.quote
-                    && Some(c) != self.escape
-            }
+            None => DELIMITERS.contains(&c) && Some(c) != self.quote && Some(c) != self.escape,
         }
     }
 

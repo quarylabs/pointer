@@ -250,9 +250,14 @@ quotes. Embedded line breaks are preserved. To require one record ending
 set `new_line` to `\n`, `\r` or `\r\n`. Other options are `header`, `delim`
 (`sep`, `delimiter`), `skip` (physical lines), `nullstr`, `allow_quoted_nulls`,
 `all_varchar`, `columns={'id':'int','name':'varchar'}` and `auto_detect`.
-Detection is approximate: first unquoted comma, semicolon, pipe or tab
-on the first nonempty line, an all-text/null first row as header, then
-whole-column INT, DOUBLE, BOOLEAN or VARCHAR inference. Wider integers
+Detection starts with the first unquoted comma, semicolon, pipe or tab
+in the first nonempty record. At most one space can precede an opening
+quote. If scanning fails without a specified delimiter, schema, positive
+skip or forced header, detection can recognize a single-field preamble
+followed by at least two consistent multi-column records. This is not
+DuckDB's full dialect search. Header inference treats an all-text/null
+first row as a header, followed by whole-column INT, DOUBLE, BOOLEAN
+or VARCHAR inference. Wider integers
 and dates remain text. Use explicit options for ambiguous inputs.
 
 The scorer inventories every .test and .test_slow recursively and checks the

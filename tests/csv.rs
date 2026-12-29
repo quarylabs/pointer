@@ -6,14 +6,33 @@ fn csv(text: &'static str) -> Session {
 
 #[test]
 fn custom_quotes_drive_detection_and_null_handling() {
-    let mut db = csv("  'a;''b,\r\nc'  |'NA'\r'd'|NA\r\n");
-    let out = db.execute_one("from read_csv_auto('test', header=false, quote='''', nullstr='NA', allow_quoted_nulls=false)").unwrap();
+    let sql = "from read_csv_auto('test', header=false, quote='''', nullstr='NA', allow_quoted_nulls=false)";
+    for (input, first) in [
+        ("  'a;''b,\r\nc'  |'NA'\r'd'|NA\r\n", "c'  "),
+        (" 'a;''b,\r\nc'  |'NA'\r'd'|NA\r\n", "a;'b,\r\nc"),
+    ] {
+        assert_eq!(
+            csv(input).execute_one(sql).unwrap().rows,
+            vec![
+                vec![Text(first.into()), Text("NA".into())],
+                vec![Text("d".into()), Null],
+            ]
+        );
+    }
+}
+
+#[test]
+fn preamble_detection_requires_consistent_data_and_an_implicit_delimiter() {
+    let sql = "from read_csv_auto('test', header=false)";
     assert_eq!(
-        out.rows,
-        vec![
-            vec![Text("a;'b,\r\nc".into()), Text("NA".into())],
-            vec![Text("d".into()), Null],
-        ]
+        csv("notes\n1,2\n3,4").execute_one(sql).unwrap().rows,
+        vec![vec![Int(1), Int(2)], vec![Int(3), Int(4)]]
+    );
+    assert!(csv("notes\n1,2\n3,4,5").execute_one(sql).is_err());
+    assert!(
+        csv("notes\n1,2\n3,4")
+            .execute_one("from read_csv_auto('test', header=false, delim=',')")
+            .is_err()
     );
 }
 
@@ -196,6 +215,20 @@ fn empty_csv_can_use_a_declared_schema() {
     assert_eq!(result.names, ["id"]);
     assert!(result.rows.is_empty());
     assert!(csv("").execute_one("from read_csv('test')").is_err());
+}
+
+#[test]
+fn only_one_space_can_precede_an_opening_quote() {
+    let out = csv("1, \"x\"\n2,  \"x\"\n")
+        .execute_one("from read_csv('test', columns={'i':'int','s':'varchar'}, auto_detect=false)")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![
+            vec![Int(1), Text("x".into())],
+            vec![Int(2), Text("  \"x\"".into())]
+        ]
+    );
 }
 
 #[test]
