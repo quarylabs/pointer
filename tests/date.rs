@@ -263,3 +263,32 @@ fn date_cast_validates_unpadded_clocks_and_utc_suffixes() {
         );
     }
 }
+
+#[test]
+fn numeric_finiteness_distinguishes_nan_from_infinity() {
+    for ty in ["float", "double"] {
+        let sql = format!(
+            "select isfinite(x), isinf(x) from (values
+                ('NaN'::{ty}), ('inf'::{ty}), ('-inf'::{ty}), (-0.0::{ty}), (NULL)) t(x)"
+        );
+        let rows = Session::default().execute_one(&sql).unwrap().rows;
+        use pointer::Value::{Bool, Null};
+        assert_eq!(
+            rows,
+            [
+                vec![Bool(false), Bool(false)],
+                vec![Bool(false), Bool(true)],
+                vec![Bool(false), Bool(true)],
+                vec![Bool(true), Bool(false)],
+                vec![Null, Null],
+            ]
+        );
+    }
+    assert_eq!(
+        row("select isfinite(1), isinf(1.2), isfinite(2::bignum), typeof(isinf(NULL))"),
+        ["true", "false", "true", "BOOLEAN"]
+    );
+    for sql in ["select isfinite(true)", "select isinf('inf'::varchar)"] {
+        assert!(Session::default().execute_one(sql).is_err());
+    }
+}
