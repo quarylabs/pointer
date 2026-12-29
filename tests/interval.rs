@@ -163,6 +163,21 @@ fn conversion_and_arithmetic_are_checked() {
 }
 
 #[test]
+fn described_interval_list_default_is_reusable_sql() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = [interval '1 month', interval '1 hour'];
+         create table t(spans interval[] default getvariable('v'))",
+    )
+    .unwrap();
+    let default = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(
+        row(&format!("select {default}, typeof({default})")),
+        ["[1 month, '01:00:00']", "INTERVAL[]"]
+    );
+}
+
+#[test]
 fn restart_preserves_interval_list_defaults() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
