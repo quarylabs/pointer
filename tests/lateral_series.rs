@@ -134,6 +134,18 @@ fn lateral_remains_a_table_name_outside_series_calls() {
 
 #[test]
 fn mixed_joins_bind_local_and_earlier_comma_inputs() {
+    let out = Session::default()
+        .execute_one(
+            "from range(2) a(n), range(1) b(x) join lateral range(2) r(i) on r.i=a.n order by all",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![BigInt(0), BigInt(0), BigInt(0)],
+            vec![BigInt(1), BigInt(0), BigInt(1)]
+        ]
+    );
     let mut db = Session::default();
     let rows = db
         .execute_one("from range(2) a(n), range(1) b(x) cross join lateral range(a.n+b.x) r(i)")
@@ -338,18 +350,20 @@ fn mixed_join_on_binds_both_series_columns_before_the_comma_product() {
             .unwrap();
         assert_eq!(out.rows, [vec![BigInt(0)]]);
     }
-    let out = db
-        .execute_one(
-            "select a.n,r.* from range(3) a(n), range(1) b(x)
-         left join generate_series(x,1) with ordinality r(i,o) on r.o=a.n order by all",
-        )
-        .unwrap();
-    assert_eq!(
-        out.rows,
-        [
-            vec![BigInt(0), Null, Null],
-            vec![BigInt(1), BigInt(0), BigInt(1)],
-            vec![BigInt(2), BigInt(1), BigInt(2)],
-        ]
-    );
+    for call in ["generate_series(x,1)", "lateral range(2)"] {
+        let out = db
+            .execute_one(&format!(
+                "select a.n,r.i,r.o from range(3) a(n), range(1) b(x)
+             left join {call} with ordinality r(i,o) on r.o=a.n order by all"
+            ))
+            .unwrap();
+        assert_eq!(
+            out.rows,
+            [
+                vec![BigInt(0), Null, Null],
+                vec![BigInt(1), BigInt(0), BigInt(1)],
+                vec![BigInt(2), BigInt(1), BigInt(2)],
+            ]
+        );
+    }
 }
