@@ -204,3 +204,19 @@ fn windows_reject_incompatible_arrays_after_a_null_child() {
         );
     }
 }
+
+#[test]
+fn described_nonfinite_array_default_is_reusable_sql() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable v = array_value('NaN'::double, 'Infinity'::double, '-Infinity'::double);
+         create table t(x double[3] default getvariable('v'))",
+    )
+    .unwrap();
+    let default = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    let result = db
+        .execute_one(&format!("select {default}, typeof({default})"))
+        .unwrap();
+    assert_eq!(result.rows[0][0].to_string(), "[NaN, inf, -inf]");
+    assert_eq!(result.rows[0][1].to_string(), "DOUBLE[3]");
+}
