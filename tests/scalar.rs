@@ -622,3 +622,16 @@ fn coalesce_skips_wrapped_scalar_arithmetic_unless_widened() {
         }
     }
 }
+
+#[test]
+fn constant_nullif_preserves_coalesce_short_circuit() {
+    let mut db = Session::default();
+    for prior in ["1,nullif(1,1)", "nullif(1,2)"] {
+        let sql = format!("select coalesce({prior},(select 2147483647+1))");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]]);
+    }
+    assert!(
+        db.execute_one("select coalesce(nullif(1,1),(select 2147483647+1))")
+            .is_err()
+    );
+}
