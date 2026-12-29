@@ -197,3 +197,14 @@ fn describe_retains_numeric_defaults_and_typeof_handles_lists() {
         [vec![Text("VARCHAR[]".into()), Text("\"NULL\"".into())]]
     );
 }
+
+#[test]
+fn typeof_in_qualify_only_needs_the_alias_type() {
+    let out = Session::default()
+        .execute_one(
+            "select factorial(-1) as bad from range(1)
+         qualify typeof(bad)='HUGEINT' and row_number() over ()>1",
+        )
+        .unwrap();
+    assert!(out.rows.is_empty());
+}

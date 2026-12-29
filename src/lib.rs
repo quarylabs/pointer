@@ -432,7 +432,12 @@ impl Expr {
                 columns,
             )?,
             Self::TypeOf(x, ty) => {
+                // Resolve QUALIFY aliases without scheduling their values for evaluation.
+                let used: Vec<_> = aliases.iter().map(|alias| alias.used).collect();
                 x.bind_visible(names, aliases, offset, visible, columns)?;
+                for (alias, was_used) in aliases.iter_mut().zip(used) {
+                    alias.used = was_used;
+                }
                 *ty = x.ty(columns);
                 ty.sql_name()?;
             }
