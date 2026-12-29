@@ -21,21 +21,72 @@ pub(crate) struct Input {
     pub(crate) unused: bool,
 }
 
+impl Query {
+    // Only infer types that are independent of source columns before binding.
+    fn projection_type(&self, expr: &Expr) -> Option<Type> {
+        use super::{Item, Term};
+        match expr {
+            Expr::Literal(v) => Some(v.ty()),
+            Expr::Cast(_, ty) => Some(*ty),
+            Expr::Abs(x) | Expr::Neg(x) => self.projection_type(x),
+            Expr::Binary(l, op, r) => Some(Expr::binary_type(
+                self.projection_type(l)?,
+                op,
+                self.projection_type(r)?,
+            )),
+            Expr::Scalar(cell) => {
+                let nested = self
+                    .inputs
+                    .iter()
+                    .find(|i| matches!(&i.target, Target::Scalar(c) if Arc::ptr_eq(c, cell)))?;
+                let [Term::Select { items, .. }] = nested.query.terms.as_slice() else {
+                    return None;
+                };
+                let [Item::Expression(value, _)] = items.as_slice() else {
+                    return None;
+                };
+                nested.query.projection_type(value)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Input {
     // DuckDB can inline arithmetic from a single dummy row into COALESCE.
     // Cast projections and relational inputs still execute independently.
-    pub(crate) fn prune_coalesce_projection(&mut self) {
+    pub(crate) fn prune_coalesce_projection(&mut self, prior: &[Expr]) {
         use super::{Item, Term};
         let q = &self.query;
         if matches!(self.target, Target::Scalar(_))
             && q.order.is_empty()
             && q.offset.is_none()
-            && matches!(q.terms.as_slice(), [Term::Select {
-                distinct: false, sources, items, filter: None, group: None, qualify: None,
-            }] if sources.is_empty() && matches!(items.as_slice(),
-                [Item::Expression(Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_), _)]))
+            && let [
+                Term::Select {
+                    distinct: false,
+                    sources,
+                    items,
+                    filter: None,
+                    group: None,
+                    qualify: None,
+                },
+            ] = q.terms.as_slice()
+            && sources.is_empty()
+            && let [Item::Expression(expr, _)] = items.as_slice()
+            && matches!(expr, Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_))
+            && let Some(ty) = q.projection_type(expr)
         {
-            self.unused = true;
+            // An implicit widening cast also keeps the scalar projection live.
+            // A lone integer literal can instead adopt the scalar's width.
+            let inline = match prior {
+                [Expr::Literal(v)] if ty.integer() && v.integer().is_some() => {
+                    v.clone().cast(ty).is_ok()
+                }
+                _ => prior
+                    .iter()
+                    .all(|x| x.literal_expression() && ty.common(x.ty(&[])) == ty),
+            };
+            self.unused |= inline;
         }
     }
 

@@ -783,3 +783,78 @@ fn coalesce_skips_only_inline_scalar_arithmetic() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn coalesce_widening_cast_keeps_the_scalar_live() {
+    let mut db = Session::default();
+    for prior in ["1::bigint", "null,1::bigint", "1::double", "2147483648"] {
+        let sql = format!("select coalesce({prior},(select 2147483647+1))");
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "integer overflow",
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("select coalesce(null,1::int,(select 2147483647+1))")
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+    assert!(
+        db.execute_one("select coalesce(1,(select missing+1))")
+            .is_err()
+    );
+}
+
+#[test]
+fn skipped_pagination_binds_without_raising_conversion_errors() {
+    let mut db = Session::default();
+    db.execute("create table t(i int)").unwrap();
+    for page in ["limit", "offset"] {
+        let sql = format!("create table if not exists t as select 1 {page} 'bad'::int");
+        db.execute(&sql).unwrap();
+        assert!(db.execute(&format!("select 1 {page} 'bad'::int")).is_err());
+    }
+    assert_eq!(
+        db.execute_one("select (select 1 limit 0 offset 'bad'::int)")
+            .unwrap()
+            .rows,
+        [[Null]]
+    );
+}
+
+#[test]
+fn nested_coalesce_arithmetic_preserves_cardinality_when_widened() {
+    let mut db = Session::default();
+    let scalar = "(select (select 1 from range(2))+1)";
+    assert_eq!(
+        db.execute_one(&format!("select coalesce(1,{scalar})"))
+            .unwrap()
+            .rows,
+        [[Int(1)]]
+    );
+    for prior in ["1::bigint", "null"] {
+        assert!(
+            db.execute_one(&format!("select coalesce({prior},{scalar})"))
+                .unwrap_err()
+                .contains("More than one row")
+        );
+    }
+}
+
+#[test]
+fn nested_scalar_width_controls_coalesce_inlining() {
+    let mut db = Session::default();
+    let scalar = "(select (select 1 from range(2))+1)";
+    for prior in ["1::int", "null,1", "2147483647"] {
+        let sql = format!("select coalesce({prior},{scalar})");
+        assert!(db.execute_one(&sql).is_ok(), "{sql}");
+    }
+    let sql = format!("select coalesce(2147483648,{scalar})");
+    assert!(
+        db.execute_one(&sql)
+            .unwrap_err()
+            .contains("More than one row")
+    );
+}
