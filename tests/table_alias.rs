@@ -1,0 +1,45 @@
+use pointer::{Session, Value::Int};
+
+#[test]
+fn implicit_table_aliases_accept_nonreserved_keywords() {
+    let mut db = Session::default();
+    for alias in ["days", "HOURS", "Format", "timestamp", "rows", "abs"] {
+        let sql = format!(
+            "select {alias}.n from (select i as n from (values (0),(1),(2)) tbl(i)) {alias}
+             where {alias}.n = 1"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Int(1)]]);
+    }
+    assert!(db.execute_one("select 1 days").is_err());
+}
+
+#[test]
+fn aliases_keep_clause_boundaries_and_column_lists() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); insert into t values (1);
+                update t set i=2; update t hours set i=hours.i+1",
+    )
+    .unwrap();
+    let out = db
+        .execute_one(
+            r#"select days.n from t DaYs(n) left join (values (3)) "join"(k)
+           on days.n = "join".k where "join".k = 3 order by 1 limit 1"#,
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(3)]]);
+    for word in [
+        "where",
+        "join",
+        "qualify",
+        "returning",
+        "union",
+        "select",
+        "null",
+    ] {
+        assert!(
+            db.execute_one(&format!("select * from t {word}")).is_err(),
+            "{word}"
+        );
+    }
+}

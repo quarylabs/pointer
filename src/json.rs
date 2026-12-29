@@ -1,7 +1,7 @@
 mod document;
 mod path;
 
-use super::{Expr, List, Parser, Result, Token, Type, Value};
+use super::{Expr, Parser, Result, Token, Type, Value};
 use document::Node;
 
 pub(super) fn parse_path(parser: &mut Parser, min: u8, depth: u8) -> Result<Expr> {
@@ -19,9 +19,8 @@ pub(super) fn parse_path(parser: &mut Parser, min: u8, depth: u8) -> Result<Expr
         let Some(Token::SingleQuotedString(key)) = parser.tokens.next() else {
             return Err("expected constant non-null JSON path string".into());
         };
-        let path = Value::Text(key);
-        Node::Null.lookup(&path)?;
-        paths.push(path);
+        Node::Null.lookup_key(&key)?;
+        paths.push(Some(key));
         if !parser.eat(Token::Comma) {
             parser.expect(Token::RBracket)?;
             break;
@@ -44,13 +43,7 @@ pub(super) fn parse_path(parser: &mut Parser, min: u8, depth: u8) -> Result<Expr
     ) {
         return Err("expected constant JSON path list".into());
     }
-    Ok(Expr::Literal(Value::List(
-        List {
-            ty: Type::List(&Type::Text),
-            values: paths,
-        }
-        .into(),
-    )))
+    Ok(Expr::Literal(Value::TextList(paths)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,6 +59,19 @@ pub(super) enum Function {
 }
 
 impl Function {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Valid => "json_valid",
+            Self::Extract => "json_extract",
+            Self::String => "json_extract_string",
+            Self::Exists => "json_exists",
+            Self::Type => "json_type",
+            Self::Length => "json_array_length",
+            Self::Value => "json_value",
+            Self::Compact => "json",
+        }
+    }
+
     pub fn parse(parser: &mut Parser) -> Option<Self> {
         let [Token::Word(word), Token::LParen, ..] = parser.tokens.as_slice() else {
             return None;
@@ -110,29 +116,42 @@ impl Function {
         Ok(Expr::Json(self, Box::new(input), path))
     }
 
-    fn scalar_type(self) -> &'static Type {
-        match self {
-            Self::Valid | Self::Exists => &Type::Bool,
-            Self::Extract | Self::Compact => &Type::Json,
-            Self::String | Self::Type | Self::Value => &Type::Text,
-            Self::Length => &Type::Int,
+    pub fn check_path(self, ty: Type) -> Result<()> {
+        match ty {
+            Type::Null | Type::Mixed | Type::Text => Ok(()),
+            Type::Int | Type::BigInt
+                if matches!(self, Self::Extract | Self::String | Self::Value) =>
+            {
+                Ok(())
+            }
+            _ => Err(format!("unsupported path type for {}", self.name())),
         }
     }
 
     pub fn ty(self, path: Option<&Expr>) -> Type {
-        if matches!(path, Some(Expr::Literal(Value::List(_)))) {
-            Type::List(self.scalar_type())
-        } else {
-            *self.scalar_type()
+        if matches!(path, Some(Expr::Literal(Value::TextList(_)))) {
+            return match self {
+                Self::Exists => Type::BoolList,
+                Self::Extract => Type::JsonList,
+                Self::Length => Type::IntList,
+                Self::Type | Self::String | Self::Value => Type::TextList,
+                _ => unreachable!(),
+            };
+        }
+        match self {
+            Self::Valid | Self::Exists => Type::Bool,
+            Self::Extract | Self::Compact => Type::Json,
+            Self::String | Self::Type | Self::Value => Type::Text,
+            Self::Length => Type::Int,
         }
     }
 
     pub fn eval(self, input: Value, path: Option<&Expr>, row: &[Value]) -> Result<Value> {
-        let ty = self.ty(path);
-        let path = path.map(|p| p.eval(row)).transpose()?;
-        if matches!(path, Some(Value::List(_))) && !matches!(ty, Type::List(_)) {
-            return Err("JSON path list must be constant".into());
-        }
+        let (paths, path) = match path {
+            Some(Expr::Literal(Value::TextList(paths))) => (Some(paths), None),
+            Some(p) => (None, Some(p.eval(row)?)),
+            None => (None, None),
+        };
         if input == Value::Null || path == Some(Value::Null) {
             return Ok(Value::Null);
         }
@@ -148,35 +167,51 @@ impl Function {
             };
         }
         let root = parsed?;
+        if let Some(paths) = paths {
+            return self.project_many(&root, paths);
+        }
         let node = match path {
-            Some(Value::List(paths)) => {
-                let values = self.project_many(&root, paths.as_slice())?;
-                return Ok(Value::List(List { ty, values }.into()));
+            Some(p) => {
+                self.check_path(p.ty())?;
+                root.lookup(&p)?
             }
-            Some(p) => root.lookup(&p)?,
             None => Some(&root),
         };
         self.project(node)
     }
 
-    fn project_many(self, root: &Node, paths: &[Value]) -> Result<Vec<Value>> {
-        // Repeated paths can expand a small input into a very large list.
+    fn project_many(self, root: &Node, paths: &[Option<String>]) -> Result<Value> {
+        let mut list = match self {
+            Self::Exists => Value::BoolList(vec![]),
+            Self::Length => Value::IntList(vec![]),
+            Self::Extract => Value::JsonList(vec![]),
+            Self::String | Self::Type | Self::Value => Value::TextList(vec![]),
+            Self::Valid | Self::Compact => unreachable!(),
+        };
+        // Repeated paths can expand a small document into a very large list.
         let mut bytes = 0;
-        paths
-            .iter()
-            .map(|p| {
-                let value = self.project(root.lookup(p)?)?;
-                bytes += size_of::<Value>()
-                    + match &value {
-                        Value::Text(s) | Value::Json(s) => s.len(),
-                        _ => 0,
-                    };
-                if bytes > 32 * 1024 * 1024 {
-                    return Err("JSON list materialization limit".into());
-                }
-                Ok(value)
-            })
-            .collect()
+        for path in paths {
+            let p = path.as_deref().ok_or("expected non-null JSON path")?;
+            let v = self.project(root.lookup_key(p)?)?;
+            bytes += size_of::<Value>()
+                + match &v {
+                    Value::Text(s) | Value::Json(s) => s.len(),
+                    _ => 0,
+                };
+            if bytes > 32 * 1024 * 1024 {
+                return Err("JSON list materialization limit".into());
+            }
+            match (&mut list, v) {
+                (Value::BoolList(items), Value::Bool(v)) => items.push(Some(v)),
+                (Value::IntList(items), Value::Int(v)) => items.push(Some(v)),
+                (Value::IntList(items), Value::Null) => items.push(None),
+                (Value::TextList(items), Value::Text(v))
+                | (Value::JsonList(items), Value::Json(v)) => items.push(Some(v)),
+                (Value::TextList(items) | Value::JsonList(items), Value::Null) => items.push(None),
+                _ => unreachable!(),
+            }
+        }
+        Ok(list)
     }
 
     fn project(self, node: Option<&Node>) -> Result<Value> {
@@ -209,26 +244,23 @@ impl Function {
 
 pub(super) fn cast(input: Value, target: Type) -> Result<Value> {
     if target == Type::Json {
-        if let Value::List(list) = input {
-            let items = list
-                .as_slice()
-                .iter()
-                .map(|item| {
-                    Ok(match item {
-                        Value::Null => Node::Null,
-                        Value::Text(s) => Node::String(s.clone()),
-                        Value::Json(s) => Node::parse(s)?,
-                        Value::Bool(b) => Node::Bool(*b),
-                        Value::Int(n) => Node::Number(n.to_string()),
-                        _ => return Err("unsupported JSON list element".into()),
+        let text = match input {
+            Value::TextList(v) => serde_json::to_string(&v).map_err(|e| e.to_string())?,
+            Value::IntList(v) => serde_json::to_string(&v).map_err(|e| e.to_string())?,
+            Value::BoolList(v) => serde_json::to_string(&v).map_err(|e| e.to_string())?,
+            Value::JsonList(v) => Node::Array(
+                v.iter()
+                    .map(|s| {
+                        s.as_deref()
+                            .map(Node::parse)
+                            .transpose()
+                            .map(|n| n.unwrap_or(Node::Null))
                     })
-                })
-                .collect::<Result<_>>()?;
-            let text = Node::Array(items).to_string();
-            Node::parse(&text)?;
-            return Ok(Value::Json(text));
-        }
-        let text = input.to_string();
+                    .collect::<std::result::Result<_, _>>()?,
+            )
+            .to_string(),
+            _ => input.to_string(),
+        };
         Node::parse(&text)?;
         return Ok(Value::Json(text));
     }
