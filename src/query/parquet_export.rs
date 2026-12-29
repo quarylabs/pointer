@@ -1,5 +1,5 @@
 use crate::{
-    Command, Result, Session, Type, Value,
+    Command, Output, Parser, Result, Session, Token, Type, Value,
     query::{Statement, Table},
     variables::Action,
 };
@@ -12,12 +12,69 @@ use parquet::{
 };
 use std::io::Write;
 
+impl Parser {
+    fn parquet_copy(&mut self, destination: &str) -> Result<Command> {
+        self.require("copy")?;
+        self.expect(Token::LParen)?;
+        let command = self.sql_command()?;
+        self.expect(Token::RParen)?;
+        self.require("to")?;
+        let Some(Token::SingleQuotedString(target)) = self.tokens.next() else {
+            return Err("expected a quoted COPY destination".into());
+        };
+        if target.is_empty() || target != destination {
+            return Err("unbound COPY destination".into());
+        }
+        if self.eat(Token::LParen) {
+            self.require("format")?;
+            self.require("parquet")?;
+            self.expect(Token::RParen)?;
+        } else if !target
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("parquet"))
+        {
+            return Err("expected FORMAT PARQUET or a .parquet destination".into());
+        }
+        self.eat(Token::SemiColon);
+        if self.peek() != &Token::EOF {
+            return Err("expected exactly one COPY statement".into());
+        }
+        Ok(command)
+    }
+}
+
 impl Session {
+    /// Execute one COPY (query) TO statement into a fresh in-memory buffer.
+    /// The destination is an exact, opaque name, valid only for this call.
+    pub fn copy_to_parquet(
+        &mut self,
+        sql: &str,
+        destination: &str,
+        sink: &mut Vec<u8>,
+    ) -> Result<Output> {
+        if !sink.is_empty() {
+            return Err("COPY requires an empty output buffer".into());
+        }
+        let command = Parser::from_sql(sql)?.parquet_copy(destination)?;
+        let mut bytes = Vec::new();
+        let count = self.write_parquet(command, &mut bytes)?;
+        *sink = bytes;
+        Ok(Output {
+            names: vec!["Count".into()],
+            rows: vec![vec![Value::BigInt(count as i64)]],
+        })
+    }
+
     /// Write one query's single nullable INTEGER column as Snappy Parquet.
     /// Supply a fresh sink and discard its contents on error. SQL never selects the sink.
     pub fn export_parquet(&mut self, sql: &str, sink: impl Write + Send) -> Result<()> {
+        let command = self.single_command(sql)?;
+        self.write_parquet(command, sink).map(|_| ())
+    }
+
+    fn write_parquet(&mut self, command: Command, sink: impl Write + Send) -> Result<usize> {
         let Command::Sql(Action::Statement(Statement::Read(query)), threads, order, lookups) =
-            self.single_command(sql)?
+            command
         else {
             return Err("expected a query".into());
         };
@@ -33,7 +90,9 @@ impl Session {
                 Ok(table)
             })
         })?;
-        write_table(table, sink).map_err(|err| err.to_string())
+        let count = table.data.rows.len();
+        write_table(table, sink).map_err(|err| err.to_string())?;
+        Ok(count)
     }
 }
 

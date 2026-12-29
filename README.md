@@ -19,8 +19,14 @@ Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The librar
 writes one nullable INTEGER column as Snappy Parquet to a fresh Rust
 `Write + Send` sink (for example, a `Vec<u8>`). The bound type is required
 even for empty and all-NULL results: use `SELECT NULL::INTEGER AS i`, not
-bare NULL. Discard partial output on error. This does not enable SQL COPY
-or grant SQL access to files.
+bare NULL. Discard partial output on error.
+
+`Session::copy_to_parquet("COPY (SELECT 42 AS i) TO 'x.parquet'", "x.parquet", &mut bytes)`
+uses the same writer and returns one BIGINT `Count`. The quoted destination
+must match the caller's name exactly. It never resolves to a file or URL.
+Use `(FORMAT PARQUET)` for other suffixes. Only a single parenthesized
+query and an empty `Vec<u8>` are supported. Errors leave the buffer unchanged.
+Ordinary SQL execution has no COPY destination.
 
 ## Scope
 
