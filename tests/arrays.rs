@@ -190,3 +190,17 @@ fn described_array_default_preserves_shape() {
     assert_eq!(result.rows[0][0].to_string(), "[1, NULL]");
     assert_eq!(result.rows[0][1].to_string(), "INTEGER[2]");
 }
+
+#[test]
+fn windows_reject_incompatible_arrays_after_a_null_child() {
+    for clause in ["order by", "partition by"] {
+        let sql = format!(
+            "select row_number() over ({clause} x) from
+             (values ([null]::int[1]), ([1]::int[1]), (['a']::varchar[1])) a(x)"
+        );
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap_err(),
+            "incompatible list sort types"
+        );
+    }
+}
