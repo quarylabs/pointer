@@ -203,3 +203,21 @@ fn explicit_default_does_not_capture_a_source_name() {
         ]
     );
 }
+
+#[test]
+fn target_preserving_using_binds_the_target_key() {
+    let mut db = Session::default();
+    db.execute("create table d(i bigint,v varchar); insert into d values (1,null)")
+        .unwrap();
+    count(
+        &mut db,
+        "merge into d using (values (1)) s(i) using(i)
+        when matched then update set v=typeof(i)
+        when not matched by source then delete",
+        1,
+    );
+    assert_eq!(
+        db.execute_one("select v from d").unwrap().rows,
+        [vec![Text("BIGINT".into())]]
+    );
+}

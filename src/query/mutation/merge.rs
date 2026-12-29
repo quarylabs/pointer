@@ -164,11 +164,22 @@ impl StoredTable {
         match condition {
             Condition::On(expr) => predicates.push(expr),
             Condition::Using(keys) => {
+                let preserve_target = clauses.iter().any(|c| c.side == Side::TargetOnly);
+                let preserve_source = clauses.iter().any(|c| c.side == Side::SourceOnly);
                 for key in keys {
                     let (index, left) = Binding::using_key(&target, &key)?;
-                    let (_, right) = Binding::using_key(&source.names, &key)?;
-                    // MERGE binds the source as the left side of USING.
-                    joined[index].visible = None;
+                    let (source_index, right) = Binding::using_key(&source.names, &key)?;
+                    // Source is the left input. A right join exposes the target
+                    // key; for a full join prefer the input with the common type.
+                    let target_key = preserve_target
+                        && (!preserve_source
+                            || types[left].common(source.columns[right]) == types[left]);
+                    let hidden = if target_key {
+                        width + source_index
+                    } else {
+                        index
+                    };
+                    joined[hidden].visible = None;
                     predicates.push(Expr::Binary(
                         Box::new(Expr::Slot(width + right)),
                         Token::Eq,
