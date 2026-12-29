@@ -219,3 +219,41 @@ fn selective_ctas_respects_stride_nulls_and_snapshot_isolation() {
         [vec![BigInt(10)], vec![BigInt(-10)], vec![BigInt(-20)]]
     );
 }
+
+#[test]
+fn bound_membership_preserves_order_masks_and_exact_bigints() {
+    let mut db = Session::default();
+    db.execute("create table t as select * from range(9007199254740997,9007199250740997,-2) r(i);
+        update t set i=null where i=9007199254740995;
+        create table keys as values (9007199254740991),(9007199254740995),(9007199254740993),(9007199254740994),(9007199254740997),(9007199254740993),(NULL)").unwrap();
+    assert_eq!(
+        db.execute_one("select * from t where i in (select * from keys)")
+            .unwrap()
+            .rows,
+        [
+            vec![BigInt(9007199254740997)],
+            vec![BigInt(9007199254740993)],
+            vec![BigInt(9007199254740991)]
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select * from t where i in (select * from keys) limit 1 offset 1")
+            .unwrap()
+            .rows,
+        [vec![BigInt(9007199254740993)]]
+    );
+    assert_eq!(
+        db.execute_one("select * from t where i not in (select 9007199254740997) limit 1")
+            .unwrap()
+            .rows,
+        [vec![BigInt(9007199254740993)]]
+    );
+    assert!(
+        db.execute_one("select * from t where i in (select 'bad') limit 0")
+            .is_err()
+    );
+    assert!(
+        db.execute_one("select * from t where i+9223372036854775807 in (select 1) limit 1")
+            .is_err()
+    );
+}

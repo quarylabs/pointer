@@ -231,7 +231,7 @@ impl Catalog {
         )];
         predicate.bind(&bindings, &[Type::BigInt])?;
         let mut rows = Vec::new();
-        for index in range.candidates(predicate) {
+        for index in range.candidates(predicate)? {
             if Some(rows.len()) == limit {
                 break;
             }
@@ -268,7 +268,29 @@ impl Catalog {
 impl RangeColumn {
     // Skip only provable misses. Recheck candidates against the actual row,
     // including any NULLs from a later update.
-    fn candidates(&self, predicate: &Expr) -> impl Iterator<Item = usize> {
+    fn candidates(&self, predicate: &Expr) -> Result<Box<dyn Iterator<Item = usize>>> {
+        if let Expr::In(membership) = predicate
+            && let Some(keys) = membership.bigint_filter_keys()
+        {
+            let mut indices = Vec::new();
+            for key in keys {
+                let delta = i128::from(key) - i128::from(self.start);
+                let step = i128::from(self.step);
+                if delta % step == 0
+                    && let Ok(index) = usize::try_from(delta / step)
+                    && index < self.len
+                {
+                    indices
+                        .try_reserve(1)
+                        .map_err(|_| "not enough memory for filtered range")?;
+                    indices.push(index);
+                }
+            }
+            // Bound keys are unique but unordered. Restore source order before LIMIT.
+            indices.sort_unstable();
+            return Ok(Box::new(indices.into_iter()));
+        }
+
         let mut first = 0;
         let mut stride = 1;
         if let Expr::Binary(left, op, right) = predicate {
@@ -295,6 +317,6 @@ impl RangeColumn {
                 _ => {}
             }
         }
-        (first..self.len).step_by(stride)
+        Ok(Box::new((first..self.len).step_by(stride)))
     }
 }

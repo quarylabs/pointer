@@ -194,6 +194,24 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
 }
 
 impl Predicate {
+    // A positive WHERE IN against a BIGINT column can only accept these
+    // exact values. NULL candidates can change false to unknown, never true.
+    pub(super) fn bigint_filter_keys(&self) -> Option<impl Iterator<Item = i64> + '_> {
+        let Candidates::Bound(keys) = &self.candidates else {
+            return None;
+        };
+        if self.negated || self.ty != Type::BigInt || !matches!(self.probe, Expr::Slot(0)) {
+            return None;
+        }
+        Some(keys.iter().filter_map(|key| match key {
+            GroupKey::Null => None,
+            // GroupKey stores integers through ±2^53 as exact doubles.
+            GroupKey::Number(bits) => Some(f64::from_bits(*bits) as i64),
+            GroupKey::Integer(bytes) => Some(i128::from_ne_bytes(*bytes) as i64),
+            _ => unreachable!("bound BIGINT key"),
+        }))
+    }
+
     pub(super) fn default_sql(&self) -> Result<String> {
         let (items, open, close) = match &self.candidates {
             Candidates::Expressions(xs) => (xs, "(", ")"),
