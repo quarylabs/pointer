@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 fn main() -> io::Result<ExitCode> {
@@ -10,6 +10,10 @@ fn main() -> io::Result<ExitCode> {
             let mut stderr = io::stderr().lock();
             if let Ok(message) = std::str::from_utf8(&error) {
                 writeln!(stderr, "Error: {message:?}")?;
+            } else if stderr.is_terminal() {
+                for line in error.split(|&b| b == b'\n') {
+                    writeln!(stderr, "{}", line.escape_ascii())?;
+                }
             } else {
                 stderr.write_all(&error)?;
                 writeln!(stderr)?;
