@@ -1,6 +1,22 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn type_changes_recast_original_defaults_not_backfilled_values() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(k int); insert into t values (1);
+        alter table t add v int default 1.25;
+        alter table t alter v type double;
+        insert into t(k) values (2)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select v from t order by v").unwrap().rows,
+        [vec![Real(1.0)], vec![Real(1.25)]]
+    );
+}
+
+#[test]
 fn defaults_follow_columns_and_only_apply_to_omitted_values() {
     let mut db = Session::default();
     db.execute(
@@ -93,6 +109,21 @@ fn writes_read_old_rows_and_keep_column_types() {
             .unwrap()
             .rows,
         [vec![BigInt(0), Null]]
+    );
+}
+
+#[test]
+fn sum_uses_the_inferred_width_from_the_first_row() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("select sum(v) from (values (2147483647),(1),(0.5e0)) t(v)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Real(2147483648.5)]]);
+    assert_eq!(
+        db.execute_one("select sum(v) from (values (2147483647),(1)) t(v)")
+            .unwrap()
+            .rows,
+        [vec![HugeInt(2147483648)]]
     );
 }
 

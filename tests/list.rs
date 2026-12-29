@@ -269,6 +269,24 @@ fn ordered_lists_bind_input_expressions_even_when_empty() {
 }
 
 #[test]
+fn ordered_lists_use_temporal_keys_and_deduplicate_before_sorting() {
+    assert_eq!(
+        row(
+            "select list(v order by k), array_agg(distinct v order by v desc)
+             from (values (1, timestamp '1970-01-01 00:00:00'),
+                          (2, timestamp '1969-12-31 23:59:59.999999'),
+                          (1, null), (null, null), (null, null)) t(v,k)"
+        ),
+        ["[2, 1, 1, NULL, NULL]", "[2, 1, NULL]"]
+    );
+    assert!(
+        Session::default()
+            .execute_one("select list(distinct v order by k) from (values (1,2)) t(v,k)")
+            .is_err()
+    );
+}
+
+#[test]
 fn ordered_lists_use_session_null_order_unless_overridden() {
     let mut db = Session::default();
     db.execute_one("set default_null_order = 'NULLS_FIRST'")
