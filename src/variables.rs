@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
+    Numeric(super::policy::Setting, bool, Option<Expr>),
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
@@ -79,12 +80,13 @@ impl Parser {
         let global = !pragma && self.keyword("global");
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
+        let key = super::policy::Setting::parse(&name);
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
         if null_order {
             if global {
                 return Err("global null order is not supported".into());
             }
-        } else {
+        } else if key.is_none() {
             super::threads::check_name(&name)?;
             if session {
                 return Err("threads is a global setting".into());
@@ -105,6 +107,16 @@ impl Parser {
                 }
             };
             return Ok(Action::NullOrder(order));
+        }
+        if let Some(key) = key {
+            let value = if default {
+                None
+            } else if let Some(text) = self.setting_text() {
+                Some(Expr::Literal(Value::Text(text)))
+            } else {
+                Some(self.expr(0, 0)?)
+            };
+            return Ok(Action::Numeric(key, global, value));
         }
         let value = if default {
             None
@@ -184,6 +196,7 @@ impl Session {
     ) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::Numeric(key, global, value) => self.set_policy(key, global, value)?,
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
                 return self

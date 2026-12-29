@@ -24,7 +24,7 @@ pub(super) struct Call {
     kind: Kind,
     pub(super) args: Vec<Expr>,
     options: Options,
-    group: Option<usize>,
+    group: std::sync::OnceLock<Option<usize>>,
     compiled: Option<Regex>,
 }
 
@@ -85,27 +85,19 @@ impl Parser {
                 }
             }
         }
-        let group = if kind == Kind::Extract && args.len() - usize::from(has_flags) == 3 {
-            let arg = &args[2];
-            if !constant_group(arg) {
-                return Err("Group index must be a constant integer".into());
-            }
-            match arg.eval(&[])? {
-                Value::Null => None,
-                Value::Int(n @ 0..=9) => Some(n as usize),
-                Value::Int(_) => {
-                    return Err("Group index must be between 0 and 9!".into());
-                }
-                _ => return Err("Group index must be a constant integer".into()),
-            }
-        } else {
-            Some(0)
-        };
+        let has_group = kind == Kind::Extract && args.len() - usize::from(has_flags) == 3;
+        if has_group && !constant_group(&args[2]) {
+            return Err("Group index must be a constant integer".into());
+        }
         let call = Call {
             kind,
             args,
             options,
-            group,
+            group: if has_group {
+                Default::default()
+            } else {
+                Some(0).into()
+            },
             compiled: None,
         };
         Ok(Some(Expr::Regex(Box::new(call))))
@@ -116,7 +108,7 @@ fn constant_group(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) => true,
         Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => constant_group(x),
-        Expr::Binary(l, _, r) => constant_group(l) && constant_group(r),
+        Expr::Binary(l, _, r, _) => constant_group(l) && constant_group(r),
         _ => false,
     }
 }
@@ -134,8 +126,23 @@ impl Call {
     }
 
     pub(super) fn bind_pattern(&mut self) -> Result<()> {
+        self.group()?;
         self.compiled = self.literal_pattern()?;
         Ok(())
+    }
+
+    // Constant expressions can depend on settings assigned earlier in the batch.
+    fn group(&self) -> Result<Option<usize>> {
+        if let Some(group) = self.group.get() {
+            return Ok(*group);
+        }
+        let group = match self.args[2].eval(&[])? {
+            Value::Null => None,
+            Value::Int(n @ 0..=9) => Some(n as usize),
+            Value::Int(_) => return Err("Group index must be between 0 and 9!".into()),
+            _ => return Err("Group index must be a constant integer".into()),
+        };
+        Ok(*self.group.get_or_init(|| group))
     }
 
     fn literal_pattern(&self) -> Result<Option<Regex>> {
@@ -213,7 +220,7 @@ impl Call {
         match self.kind {
             Kind::Matches | Kind::Full => Ok(Value::Bool(re.is_match(&input))),
             Kind::Extract => {
-                if let Some(group) = self.group.filter(|&g| g < re.captures_len())
+                if let Some(group) = self.group()?.filter(|&g| g < re.captures_len())
                     && let Some(caps) = re.captures(&input)
                 {
                     return Ok(Value::Text(

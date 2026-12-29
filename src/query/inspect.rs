@@ -197,7 +197,9 @@ impl Expr {
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
-            Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
+            Self::Binary(l, op, r, _) => {
+                format!("({} {op} {})", l.default_sql()?, r.default_sql()?)
+            }
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
             Self::Or(l, r) => format!("({} OR {})", l.default_sql()?, r.default_sql()?),
             Self::Between(args) => {
@@ -215,6 +217,7 @@ impl Expr {
                 x.default_sql()?,
                 if *not { "NOT " } else { "" }
             ),
+            Self::NumericSetting(key, _) => format!("current_setting('{}')", key.name()),
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
                 let (_, value) = slot.get().ok_or("invalid column default")?;

@@ -21,7 +21,7 @@ The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
-arithmetic, / vs //, % (zero divisor raises an integer error or yields floating-point NaN), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
+arithmetic, / vs //, %, abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
@@ -30,9 +30,18 @@ or `RESET default_null_order` to change the session default. The alias
 `null_order`, SET SESSION, PRAGMA assignments and direction-dependent modes
 (`sqlite`/`mysql` and `postgres`) are supported. Explicit NULLS clauses
 override the setting per key. This also applies to window ORDER BY.
-Pointer has only a session default, so unlike DuckDB, unqualified assignments
+For NULL ordering Pointer has only a session default, so unlike DuckDB, unqualified assignments
 and resets affect the same setting as SET SESSION and RESET SESSION.
 Quote "all" to sort by a column of that name.
+
+Both `ieee_floating_point_ops` and `error_on_division_by_zero` default to true.
+SET and PRAGMA set session overrides; RESET reveals the shared SET GLOBAL
+value. Read either flag with current_setting. IEEE mode permits infinity/NaN
+for / and floating % (mod). Without it those zero divisors follow the error
+flag, as // (divide) and integer % always do: error when true, NULL when false.
+With IEEE off, pow/power/^ raise a range error for zero to a negative power
+regardless of the error flag. Fractional literals use DOUBLE, not DECIMAL.
+
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 

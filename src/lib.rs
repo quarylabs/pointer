@@ -1,6 +1,7 @@
 mod conditional;
 use conditional::Case;
 mod like;
+mod policy;
 mod prepared;
 mod query;
 mod regexp;
@@ -32,6 +33,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    numeric: policy::Settings,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
@@ -50,6 +52,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    policy: Option<policy::Slot>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -117,7 +120,7 @@ impl Parser {
                 self.tokens.next();
                 Expr::Literal(value)
             } else {
-                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+                Expr::Neg(Box::new(self.expr(8, depth + 1)?))
             }
         } else if self.keyword("case") {
             self.case_expr(depth + 1)?
@@ -152,9 +155,18 @@ impl Parser {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
             };
-            threads::check_name(&name)?;
             self.expect(Token::RParen)?;
-            Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            if let Some(key) = policy::Setting::parse(&name) {
+                if let Some(params) = &mut self.parameters {
+                    params.reads_policy = true;
+                }
+                Expr::NumericSetting(key, self.policy.get_or_insert_default().clone())
+            } else {
+                threads::check_name(&name)?;
+                Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            }
+        } else if let Some(call) = self.numeric_call(depth)? {
+            call
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -167,7 +179,7 @@ impl Parser {
             }
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+            self.cast_expr(x, ty)
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -193,7 +205,8 @@ impl Parser {
         let mut chain = 0;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                let ty = self.ty()?;
+                left = self.cast_expr(left, ty);
             } else if min <= 1 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
@@ -234,6 +247,7 @@ impl Parser {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
                     Token::Plus | Token::Minus => 5,
                     Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
+                    Token::Caret => 7,
                     _ => break,
                 };
                 if prec < min {
@@ -241,7 +255,7 @@ impl Parser {
                 }
                 let op = self.tokens.next().unwrap();
                 let right = self.expr(prec + 1, depth + 1)?;
-                left = Expr::Binary(Box::new(left), op, Box::new(right));
+                left = self.binary(left, op, right);
             }
             chain += 1;
             if chain > 64 {
@@ -316,6 +330,7 @@ enum Expr {
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
+    NumericSetting(policy::Setting, policy::Slot),
     Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
@@ -326,7 +341,7 @@ enum Expr {
     Abs(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
-    Binary(Box<Expr>, Token, Box<Expr>),
+    Binary(Box<Expr>, Token, Box<Expr>, Option<policy::Slot>),
     In(Box<membership::Predicate>),
     Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
@@ -343,14 +358,18 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::Threads(_)
+            | Self::NumericSetting(..) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
             Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+            Self::Binary(l, _, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.depends_only_on(slot) && r.depends_only_on(slot)
             }
         }
@@ -418,14 +437,14 @@ impl Expr {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+            Self::Binary(l, _, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
             }
             _ => {}
         }
         // A DOUBLE derived column can still contain integer rows.
-        if let Self::Binary(l, Token::Mod, r) = self {
+        if let Self::Binary(l, Token::Mod, r, _) = self {
             for operand in [l, r] {
                 if operand.ty(columns) == Type::Double {
                     let inner = std::mem::replace(operand.as_mut(), Self::Literal(Value::Null));
@@ -445,6 +464,7 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
+            Self::NumericSetting(..) => Type::Bool,
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
@@ -453,7 +473,8 @@ impl Expr {
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
-            Self::Binary(l, op, r) => match op {
+            Self::Binary(l, op, r, _) => match op {
+                Token::Caret => Type::Double,
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
                     Type::Bool
                 }
@@ -472,7 +493,7 @@ impl Expr {
         }
     }
     fn integer_equality(&self) -> Option<(usize, i32)> {
-        if let Self::Binary(l, Token::Eq, r) = self
+        if let Self::Binary(l, Token::Eq, r, _) = self
             && let (Self::Slot(i), Self::Literal(Value::Int(key)))
             | (Self::Literal(Value::Int(key)), Self::Slot(i)) = (&**l, &**r)
         {
@@ -492,7 +513,7 @@ impl Expr {
                 _ => None,
             },
             Self::Literal(Value::BigInt(n)) => Some(*n),
-            Self::Binary(left, op, right) => {
+            Self::Binary(left, op, right, _) => {
                 let a = left.bigint(row)?;
                 let b = right.integer_operand(row)?;
                 match op {
@@ -539,7 +560,7 @@ impl Expr {
                 l.matches_filter(row, allow_numeric)? && r.matches_filter(row, allow_numeric)?
             );
         }
-        if let Self::Binary(left, op, right) = self
+        if let Self::Binary(left, op, right, _) = self
             && let Some(a) = left.integer_operand(row)
             && let Some(b) = right.integer_operand(row)
         {
@@ -617,12 +638,22 @@ impl Expr {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
+            Self::NumericSetting(key, slot) => {
+                Ok(slot.get().expect("statement initialized").read(*key))
+            }
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
-            Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
+            Self::Binary(l, op, r, policy) => l.eval(row)?.binary_with_policy(
+                op,
+                r.eval(row)?,
+                policy
+                    .as_ref()
+                    .map(|slot| *slot.get().expect("statement initialized"))
+                    .unwrap_or_default(),
+            ),
             Self::Between(args) => {
                 let [input, lower, upper] = args.as_ref();
                 let value = input.eval(row)?;

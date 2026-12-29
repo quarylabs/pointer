@@ -12,6 +12,7 @@ pub(super) enum Command {
         Action,
         Option<Arc<std::sync::OnceLock<i32>>>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
+        Option<super::policy::Slot>,
         Vec<Lookup>,
     ),
 }
@@ -42,6 +43,7 @@ impl Parser {
             self.action()?,
             self.current_threads.take(),
             self.current_null_order.take(),
+            self.policy.take(),
             std::mem::take(&mut self.lookups),
         ))
     }
@@ -95,6 +97,7 @@ impl Session {
         Self {
             committed: self.committed.clone(),
             temporary_owner: false,
+            numeric: self.numeric.connect(),
             transaction: None,
             variables: Default::default(),
             prepared: Default::default(),
@@ -149,11 +152,14 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(action, current_threads, current_null_order, lookups) => {
+            Command::Sql(action, current_threads, current_null_order, policy, lookups) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
                 }
                 // Batches parse up front, but settings are stable only within a statement.
+                if let Some(slot) = policy {
+                    slot.get_or_init(|| self.numeric.snapshot());
+                }
                 if let Some(value) = current_null_order {
                     value.get_or_init(|| self.default_null_order);
                 }

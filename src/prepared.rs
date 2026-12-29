@@ -1,7 +1,7 @@
 use super::variables::Lookup;
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
 };
 
@@ -10,6 +10,8 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 #[derive(Default)]
 pub(super) struct Parameters {
     highest_position: usize,
+    typed: HashSet<usize>,
+    pub(super) reads_policy: bool,
     slots: HashMap<String, Slot>,
 }
 
@@ -19,12 +21,13 @@ pub(super) enum Action {
         String,
         Vec<(Option<String>, Expr)>,
         Option<Arc<OnceLock<i32>>>,
+        Option<super::policy::Slot>,
         Vec<Lookup>,
     ),
     Deallocate(String),
 }
 
-pub(super) struct Template(Vec<Token>);
+pub(super) struct Template(Vec<Token>, Option<super::policy::Slot>);
 
 impl Parameters {
     fn named(&self) -> bool {
@@ -38,6 +41,7 @@ impl Template {
     fn instantiate(&self) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             tokens: self.0.clone().into_iter(),
+            policy: self.1.clone(),
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -48,6 +52,15 @@ impl Template {
 }
 
 impl Parser {
+    pub(super) fn cast_expr(&mut self, arg: Expr, ty: Type) -> Expr {
+        if let Expr::Parameter(slot) = &arg
+            && let Some(params) = &mut self.parameters
+        {
+            params.typed.insert(Arc::as_ptr(slot) as usize);
+        }
+        Expr::Cast(Box::new(arg), ty)
+    }
+
     pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
         let suffix = &key[1..];
         let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
@@ -98,8 +111,15 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
-            let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
+            let mut template = Template(self.tokens.by_ref().take(len).collect(), None);
+            let (command, params) = template.instantiate()?;
+            // Unresolved parameters and current_setting require a fresh binding on EXECUTE.
+            if !params.reads_policy
+                && params.slots.len() == params.typed.len()
+                && let Command::Sql(_, _, _, slot, _) = command
+            {
+                template.1 = slot;
+            }
             return Ok(Some(Action::Prepare(name, template)));
         }
         if self.keyword("deallocate") {
@@ -131,6 +151,7 @@ impl Parser {
             name,
             args,
             self.current_threads.take(),
+            self.policy.take(),
             std::mem::take(&mut self.lookups),
         )))
     }
@@ -140,12 +161,18 @@ impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
             Action::Prepare(name, template) => {
+                if let Some(slot) = &template.1 {
+                    slot.get_or_init(|| self.numeric.snapshot());
+                }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads, lookups) => {
+            Action::Execute(name, args, threads, policy, lookups) => {
+                if let Some(slot) = policy {
+                    slot.get_or_init(|| self.numeric.snapshot());
+                }
                 let template = self
                     .prepared
                     .get(&name)

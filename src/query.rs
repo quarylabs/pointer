@@ -607,6 +607,7 @@ impl Input<'_> {
                         Box::new(Expr::Slot(l)),
                         Token::Eq,
                         Box::new(Expr::Slot(r)),
+                        None,
                     ));
                     right.names[ri].visible = None;
                     if kind == Join::Right {
