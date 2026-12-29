@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
+    LambdaSyntax { global: bool, value: Option<Expr> },
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
@@ -14,16 +15,20 @@ pub(super) enum Action {
 
 // A batch parses up front. Resolve names in expression order at statement
 // start so nested calls and assignments see the previous statement's values.
-pub(super) struct Lookup {
-    name: Expr,
-    required: bool,
-    value: Arc<OnceLock<(Type, Value)>>,
+pub(super) enum Lookup {
+    Arrow,
+    LambdaSyntax(super::prepared::Slot),
+    Variable {
+        name: Expr,
+        required: bool,
+        value: Arc<OnceLock<(Type, Value)>>,
+    },
 }
 
 impl Parser {
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
         let value = Arc::new(OnceLock::new());
-        self.lookups.push(Lookup {
+        self.lookups.push(Lookup::Variable {
             name,
             required,
             value: value.clone(),
@@ -84,7 +89,7 @@ impl Parser {
             if global {
                 return Err("global null order is not supported".into());
             }
-        } else {
+        } else if name != "lambda_syntax" {
             super::threads::check_name(&name)?;
             if session {
                 return Err("threads is a global setting".into());
@@ -108,9 +113,16 @@ impl Parser {
         }
         let value = if default {
             None
+        } else if name == "lambda_syntax"
+            && let Some(text) = self.setting_text()
+        {
+            Some(Expr::Literal(Value::Text(text)))
         } else {
             Some(self.expr(0, 0)?)
         };
+        if name == "lambda_syntax" {
+            return Ok(Action::LambdaSyntax { global, value });
+        }
         Ok(Action::Statement(Statement::Threads(value)))
     }
 
@@ -160,11 +172,28 @@ impl Parser {
 
 impl Session {
     pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
-        for mut lookup in lookups {
-            let value = match lookup.name.eval_constant()? {
+        let mut syntax = None;
+        for lookup in lookups {
+            let (mut name, required, slot) = match lookup {
+                Lookup::Variable {
+                    name,
+                    required,
+                    value,
+                } => (name, required, value),
+                Lookup::Arrow => {
+                    super::lambda::check_arrow(syntax.get_or_insert_with(|| self.lambda_syntax()))?;
+                    continue;
+                }
+                Lookup::LambdaSyntax(slot) => {
+                    let mode = syntax.get_or_insert_with(|| self.lambda_syntax());
+                    slot.get_or_init(|| (Type::Text, Value::Text(mode.clone())));
+                    continue;
+                }
+            };
+            let value = match name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
-                    None if lookup.required => {
+                    None if required => {
                         return Err(format!("Values were not provided for parameter {name}").into());
                     }
                     None => (Type::Null, Value::Null),
@@ -172,7 +201,7 @@ impl Session {
                 Value::Null => (Type::Null, Value::Null),
                 _ => return Err("getvariable requires a constant VARCHAR name".into()),
             };
-            lookup.value.get_or_init(|| value);
+            slot.get_or_init(|| value);
         }
         Ok(())
     }
@@ -184,6 +213,14 @@ impl Session {
     ) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::LambdaSyntax { global, value } => {
+                let mode = value.map(super::lambda::syntax_value).transpose()?;
+                if global {
+                    self.committed.lock().unwrap().lambda_syntax = mode;
+                } else {
+                    self.lambda_syntax = mode;
+                }
+            }
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
                 return self

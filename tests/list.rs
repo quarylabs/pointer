@@ -515,3 +515,129 @@ fn nonfinite_variable_defaults_round_trip_as_sql() {
         assert_eq!(result, ["[NaN, inf, -inf]", "NaN", &ty.to_uppercase()]);
     }
 }
+
+#[test]
+fn arrow_mode_is_resolved_per_statement() {
+    let mut db = Session::default();
+    let arrow = "select list_apply([1],x->x+1)";
+    assert!(
+        db.execute_one(arrow)
+            .unwrap_err()
+            .contains("Deprecated lambda arrow")
+    );
+    let outputs = db
+        .execute(
+            "
+        set lambda_syntax to 'Enable_Single_Arrow';
+        select current_setting('LAMBDA_SYNTAX'), apply([1], x->-x);
+        set session lambda_syntax=disable_single_arrow;
+        select apply([1], lambda x:x+1), [x+1 for x in [1]];
+        reset lambda_syntax;
+        select current_setting('lambda_syntax')",
+        )
+        .unwrap();
+    assert_eq!(outputs[1].rows[0][0].to_string(), "Enable_Single_Arrow");
+    assert_eq!(outputs[1].rows[0][1].to_string(), "[-1]");
+    assert_eq!(outputs[3].rows[0][0].to_string(), "[2]");
+    assert_eq!(outputs[3].rows[0][1].to_string(), "[2]");
+    assert_eq!(outputs[5].rows[0][0].to_string(), "DEFAULT");
+    assert!(db.execute_one(arrow).is_err());
+    db.execute_one("pragma lambda_syntax=enable_single_arrow")
+        .unwrap();
+    for invalid in ["NULL", "'WARN_SINGLE_ARROW'", "'enable'", "1"] {
+        assert!(
+            db.execute_one(&format!("set lambda_syntax={invalid}"))
+                .is_err()
+        );
+        db.execute_one(arrow).unwrap();
+    }
+    db.execute_one("set lambda_syntax=default").unwrap();
+    assert!(db.execute_one(arrow).is_err());
+}
+
+#[test]
+fn explicit_disable_overrides_shared_arrow_mode() {
+    let mut db = Session::default();
+    let mut other = db.connect();
+    let arrow = "select array_reduce([1,2],(a,b)->a+b)";
+    db.execute_one("set lambda_syntax='DISABLE_SINGLE_ARROW'")
+        .unwrap();
+    other
+        .execute_one("set global lambda_syntax='ENABLE_SINGLE_ARROW'")
+        .unwrap();
+    assert!(db.execute_one(arrow).is_err());
+    other.execute_one(arrow).unwrap();
+    db.execute_one("reset session lambda_syntax").unwrap();
+    db.execute_one(arrow).unwrap();
+    db.execute_one("set lambda_syntax='DEFAULT'").unwrap();
+    assert!(db.execute_one(arrow).is_err());
+    db.execute_one("reset global lambda_syntax").unwrap();
+    assert!(other.execute_one(arrow).is_err());
+}
+
+#[test]
+fn arrow_bodies_keep_full_precedence_and_lambda_scope() {
+    let mut db = Session::default();
+    db.execute_one("set lambda_syntax=enable_single_arrow")
+        .unwrap();
+    let out = db
+        .execute_one(
+            r#"select
+        list_transform([1,2,3], x -> x+1 > 2),
+        list_filter([1,2,3], x -> x>1 and x<3),
+        array_apply([3,5], (x,i) -> x+i),
+        reduce([3,5], (a,x,i) -> a+x+i, 0),
+        apply([[1,2]], (xs -> apply(xs,lambda y:y+v))),
+        filter([1,2], ("lambda")->"lambda"=1)
+        from (values (3)) t(v)"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows[0]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        [
+            "[false, true, true]",
+            "[2]",
+            "[4, 7]",
+            "11",
+            "[[4, 5]]",
+            "[1]"
+        ]
+    );
+    for sql in [
+        "select 1->2",
+        "select abs(x->x)",
+        "select apply(x->x,lambda y:y)",
+        "select apply([1],x->>1)",
+        "select apply([1],x->x->1)",
+        "select apply([1],x=>x)",
+        "select apply([1],x - > x)",
+        "select apply([1],(x+1)->x)",
+        "select apply([1],t.x->x)",
+        "select apply([1],null->42)",
+        "select apply([1],(x,X)->x)",
+        "select apply([1],x,i->x)",
+        "select apply([1],lambda (x):x)",
+        "select reduce([1],x->x)",
+        "select reduce([1],(x,y)->x+y,z->z)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn prepared_arrows_check_mode_when_bound() {
+    let mut db = Session::default();
+    let fixed = "prepare p as select apply([1],x->x)";
+    assert!(db.execute_one(fixed).is_err());
+    db.execute_one("set lambda_syntax=enable_single_arrow")
+        .unwrap();
+    db.execute_one(fixed).unwrap();
+    db.execute_one("prepare q as select apply([1],x->x+$1)")
+        .unwrap();
+    db.execute_one("reset lambda_syntax").unwrap();
+    db.execute_one("execute p").unwrap();
+    assert!(db.execute_one("execute q(1)").is_err());
+}

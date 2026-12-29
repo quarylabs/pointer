@@ -1,5 +1,31 @@
 use super::{Binding, Expr, Parser, Result, Token, Type, Value, list::Budget, query::SelectAlias};
 
+impl super::Session {
+    pub(super) fn lambda_syntax(&self) -> String {
+        self.lambda_syntax
+            .clone()
+            .or_else(|| self.committed.lock().unwrap().lambda_syntax.clone())
+            .unwrap_or_else(|| "DEFAULT".into())
+    }
+}
+
+pub(super) fn syntax_value(mut expr: Expr) -> Result<String> {
+    let Value::Text(value) = expr.eval_constant()? else {
+        return Err("lambda_syntax requires a non-null string".into());
+    };
+    match value.to_ascii_uppercase().as_str() {
+        "DEFAULT" | "ENABLE_SINGLE_ARROW" | "DISABLE_SINGLE_ARROW" => Ok(value),
+        _ => Err("invalid lambda_syntax".into()),
+    }
+}
+
+pub(super) fn check_arrow(mode: &str) -> Result<()> {
+    if !mode.eq_ignore_ascii_case("ENABLE_SINGLE_ARROW") {
+        return Err("Deprecated lambda arrow (->) detected. Use lambda x: expression or SET lambda_syntax='ENABLE_SINGLE_ARROW'".into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Op {
     Reduce,
@@ -65,13 +91,22 @@ impl Parser {
     }
 
     fn lambda_params(&mut self, op: Op) -> Result<Vec<String>> {
-        let mut params = vec![self.ident()?];
-        if op == Op::Reduce {
-            self.expect(Token::Comma)?;
-            params.push(self.ident()?);
+        let mut params = vec![];
+        loop {
+            params.push(
+                self.unreserved_ident()?
+                    .ok_or("expected lambda parameter")?,
+            );
+            if !self.eat(Token::Comma) || matches!(self.peek(), Token::Colon | Token::RParen) {
+                break;
+            }
+            if params.len() == 3 {
+                return Err("too many lambda parameters".into());
+            }
         }
-        if self.eat(Token::Comma) {
-            params.push(self.ident()?);
+        let min = if op == Op::Reduce { 2 } else { 1 };
+        if !(min..=min + 1).contains(&params.len()) {
+            return Err("wrong number of lambda parameters".into());
         }
         if params
             .iter()
@@ -100,10 +135,32 @@ impl Parser {
     pub(super) fn list_lambda(&mut self, depth: u8, op: Op) -> Result<Expr> {
         let list = self.expr(0, depth)?;
         self.expect(Token::Comma)?;
-        self.require("lambda")?;
+        // Only the lambda argument can introduce an arrow. Parentheses may
+        // enclose either its parameters or the entire lambda expression.
+        let mut wrappers = 0;
+        while self.eat(Token::LParen) {
+            wrappers += 1;
+        }
+        let modern = self.keyword("lambda");
         let params = self.lambda_params(op)?;
-        self.expect(Token::Colon)?;
+        if modern {
+            self.expect(Token::Colon)?;
+        } else {
+            let mut grouped = false;
+            while wrappers > 0 && self.eat(Token::RParen) {
+                grouped = true;
+                wrappers -= 1;
+            }
+            if !grouped && params.len() > 1 {
+                return Err("arrow parameter list requires parentheses".into());
+            }
+            self.expect(Token::Arrow)?;
+            self.lookups.push(super::variables::Lookup::Arrow);
+        }
         let body = self.lambda_body(depth)?;
+        for _ in 0..wrappers {
+            self.expect(Token::RParen)?;
+        }
         let seed = (op == Op::Reduce && self.eat(Token::Comma))
             .then(|| self.expr(0, depth))
             .transpose()?;

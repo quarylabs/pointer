@@ -98,6 +98,7 @@ impl Session {
             transaction: None,
             variables: Default::default(),
             prepared: Default::default(),
+            lambda_syntax: None,
             default_null_order: Default::default(),
         }
     }

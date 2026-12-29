@@ -14,7 +14,7 @@ pub(super) struct Parameters {
 }
 
 pub(super) enum Action {
-    Prepare(String, Template),
+    Prepare(String, Template, bool),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -99,8 +99,10 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
-            return Ok(Some(Action::Prepare(name, template)));
+            let (command, _) = template.instantiate()?;
+            let arrow = matches!(command, Command::Sql(_, _, _, ref lookups)
+                if lookups.iter().any(|lookup| matches!(lookup, Lookup::Arrow)));
+            return Ok(Some(Action::Prepare(name, template, arrow)));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -139,7 +141,10 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template) => {
+            Action::Prepare(name, template, arrow) => {
+                if arrow {
+                    super::lambda::check_arrow(&self.lambda_syntax())?;
+                }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {
@@ -150,7 +155,15 @@ impl Session {
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate()?;
+                let (mut command, mut params) = template.instantiate()?;
+                // A fixed plan bound its arrows at PREPARE. Parameters or
+                // statement-local lookups require binding again at EXECUTE.
+                if params.slots.is_empty()
+                    && let Command::Sql(_, None, _, lookups) = &mut command
+                    && lookups.iter().all(|lookup| matches!(lookup, Lookup::Arrow))
+                {
+                    lookups.clear();
+                }
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }

@@ -64,6 +64,11 @@ LIST_FILTER (aliases ARRAY_FILTER and FILTER) keeps elements whose lambda
 returns true. List comprehensions combine filtering and transformation:
 `[x + i FOR x, i IN xs IF x > 0]`. The index and IF clause are optional.
 Both expressions see the original position, even after filtering.
+Modern `lambda x: x + 1` works in all modes. For deprecated arrows such as
+`list_filter(xs, x -> x > 0)` and `reduce(xs, (a, b) -> a + b)`, use
+`SET lambda_syntax='ENABLE_SINGLE_ARROW'`. The default and `DISABLE_SINGLE_ARROW`
+reject them. Session settings override SET GLOBAL until RESET lambda_syntax.
+This does not implement JSON arrow operators or deprecation warnings.
 Lambda bodies can capture columns and nest up to eight levels. No fixed-size
 arrays, string-to-list parsing, UNNEST, other lambda functions or
 aggregate-local ordering.
