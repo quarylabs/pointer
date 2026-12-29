@@ -1,5 +1,5 @@
 use super::{
-    ListFn, Result, Type, Value,
+    Expr, ListFn, Result, Type, Value,
     list::{compare_children, display_child, elements},
     query::GroupKey,
 };
@@ -68,6 +68,69 @@ pub(super) fn bind(op: ListFn, types: &[Type]) -> Result<Type> {
             _ => Err("expected list of two-field structs".into()),
         },
         _ => Err("wrong number of arguments to map constructor".into()),
+    }
+}
+
+// Combination casts apply to nested key fields, not to the map's values.
+fn lookup_type(left: Type, right: Type) -> Type {
+    match (left, right) {
+        (Type::Bool, t) | (t, Type::Bool) if t.integer() => t,
+        (Type::Float, t) | (t, Type::Float) if t.integer() => Type::Float,
+        (Type::List(a), Type::List(b)) => lookup_type((*a).clone(), (*b).clone()).list(),
+        (Type::Struct(a), Type::Struct(b)) => a.common(&b, lookup_type),
+        (Type::Map(a), Type::Map(b)) => {
+            let key = lookup_type(a.0.clone(), b.0.clone());
+            let value = if Type::shared_map_child(&a.0, &a.1) && Type::shared_map_child(&b.0, &b.1)
+            {
+                key.clone()
+            } else {
+                lookup_type(a.1.clone(), b.1.clone())
+            };
+            if key == a.0 && value == a.1 {
+                Type::Map(a)
+            } else {
+                Type::map(key, value).unwrap_or(Type::Mixed)
+            }
+        }
+        (a, b) => a.common(b),
+    }
+}
+
+pub(super) fn bind_lookup(args: &mut [Expr], columns: &[Type]) -> Result<Type> {
+    let Type::Map(types) = args[0].ty(columns) else {
+        return Err("expected map".into());
+    };
+    args[1].bind_integer_literal(types.0.clone());
+    let needle = args[1].ty(columns);
+    let key = if matches!(args[1], Expr::Literal(Value::Text(_))) && types.0 != Type::Null {
+        types.0.clone()
+    } else {
+        lookup_type(types.0.clone(), needle.clone())
+    };
+    if key == Type::Mixed {
+        return Err("incompatible map key".into());
+    }
+    if key != types.0 {
+        args[0].coerce(Type::map(key.clone(), types.1.clone())?);
+    }
+    if key != needle {
+        args[1].coerce(key);
+    }
+    Ok(types.1.clone())
+}
+
+pub(super) fn lookup(map: &Value, key: &Value) -> Result<Value> {
+    match (map, key) {
+        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (Value::Map(map), key) => {
+            let needle = GroupKey::typed(key, map.types.0.clone());
+            Ok(map
+                .entries
+                .iter()
+                .find(|(k, _)| GroupKey::typed(k, map.types.0.clone()) == needle)
+                .map_or(Value::Null, |(_, v)| v.clone()))
+        }
+        _ => Err("expected map".into()),
     }
 }
 

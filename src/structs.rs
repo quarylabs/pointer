@@ -49,7 +49,7 @@ impl Schema {
                 .collect(),
         )
     }
-    pub fn common(&self, other: &Self) -> Type {
+    pub fn common(&self, other: &Self, combine: fn(Type, Type) -> Type) -> Type {
         let mut fields = self.fields.clone();
         if !self.named || !other.named {
             if fields.len() != other.fields.len() {
@@ -59,12 +59,12 @@ impl Schema {
                 if name.is_none() {
                     *name = n.clone()
                 }
-                *ty = ty.clone().common(t.clone())
+                *ty = combine(ty.clone(), t.clone())
             }
         } else {
             for (name, t) in &other.fields {
                 if let Some(i) = self.find(name.as_ref().unwrap()) {
-                    fields[i].1 = fields[i].1.clone().common(t.clone())
+                    fields[i].1 = combine(fields[i].1.clone(), t.clone())
                 } else {
                     fields.push((name.clone(), t.clone()))
                 }

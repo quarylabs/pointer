@@ -109,7 +109,7 @@ impl Type {
             )
             .unwrap_or(Self::Mixed),
             (Self::Map(_), _) | (_, Self::Map(_)) => Self::Mixed,
-            (Self::Struct(a), Self::Struct(b)) => a.common(&b),
+            (Self::Struct(a), Self::Struct(b)) => a.common(&b, Self::common),
             (Self::Struct(_), _) | (_, Self::Struct(_)) => Self::Mixed,
             (Self::List(a), Self::List(b)) => (*a).clone().common((*b).clone()).list(),
             (Self::List(..), _) | (_, Self::List(..)) => Self::Mixed,
@@ -581,9 +581,9 @@ impl Value {
                 .ok_or_else(|| Error::integer_conversion(self.ty(), t, &self));
         }
         if let Self::Bool(b) = self
-            && t.unsigned()
+            && t.integer()
         {
-            return Self::from_unsigned(u128::from(b), &t).ok_or("invalid boolean cast".into());
+            return Self::from_integer(i128::from(b), &t).ok_or("invalid boolean cast".into());
         }
         let n = self.real()?;
         let rounded = n.round_ties_even();

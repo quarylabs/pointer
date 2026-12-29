@@ -585,8 +585,12 @@ impl Expr {
                 if matches!(function, StructFn::Subscript)
                     && !matches!(args[0].ty(columns), Type::Struct(_))
                 {
-                    let ty = ListFn::Extract.bind(args, columns)?;
-                    *self = Self::ListCall(ListFn::Extract, std::mem::take(args), ty);
+                    let op = match args[0].ty(columns) {
+                        Type::Map(_) => ListFn::MapLookup,
+                        _ => ListFn::Extract,
+                    };
+                    let ty = op.bind(args, columns)?;
+                    *self = Self::ListCall(op, std::mem::take(args), ty);
                 } else {
                     *ty = function.bind(args, columns)?;
                 }
@@ -796,8 +800,8 @@ impl Expr {
                     op,
                     Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
                 ) {
-                    l.bind_integer_literal(r, columns);
-                    r.bind_integer_literal(l, columns);
+                    l.bind_integer_literal(r.ty(columns));
+                    r.bind_integer_literal(l.ty(columns));
                 }
             }
             Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
@@ -808,8 +812,7 @@ impl Expr {
         }
         Ok(())
     }
-    fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
-        let ty = other.ty(columns);
+    fn bind_integer_literal(&mut self, ty: Type) {
         if let Self::Literal(n) = self
             && n.ty().integer()
             && (matches!(ty, Type::TinyInt | Type::SmallInt) || ty.unsigned())

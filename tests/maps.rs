@@ -7,6 +7,80 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn subscript_uses_keys_not_positions() {
+    assert_eq!(
+        row("select (map(['k'],[42]))['k'], map(['k'],[42])['K'],
+             map([2,0,-1],[7,8,9])[0], map([2,0,-1],[7,8,9])[-1],
+             map_from_entries([(1,'a'),(2,'b')])[2]"),
+        ["42", "NULL", "8", "9", "b"]
+    );
+    assert_eq!(
+        row("select map([1],[42])[null], map([1],[null])[1], map()[1],
+             typeof(map([1],[42])[2]), typeof((null::map(int,varchar))[2])"),
+        ["NULL", "NULL", "NULL", "INTEGER", "VARCHAR"]
+    );
+}
+
+#[test]
+fn subscript_promotes_keys_without_rounding_the_needle() {
+    assert_eq!(
+        row("select map([1],[42])['01'], map([1::tinyint],[42])[999],
+             map([1],[42])[1.2], map([true],[42])[2], map([1],[42])[true],
+             map([9007199254740993],[1])[9007199254740992]"),
+        ["42", "NULL", "NULL", "NULL", "42", "NULL"]
+    );
+    for sql in [
+        "select map([1],[42])['x']",
+        "select map(['k'],[42])[1]",
+        "select map([1],[42])['1'::varchar]",
+        "select map([1],[42])[[1]]",
+        "select map([1],[42])[1:2]",
+        "select list_extract(map([1],[42]),1)",
+        "select map([16777216,16777217],[1,2])[16777216::float]",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn fitting_literal_keeps_uhugeint_keys_exact() {
+    assert_eq!(
+        row("select map([9007199254740993::uhugeint],[42])[9007199254740992],
+             map([9007199254740993::uhugeint,9007199254740992::uhugeint],[42,43])[9007199254740992]"),
+        ["NULL", "43"]
+    );
+}
+
+#[test]
+fn subscript_preserves_nested_key_and_value_types() {
+    assert_eq!(
+        row("select map([[1,null]],[42])[[1::bigint,null]],
+             map([{'x':true}],[42])[{'x':1}],
+             map([map([1,2],[3,4])],[42])[map([2,1],[4,3])],
+             map([map([true],[null])],[42])[map([1],[null])],
+             map(['a'],[map([2],[[5,6]])])['a'][2][1],
+             map(['k'],[{'a': [1,2]}])['k']['a'][2]"),
+        ["42", "42", "NULL", "42", "5", "2"]
+    );
+}
+
+#[test]
+fn stored_map_and_subscript_default_survive_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table t(m map(int,int), k bigint, d int default (map(['k'],[42]))['k']);
+        insert into t(m,k) values (map([2,1],[3,4]),1), (map(),1), (null,2), (map([1],[2]),null)",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    let default = db.execute_one("describe t").unwrap().rows[2][4].to_string();
+    assert_eq!(row(&format!("select {default}")), ["42"]);
+    let out = db.execute_one("select m[k],d from t").unwrap();
+    assert_eq!(out.rows[0], [Value::Int(4), Value::Int(42)]);
+    assert_eq!(out.rows[1..], vec![vec![Value::Null, Value::Int(42)]; 3]);
+}
+
+#[test]
 fn ordered_typed_storage_and_atomic_insert() {
     let mut db = Session::default();
     db.execute_one("create table t(m map(int,varchar))")

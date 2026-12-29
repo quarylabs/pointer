@@ -178,6 +178,7 @@ impl Expr {
                     Pack => "list_value",
                     Map => "map",
                     MapFromEntries => "map_from_entries",
+                    MapLookup => return Ok(format!("({})[{}]", args[0], args[1])),
                     Extract => "list_extract",
                     Slice {
                         open_start,

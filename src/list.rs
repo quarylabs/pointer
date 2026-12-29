@@ -62,6 +62,7 @@ impl fmt::Display for List {
 pub(super) enum ListFn {
     Map,
     MapFromEntries,
+    MapLookup,
     Pack,
     Extract,
     Slice { open_start: bool, open_end: bool },
@@ -199,6 +200,7 @@ impl ListFn {
         use ListFn::*;
         let n = args.len();
         let valid = match self {
+            MapLookup => return super::maps::bind_lookup(args, columns),
             Map | MapFromEntries => {
                 let types: Vec<_> = args.iter().map(|a| a.ty(columns)).collect();
                 return super::maps::bind(self, &types);
@@ -301,6 +303,7 @@ impl ListFn {
         match self {
             Pack => return List::build(ty, values),
             Map | MapFromEntries => return super::maps::construct(ty, values),
+            MapLookup => return super::maps::lookup(&values[0], &values[1]),
             Concat | Pipe => {
                 if ty == Type::Null || (matches!(self, Pipe) && values.contains(&Null)) {
                     return Ok(Null);
