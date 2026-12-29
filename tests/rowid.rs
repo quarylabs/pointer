@@ -314,3 +314,22 @@ fn union_sort_keeps_exact_alias_when_another_branch_has_an_uppercase_alias() {
     let out = db.execute_one("select 2 as rowid,3 as b union all select 1 as x,row_number() over() as ROWID order by rowid").unwrap();
     assert_eq!(out.rows[0][0], Int(1));
 }
+
+#[test]
+fn membership_and_ordered_aggregate_bind_hidden_inputs() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (7),(8),(9)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select i from t where rowid in (1,3)")
+            .unwrap()
+            .rows,
+        [vec![Int(8)]]
+    );
+    assert_eq!(
+        db.execute_one("select first(i order by rowid desc) from t")
+            .unwrap()
+            .rows,
+        [vec![Int(9)]]
+    );
+}
