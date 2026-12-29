@@ -222,7 +222,7 @@ impl Query {
         let mut scope = catalog.clone();
         scope.schema_only = true;
         for input in std::mem::take(&mut self.inputs) {
-            input.materialize(&scope)?;
+            input.bind_schema(&scope)?;
         }
         let signature = self.insert_parameter_types(slots);
         scope.query(self)?;

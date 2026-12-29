@@ -15,14 +15,42 @@ impl Input {
     }
 
     pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
+        self.resolve(catalog, false)
+    }
+
+    pub(super) fn bind_schema(self, catalog: &Catalog) -> Result<()> {
+        // A sibling UNION branch must not determine an unresolved input's
+        // comparison type. Still bind every branch and validate its width.
+        let unresolved = self.query.untyped_input();
+        self.resolve(catalog, unresolved)
+    }
+
+    fn resolve(self, catalog: &Catalog, unresolved: bool) -> Result<()> {
         let table = catalog.query(self.query)?;
         let [ty] = table.types.as_slice() else {
             return Err("IN query must return one column".into());
         };
+        let ty = if unresolved { Type::Null } else { *ty };
         let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
         self.column
-            .set((*ty, data))
+            .set((ty, data))
             .map_err(|_| "repeated IN input".into())
+    }
+}
+
+impl Query {
+    fn untyped_input(&self) -> bool {
+        self.terms.iter().any(|term| match term {
+            super::Term::Grouped(query) => query.untyped_input(),
+            super::Term::Values(rows) => rows
+                .iter()
+                .any(|row| matches!(row.as_slice(), [Expr::Parameter(_)])),
+            super::Term::Select { items, .. } => matches!(
+                items.as_slice(),
+                [super::Item::Expression(Expr::Parameter(_), _)]
+            ),
+            _ => false,
+        })
     }
 }
 

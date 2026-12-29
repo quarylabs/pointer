@@ -418,6 +418,29 @@ fn returning_rebinds_when_a_source_parameter_is_also_in_the_filter() {
 }
 
 #[test]
+fn membership_union_defers_only_untyped_input_comparisons() {
+    let mut db = Session::default();
+    db.execute_one("create table t(b bool)").unwrap();
+    let prepare = |input: &str| {
+        format!(
+            "prepare p as insert into t select 1::double in ({input} union all select true) returning b"
+        )
+    };
+    for input in [
+        "values (?), (1)",
+        "values (1), (?)",
+        "values (?)",
+        "select ?",
+    ] {
+        db.execute_one(&prepare(input)).unwrap();
+        assert_eq!(db.execute_one("execute p(3)").unwrap().rows, [[Bool(true)]]);
+    }
+    for input in ["values (NULL)", "values (?::bool)", "values (?, 1)"] {
+        assert!(db.execute_one(&prepare(input)).is_err());
+    }
+}
+
+#[test]
 fn membership_values_resolve_untyped_parameters_at_execution() {
     let mut db = Session::default();
     db.execute(
