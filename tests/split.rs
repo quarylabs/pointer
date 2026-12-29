@@ -72,6 +72,8 @@ fn rejects_bad_types_patterns_options_and_excess_fields() {
     for sql in [
         "select split('a')",
         "select split('a',1)",
+        "select split(1,',') where false",
+        "select str_split_regex(null,'[')",
         "select string_split_regex('a','[')",
         "select regexp_split_to_table('a',p) from (values ('(')) t(p)",
         "select regexp_split_to_array('a','a','g')",
@@ -87,7 +89,7 @@ fn invalid_patterns_fail_only_when_evaluated() {
     assert_eq!(
         rows(
             "select case when true then ['ok'] else str_split_regex('x','[') end,
-              str_split_regex(null,'[')"
+              str_split_regex(null,p) from (values ('[')) t(p)"
         ),
         ["[ok]|NULL"]
     );
@@ -95,5 +97,15 @@ fn invalid_patterns_fail_only_when_evaluated() {
         Session::default()
             .execute_one("select str_split_regex('x','[')")
             .is_err()
+    );
+}
+
+#[test]
+fn split_binds_select_aliases_and_uses_re2_escapes() {
+    assert_eq!(
+        rows(
+            r"select 'a.b' as s, row_number() over () as rn qualify len(str_split_regex(s, '\Q.\E')) = 2"
+        ),
+        ["a.b|1"]
     );
 }
