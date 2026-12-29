@@ -2440,7 +2440,9 @@ impl Catalog {
                         Value::HugeInt(sum) => {
                             Value::Real(reduction::integer_average(sum, counts[group]))
                         }
-                        Value::Real(sum) => Value::Real(sum / counts[group] as f64),
+                        Value::Real(_) | Value::Decimal(_) => {
+                            Value::Real(row[i].real()? / counts[group] as f64)
+                        }
                         _ => unreachable!(),
                     };
                 }

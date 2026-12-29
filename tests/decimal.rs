@@ -206,3 +206,11 @@ fn decimal_average_and_mixed_between_use_double() {
         ["true"]
     );
 }
+
+#[test]
+fn decimal_average_accumulates_before_rounding() {
+    assert_eq!(
+        row("select avg(x) from (values (9007199254740992.0),(1.0),(-9007199254740992.0)) t(x)"),
+        ["0.3333333333333333"]
+    );
+}
