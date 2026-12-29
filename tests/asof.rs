@@ -110,6 +110,17 @@ fn duplicate_probes_survive_chained_joins() {
 }
 
 #[test]
+fn conditional_keys_after_full_join_using() {
+    let sql = "select k, y from (values (3)) l(k) full join (values (7)) m(k) using (k)
+        asof left join (values (2),(6),(8)) r(y)
+        on case when k > 0 then k else 0 end >= coalesce(y, 0) order by k";
+    assert_eq!(
+        Session::default().execute_one(sql).unwrap().rows,
+        [vec![Int(3), Int(2)], vec![Int(7), Int(6)]]
+    );
+}
+
+#[test]
 fn require_one_cross_input_ordering_even_without_rows() {
     for condition in ["x = y", "x > 0 and y <= 1", "x + y < 1", "x > y and y < x"] {
         let sql = format!(
