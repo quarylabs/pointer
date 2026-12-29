@@ -141,3 +141,17 @@ fn statement_binding_and_columns() {
     db.execute("reset ieee_floating_point_ops").unwrap();
     assert_eq!(row(&mut db, "select 4/0"), [Real(f64::INFINITY)]);
 }
+
+#[test]
+fn repeated_and_mismatched_parameters_rebind() {
+    let mut db = Session::default();
+    db.execute(
+        "prepare p as select $1::int/0,$1::double/0;
+                prepare d as select $1::int/0;
+                set ieee_floating_point_ops=false; set error_on_division_by_zero=false",
+    )
+    .unwrap();
+    assert_eq!(row(&mut db, "execute p(1)"), [Null, Null]);
+    assert_eq!(row(&mut db, "execute d(1.5)"), [Null]);
+    assert_eq!(row(&mut db, "execute d(1)"), [Real(f64::INFINITY)]);
+}

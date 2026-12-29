@@ -1,7 +1,7 @@
 use super::variables::Lookup;
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, OnceLock},
 };
 
@@ -10,8 +10,8 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 #[derive(Default)]
 pub(super) struct Parameters {
     highest_position: usize,
-    typed: HashSet<usize>,
-    pub(super) reads_policy: bool,
+    typed: Vec<(Slot, Type)>,
+    pub(super) rebind_policy: bool,
     slots: HashMap<String, Slot>,
 }
 
@@ -27,7 +27,7 @@ pub(super) enum Action {
     Deallocate(String),
 }
 
-pub(super) struct Template(Vec<Token>, Option<super::policy::Slot>);
+pub(super) struct Template(Vec<Token>, Option<super::policy::Policy>);
 
 impl Parameters {
     fn named(&self) -> bool {
@@ -41,7 +41,6 @@ impl Template {
     fn instantiate(&self) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             tokens: self.0.clone().into_iter(),
-            policy: self.1.clone(),
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -56,7 +55,7 @@ impl Parser {
         if let Expr::Parameter(slot) = &arg
             && let Some(params) = &mut self.parameters
         {
-            params.typed.insert(Arc::as_ptr(slot) as usize);
+            params.typed.push((slot.clone(), ty));
         }
         Expr::Cast(Box::new(arg), ty)
     }
@@ -91,6 +90,8 @@ impl Parser {
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
+        // A repeated reference does not resolve to a single direct cast.
+        params.rebind_policy |= params.slots.contains_key(&name);
         Ok(Expr::Parameter(
             params.slots.entry(name).or_default().clone(),
         ))
@@ -111,15 +112,8 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
-            let mut template = Template(self.tokens.by_ref().take(len).collect(), None);
-            let (command, params) = template.instantiate()?;
-            // Unresolved parameters and current_setting require a fresh binding on EXECUTE.
-            if !params.reads_policy
-                && params.slots.len() == params.typed.len()
-                && let Command::Sql(_, _, _, slot, _) = command
-            {
-                template.1 = slot;
-            }
+            let template = Template(self.tokens.by_ref().take(len).collect(), None);
+            template.instantiate()?;
             return Ok(Some(Action::Prepare(name, template)));
         }
         if self.keyword("deallocate") {
@@ -160,10 +154,8 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template) => {
-                if let Some(slot) = &template.1 {
-                    slot.get_or_init(|| self.numeric.snapshot());
-                }
+            Action::Prepare(name, mut template) => {
+                template.1 = Some(self.numeric.snapshot());
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {
@@ -185,6 +177,7 @@ impl Session {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());
                 }
                 self.resolve_variables(lookups)?;
+                let parameter_count = params.slots.len();
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
                     if key.is_some() != params.named() {
                         return Err("expected matching parameter style".into());
@@ -203,6 +196,18 @@ impl Session {
                         .get(&name)
                         .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
                     slot.get_or_init(|| value.clone());
+                }
+                // Reuse the PREPARE policy only when no parameter requires rebinding.
+                if !params.rebind_policy
+                    && parameter_count == params.typed.len()
+                    && params
+                        .typed
+                        .iter()
+                        .all(|(slot, ty)| slot.get().is_some_and(|(actual, _)| actual == ty))
+                    && let Command::Sql(_, _, _, Some(slot), _) = &command
+                    && let Some(snapshot) = template.1
+                {
+                    slot.get_or_init(|| snapshot);
                 }
                 return self.run(command);
             }

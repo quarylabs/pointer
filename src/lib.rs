@@ -158,7 +158,7 @@ impl Parser {
             self.expect(Token::RParen)?;
             if let Some(key) = policy::Setting::parse(&name) {
                 if let Some(params) = &mut self.parameters {
-                    params.reads_policy = true;
+                    params.rebind_policy = true;
                 }
                 Expr::NumericSetting(key, self.policy.get_or_insert_default().clone())
             } else {
