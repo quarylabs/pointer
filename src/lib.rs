@@ -421,8 +421,47 @@ impl Expr {
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
+                if let Self::Binary(l, op, r) = self
+                    && matches!(
+                        op,
+                        Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
+                    )
+                {
+                    Self::bind_integer_text(l, op, r, columns)?;
+                }
             }
             _ => {}
+        }
+        Ok(())
+    }
+    fn bind_integer_text(
+        left: &mut Self,
+        op: &Token,
+        right: &mut Self,
+        columns: &[Type],
+    ) -> Result<()> {
+        let null_left =
+            matches!(left, Self::Cast(x, _) if matches!(**x, Self::Literal(Value::Null)));
+        let (text, ty) = match (left.ty(columns), right.ty(columns)) {
+            (t, Type::Text) if t.integer() => (right, t),
+            (Type::Text, t) if t.integer() => (left, t),
+            _ => return Ok(()),
+        };
+        if !matches!(text, Self::Literal(Value::Text(_))) && !matches!(op, Token::Eq | Token::Neq) {
+            return Err("ordering VARCHAR and integer requires an explicit cast".into());
+        }
+        // DuckDB folds a constant NULL on the left before converting the right.
+        if null_left {
+            return Ok(());
+        }
+        // Keep failed conversions lazy for unevaluated CASE arms and empty inputs.
+        if let Self::Literal(v) = text
+            && let Ok(value) = v.clone().cast(ty)
+        {
+            *text = Self::Literal(value);
+        } else {
+            let expr = std::mem::replace(text, Self::Literal(Value::Null));
+            *text = Self::Cast(Box::new(expr), ty);
         }
         Ok(())
     }

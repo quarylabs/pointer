@@ -1,6 +1,73 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn comparisons_cast_string_literals_to_the_integer_operand() {
+    let mut db = Session::default();
+    db.execute("create table t(key int); insert into t values (1),(2),(3),(null)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select key from t where key <> '2'")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(3)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select 2 < '10', '02' <= 2, '1.5' >= 2, 3 > '2e0',
+             9007199254740993::bigint = '9007199254740992',
+             '9223372036854775808' = 9223372036854775808::hugeint,
+             null::int = 'bad', '2' <> null::bigint, '2' < '10',
+             case when false then 1 = 'bad' else true end"
+        )
+        .unwrap()
+        .rows,
+        [vec![
+            Bool(true),
+            Bool(true),
+            Bool(true),
+            Bool(true),
+            Bool(false),
+            Bool(true),
+            Null,
+            Null,
+            Bool(false),
+            Bool(true)
+        ]]
+    );
+    for sql in [
+        "select 'bad' <> 2",
+        "select 'bad' = null::int",
+        "select key < '2147483648' from t",
+        "select 1::bigint = '9223372036854775808'",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn typed_varchar_can_compare_for_equality_but_not_order_with_integers() {
+    let mut db = Session::default();
+    db.execute("create table t(i int, s varchar); insert into t values (2,'02'), (1,null)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select i = s, s <> i, i = '02'::varchar from t")
+            .unwrap()
+            .rows,
+        [
+            vec![Bool(true), Bool(false), Bool(true)],
+            vec![Null, Null, Bool(false)]
+        ]
+    );
+    for sql in [
+        "select 1 = 'bad'::varchar",
+        "select '2'::varchar > 1",
+        "select i <= s from t where false",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn wide_keys_survive_series_constraints_and_distinct_aggregates() {
     let mut db = Session::default();
     db.execute(
