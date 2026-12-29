@@ -358,3 +358,45 @@ fn grouped_queries_obey_depth_limit() {
     let sql = format!("select 1 in ({}select 1{})", "(".repeat(26), ")".repeat(26));
     assert!(Session::default().execute_one(&sql).is_err());
 }
+
+#[test]
+fn grouped_order_can_reference_later_branch_aliases() {
+    let out = Session::default().execute_one(
+        "select 2 in ((select 1 as a union all select 2 as b) order by b desc limit 1),
+                2 in (((select 1 as a union all select 2 as b)) union all select 3 as c order by b desc limit 2)").unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(true)]]);
+}
+
+#[test]
+fn boolean_membership_does_not_trim_string_literals() {
+    for sql in [
+        "select true in (values (false), (' yes '))",
+        "select true in (' yes ')",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn boolean_float_membership_requires_explicit_cast_for_typed_inputs() {
+    let mut db = Session::default();
+    for sql in [
+        "select true in (select 1::double)",
+        "select true in (select 1::float)",
+        "select 1::double in (select true)",
+        "select 1::float in (select true)",
+        "select null::boolean in (select null::float where false)",
+        "select true in [1::float]",
+        "select 1::float in [true]",
+        "select true in [true, 1::double]",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    let out = db
+        .execute_one(
+            "select true in (1::float), 1::double in (true), true in (select 1),
+                1::double in (select true union all select 1::double)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true); 4]]);
+}

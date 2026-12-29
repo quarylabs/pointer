@@ -190,7 +190,13 @@ pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
     {
         return left;
     }
-    match (left, expr.ty(&[])) {
+    typed_input(left, expr.ty(&[]))
+}
+
+// Unlike UNION and scalar tuples, typed inputs do not widen BOOLEAN to floats.
+fn typed_input(left: Type, right: Type) -> Type {
+    use Type::*;
+    match (left, right) {
         (Bool, Float | Double) | (Float | Double, Bool) => Mixed,
         (a, b) => input_type(a, b),
     }
@@ -214,11 +220,15 @@ fn input_type(left: Type, right: Type) -> Type {
 }
 
 fn comparison_type(left: Type, right: Type) -> Result<Type> {
+    comparison_with(left, right, typed_input)
+}
+
+fn comparison_with(left: Type, right: Type, common: fn(Type, Type) -> Type) -> Result<Type> {
     use Type::*;
     let ty = match (left, right) {
         (Null, t) | (t, Null) => t,
         (Text, t) | (t, Text) => t,
-        (a, b) => input_type(a, b),
+        (a, b) => common(a, b),
     };
     if ty == Mixed {
         return Err("incompatible IN types".into());
@@ -231,7 +241,7 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
         Value::Bool(b) if ty.integer() || matches!(ty, Type::Float | Type::Double) => {
             Value::Int(i32::from(b)).cast(ty)
         }
-        Value::Text(s) if ty == Type::Bool => match s.trim().to_ascii_lowercase().as_str() {
+        Value::Text(s) if ty == Type::Bool => match s.to_ascii_lowercase().as_str() {
             "true" | "t" | "yes" | "y" | "1" => Ok(Value::Bool(true)),
             "false" | "f" | "no" | "n" | "0" => Ok(Value::Bool(false)),
             _ => Err("invalid boolean cast".into()),
@@ -322,7 +332,7 @@ impl Predicate {
             Candidates::Expressions(xs) => {
                 for x in xs {
                     bind(x)?;
-                    ty = comparison_type(ty, x.ty(columns))?;
+                    ty = comparison_with(ty, x.ty(columns), input_type)?;
                 }
             }
         }
