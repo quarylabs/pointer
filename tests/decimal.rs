@@ -275,6 +275,18 @@ fn grouped_average_only_rewrites_for_a_matching_sum_or_count() {
         )),
         [native, native, "4", "2", "4"]
     );
+    for (predicate, expected) in [
+        ("i is not null", rewritten),
+        ("i >= 0", rewritten),
+        ("g is not null", native),
+    ] {
+        assert_eq!(
+            row(&format!(
+                "select avg(i),count(*) {input} where {predicate} group by g"
+            ))[0],
+            expected
+        );
+    }
     for shared in ["count(i)", "sum(i)"] {
         assert_eq!(
             row(&format!(
