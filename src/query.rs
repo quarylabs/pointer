@@ -1052,6 +1052,14 @@ impl Parser {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
     pub(super) fn query(&mut self, depth: u8) -> Result<Query> {
+        // A nested query must neither capture nor replace its caller's aggregates.
+        let outer = self.projection.take();
+        let result = self.query_body(depth);
+        self.projection = outer;
+        result
+    }
+
+    fn query_body(&mut self, depth: u8) -> Result<Query> {
         if depth > 24 {
             return Err("query depth limit".into());
         }
@@ -2337,4 +2345,35 @@ fn check_union_size(prior: usize, additional: usize) -> Result<()> {
         return Err("UNION ALL row limit".into());
     }
     Ok(())
+}
+
+#[test]
+fn nested_queries_preserve_outer_aggregate_slots() {
+    use super::{DuckDbDialect, Tokenizer};
+
+    for (sql, valid) in [
+        ("select count(*) + 1", true),
+        ("values (count(*))", false),
+        ("select count(*) +", false),
+    ] {
+        let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql).tokenize().unwrap();
+        tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+        let mut parser = Parser {
+            tokens: tokens.into_iter(),
+            projection: Some(vec![Aggregate {
+                kind: AggregateKind::Max,
+                arg: Expr::Literal(Value::Int(1)),
+                distinct: false,
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(parser.query(1).is_ok(), valid, "{sql}");
+        assert!(matches!(
+            parser.projection.as_deref(),
+            Some([Aggregate {
+                kind: AggregateKind::Max,
+                ..
+            }])
+        ));
+    }
 }
