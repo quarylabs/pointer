@@ -93,14 +93,25 @@ impl Input {
         let arg = &args[index];
         // Arithmetic can be skipped in the argument itself, or in a scalar
         // projection inlined from a single dummy row.
-        match arg {
-            Expr::Scalar(_)
-                if inputs.len() == 1
-                    && matches!(
-                        inputs[0].inline_projection(),
-                        Some(Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_))
-                    ) => {}
-            Expr::Binary(..) | Expr::Abs(_) | Expr::Neg(_) => (),
+        let projection = match arg {
+            Expr::Scalar(_) if inputs.len() == 1 => inputs[0].inline_projection(),
+            _ => Some(arg),
+        };
+        match projection {
+            Some(
+                Expr::Binary(
+                    _,
+                    Token::Plus
+                    | Token::Minus
+                    | Token::Mul
+                    | Token::Div
+                    | Token::DuckIntDiv
+                    | Token::Mod,
+                    _,
+                )
+                | Expr::Abs(_),
+            ) => (),
+            Some(Expr::Neg(x)) if x.literal_expression() => (),
             _ => return,
         }
         let Some(ty) = (ProjectionScope { inputs }).projection_type(arg) else {

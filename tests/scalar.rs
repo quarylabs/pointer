@@ -703,3 +703,26 @@ fn qualify_first_row_number_only_needs_derived_row_presence() {
         }
     }
 }
+
+#[test]
+fn coalesce_comparisons_and_negated_scalars_are_live() {
+    let mut db = Session::default();
+    for sql in [
+        "select coalesce(true,(select 1 from range(2))=1)",
+        "select ifnull(false,(select (select 1 from range(2))=1))",
+        "select coalesce(1,-(select 1 from range(2)))",
+        "select coalesce(1,(select -(select 1 from range(2))))",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .contains("More than one row"),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("select coalesce(1,-(select 2147483647+1))")
+            .unwrap_err(),
+        "integer overflow"
+    );
+}
