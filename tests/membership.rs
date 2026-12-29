@@ -286,3 +286,11 @@ fn from_first_membership_queries() {
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(true), Bool(true)]]);
 }
+
+#[test]
+fn null_in_empty_tuple_differs_from_empty_list() {
+    let out = Session::default()
+        .execute_one("select null in (), null not in (), null in [], null not in []")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Null, Null, Bool(false), Bool(true)]]);
+}

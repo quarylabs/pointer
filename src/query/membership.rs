@@ -241,7 +241,8 @@ impl Predicate {
             ),
             Candidates::Expressions(xs) | Candidates::List(xs, _) => {
                 let mut matched = false;
-                let mut unknown = !xs.is_empty() && probe == Value::Null;
+                let mut unknown = probe == Value::Null
+                    && (!xs.is_empty() || matches!(self.candidates, Candidates::Expressions(_)));
                 for x in xs {
                     let mut value = x.eval(row)?;
                     if let Candidates::List(_, element) = &self.candidates {
