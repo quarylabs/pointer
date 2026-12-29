@@ -198,6 +198,10 @@ impl Expr {
                 }
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
+            Self::BitNot(x) => format!("(~({}))", x.default_sql()?),
+            Self::Binary(l, Token::Sharp, r) => {
+                format!("xor({}, {})", l.default_sql()?, r.default_sql()?)
+            }
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),

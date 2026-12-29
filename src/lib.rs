@@ -104,6 +104,9 @@ impl Parser {
             Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
+        } else if self.eat(Token::Tilde) {
+            // Prefix ~ includes arithmetic, but stops before infix bitwise operators.
+            Expr::BitNot(Box::new(self.expr(6, depth + 1)?))
         } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -330,6 +333,7 @@ enum Expr {
 
     Literal(Value),
     Neg(Box<Expr>),
+    BitNot(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
     Concat(Vec<Expr>),
@@ -388,9 +392,12 @@ impl Expr {
             Self::Slot(i) => Some(*i) == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(slot)
-            }
+            Self::Not(x)
+            | Self::IsNull(x, _)
+            | Self::Neg(x)
+            | Self::BitNot(x)
+            | Self::Abs(x)
+            | Self::Cast(x, _) => x.depends_only_on(slot),
             Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
@@ -481,6 +488,13 @@ impl Expr {
                     *self = Self::Literal(value);
                 }
             }
+            Self::BitNot(x) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                let ty = x.ty(columns);
+                if !ty.integer() && ty != Type::Null {
+                    return Err("bitwise operations require integers".into());
+                }
+            }
             Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
@@ -545,6 +559,10 @@ impl Expr {
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
+            Self::BitNot(x) => match x.ty(columns) {
+                Type::Null => Type::BigInt,
+                ty => ty,
+            },
             Self::Binary(l, op, r) => match op {
                 Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
                     Type::Bool
@@ -708,6 +726,7 @@ impl Expr {
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
+            Self::BitNot(x) => x.eval(row)?.bit_not(),
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),

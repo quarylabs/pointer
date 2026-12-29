@@ -79,6 +79,34 @@ fn shifts_check_the_common_signed_width() {
 }
 
 #[test]
+fn complement_binds_below_arithmetic_and_above_bitwise() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select ~1 + 2, ~1 * 2, ~(1 + 2), (~1) + 2,
+                               ~1 & 3, ~1 | 3, 5 & ~1 + 2, ~ ~1 + 2,
+                               ~127::tinyint, ~null::smallint, ~0::hugeint"
+        )
+        .unwrap()
+        .rows,
+        [vec![
+            Int(-4),
+            Int(-3),
+            Int(-4),
+            Int(0),
+            Int(2),
+            Int(-1),
+            Int(4),
+            Int(3),
+            TinyInt(-128),
+            Null,
+            HugeInt(-1)
+        ]]
+    );
+    assert!(db.execute_one("select ~1::double from range(0)").is_err());
+}
+
+#[test]
 fn bitwise_precedence_and_binding() {
     let mut db = Session::default();
     assert_eq!(

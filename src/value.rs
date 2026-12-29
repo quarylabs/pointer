@@ -242,6 +242,14 @@ impl Value {
             }
         }
     }
+    pub(crate) fn bit_not(&self) -> Result<Self> {
+        if *self == Self::Null {
+            return Ok(Self::Null);
+        }
+        self.integer()
+            .and_then(|n| Self::from_integer(!n, self.ty()))
+            .ok_or_else(|| "bitwise operations require integers".into())
+    }
     pub(crate) fn binary(&self, op: &Token, r: &Self) -> Result<Self> {
         use Token::*;
         if matches!(self, Self::Null) || matches!(r, Self::Null) {
