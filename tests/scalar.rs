@@ -956,3 +956,78 @@ fn deferred_coalesce_keeps_selective_integer_filters() {
             .is_empty()
     );
 }
+
+#[test]
+fn qualify_shadowed_rank_keeps_keys_only_for_matching_sources() {
+    let mut db = Session::default();
+    for key in [
+        "'bad'::int",
+        "(select 'bad'::int)",
+        "(select 1 from range(2))",
+    ] {
+        let sql = format!(
+            "select row_number() over(order by i) r from (select {key} i,2 r) t qualify r=1"
+        );
+        for pred in ["r=1", "1=t.r", "r<=1"] {
+            assert!(
+                db.execute_one(&sql.replace("r=1", pred))
+                    .unwrap()
+                    .rows
+                    .is_empty()
+            );
+        }
+        assert!(db.execute_one(&sql.replace("r=1", "r=2")).is_err());
+        assert!(db.execute_one(&sql.replace("by i", "by missing")).is_err());
+        assert!(db.execute_one(&sql.replace(key, "missing")).is_err());
+    }
+}
+
+#[test]
+fn first_rank_scalar_siblings_still_evaluate() {
+    let mut db = Session::default();
+    let sql = "select (select 7),row_number() over(order by i) r from (select (select 'bad'::int) i) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(7), Int(1)]]);
+    assert_eq!(
+        db.execute_one(&sql.replace("(select 7)", "(select 7)+1"))
+            .unwrap()
+            .rows,
+        [[Int(8), Int(1)]]
+    );
+    let err = db
+        .execute_one(&sql.replace("select 7", "select 7 from range(2)"))
+        .unwrap_err();
+    assert!(err.contains("More than one row"));
+    for live in [
+        "i",
+        "(select missing)",
+        "(select 'bad'::int)",
+        "(select 7)+i",
+    ] {
+        assert!(db.execute_one(&sql.replace("(select 7)", live)).is_err());
+    }
+}
+
+#[test]
+fn filtered_constant_sources_skip_widened_coalesce_without_hiding_errors() {
+    let mut db = Session::default();
+    for source in [
+        "(select 2::bigint i) t",
+        "(values(2::bigint)) t(i)",
+        "(select 2::bigint j) t(i)",
+    ] {
+        for arg in [
+            "(select 2147483647+1)",
+            "(select (select 1 from range(2))+1)",
+        ] {
+            let sql = format!("select coalesce(1,{arg},i) from {source} where i=3");
+            assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+            assert!(db.execute_one(&sql.replace("i=3", "i=2")).is_err());
+            assert!(
+                db.execute_one(&sql.replace(arg, "(select missing)"))
+                    .is_err()
+            );
+        }
+    }
+    let sql = "select coalesce(1,(select 2147483647+1),i) from (values(2::bigint),(4::bigint)) t(i) where i=3";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
+}

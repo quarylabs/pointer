@@ -749,6 +749,90 @@ struct Source {
     columns: Vec<String>,
 }
 impl Source {
+    fn rejects_all(&self, filter: Option<&Expr>) -> bool {
+        let Relation::Derived(query) = &self.relation else {
+            return false;
+        };
+        query.guaranteed_empty()
+            || filter.is_some_and(|expr| self.constant_filter(expr) == Some(false))
+    }
+
+    fn constant_value(&self, expr: &Expr) -> Option<Value> {
+        let Expr::Column(table, name) = expr else {
+            return expr
+                .literal_expression()
+                .then(|| expr.eval(&[]).ok())
+                .flatten();
+        };
+        if table
+            .as_deref()
+            .is_some_and(|t| Some(t) != self.qualifier())
+        {
+            return None;
+        }
+        let Relation::Derived(query) = &self.relation else {
+            return None;
+        };
+        let value = match query.terms.as_slice() {
+            [Term::Select { items, .. }] => {
+                let mut found = None;
+                for (i, item) in items.iter().enumerate() {
+                    let Item::Expression(x, _) = item else {
+                        return None;
+                    };
+                    let column = self
+                        .columns
+                        .get(i)
+                        .map(String::as_str)
+                        .or_else(|| item.alias())
+                        .or(match x {
+                            Expr::Column(_, n) => Some(n.as_str()),
+                            _ => None,
+                        })?;
+                    if column.eq_ignore_ascii_case(name) && found.replace(x).is_some() {
+                        return None;
+                    }
+                }
+                found?
+            }
+            [Term::Values(rows)] if rows.len() == 1 => {
+                let slot = self
+                    .columns
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(name))?;
+                rows[0].get(slot)?
+            }
+            _ => return None,
+        };
+        value
+            .literal_expression()
+            .then(|| value.eval(&[]).ok())
+            .flatten()
+    }
+
+    // Only fold a predicate when its inputs are fixed by the derived projection.
+    // Binding still runs on the original expressions, including discarded outputs.
+    fn constant_filter(&self, filter: &Expr) -> Option<bool> {
+        match filter {
+            Expr::Binary(
+                l,
+                op @ (Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq),
+                r,
+            ) => {
+                let (l, r) = (self.constant_value(l)?, self.constant_value(r)?);
+                if l != Value::Null
+                    && r != Value::Null
+                    && (l.integer().is_none() || r.integer().is_none())
+                {
+                    return None;
+                }
+                Some(l.binary(op, r).ok()? == Value::Bool(true))
+            }
+            Expr::IsNull(x, negated) => Some((self.constant_value(x)? == Value::Null) != *negated),
+            _ => None,
+        }
+    }
+
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
@@ -1200,10 +1284,11 @@ impl Parser {
                 let scalar_filter = !predicate.is_empty()
                     && predicate.iter().all(membership::Input::is_scalar)
                     && matches!(filter, Some(Expr::Scalar(_) | Expr::And(..)));
-                let empty = filter
-                    .as_ref()
-                    .and_then(|expr| membership::Input::folded_predicate(expr, predicate));
-                if empty == Some(false)
+                let rejected = filter.as_ref().is_some_and(|expr| {
+                    membership::Input::folded_predicate(expr, predicate) == Some(false)
+                }) || matches!(sources.as_slice(), [source] if source.joins.is_empty()
+                    && source.first.rejects_all(filter.as_ref()));
+                if rejected
                     && (group.is_some()
                         || !items.iter().any(|item| matches!(item, Item::Aggregate(..))))
                 {

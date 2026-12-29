@@ -85,6 +85,15 @@ impl Parser {
     }
 }
 
+fn independent_output(expr: &Expr) -> bool {
+    match expr {
+        Expr::Scalar(_) => true,
+        Expr::Cast(x, _) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
+        Expr::Binary(l, _, r) => independent_output(l) && independent_output(r),
+        _ => expr.depends_only_on(None),
+    }
+}
+
 impl Qualify {
     // The first unpartitioned row number is always 1 on nonempty input.
     // Its order keys must bind but need not be evaluated when no row data escapes.
@@ -92,7 +101,7 @@ impl Qualify {
         use super::{Item, Relation, Term};
         let mut outputs = items
             .iter()
-            .filter(|item| !matches!(item, Item::Expression(x, _) if x.literal_expression()));
+            .filter(|item| !matches!(item, Item::Expression(x, _) if independent_output(x)));
         let Some(Item::Window(window, Some(alias))) = outputs.next() else {
             return false;
         };
@@ -115,23 +124,30 @@ impl Qualify {
                 .keys
                 .iter()
                 .all(|key| matches!(key.column, Expr::Column(..)))
-            || !items.iter().enumerate().all(|(i, item)| {
-                if matches!(item, Item::Star | Item::QualifiedStar(_)) {
-                    return false;
-                }
-                source
-                    .columns
-                    .get(i)
-                    .map(String::as_str)
-                    .or_else(|| item.alias())
-                    .is_some_and(|name| !name.eq_ignore_ascii_case(alias))
-            })
         {
             return false;
         }
-        let Predicate::Leaf(Expr::Binary(l, op, r), _) = &self.predicate else {
+        let Predicate::Leaf(expr @ Expr::Binary(l, op, r), _) = &self.predicate else {
             return false;
         };
+        for (i, item) in items.iter().enumerate() {
+            if matches!(item, Item::Star | Item::QualifiedStar(_)) {
+                return false;
+            }
+            let Some(name) = source
+                .columns
+                .get(i)
+                .map(String::as_str)
+                .or_else(|| item.alias())
+            else {
+                return false;
+            };
+            if name.eq_ignore_ascii_case(alias) {
+                // A source column shadows the window alias. Skip its order keys
+                // only when that column proves no row can survive QUALIFY.
+                return source.constant_filter(expr) == Some(false);
+            }
+        }
         let rank =
             |x: &Expr| matches!(x, Expr::Column(None, name) if name.eq_ignore_ascii_case(alias));
         let one = |x: &Expr| matches!(x, Expr::Literal(Value::Int(1)));
