@@ -221,3 +221,15 @@ fn filtered_columns_share_stored_list_payloads() {
     };
     assert!(std::sync::Arc::ptr_eq(a, b));
 }
+
+#[test]
+fn windows_reject_incompatible_lists_after_an_empty_key() {
+    for clause in ["order by", "partition by"] {
+        let sql =
+            format!("select row_number() over ({clause} x) from (values ([]),([1]),(['a'])) a(x)");
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap_err(),
+            "incompatible list sort types"
+        );
+    }
+}

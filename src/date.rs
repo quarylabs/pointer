@@ -3,7 +3,9 @@ use super::{Error, Expr, Parser, Result, Token, Type, Value};
 use std::{fmt, sync::Arc};
 
 /// Signed days since 1970-01-01. DuckDB reserves ±INT_MAX, not INT_MIN.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Date(i32);
 
 enum ParseError {
@@ -54,7 +56,7 @@ impl Date {
         String::from_utf8(vec![y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2]).unwrap()
     }
 
-    fn finite(self) -> bool {
+    pub(crate) fn finite(self) -> bool {
         self.0.unsigned_abs() != i32::MAX as u32
     }
 
@@ -280,7 +282,9 @@ fn parse_time(time: &str, timestamp: bool) -> std::result::Result<i64, ParseErro
 }
 
 /// Microseconds from the Unix epoch; ±i64::MAX represent infinity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Timestamp(i64);
 
 impl Timestamp {
@@ -479,6 +483,32 @@ impl Part {
         match self {
             Self::Epoch | Self::Julian => Type::Double,
             _ => Type::BigInt,
+        }
+    }
+
+    pub(super) fn sql_name(self) -> &'static str {
+        match self {
+            Self::Year => "year",
+            Self::Quarter => "quarter",
+            Self::Month => "month",
+            Self::Day => "day",
+            Self::Dow => "dow",
+            Self::IsoDow => "isodow",
+            Self::Doy => "doy",
+            Self::Week => "week",
+            Self::IsoYear => "isoyear",
+            Self::YearWeek => "yearweek",
+            Self::Era => "era",
+            Self::Decade => "decade",
+            Self::Century => "century",
+            Self::Millennium => "millennium",
+            Self::Hour => "hour",
+            Self::Minute => "minute",
+            Self::Second => "second",
+            Self::Millisecond => "millisecond",
+            Self::Microsecond => "microsecond",
+            Self::Epoch => "epoch",
+            Self::Julian => "julian",
         }
     }
 
