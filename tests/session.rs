@@ -1,6 +1,88 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn null_order_is_session_local_and_resolved_when_each_statement_runs() {
+    let mut db = Session::default();
+    let query = "values (1),(null) order by all desc limit 1";
+    let batch = db
+        .execute(&format!(
+            "{query}; set session DEFAULT_NULL_ORDER to 'NuLlS FiRsT'; {query};
+        reset session null_order; {query}; pragma null_order = first"
+        ))
+        .unwrap();
+    assert_eq!(batch[0].rows, [vec![Int(1)]]);
+    assert_eq!(batch[2].rows, [vec![Null]]);
+    assert_eq!(batch[4].rows, [vec![Int(1)]]);
+    for invalid in [
+        "set default_null_order='unknown'",
+        "set default_null_order=last extra",
+        "set null_order=last; select 1",
+        "set global null_order=last",
+        "reset unknown",
+    ] {
+        assert!(db.execute_one(invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(db.execute_one(query).unwrap().rows, [vec![Null]]);
+    assert_eq!(
+        db.connect().execute_one(query).unwrap().rows,
+        [vec![Int(1)]]
+    );
+}
+
+#[test]
+fn null_order_applies_to_windows_and_table_top_n() {
+    let mut db = Session::default();
+    let results = db
+        .execute(
+            "create table t(i int); insert into t values (1),(null),(2);
+         set null_order=postgres;
+         select i, rank() over(order by i desc) as r from t order by r;
+         select i from t order by i desc limit 1;
+         set null_order=default;
+         select i from t order by i desc limit 1",
+        )
+        .unwrap();
+    assert_eq!(
+        results[3].rows,
+        [
+            vec![Null, Int(1)],
+            vec![Int(2), Int(2)],
+            vec![Int(1), Int(3)]
+        ]
+    );
+    assert_eq!(results[4].rows, [vec![Null]]);
+    assert_eq!(results[6].rows, [vec![Int(2)]]);
+}
+
+#[test]
+fn null_order_modes_follow_each_keys_direction_unless_explicit() {
+    let mut db = Session::default();
+    for (mode, asc_first, desc_first) in [
+        ("nulls_first", true, true),
+        ("null last", false, false),
+        ("sqlite", true, false),
+        ("mysql", true, false),
+        ("nulls_first_on_asc_last_on_desc", true, false),
+        ("postgres", false, true),
+        ("nulls_last_on_asc_first_on_desc", false, true),
+    ] {
+        db.execute_one(&format!("set default_null_order='{mode}'"))
+            .unwrap();
+        let rows = db
+            .execute_one("values (1,1),(null,1),(1,null),(null,null) order by 1 asc, 2 desc")
+            .unwrap()
+            .rows;
+        assert_eq!(rows[0][0] == Null, asc_first, "{mode}");
+        assert_eq!(rows[0][1] == Null, desc_first, "{mode}");
+        let rows = db.execute_one(
+            "select * from (select null as i union all select 1 order by i nulls last limit 1) t
+             union all select null order by 1 desc nulls first"
+        ).unwrap().rows;
+        assert_eq!(rows, [vec![Null], vec![Int(1)]], "{mode}");
+    }
+}
+
+#[test]
 fn from_first_distinct_requires_explicit_select() {
     let mut db = Session::default();
     db.execute("create table t(x int); insert into t values (1),(1),(2)")
