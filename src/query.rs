@@ -2049,7 +2049,7 @@ impl Catalog {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
                     let ty = arg.ty(&[]);
-                    if !ty.integer() && ty != Type::Null {
+                    if ty.common(Type::BigInt) != Type::BigInt {
                         return Err("expected integer range bound".into());
                     }
                 }

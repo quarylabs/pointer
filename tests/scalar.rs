@@ -458,6 +458,8 @@ fn empty_subqueries_still_validate_range_types() {
     let mut db = Session::default();
     for sql in [
         "select exists(select 1 from range(1::double) where false)",
+        "select 1 in (select 1 from range(1::hugeint) limit 0)",
+        "select (select 1 from generate_series(1,null::hugeint) where false)",
         "select (select 1 from generate_series(1, true) limit 0)",
     ] {
         assert_eq!(
