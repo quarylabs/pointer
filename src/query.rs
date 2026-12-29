@@ -191,10 +191,39 @@ pub(super) struct Query {
     offset: Option<RowCount>,
 }
 
+impl Expr {
+    // A comparison can bind a bare argument without knowing its value.
+    // NULLIF returns its first argument, so only the second gets that context.
+    fn resolves_for_insert(&self, contextual: bool) -> bool {
+        match self {
+            Self::Parameter(_) => contextual,
+            Self::Literal(_) | Self::Column(..) | Self::Threads(_) => true,
+            Self::Cast(arg, _) | Self::Not(arg) => arg.resolves_for_insert(true),
+            Self::Neg(arg) | Self::Abs(arg) | Self::IsNull(arg, _) => {
+                arg.resolves_for_insert(false)
+            }
+            Self::NullIf(a, b) => a.resolves_for_insert(false) && b.resolves_for_insert(true),
+            Self::Binary(a, op, b) => {
+                let comparison = matches!(
+                    op,
+                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
+                );
+                a.resolves_for_insert(comparison) && b.resolves_for_insert(comparison)
+            }
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.resolves_for_insert(true) && b.resolves_for_insert(true)
+            }
+            Self::Between(args) => args.iter().all(|arg| arg.resolves_for_insert(true)),
+            Self::Like(_, args) => args.iter().all(|arg| arg.resolves_for_insert(true)),
+            _ => false,
+        }
+    }
+}
+
 impl Query {
     // VALUES has a fixed arity even with untyped parameters. DuckDB defers
     // unresolved SELECT projections until the arguments are available.
-    pub(super) fn insert_width(&self, resolved: bool) -> Result<Option<usize>> {
+    pub(super) fn insert_width(&self, known_signature: bool) -> Result<Option<usize>> {
         match self.terms.as_slice() {
             [Term::Values(rows)] => {
                 let width = rows[0].len();
@@ -203,13 +232,28 @@ impl Query {
                 }
                 Ok(Some(width))
             }
-            [Term::Select { items, .. }]
-                if resolved
-                    && !items
-                        .iter()
-                        .any(|i| matches!(i, Item::Star | Item::QualifiedStar(_))) =>
-            {
-                Ok(Some(items.len()))
+            [
+                Term::Select {
+                    items,
+                    sources,
+                    filter,
+                    ..
+                },
+            ] => {
+                // Repeated typed parameters can prevent caching RETURNING
+                // without preventing a scalar SELECT from binding its width.
+                let scalar = sources.is_empty()
+                    && filter
+                        .as_ref()
+                        .is_none_or(|expr| expr.resolves_for_insert(true));
+                let resolved = items.iter().all(|item| match item {
+                    Item::Star | Item::QualifiedStar(_) => false,
+                    Item::Expression(expr, _) if !known_signature => {
+                        scalar && expr.resolves_for_insert(false)
+                    }
+                    _ => known_signature,
+                });
+                Ok(resolved.then_some(items.len()))
             }
             _ => Ok(None),
         }
