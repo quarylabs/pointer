@@ -165,7 +165,10 @@ impl Collation {
     pub(super) fn fold(self, s: &str) -> String {
         match self {
             Self::Binary => s.into(),
-            Self::NoCase => s.chars().flat_map(char::to_lowercase).collect(),
+            Self::NoCase => s
+                .chars()
+                .map(|c| c.to_lowercase().next().unwrap())
+                .collect(),
             Self::NoAccent => s.nfd().filter(|c| !is_combining_mark(*c)).nfc().collect(),
             Self::Both => Self::NoAccent.fold(&Self::NoCase.fold(s)),
         }

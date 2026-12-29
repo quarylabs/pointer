@@ -443,3 +443,16 @@ fn prepared_and_parallel_queries_read_the_statement_default() {
     db.execute_one("RESET SESSION default_collation").unwrap();
     assert_eq!(rows(&mut db, "EXECUTE eq('A')"), [["false"]]);
 }
+
+#[test]
+fn nocase_uses_simple_lowercase_before_like_matching() {
+    let mut db = Session::default();
+    db.execute_one("SET default_collation='nocase'").unwrap();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT 'İ'='i', 'İ' LIKE '_', 'İ' LIKE '__', 'ab' LIKE 'ab' ESCAPE 'A'"
+        ),
+        [["true", "true", "false", "false"]]
+    );
+}
