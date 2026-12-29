@@ -458,3 +458,42 @@ fn runtime_limit_stops_at_vector_boundaries() {
         scalar(&mut s, "select nextval('s')", consumed + 1);
     }
 }
+
+#[test]
+fn discarded_qualify_outputs_keep_membership_inputs_not_sibling_updates() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let sql = "select x, row_number() over () r from
+        (select nextval('s') unused, currval('s') x) t qualify r=1";
+    assert!(s.execute_one(sql).unwrap_err().contains("not yet defined"));
+    scalar(&mut s, "select nextval('s')", 1);
+    assert_eq!(s.execute_one(sql).unwrap().rows[0][0], BigInt(1));
+    scalar(&mut s, "select currval('s')", 1);
+    for (expr, expected) in [
+        ("if(1 in (select nextval('s')),nextval('s'),0)", 2),
+        ("nextval('s') in (select nextval('s'))", 4),
+    ] {
+        s.execute_one(&format!(
+            "select row_number() over () r from (select {expr} unused) t qualify r=1"
+        ))
+        .unwrap();
+        scalar(&mut s, "select currval('s')", expected);
+    }
+}
+
+#[test]
+fn set_operation_rejects_row_count_subqueries_before_execution() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    for clause in ["limit", "limit 0 offset"] {
+        let sql = format!(
+            "select nextval('s') union all select 2 {clause} if(1 in (select nextval('s')),1,0)"
+        );
+        assert!(
+            s.execute_one(&sql)
+                .unwrap_err()
+                .contains("Subquery in LIMIT/OFFSET")
+        );
+    }
+    scalar(&mut s, "select nextval('s')", 1);
+}

@@ -1807,6 +1807,14 @@ impl Catalog {
         defaults: Option<&[&Expr]>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
+        if q.terms.len() > 1
+            && q.limit
+                .iter()
+                .chain(&q.offset)
+                .any(|count| matches!(count, RowCount::Expression(expr) if !expr.1.is_empty()))
+        {
+            return Err("Subquery in LIMIT/OFFSET not supported in set operation".into());
+        }
         // Bind before a row count (including its subqueries) can change
         // sequence state, or a derived source can run before QUALIFY fails.
         if !self.schema_only
@@ -2368,6 +2376,8 @@ impl Catalog {
                     if !name.referenced.get()
                         && let Item::Expression(expr, _) = item
                         && expr.has_sequence()
+                        // A subquery IN probe participates in the membership join.
+                        && !matches!(expr, Expr::In(predicate) if predicate.has_query())
                     {
                         *expr = Expr::Literal(Value::Null);
                     }
