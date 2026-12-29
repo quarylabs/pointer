@@ -61,6 +61,13 @@ fn overlap_and_containment_ignore_null_elements_not_null_lists() {
 #[test]
 fn membership_uses_typed_keys_and_operator_precedence() {
     assert_eq!(
+        row(
+            "select true between [1] && [2] and true, true between false and [1] @> [1],
+             true between [1] <@ [1] and true"
+        ),
+        ["true", "true", "true"]
+    );
+    assert_eq!(
         row("select array_has_any([[1,null]], [[1::bigint,null]]),
              array_has_all([[1,2]], [[2,1]]), ['A'] && ['a'],
              [9007199254740993] && [9007199254740992], [1.20] @> [1.2],

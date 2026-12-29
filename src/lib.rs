@@ -147,7 +147,7 @@ impl Parser {
         } else if self.eat(Token::Plus) {
             Expr::Numeric(
                 NumericFn::Positive,
-                vec![self.expr(8, depth + 1)?],
+                vec![self.expr(9, depth + 1)?],
                 Type::Null,
             )
         } else if self.eat(Token::Minus) {
@@ -162,7 +162,7 @@ impl Parser {
                 self.tokens.next();
                 Expr::Literal(value)
             } else {
-                Expr::Neg(Box::new(self.expr(8, depth + 1)?))
+                Expr::Neg(Box::new(self.expr(9, depth + 1)?))
             }
         } else if self.keyword("case") {
             self.case_expr(depth + 1)?
@@ -360,10 +360,10 @@ impl Parser {
                     | Token::CaretAt
                     | Token::Overlap
                     | Token::AtArrow
-                    | Token::ArrowAt => 4,
-                    Token::Plus | Token::Minus => 5,
-                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
-                    Token::Caret => 7,
+                    | Token::ArrowAt => 5,
+                    Token::Plus | Token::Minus => 6,
+                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 7,
+                    Token::Caret => 8,
                     _ => break,
                 };
                 if prec < min {
