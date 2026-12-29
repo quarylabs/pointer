@@ -300,3 +300,15 @@ fn ordered_lists_use_session_null_order_unless_overridden() {
     assert_eq!(result.rows[0][0].to_string(), "[NULL, 2, 1]");
     assert_eq!(result.rows[0][1].to_string(), "[2, 1, NULL]");
 }
+
+#[test]
+fn windows_reject_incompatible_lists_after_an_empty_key() {
+    for clause in ["order by", "partition by"] {
+        let sql =
+            format!("select row_number() over ({clause} x) from (values ([]),([1]),(['a'])) a(x)");
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap_err(),
+            "incompatible list sort types"
+        );
+    }
+}
