@@ -87,9 +87,9 @@ pub(super) enum ListFn {
 
 impl Parser {
     pub(super) fn list_expr(&mut self, depth: u8) -> Result<Option<Expr>> {
-        if let Some(reverse) = self.list_sort_start() {
+        if let Some(op) = self.list_sort_start() {
             let arg = self.expr(0, depth + 1)?;
-            let sort = self.list_sort_end(reverse)?;
+            let sort = self.list_sort_end(op)?;
             return Ok(Some(Expr::ListCall(
                 ListFn::Sort(sort),
                 vec![arg],
@@ -274,7 +274,8 @@ impl ListFn {
                 }
                 Ok(result)
             }
-            Sort(_) | Reverse => Ok(list),
+            Sort(sort) => Ok(sort.output_type(list)),
+            Reverse => Ok(list),
             Flatten => {
                 if child != Type::Null {
                     child.child()?;
