@@ -334,10 +334,12 @@ pub(super) enum Term {
 }
 pub(super) enum Item {
     Window(Window, Option<String>),
-    Star,
+    Star {
+        qualifier: Option<String>,
+        alias: Option<String>,
+    },
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
-    QualifiedStar(String),
 }
 enum AggregateKind {
     Reduce(Reduction),
@@ -867,8 +869,8 @@ impl Parser {
             _ => Err("expected identifier".into()),
         }
     }
-    fn table_alias(&mut self) -> Result<Option<String>> {
-        // DuckDB TableAliasWithoutAs takes Identifier, not the narrower BareColLabel.
+    // Both TableAliasWithoutAs and a projection prefix take a DuckDB Identifier.
+    fn at_identifier(&self) -> bool {
         // Pinned PEG keywords outside the unreserved and column-name categories.
         #[rustfmt::skip]
         const RESERVED: &[&str] = &[
@@ -886,18 +888,34 @@ impl Parser {
             "then", "to", "trailing", "true", "union", "unique", "unpack", "unpivot", "using",
             "variadic", "verbose", "when", "where", "window", "with",
         ];
-        if self.keyword("as") {
-            return self.ident().map(Some);
+        matches!(self.peek(), Token::Word(w) if w.quote_style.is_some()
+            || RESERVED.binary_search(&w.value.to_ascii_lowercase().as_str()).is_err())
+    }
+
+    fn table_alias(&mut self) -> Result<Option<String>> {
+        if self.keyword("as") || self.at_identifier() {
+            self.ident().map(Some)
+        } else {
+            Ok(None)
         }
-        let Token::Word(word) = self.peek() else {
-            return Ok(None);
-        };
-        let name = word.value.to_ascii_lowercase();
-        if word.quote_style.is_none() && RESERVED.binary_search(&name.as_str()).is_ok() {
-            return Ok(None);
+    }
+
+    fn projection_prefix(&mut self) -> Result<Option<String>> {
+        if self.tokens.as_slice().get(1) == Some(&Token::Colon) && self.at_identifier() {
+            let name = self.declared_name()?;
+            self.expect(Token::Colon)?;
+            Ok(Some(name))
+        } else {
+            Ok(None)
         }
-        self.tokens.next();
-        Ok(Some(name))
+    }
+
+    fn projection_alias(&mut self, prefix: Option<String>) -> Result<Option<String>> {
+        if prefix.is_some() {
+            Ok(prefix)
+        } else {
+            self.alias()
+        }
     }
 
     fn alias(&mut self) -> Result<Option<String>> {
@@ -1079,11 +1097,18 @@ impl Parser {
                 let mut items = vec![];
                 loop {
                     if implicit_star {
-                        items.push(Item::Star);
+                        items.push(Item::Star {
+                            qualifier: None,
+                            alias: None,
+                        });
                         break;
                     }
+                    let prefix = self.projection_prefix()?;
                     if self.eat(Token::Mul) {
-                        items.push(Item::Star)
+                        items.push(Item::Star {
+                            qualifier: None,
+                            alias: prefix,
+                        })
                     } else if matches!(
                         self.tokens.as_slice(),
                         [Token::Word(_), Token::Period, Token::Mul, ..]
@@ -1091,13 +1116,19 @@ impl Parser {
                         let table = self.ident()?;
                         self.expect(Token::Period)?;
                         self.expect(Token::Mul)?;
-                        items.push(Item::QualifiedStar(table))
+                        items.push(Item::Star {
+                            qualifier: Some(table),
+                            alias: prefix,
+                        })
                     } else if let Some(agg) = self.aggregate()? {
-                        items.push(Item::Aggregate(agg, self.alias()?))
+                        items.push(Item::Aggregate(agg, self.projection_alias(prefix)?))
                     } else if let Some(window) = self.ranking_window()? {
-                        items.push(Item::Window(window, self.alias()?))
+                        items.push(Item::Window(window, self.projection_alias(prefix)?))
                     } else {
-                        items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
+                        items.push(Item::Expression(
+                            self.expr(0, 0)?,
+                            self.projection_alias(prefix)?,
+                        ))
                     }
                     if !self.eat(Token::Comma) {
                         break;
@@ -1441,7 +1472,13 @@ impl Query {
                 qualify: None,
             },
         ] = self.terms.as_slice()
-            && matches!(items.as_slice(), [Item::Star])
+            && matches!(
+                items.as_slice(),
+                [Item::Star {
+                    qualifier: None,
+                    alias: None
+                }]
+            )
             && let [from] = sources.as_slice()
             && from.joins.is_empty()
             && from.first.columns.is_empty()
@@ -1999,7 +2036,11 @@ impl Catalog {
     ) -> Result<Table> {
         let mut types = vec![];
         for item in &items {
-            if let Item::QualifiedStar(table) = item {
+            if let Item::Star {
+                qualifier: Some(table),
+                ..
+            } = item
+            {
                 let mut matches = sources
                     .iter()
                     .flat_map(|chain| {
@@ -2101,16 +2142,13 @@ impl Catalog {
                     .then(|| (Distinct::default(), agg.arg.ty(&columns)));
                     aggregates.push((exprs.len() - 1, agg, seen));
                 }
-                Item::Star | Item::QualifiedStar(_) => {
-                    let qualifier = if let Item::QualifiedStar(table) = item {
-                        Some(table)
-                    } else {
-                        None
-                    };
+                Item::Star { qualifier, alias } => {
+                    let alias = alias.map(|name| name.to_ascii_lowercase());
                     let start = exprs.len();
                     for binding in &names {
                         if let Some(i) = binding.resolve(&qualifier) {
-                            out.names.push(binding.name.clone());
+                            out.names
+                                .push(alias.as_ref().unwrap_or(&binding.name).clone());
                             exprs.push(Expr::Slot(i));
                             types.push(columns[i]);
                         }
