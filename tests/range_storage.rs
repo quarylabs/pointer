@@ -257,3 +257,86 @@ fn bound_membership_preserves_order_masks_and_exact_bigints() {
             .is_err()
     );
 }
+
+#[test]
+fn oversized_filtered_snapshot_keeps_order_counts_and_guards() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute_one("create table t as select * from range(10000000) r(i)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "create table u as select * from t where i%100=0 or (i>=3000000 and i<=4000000)"
+        )
+        .unwrap()
+        .rows,
+        [vec![BigInt(1_090_000)]]
+    );
+    db.execute_one("drop table t").unwrap();
+    let mut db = db.restart().unwrap();
+    assert_eq!(
+        db.execute_one("select count(*),count(distinct i),sum(i) from u")
+            .unwrap()
+            .rows,
+        [vec![
+            BigInt(1_090_000),
+            BigInt(1_090_000),
+            HugeInt(3_964_995_000_000)
+        ]]
+    );
+    assert_eq!(
+        db.execute_one("select * from u limit 3 offset 29999")
+            .unwrap()
+            .rows,
+        [
+            vec![BigInt(2999900)],
+            vec![BigInt(3000000)],
+            vec![BigInt(3000001)]
+        ]
+    );
+    for sql in [
+        "select * from u",
+        "insert into u values (1)",
+        "update u set i=null",
+        "delete from u",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("select * from u limit 3 offset 1029999")
+            .unwrap()
+            .rows,
+        [
+            vec![BigInt(3999999)],
+            vec![BigInt(4000000)],
+            vec![BigInt(4000100)]
+        ]
+    );
+}
+
+#[test]
+fn segmented_ctas_binds_before_publish_and_rolls_back() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select * from range(2000003,0,-1) r(i)")
+        .unwrap();
+    assert!(
+        db.execute_one("create table u as select * from t where missing%10=0 or i>4")
+            .is_err()
+    );
+    db.execute_one("begin").unwrap();
+    db.execute_one("create table u as select * from t a(x) where (a.x<2000000 and x>9) or x%10=0")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from u limit 3").unwrap().rows,
+        [
+            vec![BigInt(2000000)],
+            vec![BigInt(1999999)],
+            vec![BigInt(1999998)]
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select count(*) from u").unwrap().rows,
+        [vec![BigInt(1999991)]]
+    );
+    db.execute_one("rollback").unwrap();
+    assert!(db.execute_one("select count(*) from u").is_err());
+}

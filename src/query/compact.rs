@@ -21,6 +21,7 @@ pub(super) enum Batch {
         len: usize,
     },
     Range(super::range_storage::RangeColumn),
+    Segments(Vec<super::range_storage::RangeColumn>),
 }
 
 impl Batch {
@@ -28,6 +29,7 @@ impl Batch {
         match self {
             Self::Computed { len, .. } => *len,
             Self::Range(range) => range.len,
+            Self::Segments(parts) => parts.iter().map(|part| part.len).sum(),
         }
     }
 }
@@ -201,6 +203,16 @@ impl StoredTable {
                 let offset = index - base.len();
                 match self.batch.as_deref().unwrap() {
                     Batch::Range(range) => row.push(range.value(offset)),
+                    Batch::Segments(parts) => {
+                        let mut index = offset;
+                        for part in parts {
+                            if index < part.len {
+                                row.push(part.value(index));
+                                break;
+                            }
+                            index -= part.len;
+                        }
+                    }
                     Batch::Computed {
                         columns, vectors, ..
                     } => {
@@ -240,7 +252,7 @@ impl StoredTable {
 
     pub(super) fn expand(&mut self, additional: usize) -> Result<()> {
         if let Some(batch) = &self.batch {
-            if matches!(**batch, Batch::Range(_)) {
+            if matches!(**batch, Batch::Range(_) | Batch::Segments(_)) {
                 return Err("cross product limit".into());
             }
             let tail = self.page(self.table.data.rows.len(), batch.len())?;

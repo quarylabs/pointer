@@ -142,7 +142,10 @@ NULL bitmap. Identity copies share the snapshot. A projection of the form
 creates a new bitmap. These tables support direct COUNT and SUM, and
 `SELECT *` pages with a bounded LIMIT. Unordered `SELECT * ... WHERE`
 reads (including CTAS) skip OFFSET matches before materializing at most
-one million rows. Other scans and edits that require
+one million rows. For an unmasked unit-step source, a larger CTAS union of
+multiples (`i % n = 0`) and an integer interval can instead store up to
+three disjoint progressions, with bounded pages and direct COUNT/SUM.
+Other scans and edits that require
 expansion still fail rather than bypassing the materialization limit.
 
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE

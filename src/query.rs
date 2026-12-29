@@ -2070,7 +2070,7 @@ impl Catalog {
             && from.joins.is_empty()
             && let Relation::Table(name) = &from.first.relation
             && let Some(table) = self.tables.get(name)
-            && let Some(range) = table.range_batch()
+            && let Some(range) = table.range_parts()
         {
             Some((table, range))
         } else {
@@ -2252,7 +2252,7 @@ impl Catalog {
         }
         if let Some((_, range)) = range {
             for (slot, agg, _) in &aggregates {
-                out.rows[0][*slot] = range.reduce(agg)?;
+                out.rows[0][*slot] = range_storage::reduce(range, agg)?;
             }
             return Ok(Table { types, data: out });
         }

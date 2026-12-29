@@ -55,22 +55,33 @@ impl RangeColumn {
         }
         Ok((next.batch(), affected))
     }
+}
 
-    pub(super) fn reduce(&self, agg: &Aggregate) -> Result<Value> {
-        // Non-null values remain distinct because the step is nonzero.
-        match (&agg.kind, &agg.arg) {
-            (AggregateKind::Count, Expr::Literal(Value::Int(1))) if !agg.distinct => {
-                Ok(Value::BigInt(self.len as i64))
-            }
-            (AggregateKind::Count, Expr::Slot(0)) => Ok(Value::BigInt(self.count as i64)),
-            (AggregateKind::Sum, Expr::Slot(0)) if self.count == 0 => Ok(Value::Null),
-            (AggregateKind::Sum, Expr::Slot(0)) => Ok(Value::HugeInt(self.sum)),
-            _ => Err("cross product limit".into()),
+pub(super) fn reduce(parts: &[RangeColumn], agg: &Aggregate) -> Result<Value> {
+    // Parts are disjoint slices of one progression, including for DISTINCT.
+    let count: usize = parts.iter().map(|part| part.count).sum();
+    match (&agg.kind, &agg.arg) {
+        (AggregateKind::Count, Expr::Literal(Value::Int(1))) if !agg.distinct => Ok(Value::BigInt(
+            parts.iter().map(|part| part.len as i64).sum(),
+        )),
+        (AggregateKind::Count, Expr::Slot(0)) => Ok(Value::BigInt(count as i64)),
+        (AggregateKind::Sum, Expr::Slot(0)) if count == 0 => Ok(Value::Null),
+        (AggregateKind::Sum, Expr::Slot(0)) => {
+            Ok(Value::HugeInt(parts.iter().map(|part| part.sum).sum()))
         }
+        _ => Err("cross product limit".into()),
     }
 }
 
 impl StoredTable {
+    pub(super) fn range_parts(&self) -> Option<&[RangeColumn]> {
+        match self.batch.as_deref()? {
+            Batch::Range(range) => Some(std::slice::from_ref(range)),
+            Batch::Segments(parts) => Some(parts),
+            _ => None,
+        }
+    }
+
     pub(super) fn range_batch(&self) -> Option<&RangeColumn> {
         match self.batch.as_deref()? {
             Batch::Range(range) => Some(range),
@@ -83,6 +94,17 @@ impl Catalog {
     pub(super) fn range_ctas(&self, display: &str, q: &mut Query) -> Result<Option<StoredTable>> {
         if self.schema_only || !q.order.is_empty() || q.limit.is_some() || q.offset.is_some() {
             return Ok(None);
+        }
+        if let Some((binding, range, predicate)) = self.filtered_source(q)
+            && let Some(parts) = range.segments(predicate)
+            && parts.iter().map(|part| part.len).sum::<usize>() > MAX_PRODUCT_ROWS
+        {
+            predicate.bind(std::slice::from_ref(&binding), &[Type::BigInt])?;
+            return Ok(Some(range_table(
+                display,
+                binding.name,
+                Arc::new(Batch::Segments(parts)),
+            )));
         }
         let [
             Term::Select {
@@ -169,24 +191,13 @@ impl Catalog {
             }
             _ => return Err("range limit".into()),
         };
-        let table = Table {
-            types: vec![Type::BigInt],
-            data: Output {
-                names: vec![name],
-                rows: vec![],
-            },
-        };
-        let mut stored = StoredTable::new(display.into(), table, vec![(Value::Null, None)]);
-        stored.install_batch(batch);
-        Ok(Some(stored))
+        Ok(Some(range_table(display, name, batch)))
     }
 
-    pub(super) fn filtered_range(
-        &self,
-        q: &mut Query,
-        mut offset: usize,
-        limit: Option<usize>,
-    ) -> Result<Option<Table>> {
+    fn filtered_source<'a, 'q>(
+        &'a self,
+        q: &'q mut Query,
+    ) -> Option<(Binding, &'a RangeColumn, &'q mut Expr)> {
         let [
             Term::Select {
                 distinct: false,
@@ -198,38 +209,42 @@ impl Catalog {
             },
         ] = q.terms.as_mut_slice()
         else {
-            return Ok(None);
+            return None;
         };
         let [from] = sources.as_slice() else {
-            return Ok(None);
+            return None;
         };
         let source = &from.first;
         let Relation::Table(name) = &source.relation else {
-            return Ok(None);
+            return None;
         };
-        let Some(table) = self.tables.get(name) else {
-            return Ok(None);
-        };
-        let Some(range) = table.range_batch() else {
-            return Ok(None);
-        };
+        let table = self.tables.get(name)?;
+        let range = table.range_batch()?;
         if !from.joins.is_empty()
             || !matches!(items.as_slice(), [Item::Star])
             || source.columns.len() > 1
         {
-            return Ok(None);
+            return None;
         }
         let column = source
             .columns
             .first()
             .unwrap_or(&table.table.data.names[0])
             .clone();
-        let bindings = [Binding::new(
-            source.qualifier().map(str::to_owned),
-            column.clone(),
-            0,
-        )];
-        predicate.bind(&bindings, &[Type::BigInt])?;
+        let binding = Binding::new(source.qualifier().map(str::to_owned), column, 0);
+        Some((binding, range, predicate))
+    }
+
+    pub(super) fn filtered_range(
+        &self,
+        q: &mut Query,
+        mut offset: usize,
+        limit: Option<usize>,
+    ) -> Result<Option<Table>> {
+        let Some((binding, range, predicate)) = self.filtered_source(q) else {
+            return Ok(None);
+        };
+        predicate.bind(std::slice::from_ref(&binding), &[Type::BigInt])?;
         let mut rows = Vec::new();
         for index in range.candidates(predicate)? {
             if Some(rows.len()) == limit {
@@ -258,7 +273,7 @@ impl Catalog {
         Ok(Some(Table {
             types: vec![Type::BigInt],
             data: Output {
-                names: vec![column],
+                names: vec![binding.name],
                 rows,
             },
         }))
@@ -291,32 +306,119 @@ impl RangeColumn {
             return Ok(Box::new(indices.into_iter()));
         }
 
-        let mut first = 0;
-        let mut stride = 1;
-        if let Expr::Binary(left, op, right) = predicate {
-            match (&**left, op, &**right) {
-                (Expr::Slot(0), Token::Gt, Expr::Literal(Value::Int(bound))) if self.step > 0 => {
-                    let skipped = (i128::from(*bound) - i128::from(self.start))
-                        .div_euclid(i128::from(self.step))
-                        + 1;
-                    first = skipped.clamp(0, self.len as i128) as usize;
-                }
-                (
-                    Expr::Binary(column, Token::Mod, divisor),
-                    Token::Eq,
-                    Expr::Literal(Value::Int(0)),
-                ) if self.step.unsigned_abs() == 1
-                    && matches!(**column, Expr::Slot(0))
-                    && let Expr::Literal(Value::Int(n)) = **divisor
-                    && n != 0 =>
-                {
-                    stride = n.unsigned_abs() as usize;
-                    first = (-i128::from(self.start) * i128::from(self.step))
-                        .rem_euclid(stride as i128) as usize;
-                }
-                _ => {}
-            }
-        }
+        let (first, stride) = if let Some(sample) = self.sample(predicate) {
+            sample
+        } else if let Expr::Binary(left, Token::Gt, right) = predicate
+            && let (Expr::Slot(0), Expr::Literal(Value::Int(bound))) = (&**left, &**right)
+            && self.step > 0
+        {
+            let skipped =
+                (i128::from(*bound) - i128::from(self.start)).div_euclid(i128::from(self.step)) + 1;
+            (skipped.clamp(0, self.len as i128) as usize, 1)
+        } else {
+            (0, 1)
+        };
         Ok(Box::new((first..self.len).step_by(stride)))
+    }
+}
+
+fn range_table(display: &str, name: String, batch: Arc<Batch>) -> StoredTable {
+    let table = Table {
+        types: vec![Type::BigInt],
+        data: Output {
+            names: vec![name],
+            rows: vec![],
+        },
+    };
+    let mut stored = StoredTable::new(display.into(), table, vec![(Value::Null, None)]);
+    stored.install_batch(batch);
+    stored
+}
+
+impl RangeColumn {
+    // For a union of a regular sample and an interval, split the sample
+    // around the interval so overlapping values occur only once, in scan order.
+    fn segments(&self, predicate: &Expr) -> Option<Vec<Self>> {
+        let Expr::Or(left, right) = predicate else {
+            return None;
+        };
+        if !self.nulls.is_empty() || self.step.unsigned_abs() != 1 {
+            return None;
+        }
+        let (first, stride, interval) = if let Some((first, stride)) = self.sample(left) {
+            (first, stride, right)
+        } else {
+            let (first, stride) = self.sample(right)?;
+            (first, stride, left)
+        };
+        let (lo, hi) = self.interval(interval)?;
+        let mut parts = Vec::new();
+        let mut push = |first: usize, end: usize, stride: usize| {
+            if first >= end {
+                return;
+            }
+            let len = (end - first).div_ceil(stride);
+            let start = self.start + first as i64 * self.step;
+            let step = self.step * stride as i64;
+            let last = i128::from(start) + (len - 1) as i128 * i128::from(step);
+            parts.push(Self {
+                start,
+                step,
+                len,
+                nulls: Vec::new(),
+                count: len,
+                sum: (i128::from(start) + last) * len as i128 / 2,
+            });
+        };
+        push(first, lo, stride);
+        push(lo, hi, 1);
+        push(
+            first + hi.saturating_sub(first).div_ceil(stride) * stride,
+            self.len,
+            stride,
+        );
+        Some(parts)
+    }
+
+    fn sample(&self, expr: &Expr) -> Option<(usize, usize)> {
+        if let Expr::Binary(lhs, Token::Eq, rhs) = expr
+            && matches!(**rhs, Expr::Literal(Value::Int(0)))
+            && let Expr::Binary(column, Token::Mod, divisor) = &**lhs
+            && matches!(**column, Expr::Slot(0) | Expr::Column(..))
+            && let Expr::Literal(Value::Int(n)) = **divisor
+            && n != 0
+            && self.step.unsigned_abs() == 1
+        {
+            let stride = n.unsigned_abs() as usize;
+            let first = (-i128::from(self.start) * i128::from(self.step)).rem_euclid(stride as i128)
+                as usize;
+            Some((first, stride))
+        } else {
+            None
+        }
+    }
+
+    fn interval(&self, expr: &Expr) -> Option<(usize, usize)> {
+        if let Expr::And(left, right) = expr {
+            let (a, b) = self.interval(left)?;
+            let (c, d) = self.interval(right)?;
+            let lo = a.max(c);
+            return Some((lo, b.min(d).max(lo)));
+        }
+        let Expr::Binary(left, op, right) = expr else {
+            return None;
+        };
+        let (Expr::Column(..), Expr::Literal(Value::Int(n))) = (&**left, &**right) else {
+            return None;
+        };
+        let index = (i128::from(*n) - i128::from(self.start)) * i128::from(self.step);
+        let (prefix, inclusive) = match op {
+            Token::Gt | Token::GtEq => (self.step < 0, *op == Token::GtEq),
+            Token::Lt | Token::LtEq => (self.step > 0, *op == Token::LtEq),
+            _ => return None,
+        };
+        // The cut follows the boundary for an inclusive prefix or exclusive suffix.
+        let cut = (index + i128::from(prefix == inclusive)).clamp(0, self.len as i128) as usize;
+        Some(if prefix { (0, cut) } else { (cut, self.len) })
     }
 }
