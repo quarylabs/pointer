@@ -13,6 +13,7 @@ pub(super) struct Parameters {
     pub(super) source_reads_threads: bool,
     pub(super) returning_lookup_start: usize,
     pub(super) returning_parameter: bool,
+    pub(super) source_membership: bool,
     highest_position: usize,
     slots: HashMap<String, Slot>,
 }
@@ -26,9 +27,18 @@ pub(super) struct InsertBinding {
     width: Result<Option<usize>>,
     constants: Option<Vec<Vec<Expr>>>,
     conflict: Option<Box<ConflictClause>>,
-    source_types: Option<Vec<(String, usize, Option<Type>)>>,
+    source: InsertSource,
     threads: Option<Arc<OnceLock<i32>>>,
     lookups: Vec<Lookup>,
+}
+
+enum InsertSource {
+    Inferred(Option<super::query::SourceSignature>),
+    Membership {
+        query: super::query::Query,
+        slots: HashMap<String, Slot>,
+        can_reuse: bool,
+    },
 }
 
 pub(super) enum Action {
@@ -135,7 +145,7 @@ impl Parser {
                     SqlAction::Statement(Statement::Insert(
                         table,
                         columns,
-                        source,
+                        mut source,
                         alias,
                         conflict,
                         items,
@@ -146,18 +156,11 @@ impl Parser {
                 ) => {
                     let signature = source.insert_parameter_types(&params.slots);
                     let width = source.insert_width(signature.is_some());
-                    let source_types = if !items.is_empty()
+                    let can_reuse = !items.is_empty()
                         && conflict.is_none()
                         && !source.reads_table()
-                        && params.returning_lookup_start == 0
-                    {
-                        signature.and_then(|signature| signature.reusable(&template.tokens))
-                    } else {
-                        None
-                    };
-                    // Only projection lookups bind here. Keep source lookups
-                    // and parameter-dependent VALUES for EXECUTE.
-                    let returning_lookups = if items.is_empty() {
+                        && params.returning_lookup_start == 0;
+                    let returning = if items.is_empty() {
                         vec![]
                     } else {
                         lookups.split_off(params.returning_lookup_start)
@@ -167,18 +170,36 @@ impl Parser {
                         && conflict.is_none()
                         && !params.source_reads_threads
                     {
-                        source.into_plain_values()
+                        source.take_plain_values()
                     } else {
                         None
+                    };
+                    let source = if params.source_membership && constants.is_none() {
+                        // These slots belong only to the PREPARE binder, never EXECUTE.
+                        for slot in params
+                            .slots
+                            .values()
+                            .chain(lookups.iter().map(|lookup| &lookup.value))
+                        {
+                            slot.get_or_init(|| (Type::Null, Value::Null));
+                        }
+                        InsertSource::Membership {
+                            query: source,
+                            slots: params.slots.clone(),
+                            can_reuse,
+                        }
+                    } else {
+                        InsertSource::Inferred(if can_reuse { signature } else { None })
                     };
                     Some(Box::new(InsertBinding {
                         columns,
                         width,
                         constants,
                         conflict,
-                        source_types,
+                        source,
                         threads,
-                        lookups: returning_lookups,
+                        // Source and conflict lookups can still depend on EXECUTE arguments.
+                        lookups: returning,
                         table,
                         alias,
                         items,
@@ -224,7 +245,11 @@ impl Parser {
 }
 
 impl Session {
-    fn bind_insert(&mut self, insert: InsertBinding) -> Result<Option<Arc<BoundReturning>>> {
+    fn bind_insert(
+        &mut self,
+        insert: InsertBinding,
+        tokens: &[Token],
+    ) -> Result<Option<Arc<BoundReturning>>> {
         if insert.has_parameter {
             return Err(
                 "Unexpected prepared parameter. This type of statement can't be prepared!".into(),
@@ -257,6 +282,16 @@ impl Session {
                     }
                 }
             }
+            let signature = match insert.source {
+                InsertSource::Membership {
+                    query,
+                    slots,
+                    can_reuse,
+                } => query
+                    .bind_membership_source(catalog, &slots)?
+                    .filter(|_| can_reuse),
+                InsertSource::Inferred(signature) => signature,
+            };
             if insert.items.is_empty() {
                 return Ok(None);
             }
@@ -264,7 +299,10 @@ impl Session {
                 insert.alias.as_deref().unwrap_or(&insert.table),
                 insert.items,
             )?;
-            let Some(source) = insert.source_types.filter(|_| !values.is_empty()) else {
+            let Some(source) = signature
+                .filter(|_| !values.is_empty())
+                .and_then(|s| s.reusable(tokens))
+            else {
                 return Ok(None);
             };
             let mut types = HashMap::new();
@@ -292,7 +330,7 @@ impl Session {
         match action {
             Action::Prepare(name, mut template, insert) => {
                 if let Some(insert) = insert {
-                    template.returning = self.bind_insert(*insert)?;
+                    template.returning = self.bind_insert(*insert, &template.tokens)?;
                 }
                 self.prepared.insert(name, template);
             }
