@@ -240,3 +240,14 @@ fn described_struct_defaults_are_reusable_sql() {
         ]
     );
 }
+
+#[test]
+fn alias_sort_keys_see_computed_ranks() {
+    for qualify in ["", "qualify r > 0"] {
+        let sql = format!(
+            "select [i,-i] as a, row_number() over(order by i) as r
+            from (values(1),(2)) t(i) {qualify} order by a[r] limit 1"
+        );
+        assert_eq!(row(&sql), ["[2, -2]", "2"]);
+    }
+}
