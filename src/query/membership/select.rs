@@ -33,7 +33,10 @@ pub(super) struct Select {
 }
 
 impl Scan {
-    fn prepare(catalog: &Catalog, source: Source) -> Result<Self> {
+    fn prepare(catalog: &Catalog, mut source: Source) -> Result<Self> {
+        if let Relation::Derived(q) = &mut source.relation {
+            *q = super::ungroup(std::mem::take(q));
+        }
         match source.relation {
             Relation::Derived(q) if Select::supported(&q) => {
                 let mut select = Select::prepare(catalog, q)?;
@@ -282,6 +285,7 @@ pub(super) enum ColumnData {
 }
 impl ColumnData {
     pub(super) fn new(catalog: &Catalog, q: Query) -> Result<Self> {
+        let q = super::ungroup(q);
         let (columns, rows) = if Select::supported(&q) {
             match Select::prepare(catalog, q)?.fold(catalog.schema_only)? {
                 Scan::Derived(select) => return Ok(Self::Deferred(select)),

@@ -488,3 +488,14 @@ fn derived_membership_promotes_wide_doubles_before_parent_casts() {
         .unwrap();
     assert_eq!(result.rows, [vec![Bool(false)], vec![Bool(false)]]);
 }
+
+#[test]
+fn grouping_parentheses_preserve_correlated_membership_scope() {
+    let result = Session::default()
+        .execute_one(
+            "select i in ((select t.i)), i in (select x from ((select t.i as x)) d)
+         from (values (1)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+}
