@@ -439,6 +439,11 @@ fn concat(ty: Type, values: Vec<Value>) -> Result<Value> {
 pub(super) struct Budget(usize);
 
 impl Budget {
+    pub(super) fn charge_shared_slot(&mut self) -> Result<()> {
+        self.0 += size_of::<Value>();
+        self.check()
+    }
+
     pub(super) fn charge(&mut self, value: &Value) -> Result<()> {
         self.0 += size_of::<Value>();
         match value {
@@ -459,6 +464,10 @@ impl Budget {
             }
             _ => {}
         }
+        self.check()
+    }
+
+    fn check(&self) -> Result<()> {
         if self.0 > 32 * 1024 * 1024 {
             return Err("list materialization limit".into());
         }

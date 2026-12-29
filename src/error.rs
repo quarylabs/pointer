@@ -2,7 +2,7 @@ use super::{Token, Type};
 
 /// Only errors constructed at checked execution sites carry a numeric category.
 /// Parser, binding and unsupported-feature diagnostics always convert to Other.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Error {
     Other(String),

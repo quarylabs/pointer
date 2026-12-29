@@ -588,7 +588,7 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0, columns.len(), columns)
+        self.bind_scope(names, &mut [], 0, columns.len(), columns, None)
     }
     fn bind_scope(
         &mut self,
@@ -597,16 +597,17 @@ impl Expr {
         offset: usize,
         input_width: usize,
         columns: &[Type],
+        rows: Option<&[Row]>,
     ) -> Result<()> {
         match self {
             Self::Case(case) => case.bind(
-                |x| x.bind_scope(names, aliases, offset, input_width, columns),
+                |x| x.bind_scope(names, aliases, offset, input_width, columns, rows),
                 columns,
             )?,
             Self::TypeOf(x, ty) => {
                 // Resolve QUALIFY aliases without scheduling their values for evaluation.
                 let used: Vec<_> = aliases.iter().map(|alias| alias.used).collect();
-                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                x.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 for (alias, was_used) in aliases.iter_mut().zip(used) {
                     alias.used = was_used;
                 }
@@ -615,13 +616,21 @@ impl Expr {
             }
             Self::Calendar(function, args) => {
                 for arg in args {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                     function.check(arg.ty(columns))?;
                 }
             }
+            Self::StructCall(StructFn::Stats, args, _) => {
+                let [arg] = args.as_mut_slice() else {
+                    return Err("STATS expects one argument".into());
+                };
+                let rows = rows.ok_or("STATS requires a SELECT projection")?;
+                arg.bind(names, columns)?;
+                *self = query::stats::summarize(arg, columns, rows)?;
+            }
             Self::StructCall(function, args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 }
                 if matches!(function, StructFn::Subscript)
                     && !matches!(args[0].ty(columns), Type::Struct(_))
@@ -634,19 +643,19 @@ impl Expr {
             }
             Self::ListCall(function, args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 }
                 *ty = function.bind(args, columns)?;
             }
             Self::Numeric(function, args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 }
                 *ty = function.bind(args, columns)?;
             }
             Self::TextCall(function, args) => {
                 for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 }
                 if args.iter().any(|x| matches!(x.ty(columns), Type::List(..))) {
                     let op = match function {
@@ -670,7 +679,7 @@ impl Expr {
             }
             Self::Concat(args) => {
                 for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 }
                 if args.iter().any(|x| matches!(x.ty(columns), Type::List(..))) {
                     let ty = ListFn::Concat.bind(args, columns)?;
@@ -679,14 +688,14 @@ impl Expr {
             }
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 }
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
             Self::Regex(call) => {
                 call.bind_pattern()?;
                 for arg in &mut call.args {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 }
             }
             Self::Column(qualifier, name) => {
@@ -704,7 +713,7 @@ impl Expr {
                         ],
                         Type::Null,
                     );
-                    return self.bind_scope(names, aliases, offset, input_width, columns);
+                    return self.bind_scope(names, aliases, offset, input_width, columns, rows);
                 }
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
@@ -725,11 +734,11 @@ impl Expr {
             }
             Self::Like(_, args) => {
                 for arg in args {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 }
             }
             Self::Neg(x) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                x.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 // Only a constant minimum can change the result width at bind time.
                 if x.depends_only_on(None)
                     && let Ok(value) = x.eval(&[])
@@ -745,7 +754,7 @@ impl Expr {
                 }
             }
             Self::Cast(x, ty, _) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                x.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 // Keep explicit INT casts distinct from untyped integer literals.
                 if ty.integer()
                     && *ty != Type::Int
@@ -757,11 +766,11 @@ impl Expr {
                 }
             }
             Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?
+                x.bind_scope(names, aliases, offset, input_width, columns, rows)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_scope(names, aliases, offset, input_width, columns)?;
+                    x.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 }
                 let types = args.each_ref().map(|arg| arg.ty(columns));
                 if types
@@ -792,8 +801,8 @@ impl Expr {
                 // Binding can fold an explicit cast into a typed literal.
                 let left_literal = matches!(**l, Self::Literal(_));
                 let right_literal = matches!(**r, Self::Literal(_));
-                l.bind_scope(names, aliases, offset, input_width, columns)?;
-                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                l.bind_scope(names, aliases, offset, input_width, columns, rows)?;
+                r.bind_scope(names, aliases, offset, input_width, columns, rows)?;
                 let (a, b) = (l.ty(columns), r.ty(columns));
                 if matches!(a, Type::List(..) | Type::Struct(_))
                     || matches!(b, Type::List(..) | Type::Struct(_))
@@ -873,8 +882,8 @@ impl Expr {
                 }
             }
             Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.bind_scope(names, aliases, offset, input_width, columns)?;
-                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                l.bind_scope(names, aliases, offset, input_width, columns, rows)?;
+                r.bind_scope(names, aliases, offset, input_width, columns, rows)?;
             }
             _ => {}
         }

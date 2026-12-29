@@ -2,6 +2,7 @@ mod constraint;
 mod inspect;
 mod mutation;
 mod reduction;
+pub(super) mod stats;
 mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
@@ -2322,7 +2323,7 @@ impl Catalog {
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
-                    x.bind(&names, &columns)?;
+                    x.bind_scope(&names, &mut [], 0, columns.len(), &columns, Some(&rows))?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -2387,7 +2388,14 @@ impl Catalog {
         } else {
             exprs.split_off(input_end)
         };
-        let budget = std::sync::Mutex::new(super::list::Budget::default());
+        let mut budget = super::list::Budget::default();
+        // A folded STRUCT literal shares its payload across the entire projection.
+        for expr in &exprs {
+            if let Expr::Literal(value @ Value::Struct(_)) = expr {
+                budget.charge(value)?;
+            }
+        }
+        let budget = std::sync::Mutex::new(budget);
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
@@ -2395,7 +2403,9 @@ impl Catalog {
                 .map_err(|_| "not enough memory for projection")?;
             for (i, expr) in exprs.iter().enumerate() {
                 let value = expr.eval(if i < input_end { row } else { &values })?;
-                if !matches!(expr, Expr::Slot(_))
+                if matches!(expr, Expr::Literal(Value::Struct(_))) {
+                    budget.lock().unwrap().charge_shared_slot()?;
+                } else if !matches!(expr, Expr::Slot(_))
                     && matches!(value, Value::List(_) | Value::Struct(_))
                 {
                     budget.lock().unwrap().charge(&value)?;
