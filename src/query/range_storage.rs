@@ -21,12 +21,58 @@ impl RangeColumn {
         Arc::new(Batch::Range(self))
     }
 
+    fn number(&self, i: usize) -> i64 {
+        (self.start as i128 + i as i128 * self.step as i128) as i64
+    }
+
     pub(super) fn value(&self, i: usize) -> Value {
         if !self.nulls.is_empty() && self.nulls[i / 64] & (1 << (i % 64)) != 0 {
             Value::Null
         } else {
-            Value::BigInt((self.start as i128 + i as i128 * self.step as i128) as i64)
+            Value::BigInt(self.number(i))
         }
+    }
+
+    pub(super) fn survivors(&self, predicate: &Expr) -> Result<Option<Arc<Batch>>> {
+        let mut next = Self {
+            len: 0,
+            count: 0,
+            sum: 0,
+            nulls: Vec::new(),
+            ..*self
+        };
+        next.nulls
+            .try_reserve_exact(self.nulls.len())
+            .map_err(|_| "not enough memory for range mask")?;
+        for i in 0..self.len {
+            let row = [self.value(i)];
+            if predicate.matches_filter(&row, true)? {
+                continue;
+            }
+            // Infer the progression from the first two surviving positions, even
+            // if masked. Reject a gap rather than silently filling it back in.
+            let n = self.number(i);
+            match next.len {
+                0 => next.start = n,
+                1 => next.step = n.checked_sub(next.start).ok_or("range limit")?,
+                _ if next.start as i128 + next.len as i128 * next.step as i128 != n as i128 => {
+                    return Err("cross product limit".into());
+                }
+                _ => {}
+            }
+            if let Value::BigInt(value) = row[0] {
+                next.count += 1;
+                next.sum += i128::from(value);
+            } else {
+                next.nulls.resize(next.len / 64 + 1, 0);
+                next.nulls[next.len / 64] |= 1 << (next.len % 64);
+            }
+            next.len += 1;
+        }
+        if !next.nulls.is_empty() {
+            next.nulls.resize(next.len.div_ceil(64), 0);
+        }
+        Ok((next.len != 0).then(|| next.batch()))
     }
 
     pub(super) fn with_nulls(&self, predicate: Option<&Expr>) -> Result<(Arc<Batch>, usize)> {

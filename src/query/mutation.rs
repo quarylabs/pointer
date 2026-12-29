@@ -249,6 +249,26 @@ impl StoredTable {
         self.batch = Some(batch);
     }
 
+    fn delete_range(&mut self, name: &str, mut filter: Option<Expr>) -> Result<Output> {
+        let batch = if let Some(expr) = &mut filter {
+            expr.bind(&self.bindings(name), &self.table.types)?;
+            self.range_batch().unwrap().survivors(expr)?
+        } else {
+            None
+        };
+        let remaining = batch.as_ref().map_or(0, |b| b.len());
+        let affected = self.len() - remaining;
+        let mut projection = Projection::bind(self, name, vec![])?;
+        projection.set_count(affected)?;
+        if affected != 0 {
+            // Replace the entire snapshot, including its dense ID space.
+            self.schema = Arc::new(());
+            self.next_id = remaining as u64;
+            self.batch = batch;
+        }
+        Ok(projection.result)
+    }
+
     fn update_range(&mut self, name: &str, change: Mutation) -> Result<Output> {
         let Mutation::Update {
             assignments,
@@ -703,6 +723,12 @@ impl Catalog {
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
         if stored.range_batch().is_some() && source.is_none() {
+            if let Mutation::Delete(filter, returning) = change {
+                if !returning.is_empty() {
+                    return Err("cross product limit".into());
+                }
+                return stored.delete_range(&name, filter);
+            }
             if matches!(change, Mutation::RenameColumn(..) | Mutation::Default(..)) {
                 return Self::mutate_rows(stored, name, change, None);
             }

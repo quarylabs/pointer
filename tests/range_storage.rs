@@ -96,7 +96,7 @@ fn descending_series_and_failed_expansions() {
         "select * from t",
         "select * from t order by i limit 2",
         "insert into t values (1)",
-        "delete from t",
+        "delete from t returning *",
         "update t set i=null where missing=1",
         "update t set i=null where i>1 or cast('bad' as int)=1",
     ] {
@@ -113,6 +113,105 @@ fn descending_series_and_failed_expansions() {
             .unwrap()
             .rows,
         [vec![BigInt(2)], vec![BigInt(0)]]
+    );
+}
+
+#[test]
+fn bulk_delete_replaces_only_the_writers_snapshot() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select * from range(1228800) r(i);
+                create table saved as select * from t; begin",
+    )
+    .unwrap();
+    let count = "select count(*), sum(i) from t";
+    assert_eq!(
+        db.execute_one("delete from t").unwrap().rows,
+        [vec![BigInt(1_228_800)]]
+    );
+    assert_eq!(db.execute_one(count).unwrap().rows, [vec![BigInt(0), Null]]);
+    db.execute_one("rollback").unwrap();
+    let original = db
+        .execute_one("select count(*), sum(i) from saved")
+        .unwrap()
+        .rows;
+    assert_eq!(db.execute_one(count).unwrap().rows, original);
+    let mut other = db.connect();
+    other.execute_one("begin").unwrap();
+    db.execute("delete from t; insert into t values (42)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(count).unwrap().rows,
+        [vec![BigInt(1), HugeInt(42)]]
+    );
+    assert_eq!(other.execute_one(count).unwrap().rows, original);
+    other.execute_one("delete from t").unwrap();
+    assert!(other.execute_one("commit").is_err());
+    assert_eq!(
+        db.execute_one("select count(*), sum(i) from saved")
+            .unwrap()
+            .rows,
+        original
+    );
+}
+
+#[test]
+fn compact_deletes_preserve_stride_and_checkpoint() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute_one("create table t as select * from range(2200000) r(i)")
+        .unwrap();
+    for (sql, count) in [
+        ("delete from t where t.i >= 2100000", 100_000),
+        ("delete from t where i % 2 = 0", 1_050_000),
+        ("delete from t where i < 0", 0),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![BigInt(count)]]);
+    }
+    let mut db = db.restart().unwrap();
+    assert_eq!(
+        db.execute_one("select count(*),sum(i) from t")
+            .unwrap()
+            .rows,
+        [vec![BigInt(1_050_000), HugeInt(1_102_500_000_000)]]
+    );
+    assert_eq!(
+        db.execute_one("select * from t limit 3 offset 1049998")
+            .unwrap()
+            .rows,
+        [vec![BigInt(2_099_997)], vec![BigInt(2_099_999)]]
+    );
+}
+
+#[test]
+fn compact_delete_reindexes_nulls_and_fails_atomically() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select case when i=999870 then null else i end as i from range(1000002,0,-1) r(i)").unwrap();
+    for sql in [
+        "delete from t where missing=1",
+        "delete from t where i=500000",
+        "delete from t where i>2 or cast('bad' as int)=1",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("delete from t where i%2=1").unwrap().rows,
+        [vec![BigInt(500_001)]]
+    );
+    assert_eq!(
+        db.execute_one("select * from t limit 3 offset 65")
+            .unwrap()
+            .rows,
+        [vec![BigInt(999872)], vec![Null], vec![BigInt(999868)]]
+    );
+    assert_eq!(
+        db.execute_one("select count(*),count(i),sum(i) from t")
+            .unwrap()
+            .rows,
+        [vec![
+            BigInt(500_001),
+            BigInt(500_000),
+            HugeInt(250_000_500_132)
+        ]]
     );
 }
 
