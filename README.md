@@ -67,8 +67,9 @@ to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON or USING (key, ...). Nested loops test up to
 one million pairs before outer join NULL padding and WHERE filtering.
-Above that threshold, INNER JOIN on a single equality between integer columns
-uses a hash lookup instead. The one-million-row limit applies to matches
+Above that threshold, INNER JOIN on a single equality between integer keys
+uses a hash lookup instead. Each key can be a column or a column combined
+with an integer literal by +, - or *. The one-million-row limit applies to matches
 before WHERE filtering. SEMI and ANTI return only left
 columns. USING matches all listed keys by equality and emits each key once
 in its left position for * and bare references (right value for RIGHT,

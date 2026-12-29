@@ -197,6 +197,43 @@ fn large_integer_join_matches_before_filtering() {
 }
 
 #[test]
+fn computed_integer_join_keys_keep_types_and_input_scope() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select count(*), sum(i)
+             from range(1001) f(i) join range(1000) d(j) on f.i=d.j+1
+             where j%20=1"
+        )
+        .unwrap()
+        .rows,
+        [vec![BigInt(50), HugeInt(24600)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select count(*) from range(1000) f(i) join range(1001) d(j)
+             on 1000-j=2*i"
+        )
+        .unwrap()
+        .rows,
+        [vec![BigInt(501)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select count(*) from range(1001) t(i)
+             join (select 2147483647 as k from range(1000)) d on i=d.k+1"
+        )
+        .unwrap_err(),
+        "integer overflow"
+    );
+    assert_eq!(
+        db.execute_one("select count(*) from range(1001) a(i) join range(1000) b(j) on i=i+j")
+            .unwrap_err(),
+        "cross product limit"
+    );
+}
+
+#[test]
 fn large_integer_join_bounds_duplicate_fanout_and_rejects_same_side_keys() {
     let mut db = Session::default();
     assert_eq!(
