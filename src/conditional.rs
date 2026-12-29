@@ -15,6 +15,7 @@ struct Arm {
 impl Parser {
     pub(super) fn case_expr(&mut self, depth: u8) -> Result<Expr> {
         let operand = if self.keyword("when") {
+            self.display_word(" WHEN (");
             None
         } else {
             let value = self.expr(0, depth)?;
@@ -49,6 +50,9 @@ impl Parser {
                 }
             }
             self.require("then")?;
+            if operand.is_none() {
+                self.display_word(") THEN (");
+            }
             arms.push(Arm {
                 tests,
                 result: self.expr(0, depth)?,
@@ -56,13 +60,23 @@ impl Parser {
             if !self.keyword("when") {
                 break;
             }
+            if operand.is_none() {
+                self.display_word(") WHEN (");
+            }
         }
-        let fallback = if self.keyword("else") {
+        let has_else = self.keyword("else");
+        let fallback = if has_else {
+            if operand.is_none() {
+                self.display_word(") ELSE");
+            }
             self.expr(0, depth)?
         } else {
             Expr::Literal(Value::Null)
         };
         self.require("end")?;
+        if operand.is_none() && !has_else {
+            self.display_word(") ELSE NULL END");
+        }
         Ok(Expr::Case(Box::new(Case {
             operand,
             arms,

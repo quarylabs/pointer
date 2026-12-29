@@ -1365,3 +1365,45 @@ fn shadowed_metadata_sources_rebind_returning_lookups() {
     assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(2)]]);
     assert_eq!(db.execute_one("execute q").unwrap().rows, [[Int(1)]]);
 }
+
+#[test]
+fn searched_case_metadata_preserves_nested_arms_and_binding() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select case when true then case when $1 then 2 else 3 end when false then 5 end::bigint").unwrap();
+    for view in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        let sql = format!("select statement, parameter_types from {view}");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[
+            Text("SELECT CAST(CASE  WHEN (true) THEN (CASE  WHEN ($1) THEN (2) ELSE 3 END) WHEN (false) THEN (5) ELSE NULL END AS BIGINT)".into()),
+            types(&["UNKNOWN"])
+        ]]);
+    }
+    for (arg, expected) in [("true", "2"), ("false", "3")] {
+        let out = db.execute_one(&format!("execute p({arg})")).unwrap();
+        assert_eq!(out.rows[0][0].to_string(), expected);
+    }
+}
+
+#[test]
+fn searched_case_display_leaves_literal_text_untouched() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select case when ? then 'WHEN TRUE THEN ?' else 'it''s END' end")
+        .unwrap();
+    let statement = "SELECT CASE  WHEN ($1) THEN ('WHEN TRUE THEN ?') ELSE 'it''s END' END";
+    assert_eq!(
+        db.execute_one("select statement from duckdb_prepared_statements()")
+            .unwrap()
+            .rows,
+        [[Text(statement.into())]]
+    );
+    db.execute_one(&format!("prepare q as {statement}"))
+        .unwrap();
+    for name in ["p", "q"] {
+        for (arg, expected) in [("true", "WHEN TRUE THEN ?"), ("false", "it's END")] {
+            let out = db.execute_one(&format!("execute {name}({arg})")).unwrap();
+            assert_eq!(out.rows, [[Text(expected.into())]]);
+        }
+    }
+}

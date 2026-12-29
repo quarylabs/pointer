@@ -172,8 +172,10 @@ impl Parser {
             self.expect(Token::RParen)?;
             Expr::Cast(Box::new(x), ty)
         } else if self.keyword("true") {
+            self.display_word("true");
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
+            self.display_word("false");
             Expr::Literal(Value::Bool(false))
         } else if self.keyword("null") {
             Expr::Literal(Value::Null)

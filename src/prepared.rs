@@ -11,6 +11,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 #[derive(Default)]
 pub(super) struct Parameters {
     occurrences: Vec<String>,
+    display_words: Vec<(usize, &'static str)>,
     cast_starts: Vec<usize>,
     cast_types: Vec<(usize, Type)>,
     pub(super) insert_source: Option<(usize, usize)>,
@@ -147,6 +148,12 @@ impl Template {
 }
 
 impl Parser {
+    pub(super) fn display_word(&mut self, text: &'static str) {
+        if let Some(params) = &mut self.parameters {
+            params.display_words.push((self.tokens.len(), text));
+        }
+    }
+
     pub(super) fn cast_type(&mut self, postfix_start: Option<usize>) -> Result<Type> {
         let ty = self.ty()?;
         if let Some(params) = &mut self.parameters {
@@ -598,6 +605,7 @@ fn render(tokens: &[Token], mut params: Parameters) -> String {
     let insert_source = params.insert_source.filter(|&(start, _)| {
         matches!(&tokens[tokens.len()-start], Token::Word(w) if w.value.eq_ignore_ascii_case("values"))
     });
+    let mut words = params.display_words.into_iter().peekable();
     let mut names = params.occurrences.into_iter();
     // Nested postfix casts finish inside-out. Open them in token order.
     params.cast_starts.sort_unstable();
@@ -606,7 +614,9 @@ fn render(tokens: &[Token], mut params: Parameters) -> String {
     let mut space = false;
     for (i, token) in tokens.iter().enumerate() {
         let remaining = tokens.len() - i;
+        let display = words.next_if(|(end, _)| *end == remaining - 1);
         if space
+            && !display.is_some_and(|(_, text)| text.starts_with(')'))
             && !matches!(
                 token,
                 Token::Comma | Token::RParen | Token::Period | Token::DoubleColon
@@ -622,7 +632,9 @@ fn render(tokens: &[Token], mut params: Parameters) -> String {
             params.cast_starts.pop();
             sql.push_str("CAST(");
         }
-        if let Some((_, ty)) = cast_types.next_if(|(end, _)| *end == remaining - 1) {
+        if let Some((_, text)) = display {
+            sql.push_str(text);
+        } else if let Some((_, ty)) = cast_types.next_if(|(end, _)| *end == remaining - 1) {
             sql.push_str(&ty.sql_name().expect("parsed cast target"));
             if i > 0 && tokens[i - 1] == Token::DoubleColon {
                 sql.push(')');
@@ -663,7 +675,8 @@ fn render(tokens: &[Token], mut params: Parameters) -> String {
         if insert_source.is_some_and(|(_, end)| end == remaining - 1) {
             sql.push(')');
         }
-        space = !matches!(token, Token::LParen | Token::Period | Token::DoubleColon);
+        space = !display.is_some_and(|(_, text)| text.ends_with('('))
+            && !matches!(token, Token::LParen | Token::Period | Token::DoubleColon);
     }
     sql
 }
