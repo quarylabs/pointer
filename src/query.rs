@@ -1801,7 +1801,7 @@ impl Catalog {
                     {
                         for row in &mut data.rows {
                             let value = std::mem::replace(&mut row[i], Value::Null);
-                            row[i] = super::Union::convert(value, source, schema.clone())?;
+                            row[i] = super::Union::convert(value, source, schema.clone(), false)?;
                         }
                     }
                 }

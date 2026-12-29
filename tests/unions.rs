@@ -78,6 +78,18 @@ fn union_value_casts_in_tuples_and_values() {
 }
 
 #[test]
+fn union_value_try_cast_keeps_valid_list_elements() {
+    assert_eq!(
+        rows(
+            &mut Session::default(),
+            "select union_tag(u), u.x from
+        (select try_cast(union_value(x := ['1','bad']) as union(x int[])) u) t"
+        ),
+        [["x", "[1, NULL]"]]
+    );
+}
+
+#[test]
 fn union_value_requires_one_named_argument_and_matching_target() {
     let mut db = Session::default();
     for sql in [
