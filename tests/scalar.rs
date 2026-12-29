@@ -729,6 +729,8 @@ fn empty_subqueries_still_validate_range_types() {
     let mut db = Session::default();
     for sql in [
         "select exists(select 1 from range(1::double) where false)",
+        "select 1 in (select 1 from range(1::hugeint) limit 0)",
+        "select (select 1 from generate_series(1,null::hugeint) where false)",
         "select (select 1 from generate_series(1, true) limit 0)",
     ] {
         assert_eq!(
@@ -856,5 +858,51 @@ fn nested_scalar_width_controls_coalesce_inlining() {
         db.execute_one(&sql)
             .unwrap_err()
             .contains("More than one row")
+    );
+}
+
+#[test]
+fn later_coalesce_arguments_can_widen_scalar_projections() {
+    let mut db = Session::default();
+    for scalar in [
+        "(select 2147483647+1)",
+        "(select (select 1 from range(2))+1)",
+    ] {
+        let sql = format!("select coalesce(1,{scalar},1::bigint)");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+        let sql = format!("select coalesce(1,{scalar},1::int)");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]]);
+    }
+}
+
+#[test]
+fn coalesce_skips_wrapped_scalar_arithmetic_unless_widened() {
+    let mut db = Session::default();
+    for expr in [
+        "(select 2147483647+1)+1",
+        "abs((select 2147483647+1))",
+        "1+(select 1 from range(2))",
+    ] {
+        let sql = format!("select coalesce(1,{expr})");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]], "{sql}");
+        for sql in [
+            format!("select coalesce(1::bigint,{expr})"),
+            format!("select coalesce(null,{expr})"),
+        ] {
+            assert!(db.execute_one(&sql).is_err(), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn constant_nullif_preserves_coalesce_short_circuit() {
+    let mut db = Session::default();
+    for prior in ["1,nullif(1,1)", "nullif(1,2)"] {
+        let sql = format!("select coalesce({prior},(select 2147483647+1))");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]]);
+    }
+    assert!(
+        db.execute_one("select coalesce(nullif(1,1),(select 2147483647+1))")
+            .is_err()
     );
 }

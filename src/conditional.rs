@@ -22,7 +22,9 @@ impl Expr {
             Self::Cast(x, _) | Self::Abs(x) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
                 x.literal_expression()
             }
-            Self::Binary(l, _, r) => l.literal_expression() && r.literal_expression(),
+            Self::Binary(l, _, r) | Self::NullIf(l, r) => {
+                l.literal_expression() && r.literal_expression()
+            }
             _ => false,
         }
     }
@@ -129,15 +131,29 @@ impl Parser {
         })))
     }
 
-    fn coalesce_arg(&mut self, depth: u8, prior: &[Expr]) -> Result<Expr> {
-        let start = self.inputs.len();
-        let arg = self.expr(0, depth)?;
-        if matches!(arg, Expr::Scalar(_)) && prior.iter().any(Expr::known_non_null) {
-            for input in &mut self.inputs[start..] {
-                input.prune_coalesce_projection(prior);
+    fn coalesce(&mut self, first: Expr, depth: u8, pair: bool) -> Result<Expr> {
+        let mut args = vec![first];
+        let mut pending = vec![];
+        let mut unused = args[0].known_non_null();
+        while self.eat(Token::Comma) {
+            let start = self.inputs.len();
+            let arg = self.expr(0, depth)?;
+            if unused && start < self.inputs.len() {
+                pending.push((args.len(), start..self.inputs.len()));
+            }
+            unused |= arg.known_non_null();
+            args.push(arg);
+            if pair {
+                break;
             }
         }
-        Ok(arg)
+        if pair && args.len() != 2 {
+            return Err("expected two arguments to ifnull".into());
+        }
+        for (index, inputs) in pending {
+            super::membership::Input::prune_coalesce(&mut self.inputs[inputs], &args, index);
+        }
+        Ok(Expr::Coalesce(args, Type::Null))
     }
 
     pub(super) fn conditional_call(&mut self, depth: u8) -> Result<Expr> {
@@ -161,23 +177,11 @@ impl Parser {
                     ty: Type::Null,
                 }))
             }
-            "nullif" | "ifnull" => {
+            "nullif" => {
                 self.expect(Token::Comma)?;
-                if name == "nullif" {
-                    Expr::NullIf(Box::new(first), Box::new(self.expr(0, depth)?))
-                } else {
-                    let second = self.coalesce_arg(depth, std::slice::from_ref(&first))?;
-                    Expr::Coalesce(vec![first, second], Type::Null)
-                }
+                Expr::NullIf(Box::new(first), Box::new(self.expr(0, depth)?))
             }
-            "coalesce" => {
-                let mut args = vec![first];
-                while self.eat(Token::Comma) {
-                    let arg = self.coalesce_arg(depth, &args)?;
-                    args.push(arg);
-                }
-                Expr::Coalesce(args, Type::Null)
-            }
+            "coalesce" | "ifnull" => self.coalesce(first, depth, name == "ifnull")?,
             _ => unreachable!(),
         };
         self.expect(Token::RParen)?;
