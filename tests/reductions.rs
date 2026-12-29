@@ -180,3 +180,30 @@ fn wide_integer_averages_preserve_precision_until_division() {
         ]]
     );
 }
+
+#[test]
+fn direct_integer_reductions_match_filtered_scan() {
+    let mut db = Session::default();
+    db.execute("create table numbers(i bigint); insert into numbers values (NULL), (-4), (9007199254740993), (4)").unwrap();
+    let query = "select min(i), max(i), avg(i), count(*), count(i), sum(i) from numbers";
+    for suffix in ["", " where i is null or i is not null"] {
+        let result = db.execute_one(&format!("{query}{suffix}")).unwrap();
+        assert_eq!(
+            result.rows,
+            [vec![
+                BigInt(-4),
+                BigInt(9007199254740993),
+                Real(3002399751580331.),
+                BigInt(4),
+                BigInt(3),
+                HugeInt(9007199254740993)
+            ]]
+        );
+    }
+    let nulls = db
+        .execute_one(
+            "select min(i), max(i), avg(i), count(*), count(i) from (values (null),(null)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(nulls.rows, [vec![Null, Null, Null, BigInt(2), BigInt(0)]]);
+}
