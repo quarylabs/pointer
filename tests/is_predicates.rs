@@ -1,6 +1,17 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn qualify_binds_alias_and_window_inside_is_predicates() {
+    let out = Session::default()
+        .execute_one(
+            "select i, i > 0 as positive from (values (0),(1),(2)) t(i)
+             qualify positive is true and row_number() over (order by i) is not distinct from 2",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1), Bool(true)]]);
+}
+
+#[test]
 fn comparisons_bind_before_is_then_and_then_or() {
     let out = Session::default()
         .execute_one(
