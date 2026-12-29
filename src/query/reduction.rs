@@ -14,6 +14,16 @@ pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
     (quotient as f64 / (1_u128 << shift) as f64).copysign(sum as f64)
 }
 
+pub(super) fn finish_average(value: &Value, counts: &[usize], group: usize) -> Value {
+    match value {
+        Value::Null => Value::Null,
+        Value::HugeInt(sum) => Value::Real(integer_average(*sum, counts[group])),
+        Value::Real(sum) => Value::Real(*sum / counts[group] as f64),
+        _ => unreachable!(),
+    }
+}
+
+#[derive(Clone)]
 pub(crate) enum Reduction {
     Avg {
         counts: Vec<usize>,

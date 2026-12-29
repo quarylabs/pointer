@@ -67,9 +67,9 @@ to the original target row in its projection or filter, including through
 nested scalar queries. Its sources are scanned from the statement snapshot;
 LIMIT and scalar cardinality apply per target row. For example,
 `UPDATE t SET x = (SELECT x + 1)` increments each row.
-Scalar MIN and MAX can reference outer columns in their WHERE clause.
+Scalar MIN, MAX and non-DISTINCT AVG can reference outer columns in their WHERE clause.
 The argument may combine columns from multiple inner sources. Each outer row
-gets the extremum of matching non-NULL values, or NULL if none match.
+gets the aggregate of matching non-NULL values, or NULL if none match.
 EXISTS skips unused SELECT expressions but retains
 predicates, sort keys, DISTINCT and UNION ALL projections. Simple constant
 CASE and IF conditions can discard scalar results in unreachable branches

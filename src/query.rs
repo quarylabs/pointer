@@ -386,6 +386,7 @@ impl Item {
     }
 }
 
+#[derive(Clone)]
 enum AggregateKind {
     Reduce(Reduction),
     Count,
@@ -395,23 +396,7 @@ enum AggregateKind {
     Product,
 }
 
-impl AggregateKind {
-    fn extreme_order(&self) -> Option<std::cmp::Ordering> {
-        match self {
-            Self::Min => Some(std::cmp::Ordering::Less),
-            Self::Max => Some(std::cmp::Ordering::Greater),
-            _ => None,
-        }
-    }
-}
-
-fn update_extreme(state: &mut Value, value: Value, better: std::cmp::Ordering) -> Result<()> {
-    if value != Value::Null && (*state == Value::Null || value.compare(state)? == better) {
-        *state = value;
-    }
-    Ok(())
-}
-
+#[derive(Clone)]
 pub(super) struct Aggregate {
     kind: AggregateKind,
     arg: Expr,
@@ -599,7 +584,18 @@ impl Aggregate {
                     state.clone().binary(&op, value)?
                 };
             }
-            Min | Max => update_extreme(state, value, self.kind.extreme_order().unwrap())?,
+            Min | Max => {
+                let better = if matches!(self.kind, Min) {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+                if value != Value::Null
+                    && (*state == Value::Null || value.compare(state)? == better)
+                {
+                    *state = value;
+                }
+            }
         }
         Ok(())
     }
@@ -2689,14 +2685,7 @@ impl Catalog {
         for (i, agg, _) in aggregates {
             if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
                 for (group, row) in out.rows.iter_mut().enumerate() {
-                    row[i] = match row[i] {
-                        Value::Null => continue,
-                        Value::HugeInt(sum) => {
-                            Value::Real(reduction::integer_average(sum, counts[group]))
-                        }
-                        Value::Real(sum) => Value::Real(sum / counts[group] as f64),
-                        _ => unreachable!(),
-                    };
+                    row[i] = reduction::finish_average(&row[i], counts, group);
                 }
                 continue;
             }
