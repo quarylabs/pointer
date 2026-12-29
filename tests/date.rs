@@ -26,10 +26,11 @@ fn truncation_calendar_boundaries() {
 
 #[test]
 fn truncation_clock_and_nulls() {
+    // DuckDB folds a single VALUES row to a constant unit before evaluation.
     assert_eq!(
         row(
             "select date_trunc(p, date 'infinity'), date_trunc(p, timestamp '-infinity')
-            from (values ('era')) v(p)"
+            from (values ('era'), ('day')) v(p) limit 1"
         ),
         ["infinity", "-infinity"]
     );
