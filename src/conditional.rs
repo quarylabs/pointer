@@ -16,7 +16,7 @@ struct Arm {
 
 impl Expr {
     // Only evaluate expressions that need neither binding nor a row.
-    fn literal_expression(&self) -> bool {
+    pub(super) fn literal_expression(&self) -> bool {
         match self {
             Self::Literal(_) => true,
             Self::Cast(x, _) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
@@ -25,6 +25,10 @@ impl Expr {
             Self::Binary(l, _, r) => l.literal_expression() && r.literal_expression(),
             _ => false,
         }
+    }
+
+    fn known_non_null(&self) -> bool {
+        self.literal_expression() && self.eval(&[]).is_ok_and(|v| v != Value::Null)
     }
 
     pub(super) fn constant_filter(&self) -> Option<bool> {
@@ -125,6 +129,17 @@ impl Parser {
         })))
     }
 
+    fn coalesce_arg(&mut self, depth: u8, unused: bool) -> Result<Expr> {
+        let start = self.inputs.len();
+        let arg = self.expr(0, depth)?;
+        if unused {
+            for input in &mut self.inputs[start..] {
+                input.prune_coalesce_projection();
+            }
+        }
+        Ok(arg)
+    }
+
     pub(super) fn conditional_call(&mut self, depth: u8) -> Result<Expr> {
         let name = self.ident()?;
         self.expect(Token::LParen)?;
@@ -148,7 +163,8 @@ impl Parser {
             }
             "nullif" | "ifnull" => {
                 self.expect(Token::Comma)?;
-                let second = self.expr(0, depth)?;
+                let second =
+                    self.coalesce_arg(depth, name == "ifnull" && first.known_non_null())?;
                 if name == "nullif" {
                     Expr::NullIf(Box::new(first), Box::new(second))
                 } else {
@@ -156,9 +172,12 @@ impl Parser {
                 }
             }
             "coalesce" => {
+                let mut unused = first.known_non_null();
                 let mut args = vec![first];
                 while self.eat(Token::Comma) {
-                    args.push(self.expr(0, depth)?);
+                    let arg = self.coalesce_arg(depth, unused)?;
+                    unused |= arg.known_non_null();
+                    args.push(arg);
                 }
                 Expr::Coalesce(args, Type::Null)
             }

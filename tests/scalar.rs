@@ -256,6 +256,12 @@ fn nested_scopes_shadow_columns_and_aliases_independently() {
 #[test]
 fn correlated_exists_binds_without_running_unused_inputs() {
     let mut db = Session::default();
+    for sql in [
+        "select exists(select t.i where false limit -1) from range(1) t(i)",
+        "select exists(select t.i from range(1::double) limit 0) from range(1) t(i)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
     let result = db
         .execute_one(
             "select i, exists(select i from (select 2147483648::int) s),
@@ -862,4 +868,80 @@ fn nested_scalar_and_exists_share_update_scopes() {
             .rows,
         [vec![Null], vec![Int(12)]]
     );
+}
+
+#[test]
+fn empty_subqueries_still_validate_pagination() {
+    let mut db = Session::default();
+    for sql in [
+        "select (select 1 limit 0 offset -1)",
+        "select exists(select 1 where false limit -1)",
+        "select (select 1 where false offset 1-2)",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap_err(),
+            "expected nonnegative row count",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn empty_subqueries_still_validate_range_types() {
+    let mut db = Session::default();
+    for sql in [
+        "select exists(select 1 from range(1::double) where false)",
+        "select (select 1 from generate_series(1, true) limit 0)",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap_err(),
+            "expected integer range bound",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn coalesce_skips_only_inline_scalar_arithmetic() {
+    let mut db = Session::default();
+    for (ty, max) in [
+        ("int", i32::MAX as i128),
+        ("bigint", i64::MAX as i128),
+        ("hugeint", i128::MAX),
+    ] {
+        let expr = format!("{max}::{ty}+1::{ty}");
+        for call in ["coalesce(1,", "coalesce(null, 1,", "ifnull(1,"] {
+            let sql = format!("select {call} (select {expr}))");
+            assert_eq!(
+                db.execute_one(&sql).unwrap().rows[0][0],
+                match ty {
+                    "int" => Int(1),
+                    "bigint" => BigInt(1),
+                    _ => HugeInt(1),
+                },
+                "{sql}"
+            );
+        }
+        for sql in [
+            format!("select coalesce(null, (select {expr}))"),
+            format!("select coalesce(1, (select {expr} from range(1)))"),
+            format!("select coalesce(1, (select {expr} order by 1))"),
+        ] {
+            assert_eq!(
+                db.execute_one(&sql).unwrap_err(),
+                "integer overflow",
+                "{sql}"
+            );
+        }
+    }
+    for sql in [
+        "select coalesce(1,(select 'bad'::int))",
+        "select coalesce(1,(select 2147483648::int))",
+        "select coalesce(1,(select missing+1))",
+        "select coalesce(1,(select 1+2,3))",
+        "select coalesce(1,(select 1+2 where 'bad'::int=1))",
+        "select coalesce(1,(select 1+2 from range(2)))",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
 }
