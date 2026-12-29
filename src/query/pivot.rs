@@ -99,7 +99,11 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         } else {
-            parts.push(self.expr(0, 0)?);
+            // A bare column followed by IN introduces pivot labels, not a predicate.
+            let labels = self.at_keyword(1, "in")
+                || (self.tokens.as_slice().get(1) == Some(&Token::Period)
+                    && self.at_keyword(3, "in"));
+            parts.push(self.expr(if labels { 5 } else { 0 }, 0)?);
         }
         let mut labels = vec![];
         let mut positions = BTreeMap::new();
