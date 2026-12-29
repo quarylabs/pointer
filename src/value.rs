@@ -155,6 +155,12 @@ impl Value {
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
+        // Going through f64 first can round wide integers onto an f32 midpoint.
+        if t == Type::Float
+            && let Some(n) = self.integer()
+        {
+            return Ok(Self::Float(n as f32));
+        }
         if t.integer() {
             if let Some(n) = self.integer() {
                 return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());

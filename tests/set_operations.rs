@@ -113,6 +113,10 @@ fn set_comparisons_preserve_wide_keys_and_branch_distinct() {
             "select 16777216::float intersect select 16777217::bigint",
             vec![vec![Float(16777216.0)]],
         ),
+        (
+            "select 18014399583223809::bigint except select 18014398509481984::float",
+            vec![vec![Float(18014400656965632.0)]],
+        ),
     ] {
         assert_eq!(db.execute_one(sql).unwrap().rows, expected, "{sql}");
     }
