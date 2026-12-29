@@ -205,6 +205,18 @@ fn alias_order() {
 }
 
 #[test]
+fn tuple_search_widens_boolean_elements_recursively() {
+    assert_eq!(
+        row("select struct_position(row([true]), [1]),
+            struct_contains(row([0::bigint]), [false]),
+            struct_position(row(8, {x:[true]}), {x:[1]}),
+            struct_position(row([true]), [2]),
+            struct_position(row([true]), [1::double])"),
+        ["1", "true", "2", "NULL", "NULL"]
+    );
+}
+
+#[test]
 fn tuple_search_uses_logical_types_and_original_positions() {
     assert_eq!(
         row("select struct_contains((date '1970-01-02', 5), 1),

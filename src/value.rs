@@ -104,6 +104,7 @@ impl Type {
             (Self::Struct(_), _) | (_, Self::Struct(_)) => Self::Mixed,
             (Self::List(a), Self::List(b)) => (*a).clone().common((*b).clone()).list(),
             (Self::List(..), _) | (_, Self::List(..)) => Self::Mixed,
+            (Self::Bool, t) | (t, Self::Bool) if t.integer() => t,
             (a, b) if a.temporal() && b.temporal() => Self::Timestamp,
             (Self::BigNum, Self::Decimal(..)) | (Self::Decimal(..), Self::BigNum) => Self::Double,
             (a @ Self::Decimal(..), b) | (a, b @ Self::Decimal(..)) => a.decimal_result(b, None),
@@ -559,9 +560,9 @@ impl Value {
                 .ok_or_else(|| Error::integer_conversion(self.ty(), t, &self));
         }
         if let Self::Bool(b) = self
-            && t.unsigned()
+            && t.integer()
         {
-            return Self::from_unsigned(u128::from(b), &t).ok_or("invalid boolean cast".into());
+            return Self::from_integer(i128::from(b), &t).ok_or("invalid boolean cast".into());
         }
         let n = self.real()?;
         let rounded = n.round_ties_even();

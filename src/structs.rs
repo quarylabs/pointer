@@ -177,13 +177,6 @@ impl TupleSearch {
         }
     }
 
-    fn common(field: &Type, target: &Type) -> Type {
-        match (field, target) {
-            (Type::Bool, t) | (t, Type::Bool) if t.integer() => t.clone(),
-            _ => field.clone().common(target.clone()),
-        }
-    }
-
     fn bind(&mut self, args: &[Expr], columns: &[Type]) -> Result<Type> {
         let [tuple, needle] = args else {
             return Err("expected tuple and search value".into());
@@ -196,7 +189,7 @@ impl TupleSearch {
         // Widen once across all compatible fields, then retain original tuple indices.
         self.target = needle.ty(columns);
         for (_, field) in &schema.fields {
-            let common = Self::common(field, &self.target);
+            let common = field.clone().common(self.target.clone());
             if common != Type::Mixed {
                 self.target = common;
             }
@@ -206,7 +199,7 @@ impl TupleSearch {
             .iter()
             .enumerate()
             .filter_map(|(i, (_, field))| {
-                (Self::common(field, &self.target) == self.target).then_some(i)
+                (field.clone().common(self.target.clone()) == self.target).then_some(i)
             })
             .collect();
         Ok(if self.position { Type::Int } else { Type::Bool })
