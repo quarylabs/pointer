@@ -423,10 +423,10 @@ impl Expr {
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
             Self::Regex(call) => {
-                call.bind_pattern()?;
                 for arg in &mut call.args {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
+                call.bind_pattern()?;
             }
             Self::Column(qualifier, name) => {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {

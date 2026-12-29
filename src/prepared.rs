@@ -26,7 +26,7 @@ pub(super) enum Action {
 
 pub(super) struct Template {
     tokens: Vec<Token>,
-    integer_division: bool,
+    integer_division: Option<bool>,
 }
 
 impl Parameters {
@@ -41,7 +41,7 @@ impl Template {
     fn instantiate(&self) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             tokens: self.tokens.clone().into_iter(),
-            prepared_division: Some(self.integer_division),
+            prepared_division: self.integer_division,
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -104,7 +104,7 @@ impl Parser {
                 .count();
             let template = Template {
                 tokens: self.tokens.by_ref().take(len).collect(),
-                integer_division: false,
+                integer_division: None,
             };
             template.instantiate()?;
             return Ok(Some(Action::Prepare(name, template)));
@@ -148,10 +148,13 @@ impl Session {
         match action {
             Action::Prepare(name, mut template) => {
                 // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
-                template.integer_division = matches!(
+                template.integer_division = Some(matches!(
                     self.division_mode(),
                     super::variables::DivisionMode::Integer
-                );
+                ));
+                if template.tokens.contains(&Token::Div) {
+                    template.instantiate()?;
+                }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {

@@ -135,3 +135,23 @@ fn fdiv_preserves_float_precision() {
         [vec![Float(16777216.0)]]
     );
 }
+
+#[test]
+fn invalid_capture_indexes_do_not_replace_prepared_statements_or_commit_batch_writes() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); prepare p as select 42")
+        .unwrap();
+    let invalid = "select regexp_extract('a','a',10)";
+    assert!(
+        db.execute(&format!("insert into t values (1); {invalid}"))
+            .is_err()
+    );
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+    assert!(db.execute_one(&format!("prepare p as {invalid}")).is_err());
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    db.execute("set integer_division=true; prepare p as select regexp_extract('a','(a)',3/2); reset integer_division").unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![Text("a".into())]]
+    );
+}
