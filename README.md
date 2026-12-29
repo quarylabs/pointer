@@ -99,6 +99,10 @@ MIN(expr, n) and MAX(expr, n) return typed lists of up to n non-NULL values
 in ascending and descending order respectively. The first non-NULL input
 per group sets n (a BIGINT from 1 through 999999). Duplicates are kept
 unless DISTINCT is specified, which deduplicates (expr, n) pairs.
+ARG_MIN(expr, key, n) and ARG_MAX(expr, key, n) rank by key and return
+lists of expr with the same capacity rules. Rows with a NULL expr or key
+are skipped before setting n. DISTINCT applies to all three arguments.
+Ties follow heap order, not input order.
 Range and generate_series values and counts use BIGINT. UHUGEINT sums use
 checked UHUGEINT; other integer and boolean sums use checked HUGEINT.
 BIGNUM sums retain arbitrary precision. Floating sums and all products use DOUBLE.

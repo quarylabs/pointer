@@ -839,18 +839,22 @@ impl Table {
 impl Parser {
     fn aggregate(&mut self) -> Result<Option<Aggregate>> {
         use AggregateKind::*;
-        let kind = if self.function("count") {
-            Count
+        let (kind, ranked) = if self.function("arg_min") {
+            (Min, true)
+        } else if self.function("arg_max") {
+            (Max, true)
+        } else if self.function("count") {
+            (Count, false)
         } else if self.function("min") {
-            Min
+            (Min, false)
         } else if self.function("max") {
-            Max
+            (Max, false)
         } else if self.function("sum") {
-            Sum
+            (Sum, false)
         } else if self.function("list") || self.function("array_agg") {
-            List
+            (List, false)
         } else if self.function("product") {
-            Product
+            (Product, false)
         } else {
             return Ok(None);
         };
@@ -863,12 +867,21 @@ impl Parser {
         } else {
             self.expr(0, 0)?
         };
+        let key = if ranked {
+            self.expect(Token::Comma)?;
+            Some(self.expr(0, 0)?)
+        } else {
+            None
+        };
         let counted = if matches!(kind, Min | Max) && self.eat(Token::Comma) {
             Some(Box::new(extrema::Counted::new(
+                key,
                 self.expr(0, 0)?,
                 kind == Max,
                 distinct,
             )))
+        } else if ranked {
+            return Err("expected count for arg_min/arg_max".into());
         } else {
             None
         };
@@ -2164,7 +2177,7 @@ impl Catalog {
                     } else {
                         Value::Null
                     }));
-                    // Scalar extrema ignore duplicates; counted extrema deduplicate pairs.
+                    // Scalar extrema ignore duplicates; counted extrema deduplicate argument tuples.
                     let seen = (agg.distinct
                         && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))
                     .then(|| (Distinct::default(), agg.arg.ty(&columns)));
@@ -2388,9 +2401,9 @@ impl Catalog {
             }
         }
         for (i, agg, _) in aggregates {
-            if let Some(counted) = agg.counted {
-                for row in &mut out.rows {
-                    counted.finish(&mut row[i])?;
+            if let Some(mut counted) = agg.counted {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    counted.finish(group, &mut row[i])?;
                 }
             }
             if agg.kind == AggregateKind::Sum && matches!(types[i], Type::Decimal(..)) {
