@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 struct Snapshot {
     file: File,
     threads: i32,
+    lambda_syntax: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -292,7 +293,11 @@ impl Session {
         file.rewind().map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
         catalog.write_snapshot(&mut file)?;
-        Ok(Snapshot { file, threads })
+        Ok(Snapshot {
+            file,
+            threads,
+            lambda_syntax: catalog.lambda_syntax,
+        })
     }
 }
 
@@ -301,7 +306,10 @@ impl Snapshot {
         self.file.rewind().map_err(storage_error)?;
         let mut reader = BufReader::new(&self.file);
         let tables: usize = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
-        let mut catalog = Catalog::default();
+        let mut catalog = Catalog {
+            lambda_syntax: self.lambda_syntax,
+            ..Catalog::default()
+        };
         catalog
             .threads
             .set(Some(Expr::Literal(Value::Int(self.threads))))
@@ -332,6 +340,7 @@ impl Snapshot {
             temporary_owner: true,
             variables: Default::default(),
             prepared: Default::default(),
+            lambda_syntax: None,
             default_null_order: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,

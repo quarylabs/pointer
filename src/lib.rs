@@ -46,6 +46,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    lambda_syntax: Option<String>,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
@@ -56,6 +57,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    lambda_syntax: Option<String>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -257,9 +259,16 @@ impl Parser {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
             };
-            threads::check_name(&name)?;
             self.expect(Token::RParen)?;
-            Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            if name.eq_ignore_ascii_case("lambda_syntax") {
+                let slot = prepared::Slot::default();
+                self.lookups
+                    .push(variables::Lookup::LambdaSyntax(slot.clone()));
+                Expr::Variable(slot)
+            } else {
+                threads::check_name(&name)?;
+                Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            }
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;

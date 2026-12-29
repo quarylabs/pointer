@@ -972,6 +972,13 @@ impl Parser {
         }
     }
     fn table_alias(&mut self) -> Result<Option<String>> {
+        if self.keyword("as") {
+            return self.ident().map(Some);
+        }
+        self.unreserved_ident()
+    }
+
+    pub(super) fn unreserved_ident(&mut self) -> Result<Option<String>> {
         // DuckDB TableAliasWithoutAs takes Identifier, not the narrower BareColLabel.
         // Pinned PEG keywords outside the unreserved and column-name categories.
         #[rustfmt::skip]
@@ -990,9 +997,6 @@ impl Parser {
             "then", "to", "trailing", "true", "union", "unique", "unpack", "unpivot", "using",
             "variadic", "verbose", "when", "where", "window", "with",
         ];
-        if self.keyword("as") {
-            return self.ident().map(Some);
-        }
         let Token::Word(word) = self.peek() else {
             return Ok(None);
         };
@@ -1406,6 +1410,9 @@ impl Parser {
                 ..Query::default()
             })
         } else {
+            if let Some(parameters) = &mut self.parameters {
+                parameters.reads_table = true;
+            }
             Relation::Table(self.ident()?)
         };
         let alias = self.table_alias()?;

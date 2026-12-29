@@ -64,6 +64,11 @@ LIST_FILTER (aliases ARRAY_FILTER and FILTER) keeps elements whose lambda
 returns true. List comprehensions combine filtering and transformation:
 `[x + i FOR x, i IN xs IF x > 0]`. The index and IF clause are optional.
 Both expressions see the original position, even after filtering.
+Modern `lambda x: x + 1` works in all modes. For deprecated arrows such as
+`list_filter(xs, x -> x > 0)` and `reduce(xs, (a, b) -> a + b)`, use
+`SET lambda_syntax='ENABLE_SINGLE_ARROW'`. The default and `DISABLE_SINGLE_ARROW`
+reject them. Session settings override SET GLOBAL until RESET lambda_syntax.
+This does not implement JSON arrow operators or deprecation warnings.
 Lambda bodies can capture columns and nest up to eight levels. No fixed-size
 arrays, string-to-list parsing, UNNEST, other lambda functions or
 aggregate-local ordering.
@@ -368,7 +373,8 @@ are accepted. Storage is a private anonymous temporary file.
 `restart` requires such a load. It disconnects named sessions, clears variables
 and prepared statements, discards open transactions and writes committed tables (including
 declared names, types, default values and expressions, constraints and rows).
-It rebuilds a new catalog from the file and restores the thread limit. Clean
+It rebuilds a new catalog from the file and restores the thread limit and global
+lambda syntax setting. Clean
 completion also flushes before disposal. This is a private paged snapshot
 (MessagePack metadata and typed values, packed INT, non-null BIGINT and all-NULL pages),
 not a DuckDB file, WAL or crash recovery. No existing files, modes, storage
