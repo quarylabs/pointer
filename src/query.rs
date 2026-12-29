@@ -1944,17 +1944,14 @@ impl Catalog {
             Relation::Derived(mut q) => {
                 // Regex selectors see the derived schema, not folded lookup keys.
                 q.preserve_names |= preserve_names;
-                let disambiguate = q.preserve_names;
                 let mut table = self.query(q)?;
-                if disambiguate {
-                    if source.columns.len() > table.data.names.len() {
-                        return Err("too many column aliases".into());
-                    }
-                    for (name, alias) in table.data.names.iter_mut().zip(source.columns.drain(..)) {
-                        *name = alias;
-                    }
-                    columns::unique_names(&mut table.data.names);
+                if source.columns.len() > table.data.names.len() {
+                    return Err("too many column aliases".into());
                 }
+                for (name, alias) in table.data.names.iter_mut().zip(source.columns.drain(..)) {
+                    *name = alias;
+                }
+                columns::unique_names(&mut table.data.names);
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }

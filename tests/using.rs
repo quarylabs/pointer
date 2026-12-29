@@ -84,6 +84,41 @@ fn left_semi_and_anti_preserve_left_keys() {
 }
 
 #[test]
+fn derived_names_are_unique_per_input_not_across_the_join() {
+    let mut db = Session::default();
+    let inputs = "from (select 1 hello, 2 HeLlO) a join (select 1 hello, 3 hello) b";
+    let out = db
+        .execute_one(&format!("select * {inputs} using (hello)"))
+        .unwrap();
+    assert_eq!(out.names, ["hello", "hello_1", "hello_1"]);
+    assert_eq!(out.rows, [vec![Int(1), Int(2), Int(3)]]);
+    assert_eq!(
+        db.execute_one(&format!("select hello_1 {inputs} using (hello)"))
+            .unwrap_err(),
+        "ambiguous column hello_1"
+    );
+    assert!(
+        db.execute_one(&format!("select * {inputs} using (hello, hello_1)"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn derived_aliases_precede_case_insensitive_suffix_assignment() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("select x, x_1, x_2, x_1_1 from (values (1,2,3,4)) t(x,X,x_1,X)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1), Int(2), Int(4), Int(3)]]);
+    let out = db
+        .execute_one("select y, x from (select 1 x, 2 X) t(y)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1), Int(2)]]);
+}
+
+#[test]
 fn rejects_missing_ambiguous_and_invalid_keys_even_without_rows() {
     let mut db = Session::default();
     db.execute("create table a(k int,v int); create table b(k int,w int)")
