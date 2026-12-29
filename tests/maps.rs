@@ -310,3 +310,44 @@ fn distinct_histogram_shares_repeated_boundaries() {
         ]
     );
 }
+
+#[test]
+fn histogram_null_bounds_are_binder_errors_on_first_live_input() {
+    let mut db = Session::default();
+    db.execute("create table obs(n bigint); insert into obs values (0),(20)")
+        .unwrap();
+    for (bounds, detail) in [
+        ("[10, 20, NULL]", "Histogram bin entry cannot be NULL"),
+        ("NULL::BIGINT[]", "Histogram bin list cannot be NULL"),
+        ("NULL", "Histogram bin list cannot be NULL"),
+    ] {
+        let sql = format!("select histogram(n, {bounds}) from obs");
+        let err = db.execute_one_detailed(&sql).unwrap_err();
+        assert!(matches!(err, pointer::Error::Binder(s) if s == detail));
+        assert_eq!(err.to_string(), format!("Binder Error: {detail}"));
+        assert!(err.numeric_diagnostic().is_none());
+        assert_eq!(
+            db.execute_one(&format!("{sql} where false")).unwrap().rows,
+            [vec![Value::Null]]
+        );
+        assert_eq!(
+            row(&format!("select histogram(null::bigint, {bounds})")),
+            ["NULL"]
+        );
+        db.execute_one(&format!("prepare p as {sql}")).unwrap();
+        assert!(
+            matches!(db.execute_one_detailed("execute p"), Err(pointer::Error::Binder(s)) if s == detail)
+        );
+    }
+    assert_eq!(
+        row("select histogram(i,b) from (values (null,null),(1,[1]),(2,[null]),(3,null)) t(i,b)"),
+        ["{1=1, 2147483647=2}"]
+    );
+    assert!(matches!(
+        db.execute_one_detailed(
+            "select g,histogram(i,b) from (values (1,1,[1]),(2,2,null)) t(g,i,b) group by g"
+        ),
+        Err(pointer::Error::Binder("Histogram bin list cannot be NULL"))
+    ));
+    assert_eq!(row("select histogram(i,null) from range(0) t(i)"), ["NULL"]);
+}

@@ -1,5 +1,5 @@
 use super::{GroupKey, Histogram};
-use crate::{Map, Result, Type, Value, list::Budget};
+use crate::{Error, Map, Result, Type, Value, list::Budget};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     sync::Arc,
@@ -7,7 +7,7 @@ use std::{
 
 pub(super) fn key_type(input: Type, bounds: Type) -> Result<Type> {
     if bounds == Type::Null {
-        return Err("Histogram bin list cannot be NULL".into());
+        return Ok(input);
     }
     let child = bounds.child()?;
     Ok(match (input, child) {
@@ -54,7 +54,7 @@ impl Histogram {
         // Only the first non-NULL observation chooses the group's boundaries.
         if matches!(self, Self::Empty) {
             let Value::List(bounds) = &list else {
-                return Err("Histogram bin list cannot be NULL".into());
+                return Err(Error::Binder("Histogram bin list cannot be NULL"));
             };
             *self = Self::Binned(Box::new(Bins::new(bounds.values.clone(), budget)?));
         }
@@ -82,7 +82,7 @@ impl Histogram {
 impl Bins {
     fn new(mut keys: Vec<Value>, budget: &mut Budget) -> Result<Self> {
         if keys.contains(&Value::Null) {
-            return Err("Histogram bin entry cannot be NULL".into());
+            return Err(Error::Binder("Histogram bin entry cannot be NULL"));
         }
         keys.sort_unstable_by(|a, b| a.compare(b).expect("same typed histogram keys"));
         keys.dedup_by(|a, b| a.compare(b).is_ok_and(|o| o.is_eq()));
