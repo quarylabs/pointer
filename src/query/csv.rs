@@ -16,13 +16,6 @@ pub(super) struct Scan {
 }
 
 impl Parser {
-    pub(super) fn csv_shorthand(&self) -> bool {
-        matches!(self.tokens.as_slice(), [Token::Word(from), Token::Word(name), Token::LParen, ..]
-            if from.quote_style.is_none() && from.value.eq_ignore_ascii_case("from")
-            && name.quote_style.is_none() && (name.value.eq_ignore_ascii_case("read_csv")
-                || name.value.eq_ignore_ascii_case("read_csv_auto")))
-    }
-
     fn csv_string(&mut self) -> Result<String> {
         match self.tokens.next() {
             Some(Token::SingleQuotedString(s)) => Ok(s),
@@ -244,9 +237,23 @@ impl Scan {
         }
     }
 
+    fn declared_schema(&self) -> Table {
+        let (names, types) = self.columns.iter().cloned().unzip();
+        Table {
+            types,
+            data: Output {
+                names,
+                rows: vec![],
+            },
+        }
+    }
+
     pub(super) fn read(&self, catalog: &Catalog) -> Result<Table> {
         let reader = catalog.csv.as_ref().ok_or("CSV fixtures disabled")?;
         let input = reader(&self.path)?;
+        if catalog.schema_only && !self.columns.is_empty() {
+            return Ok(self.declared_schema());
+        }
         let input = input.strip_prefix('\u{feff}').unwrap_or(&input);
         if input.contains('\0') {
             return Err("invalid CSV text".into());
@@ -262,14 +269,7 @@ impl Scan {
         }
         let (leading_blanks, records) = self.records(input)?;
         if records.is_empty() && !self.columns.is_empty() && self.header != Some(true) {
-            let (names, types) = self.columns.iter().cloned().unzip();
-            return Ok(Table {
-                types,
-                data: Output {
-                    names,
-                    rows: vec![],
-                },
-            });
+            return Ok(self.declared_schema());
         }
         // Leading empty lines in a one-column file are data only without a header.
         let first = records
