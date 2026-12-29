@@ -97,8 +97,10 @@ fn lookup_type(left: Type, right: Type) -> Type {
 }
 
 pub(super) fn bind_lookup(args: &mut [Expr], columns: &[Type]) -> Result<Type> {
-    let Type::Map(types) = args[0].ty(columns) else {
-        return Err("expected map".into());
+    let types = match args[0].ty(columns) {
+        Type::Map(types) => types,
+        Type::Null => return Ok(Type::Null),
+        _ => return Err("expected map".into()),
     };
     args[1].bind_integer_literal(types.0.clone());
     let needle = args[1].ty(columns);
@@ -117,21 +119,6 @@ pub(super) fn bind_lookup(args: &mut [Expr], columns: &[Type]) -> Result<Type> {
         args[1].coerce(key);
     }
     Ok(types.1.clone())
-}
-
-pub(super) fn lookup(map: &Value, key: &Value) -> Result<Value> {
-    match (map, key) {
-        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-        (Value::Map(map), key) => {
-            let needle = GroupKey::typed(key, map.types.0.clone());
-            Ok(map
-                .entries
-                .iter()
-                .find(|(k, _)| GroupKey::typed(k, map.types.0.clone()) == needle)
-                .map_or(Value::Null, |(_, v)| v.clone()))
-        }
-        _ => Err("expected map".into()),
-    }
 }
 
 const NULL_KEY: &str = "Map keys can not be NULL";
@@ -172,6 +159,17 @@ pub(super) fn construct(ty: Type, mut args: Vec<Value>) -> Result<Value> {
 }
 
 impl Map {
+    pub(super) fn lookup(&self, key: &Value) -> Option<Value> {
+        if matches!(key, Value::Null) {
+            return None;
+        }
+        let needle = GroupKey::typed(key, self.types.0.clone());
+        self.entries
+            .iter()
+            .find(|(k, _)| GroupKey::typed(k, self.types.0.clone()) == needle)
+            .map(|(_, v)| v.clone())
+    }
+
     pub fn entries(&self) -> &[(Value, Value)] {
         &self.entries
     }

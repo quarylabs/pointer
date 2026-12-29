@@ -63,6 +63,8 @@ pub(super) enum ListFn {
     Map,
     MapFromEntries,
     MapLookup,
+    MapExtract,
+    MapExtractValue,
     Pack,
     Extract,
     Slice { open_start: bool, open_end: bool },
@@ -95,6 +97,8 @@ impl Parser {
                     let op = match name.as_str() {
                         "map" => ListFn::Map,
                         "map_from_entries" => ListFn::MapFromEntries,
+                        "map_extract" => ListFn::MapExtract,
+                        "map_extract_value" => ListFn::MapExtractValue,
                         "list_value" | "list_pack" => ListFn::Pack,
                         "list_extract" | "list_element" | "array_extract" | "array_element" => {
                             ListFn::Extract
@@ -200,7 +204,14 @@ impl ListFn {
         use ListFn::*;
         let n = args.len();
         let valid = match self {
-            MapLookup => return super::maps::bind_lookup(args, columns),
+            MapLookup | MapExtract | MapExtractValue if n == 2 => {
+                let value = super::maps::bind_lookup(args, columns)?;
+                return Ok(if matches!(self, MapExtract) {
+                    value.list()
+                } else {
+                    value
+                });
+            }
             Map | MapFromEntries => {
                 let types: Vec<_> = args.iter().map(|a| a.ty(columns)).collect();
                 return super::maps::bind(self, &types);
@@ -303,7 +314,17 @@ impl ListFn {
         match self {
             Pack => return List::build(ty, values),
             Map | MapFromEntries => return super::maps::construct(ty, values),
-            MapLookup => return super::maps::lookup(&values[0], &values[1]),
+            MapLookup | MapExtract | MapExtractValue => {
+                let Value::Map(map) = &values[0] else {
+                    return Ok(Null);
+                };
+                let found = map.lookup(&values[1]);
+                return if matches!(self, MapExtract) {
+                    List::build(ty, found.into_iter().collect())
+                } else {
+                    Ok(found.unwrap_or(Null))
+                };
+            }
             Concat | Pipe => {
                 if ty == Type::Null || (matches!(self, Pipe) && values.contains(&Null)) {
                     return Ok(Null);
