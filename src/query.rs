@@ -4,6 +4,7 @@ pub(super) mod membership;
 mod mutation;
 mod reduction;
 mod storage;
+mod system;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -706,6 +707,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
+            Relation::System(source) => Some(source.name),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
         })
@@ -714,6 +716,7 @@ impl Source {
 enum Relation {
     Table(String),
     Derived(Query),
+    System(&'static system::SystemTable),
     DatabaseSize,
     Range(RangeKind, Vec<Expr>),
 }
@@ -1314,7 +1317,16 @@ impl Parser {
                 ..Query::default()
             })
         } else {
-            Relation::Table(self.ident()?)
+            let name = self.ident()?;
+            if self.peek() == &Token::LParen
+                && let Some(source) = system::TABLES.iter().find(|source| source.name == name)
+            {
+                self.expect(Token::LParen)?;
+                self.expect(Token::RParen)?;
+                Relation::System(source)
+            } else {
+                Relation::Table(name)
+            }
         };
         let alias = self.table_alias()?;
         let mut columns = vec![];
@@ -1901,6 +1913,7 @@ impl Catalog {
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
+            Relation::System(source) => Cow::Owned(source.scan(self)?),
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
