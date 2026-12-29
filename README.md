@@ -228,6 +228,17 @@ The target/source product is limited to one million pairs. For duplicate
 matches, all assignments are evaluated but only the last matching source
 row supplies values. Do not rely on a particular order in DuckDB.
 
+MERGE INTO accepts a single source (including derived queries and VALUES)
+with ON or USING. The first applicable WHEN MATCHED, WHEN NOT MATCHED
+[BY TARGET] or WHEN NOT MATCHED BY SOURCE clause wins for each pair or
+unmatched row. Unmatched clauses see only the present side. Actions include
+UPDATE SET, INSERT ... VALUES, positional UPDATE and INSERT, DELETE,
+DO NOTHING and ERROR. Matches use the original rows, with the same product
+limit as UPDATE FROM. The BIGINT count includes repeated actions, not
+skips. All writes and key checks are staged before publication. Duplicate
+matches are processed in scan order, which need not match DuckDB's execution
+order. MERGE RETURNING and BY NAME are not supported.
+
 INSERT, UPDATE and DELETE accept RETURNING with
 scalar expressions, aliases and wildcards. Results use cast, default-filled
 inserted rows, final updated rows or the original deleted rows. A failed

@@ -205,6 +205,7 @@ pub(super) enum Statement {
         Vec<mutation::Returning>,
     ),
     Mutate(String, Mutation),
+    Merge(Box<mutation::Merge>),
     Read(Query),
 }
 #[derive(Default)]
@@ -1054,20 +1055,13 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Ok(Statement::Create(name, names, types, defaults, constraints))
+        } else if self.keyword("merge") {
+            Ok(Statement::Merge(Box::new(self.merge_into()?)))
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
             let alias = self.keyword("as").then(|| self.ident()).transpose()?;
-            let columns = if self.eat(Token::LParen) {
-                let mut list = vec![self.ident()?];
-                while self.eat(Token::Comma) {
-                    list.push(self.ident()?);
-                }
-                self.expect(Token::RParen)?;
-                Some(list)
-            } else {
-                None
-            };
+            let columns = self.insert_columns()?;
             let query = self.query(0)?;
             let conflict = self.conflict_clause()?;
             Ok(Statement::Insert(
@@ -1086,15 +1080,7 @@ impl Parser {
                 self.table_alias()?
             };
             self.require("set")?;
-            let mut assignments = vec![];
-            loop {
-                let column = self.ident()?;
-                self.expect(Token::Eq)?;
-                assignments.push((column, self.expr(0, 0)?));
-                if !self.eat(Token::Comma) {
-                    break;
-                }
-            }
+            let assignments = self.assignments()?;
             let sources = self.parse_from_clause(0)?;
             if !sources.is_empty() {
                 let mut names = HashSet::from([alias.as_deref().unwrap_or(&name)]);
@@ -1317,6 +1303,30 @@ impl Parser {
         }
         Ok(Term::Values(rows))
     }
+    fn insert_columns(&mut self) -> Result<Option<Vec<String>>> {
+        if !self.eat(Token::LParen) {
+            return Ok(None);
+        }
+        let mut list = vec![self.ident()?];
+        while self.eat(Token::Comma) {
+            list.push(self.ident()?);
+        }
+        self.expect(Token::RParen)?;
+        Ok(Some(list))
+    }
+
+    fn assignments(&mut self) -> Result<Vec<(String, Expr)>> {
+        let mut assignments = vec![];
+        loop {
+            let column = self.ident()?;
+            self.expect(Token::Eq)?;
+            assignments.push((column, self.expr(0, 0)?));
+            if !self.eat(Token::Comma) {
+                return Ok(assignments);
+            }
+        }
+    }
+
     fn join_condition(&mut self, kind: Join) -> Result<Condition> {
         Ok(if kind == Join::Cross {
             Condition::Cross
@@ -1739,6 +1749,7 @@ impl Catalog {
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change) => return self.mutate(name, change),
+            Statement::Merge(plan) => return self.merge_into(*plan),
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
                 let slots = self
                     .tables
