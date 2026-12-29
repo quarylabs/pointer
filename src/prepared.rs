@@ -12,6 +12,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 pub(super) struct Parameters {
     occurrences: Vec<String>,
     display_words: Vec<(usize, &'static str)>,
+    pub(super) binary_groups: Vec<(usize, usize)>,
     cast_starts: Vec<usize>,
     cast_types: Vec<(usize, Type)>,
     pub(super) insert_source: Option<(usize, usize)>,
@@ -607,6 +608,14 @@ fn render(tokens: &[Token], mut params: Parameters) -> String {
     });
     let mut words = params.display_words.into_iter().peekable();
     let mut names = params.occurrences.into_iter();
+    // Expressions finish in token order, but nested operators may share a start.
+    let mut binary_starts: Vec<_> = params
+        .binary_groups
+        .iter()
+        .map(|&(start, _)| start)
+        .collect();
+    binary_starts.sort_unstable();
+    let mut binary_ends = params.binary_groups.into_iter().peekable();
     // Nested postfix casts finish inside-out. Open them in token order.
     params.cast_starts.sort_unstable();
     let mut cast_types = params.cast_types.into_iter().peekable();
@@ -628,6 +637,9 @@ fn render(tokens: &[Token], mut params: Parameters) -> String {
         if insert_source.is_some_and(|(start, _)| start == remaining) {
             sql.push('(');
         }
+        while binary_starts.pop_if(|start| *start == remaining).is_some() {
+            sql.push('(');
+        }
         while params.cast_starts.last() == Some(&remaining) {
             params.cast_starts.pop();
             sql.push_str("CAST(");
@@ -642,6 +654,7 @@ fn render(tokens: &[Token], mut params: Parameters) -> String {
         } else {
             match token {
                 Token::DoubleColon => sql.push_str(" AS "),
+                Token::Neq => sql.push_str("!="),
                 Token::Placeholder(_) => write!(sql, "${}", names.next().unwrap()).unwrap(),
                 Token::SingleQuotedString(s) => write!(sql, "'{}'", s.replace('\'', "''")).unwrap(),
                 Token::Word(w) if w.quote_style == Some('"') => {
@@ -671,6 +684,12 @@ fn render(tokens: &[Token], mut params: Parameters) -> String {
                 }
                 _ => write!(sql, "{token}").unwrap(),
             }
+        }
+        while binary_ends
+            .next_if(|&(_, end)| end == remaining - 1)
+            .is_some()
+        {
+            sql.push(')');
         }
         if insert_source.is_some_and(|(_, end)| end == remaining - 1) {
             sql.push(')');

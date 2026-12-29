@@ -618,6 +618,37 @@ fn cast_rendering_uses_boundaries_and_canonical_type_names() {
 }
 
 #[test]
+fn binary_display_preserves_precedence_casts_and_quoted_text() {
+    let mut db = Session::default();
+    db.execute(
+        "prepare p as select $1::int+2*3 as n, ($1::int+1)::bigint, 'i + 1 > $1',
+        $1::int<>0, 8-3-2, 10-(5-3);
+        prepare q as select case when 1>0 then 1+2 else 2*3 end, abs(1+2)",
+    )
+    .unwrap();
+    let expected = [
+        "SELECT (CAST($1 AS INTEGER) + (2 * 3)) AS n, CAST((CAST($1 AS INTEGER) + 1) AS BIGINT), 'i + 1 > $1', (CAST($1 AS INTEGER) != 0), ((8 - 3) - 2), (10 - (5 - 3))",
+        "SELECT CASE  WHEN ((1 > 0)) THEN ((1 + 2)) ELSE (2 * 3) END, abs((1 + 2))",
+    ];
+    for view in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        let rows = db
+            .execute_one(&format!("select statement from {view} order by statement"))
+            .unwrap()
+            .rows;
+        assert_eq!(rows, expected.map(|sql| [Text(sql.into())]));
+    }
+    db.execute_one(&format!("prepare replay as {}", expected[0]))
+        .unwrap();
+    assert_eq!(
+        db.execute_one("execute replay(4)").unwrap().rows,
+        db.execute_one("execute p(4)").unwrap().rows
+    );
+}
+
+#[test]
 fn conflict_updates_render_as_keywords_in_both_views() {
     let mut db = Session::default();
     db.execute("create table t(i int primary key);

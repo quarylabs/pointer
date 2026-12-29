@@ -109,6 +109,12 @@ impl Parser {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
         } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
+            if let Some(params) = &mut self.parameters {
+                // The original parentheses already group this binary expression.
+                params
+                    .binary_groups
+                    .pop_if(|span| *span == (start - 1, self.tokens.len()));
+            }
             self.expect(Token::RParen)?;
             x
         } else if self.eat(Token::Minus) {
@@ -246,6 +252,9 @@ impl Parser {
                 }
                 let op = self.tokens.next().unwrap();
                 let right = self.expr(prec + 1, depth + 1)?;
+                if let Some(params) = &mut self.parameters {
+                    params.binary_groups.push((start, self.tokens.len()));
+                }
                 left = Expr::Binary(Box::new(left), op, Box::new(right));
             }
             chain += 1;
