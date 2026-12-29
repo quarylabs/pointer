@@ -342,7 +342,8 @@ impl Expr {
                 args.iter().all(|arg| arg.depends_only_on(slot, names))
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot, names)),
-            Self::Slot(i) => Some(*i) == slot,
+            // Before binding, QUALIFY slots are local window results.
+            Self::Slot(i) => slot.is_none_or(|required| *i == required),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(table, name) => names
                 .iter()

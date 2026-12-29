@@ -14,6 +14,71 @@ pub(super) struct Projection {
     ranks: Vec<usize>,
 }
 
+fn output_name(item: &Item, slot: usize) -> String {
+    match item {
+        Item::Expression(_, Some(name))
+        | Item::Window(_, Some(name))
+        | Item::Expression(Expr::Column(_, name), None) => name.to_ascii_lowercase(),
+        _ => format!("expr{slot}"),
+    }
+}
+
+impl Source {
+    pub(super) fn projection_needs_prefix(
+        &self,
+        query: &Query,
+        prefix: &[crate::Binding],
+        local: &[crate::Binding],
+        condition: &super::Condition,
+    ) -> bool {
+        let external = |expr: &Expr| !expr.depends_only_on(None, local);
+        let names: Vec<_> = match query.terms.as_slice() {
+            [Term::Values(rows)] => {
+                if rows.iter().flatten().any(external) {
+                    return true;
+                }
+                (0..rows[0].len()).map(|i| format!("col{i}")).collect()
+            }
+            [
+                Term::Select {
+                    items,
+                    filter,
+                    qualify,
+                    ..
+                },
+            ] => {
+                if filter.as_ref().is_some_and(external)
+                    || qualify
+                        .as_ref()
+                        .is_some_and(|q| !q.depends_only_on(local, prefix, items))
+                    || items.iter().any(|item| match item {
+                        Item::Expression(expr, _) => external(expr),
+                        Item::Window(w, _) => w.keys.iter().any(|k| external(&k.column)),
+                        _ => true,
+                    })
+                {
+                    return true;
+                }
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| output_name(item, i))
+                    .collect()
+            }
+            _ => return true,
+        };
+        let super::Condition::On(on) = condition else {
+            return false;
+        };
+        let mut scope = local.to_vec();
+        scope.extend(names.into_iter().enumerate().map(|(i, name)| {
+            let name = self.columns.get(i).cloned().unwrap_or(name);
+            crate::Binding::new(self.alias.clone(), name, i)
+        }));
+        !on.depends_only_on(None, &scope)
+    }
+}
+
 impl Input<'_> {
     pub(super) fn join_lateral(
         &mut self,
@@ -123,27 +188,17 @@ impl Projection {
                             used: false,
                         });
                     }
+                    names.push(output_name(&item, slot));
                     match item {
-                        Item::Expression(mut expr, alias) => {
-                            names.push(alias.map(|a| a.to_ascii_lowercase()).unwrap_or_else(
-                                || match &expr {
-                                    Expr::Column(_, name) => name.to_ascii_lowercase(),
-                                    _ => format!("expr{slot}"),
-                                },
-                            ));
+                        Item::Expression(mut expr, _) => {
                             bind(&mut expr)?;
                             types.push(expr.ty(&left.columns));
                             exprs.push(expr);
                         }
-                        Item::Window(mut window, alias) => {
+                        Item::Window(mut window, _) => {
                             for key in &mut window.keys {
                                 bind(&mut key.column)?;
                             }
-                            names.push(
-                                alias
-                                    .map(|a| a.to_ascii_lowercase())
-                                    .unwrap_or_else(|| format!("expr{slot}")),
-                            );
                             plan.windows.push((slot, window));
                             plan.ranks.push(slot);
                             types.push(Type::Int);

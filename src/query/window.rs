@@ -86,6 +86,42 @@ impl Parser {
 }
 
 impl Qualify {
+    pub(super) fn depends_only_on(
+        &self,
+        names: &[crate::Binding],
+        prefix: &[crate::Binding],
+        items: &[super::Item],
+    ) -> bool {
+        fn local(predicate: &Predicate, names: &[crate::Binding]) -> bool {
+            match predicate {
+                Predicate::And(l, r) | Predicate::Or(l, r) => local(l, names) && local(r, names),
+                Predicate::Leaf(expr, _) => expr.depends_only_on(None, names),
+            }
+        }
+        // Source columns take precedence over SELECT aliases in QUALIFY.
+        let mut scope = names.to_vec();
+        for item in items {
+            if let super::Item::Expression(_, Some(alias)) | super::Item::Window(_, Some(alias)) =
+                item
+            {
+                let mut binding =
+                    crate::Binding::new(Some("alias".into()), alias.to_ascii_lowercase(), 0);
+                if prefix
+                    .iter()
+                    .any(|b| b.name == binding.name && b.visible.is_some())
+                {
+                    binding.visible = None;
+                }
+                scope.push(binding);
+            }
+        }
+        local(&self.predicate, &scope)
+            && self
+                .windows
+                .iter()
+                .all(|w| w.keys.iter().all(|k| k.column.depends_only_on(None, names)))
+    }
+
     pub(super) fn bind(
         &mut self,
         names: &[crate::Binding],

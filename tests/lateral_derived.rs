@@ -168,3 +168,27 @@ fn lateral_where_uses_numeric_truthiness() {
         &["1,1"],
     );
 }
+
+#[test]
+fn local_lateral_joins_defer_the_comma_product() {
+    check(
+        "select count(*) from range(1001) a(i), range(1000) b(i)
+         cross join lateral (select row_number() over () as rn qualify rn=0) s",
+        &["0"],
+    );
+    check(
+        "select count(*) from range(1001) a(i), range(1000) b(i)
+         cross join lateral (select i where false) s",
+        &["0"],
+    );
+    check(
+        "select count(*) from range(1001) a(i), range(1000) b(i)
+         join lateral (values(i)) s(x) on x<>i",
+        &["0"],
+    );
+    check(
+        "select x from range(2) a(i), range(2) b(j)
+         join lateral (values(j)) s(x) on x=a.i order by x",
+        &["0", "1"],
+    );
+}

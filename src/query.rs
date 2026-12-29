@@ -788,8 +788,16 @@ impl Source {
         super::Binding::new(self.qualifier().map(str::to_owned), name, 0)
     }
 
-    fn needs_prefix(&self, local: &[super::Binding], condition: &Condition) -> bool {
-        if matches!(self.relation, Relation::Lateral(_)) || self.range_needs_outer(local) {
+    fn needs_prefix(
+        &self,
+        prefix: &[super::Binding],
+        local: &[super::Binding],
+        condition: &Condition,
+    ) -> bool {
+        if let Relation::Lateral(query) = &self.relation {
+            return self.projection_needs_prefix(query, prefix, local, condition);
+        }
+        if self.range_needs_outer(local) {
             return true;
         }
         if let Condition::On(expr) = condition
@@ -2167,7 +2175,7 @@ impl Catalog {
             for (kind, right, condition) in source.joins {
                 // Defer the comma product until a lateral source needs it.
                 if let Some(mut left) =
-                    input.take_if(|_| right.needs_prefix(&chain.names, &condition))
+                    input.take_if(|left| right.needs_prefix(&left.names, &chain.names, &condition))
                 {
                     outer = left.names.len();
                     left.join(0, Join::Cross, chain, Condition::Cross, None)?;
