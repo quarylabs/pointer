@@ -327,3 +327,23 @@ fn variable_names_must_not_consume_sequences() {
     );
     scalar(&mut s, "select nextval('s')", 1);
 }
+
+#[test]
+fn qualify_binds_before_sequence_bearing_derived_sources() {
+    let mut s = Session::default();
+    s.execute("CREATE SEQUENCE s").unwrap();
+    let query = "SELECT nextval('s') AS n, row_number() OVER () AS r
+                 FROM (SELECT nextval('s') AS x) t QUALIFY";
+    let error = s.execute_one(&format!("{query} n < 3")).unwrap_err();
+    assert!(error.contains("side effects"));
+    assert!(
+        s.execute_one("SELECT currval('s')")
+            .unwrap_err()
+            .contains("not yet defined")
+    );
+    scalar(&mut s, "SELECT nextval('s')", 1);
+
+    let output = s.execute_one(&format!("{query} r = 1")).unwrap();
+    assert_eq!(output.rows[0][0], BigInt(3));
+    scalar(&mut s, "SELECT currval('s')", 3);
+}

@@ -308,6 +308,7 @@ impl Binding {
     }
 }
 
+#[derive(Clone)]
 enum Expr {
     Sequence(Arc<sequence::Call>, Vec<Expr>),
     Case(Box<Case>),

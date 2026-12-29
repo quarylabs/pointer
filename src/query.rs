@@ -185,7 +185,7 @@ pub(super) enum Statement {
     Mutate(String, Mutation),
     Read(Query),
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Query {
     terms: Vec<Term>,
     order: Vec<SortKey>,
@@ -193,6 +193,7 @@ pub(super) struct Query {
     offset: Option<RowCount>,
 }
 
+#[derive(Clone)]
 enum RowCount {
     Literal(usize),
     Expression(Box<Expr>),
@@ -215,12 +216,14 @@ impl RowCount {
     }
 }
 
+#[derive(Clone)]
 struct SortKey<C = SortColumn> {
     column: C,
     descending: bool,
     null_order: NullPlacement,
 }
 
+#[derive(Clone)]
 enum NullPlacement {
     Explicit(bool),
     Session(Arc<std::sync::OnceLock<NullOrder>>),
@@ -258,6 +261,7 @@ impl NullOrder {
     }
 }
 
+#[derive(Clone)]
 enum SortColumn {
     All,
     Name(String),
@@ -317,6 +321,7 @@ impl<C> SortKey<C> {
         }
     }
 }
+#[derive(Clone)]
 pub(super) enum Term {
     ShowTables,
     Describe(String),
@@ -330,6 +335,7 @@ pub(super) enum Term {
         qualify: Option<Box<Qualify>>,
     },
 }
+#[derive(Clone)]
 pub(super) enum Item {
     Window(Window, Option<String>),
     Star,
@@ -337,6 +343,7 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
+#[derive(Clone)]
 enum AggregateKind {
     Reduce(Reduction),
     Count,
@@ -346,6 +353,7 @@ enum AggregateKind {
     Product,
 }
 
+#[derive(Clone)]
 pub(super) struct Aggregate {
     kind: AggregateKind,
     arg: Expr,
@@ -548,11 +556,13 @@ impl Aggregate {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct FromItem {
     first: Source,
     joins: Vec<(Join, Source, Condition)>,
 }
 
+#[derive(Clone)]
 enum Condition {
     Cross,
     On(Expr),
@@ -694,6 +704,7 @@ impl Input<'_> {
     }
 }
 
+#[derive(Clone)]
 struct Source {
     relation: Relation,
     alias: Option<String>,
@@ -709,6 +720,7 @@ impl Source {
         })
     }
 }
+#[derive(Clone)]
 enum Relation {
     Table(String),
     Derived(Query),
@@ -1676,6 +1688,20 @@ impl Catalog {
     }
 
     fn query_for_destination(&self, mut q: Query, defaults: Option<&[&Expr]>) -> Result<Table> {
+        // Resolve QUALIFY against the real input schema before a derived
+        // source can advance a counter for a rejected volatile alias.
+        if !self.schema_only
+            && q.terms.iter().any(|term| {
+                matches!(term,
+                    Term::Select { items, qualify: Some(_), .. } if items.iter().any(|item|
+                        matches!(item, Item::Expression(expr, Some(_)) if expr.has_sequence()))
+                )
+            })
+        {
+            let mut scope = self.clone();
+            scope.schema_only = true;
+            scope.query_for_destination(q.clone(), defaults)?;
+        }
         let limit = q
             .limit
             .take()
