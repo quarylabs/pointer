@@ -53,7 +53,7 @@ impl Input {
             Target::Membership(column) => column,
         };
         let [ty] = table.types.as_slice() else {
-            return Err("IN query must return one column".into());
+            return Err("IN/ANY/ALL query must return one column".into());
         };
         let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
         column
@@ -65,8 +65,59 @@ impl Input {
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
-    Query(Column),
-    Bound(HashSet<GroupKey>),
+    Query(Column, Token),
+    Bound {
+        keys: HashSet<GroupKey>,
+        unequal: bool,
+    },
+    Extreme {
+        op: Token,
+        value: Option<Value>,
+        has_null: bool,
+    },
+}
+
+impl Candidates {
+    fn from_column(op: &Token, values: &[Value], ty: Type) -> Result<Self> {
+        let values = values.iter().map(|v| coerce(v.clone(), ty));
+        if matches!(op, Token::Eq | Token::Neq) {
+            let mut keys = HashSet::new();
+            for value in values {
+                keys.insert(GroupKey::new(&value?));
+            }
+            return Ok(Self::Bound {
+                keys,
+                unequal: *op == Token::Neq,
+            });
+        }
+
+        // < ANY and <= ANY need only the maximum; > and >= need the minimum.
+        let better = if matches!(op, Token::Lt | Token::LtEq) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Less
+        };
+        let mut extreme = None;
+        let mut has_null = false;
+        for value in values {
+            let value = value?;
+            if value == Value::Null {
+                has_null = true;
+                continue;
+            }
+            if let Some(current) = &extreme
+                && value.compare(current)? != better
+            {
+                continue;
+            }
+            extreme = Some(value);
+        }
+        Ok(Self::Extreme {
+            op: op.clone(),
+            value: extreme,
+            has_null,
+        })
+    }
 }
 
 pub(crate) struct Predicate {
@@ -138,6 +189,47 @@ impl Parser {
         Ok(Expr::Scalar(cell))
     }
 
+    fn comparison_input(&mut self, depth: u8, op: Token) -> Result<Candidates> {
+        let query = self.nested_input(depth)?;
+        let column = Column::default();
+        self.inputs.push(Input {
+            query,
+            target: Target::Membership(column.clone()),
+        });
+        Ok(Candidates::Query(column, op))
+    }
+
+    pub(crate) fn quantified(&mut self, probe: Expr, op: Token, depth: u8) -> Result<Expr> {
+        let all = self.keyword("all");
+        if !all {
+            self.require("any")?;
+        }
+        self.expect(Token::LParen)?;
+        if !self.starts_query(0) {
+            return Err("expected ANY/ALL subquery".into());
+        }
+        // x op ALL(q) is NOT (x inverse_op ANY(q)), including NULL and empty q.
+        let op = if all {
+            match op {
+                Token::Eq => Token::Neq,
+                Token::Neq => Token::Eq,
+                Token::Lt => Token::GtEq,
+                Token::LtEq => Token::Gt,
+                Token::Gt => Token::LtEq,
+                Token::GtEq => Token::Lt,
+                _ => unreachable!(),
+            }
+        } else {
+            op
+        };
+        Ok(Expr::In(Box::new(Predicate {
+            probe,
+            candidates: self.comparison_input(depth, op)?,
+            negated: all,
+            ty: Type::Null,
+        })))
+    }
+
     pub(crate) fn membership(&mut self, probe: Expr, depth: u8) -> Result<Expr> {
         let negated = self.keyword("not");
         self.require("in")?;
@@ -146,13 +238,7 @@ impl Parser {
             self.expect(Token::LParen)?;
         }
         let candidates = if !list && self.starts_query(0) {
-            let query = self.nested_input(depth)?;
-            let column = Column::default();
-            self.inputs.push(Input {
-                query,
-                target: Target::Membership(column.clone()),
-            });
-            Candidates::Query(column)
+            self.comparison_input(depth, Token::Eq)?
         } else {
             let end = if list { Token::RBracket } else { Token::RParen };
             let mut items = vec![];
@@ -272,7 +358,9 @@ impl Predicate {
     pub(crate) fn depends_only_on(&self, slot: usize) -> bool {
         self.probe.depends_only_on(slot)
             && match &self.candidates {
-                Candidates::Query(_) | Candidates::Bound(_) => true,
+                Candidates::Query(..) | Candidates::Bound { .. } | Candidates::Extreme { .. } => {
+                    true
+                }
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
                     xs.iter().all(|x| x.depends_only_on(slot))
                 }
@@ -287,23 +375,19 @@ impl Predicate {
         bind(&mut self.probe)?;
         let mut ty = self.probe.ty(columns);
         match &mut self.candidates {
-            Candidates::Query(column) => {
+            Candidates::Query(column, op) => {
                 let (other, values) = column.get().ok_or("unresolved IN query")?;
                 if ty != Type::Null
                     && *other != Type::Null
                     && (ty == Type::Text) != (*other == Type::Text)
                     && !matches!(self.probe, Expr::Literal(Value::Text(_)))
                 {
-                    return Err("IN subquery requires an explicit cast".into());
+                    return Err("IN/ANY/ALL subquery requires an explicit cast".into());
                 }
                 ty = comparison_type(ty, *other)?;
-                let mut keys = HashSet::new();
-                for value in values {
-                    keys.insert(GroupKey::new(&coerce(value.clone(), ty)?));
-                }
-                self.candidates = Candidates::Bound(keys);
+                self.candidates = Candidates::from_column(op, values, ty)?;
             }
-            Candidates::Bound(_) => {
+            Candidates::Bound { .. } | Candidates::Extreme { .. } => {
                 return Ok(());
             }
             Candidates::List(xs, element) => {
@@ -343,11 +427,33 @@ impl Predicate {
     pub(crate) fn eval(&self, row: &[Value], filter: bool) -> Result<Value> {
         let probe = coerce(self.probe.eval(row)?, self.ty)?;
         let (matched, unknown) = match &self.candidates {
-            Candidates::Query(_) => return Err("unbound IN query".into()),
-            Candidates::Bound(keys) => (
-                probe != Value::Null && keys.contains(&GroupKey::new(&probe)),
-                !keys.is_empty() && (probe == Value::Null || keys.contains(&GroupKey::Null)),
-            ),
+            Candidates::Query(..) => return Err("unbound IN query".into()),
+            Candidates::Bound { keys, unequal } => {
+                let has_null = keys.contains(&GroupKey::Null);
+                let found = keys.contains(&GroupKey::new(&probe));
+                // <> ANY needs a distinct non-NULL key other than the probe.
+                let matched = if *unequal {
+                    keys.len() > usize::from(has_null) + usize::from(found)
+                } else {
+                    found
+                };
+                (
+                    probe != Value::Null && matched,
+                    has_null || (probe == Value::Null && !keys.is_empty()),
+                )
+            }
+            Candidates::Extreme {
+                op,
+                value,
+                has_null,
+            } => {
+                let unknown = *has_null || (probe == Value::Null && value.is_some());
+                let matched = match value {
+                    Some(value) => probe.binary(op, value.clone())? == Value::Bool(true),
+                    None => false,
+                };
+                (matched, unknown)
+            }
             Candidates::Expressions(xs) | Candidates::List(xs, _) => {
                 let mut matched = false;
                 let mut unknown = probe == Value::Null
