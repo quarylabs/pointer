@@ -166,3 +166,17 @@ fn ordered_insert_uses_promoted_keys_without_rounding_stored_values() {
         "9007199254740993.0"
     );
 }
+
+#[test]
+fn distinct_decimal_aggregates_use_promoted_scale() {
+    assert_eq!(
+        row("select count(distinct x), min(distinct x), max(distinct x),
+             sum(distinct x), product(distinct x)
+             from (values (2), (2.0), (3), (null)) t(x)"),
+        ["2", "2.0", "3.0", "5.0", "6.0"]
+    );
+    assert_eq!(
+        row("select sum(distinct case when x=1 then 1.20 else 1.2 end) from range(3) t(x)"),
+        ["1.20"]
+    );
+}

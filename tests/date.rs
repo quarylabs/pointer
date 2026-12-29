@@ -164,3 +164,39 @@ fn dates_are_typed_keys_and_failed_inserts_are_atomic() {
         ["2", "0001-01-01 (BC)", "2001-01-01"]
     );
 }
+
+#[test]
+fn calendar_defaults_and_typed_dates_survive_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table events(id int, d date default last_day(make_date(2024,2,1)),
+         n bigint default date_diff('day', date 'epoch', date '1970-01-04'),
+         y bigint default extract(isoyear from date '2021-01-01'));
+         insert into events(id) values (1)",
+    )
+    .unwrap();
+    let schema = db.execute_one("describe events").unwrap().rows;
+    assert_eq!(schema[1][1].to_string(), "DATE");
+    let mut db = db.restart().unwrap();
+    assert_eq!(db.execute_one("describe events").unwrap().rows, schema);
+    db.execute_one("insert into events(id) values (2)").unwrap();
+    let out = db
+        .execute_one("select d, min(n), min(y), count(*) from events group by d")
+        .unwrap();
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(
+        out.rows[0]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["2024-02-29", "3", "2020", "2"]
+    );
+}
+
+#[test]
+fn calendar_calls_bind_visible_aliases() {
+    assert_eq!(
+        row("select date 'epoch' as d qualify row_number() over () = 1 and year(d) = 1970"),
+        ["1970-01-01"]
+    );
+}

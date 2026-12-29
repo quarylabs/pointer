@@ -1,6 +1,7 @@
 //! Run each file in a fresh, resource-limited copy of this executable.
 use pointer::{Error, Output, Session, Value};
 use std::{
+    collections::HashMap,
     env, fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -85,7 +86,7 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
     };
     if types.is_empty()
         || !types.chars().all(|c| "IRT".contains(c))
-        || !matches!(order, [] | ["nosort"] | ["rowsort"])
+        || !matches!(order, [] | ["nosort"] | ["rowsort" | "sort"])
     {
         return Err("unsupported query options".into());
     }
@@ -112,7 +113,7 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
             rows.len()
         ));
     }
-    if order == ["rowsort"] {
+    if matches!(order, ["rowsort" | "sort"]) {
         wanted.sort();
         rows.sort_by_cached_key(|r| r.iter().map(ToString::to_string).collect::<Vec<_>>())
     }
@@ -184,16 +185,201 @@ fn compare(header: &[&str], result: Output, expected: &[&str]) -> Result<(), Str
     Ok(())
 }
 
-fn record(db: &mut Session, lines: &[&str]) -> Result<(), String> {
-    let header: Vec<_> = lines[0].split_whitespace().collect();
-    let (sql, expected) = match lines.iter().position(|s| *s == "----") {
-        Some(i) => (&lines[1..i], Some(&lines[i + 1..])),
-        None => (&lines[1..], None),
+struct Loop<'a> {
+    start: usize,
+    binding: Binding<'a>,
+    remaining: Box<dyn ExactSizeIterator<Item = String> + 'a>,
+}
+
+#[derive(Clone)]
+struct Binding<'a> {
+    names: &'a str,
+    value: String,
+}
+
+// Type collections in pinned DuckDB LoopCommand::ForEachTokenReplace (LICENSE.duckdb).
+fn tokens<'a>(args: &[&'a str]) -> Result<Vec<&'a str>, String> {
+    const TYPES: &[&str] = &[
+        "tinyint",
+        "smallint",
+        "integer",
+        "bigint",
+        "hugeint",
+        "utinyint",
+        "usmallint",
+        "uinteger",
+        "ubigint",
+        "uhugeint",
+        "float",
+        "double",
+        "bool",
+        "interval",
+        "varchar",
+    ];
+    let mut values = vec![];
+    for &arg in args {
+        match arg.to_ascii_lowercase().as_str() {
+            "<signed>" => values.extend_from_slice(&TYPES[..5]),
+            "<unsigned>" => values.extend_from_slice(&TYPES[5..10]),
+            "<integral>" => values.extend_from_slice(&TYPES[..10]),
+            "<numeric>" => values.extend_from_slice(&TYPES[..12]),
+            "<alltypes>" => values.extend_from_slice(TYPES),
+            "<" | "<=" | "<>" => values.push(arg),
+            _ if arg.starts_with(['<', '!'])
+                || [
+                    "{TEST_DIR}",
+                    "{TEMP_DIR}",
+                    "{TEMP_DIR_ABSOLUTE}",
+                    "{DATA_DIR}",
+                    "{WORKING_DIR}",
+                    "{BUILD_DIRECTORY}",
+                    "__BUILD_DIRECTORY__",
+                ]
+                .iter()
+                .any(|key| arg.contains(key)) =>
+            {
+                return Err(format!("unsupported foreach token: {arg}"));
+            }
+            _ => values.push(arg),
+        }
+    }
+    Ok(values)
+}
+
+impl<'a> Loop<'a> {
+    fn new(start: usize, header: &[&'a str]) -> Result<Self, String> {
+        let mut remaining: Box<dyn ExactSizeIterator<Item = String>> = match header {
+            ["loop" | "concurrentloop", _, first, end] => {
+                let bound = |s: &str| {
+                    s.parse::<i32>()
+                        .ok()
+                        .filter(|n| *n >= 0)
+                        .ok_or("invalid loop bound")
+                };
+                Box::new((bound(first)?..bound(end)?).map(|i| i.to_string()))
+            }
+            ["foreach", _, args @ ..] => Box::new(tokens(args)?.into_iter().map(str::to_owned)),
+            _ => return Err("invalid loop header".into()),
+        };
+        let names = header[1];
+        if names
+            .split(',')
+            .any(|n| n.is_empty() || n.contains(['{', '}']))
+        {
+            return Err("invalid loop variable".into());
+        }
+        let value = remaining.next().ok_or("empty loop")?;
+        Ok(Self {
+            start,
+            binding: Binding { names, value },
+            remaining,
+        })
+    }
+}
+
+impl Binding<'_> {
+    fn substitute(&self, sql: &mut String) -> Result<(), String> {
+        let values = if self.names.contains(',') {
+            self.value.split(',').collect::<Vec<_>>()
+        } else {
+            vec![self.value.as_str()]
+        };
+        if values.len() != self.names.split(',').count() || values.contains(&"") {
+            return Err("wrong number of foreach values".into());
+        }
+        for (name, value) in self.names.split(',').zip(values) {
+            *sql = sql
+                .replace(&format!("${{{name}}}"), value)
+                .replace(&format!("{{{name}}}"), value);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Connections {
+    default: Session,
+    named: HashMap<String, Session>,
+    parallel: bool,
+}
+
+impl Connections {
+    fn load(&mut self, path: &str, bindings: &[Binding<'_>]) -> Result<(), String> {
+        // Validate a logical label only. Never construct a filesystem path.
+        let mut name = path
+            .strip_prefix("{TEST_DIR}/")
+            .ok_or("unsupported temporary database name")?
+            .to_owned();
+        for binding in bindings {
+            binding.substitute(&mut name)?;
+        }
+        let valid = name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            matches!(ext, "db" | "duckdb")
+                && stem.split('.').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+                })
+        });
+        if !valid {
+            return Err("unsupported temporary database name".into());
+        }
+        self.replace(Session::load_temporary)
+    }
+
+    fn replace(&mut self, reopen: fn(Session) -> Result<Session, String>) -> Result<(), String> {
+        if self.parallel {
+            return Err("database lifecycle in concurrentloop".into());
+        }
+        self.named.clear();
+        self.default = reopen(std::mem::take(&mut self.default))?;
+        Ok(())
+    }
+
+    fn select<'a>(
+        &mut self,
+        header: &'a [&'a str],
+    ) -> Result<(&mut Session, &'a [&'a str]), String> {
+        // DuckDB reserves the query connection slot for sort styles first.
+        let name = match header {
+            ["query", _, "none"] => return Ok((&mut self.default, &header[..2])),
+            ["query", _, "nosort" | "rowsort" | "sort" | "valuesort"] => {
+                return Ok((&mut self.default, header));
+            }
+            ["query", _, name] | ["statement", "ok" | "error", name] => *name,
+            _ => return Ok((&mut self.default, header)),
+        };
+        if self.parallel {
+            return Err("named connection in concurrentloop".into());
+        }
+        let db = self
+            .named
+            .entry(name.to_owned())
+            .or_insert_with(|| self.default.connect());
+        Ok((db, &header[..2]))
+    }
+}
+
+fn record(
+    connections: &mut Connections,
+    header: &[&str],
+    lines: &[&str],
+    bindings: &[Binding<'_>],
+) -> Result<(), String> {
+    let (db, header) = connections.select(header)?;
+    let body = &lines[1..];
+    let (sql, expected) = match body.iter().position(|s| *s == "----") {
+        Some(i) => (&body[..i], Some(&body[i + 1..])),
+        None => (body, None),
     };
-    let sql = sql.join("\n");
-    match header.as_slice() {
+    let mut sql = sql.join("\n");
+    for frame in bindings {
+        frame.substitute(&mut sql)?;
+    }
+    match header {
         ["query", ..] => compare(
-            &header,
+            header,
             db.execute_one(&sql)?,
             expected.ok_or("missing ----")?,
         ),
@@ -216,27 +402,218 @@ fn record(db: &mut Session, lines: &[&str]) -> Result<(), String> {
     }
 }
 
+fn require(name: &str) -> Result<(), String> {
+    let present = match name.to_ascii_lowercase().as_str() {
+        "64bit" => cfg!(target_pointer_width = "64"),
+        "linux" => cfg!(target_os = "linux"),
+        "windows" => cfg!(windows),
+        "notwindows" => !cfg!(windows),
+        "notmingw" => !cfg!(all(windows, target_env = "gnu")),
+        "notmusl" => !cfg!(target_env = "musl"),
+        // Storage and restarts are explicit, never forced between queries.
+        "skip_reload" | "noforcestorage" | "no_force_storage" => return Ok(()),
+        _ => return Err(format!("unsupported requirement: {name}")),
+    };
+    if present {
+        Ok(())
+    } else {
+        Err(format!("unmet requirement: {name}"))
+    }
+}
+
 fn run(input: &str) -> (usize, usize, String) {
     let lines: Vec<_> = input.lines().collect();
-    let records: Vec<_> = lines
-        .split(|s| s.trim().is_empty())
-        .filter_map(|block| {
-            let start = block
-                .iter()
-                .position(|s| !s.trim_start().starts_with('#'))?;
-            Some(&block[start..])
-        })
-        .collect();
-    let mut db = Session::default();
+    let mut records = vec![];
+    for mut block in lines.split(|s| s.trim().is_empty()) {
+        while let Some(start) = block.iter().position(|s| !s.trim_start().starts_with('#')) {
+            block = &block[start..];
+            // A comment can terminate a single-line directive without a blank line.
+            if matches!(
+                block[0].split_ascii_whitespace().next(),
+                Some(
+                    "loop"
+                        | "concurrentloop"
+                        | "foreach"
+                        | "endloop"
+                        | "require"
+                        | "load"
+                        | "restart"
+                )
+            ) && block.get(1).is_some_and(|s| s.starts_with('#'))
+            {
+                records.push(&block[..1]);
+                block = &block[1..];
+            } else {
+                records.push(block);
+                break;
+            }
+        }
+    }
+
     if records.is_empty() {
         return (0, 0, "empty".into());
     }
-    for (i, lines) in records.iter().enumerate() {
-        if let Err(e) = record(&mut db, lines) {
-            return (i, records.len(), format!("record {}: {e}", i + 1));
+    match execute(&records, 0..records.len(), Connections::default(), vec![]) {
+        Ok(()) => (records.len(), records.len(), "PASS".into()),
+        Err((i, message)) if i == records.len() => (i, i, message),
+        Err((i, message)) => (i, records.len(), format!("record {}: {message}", i + 1)),
+    }
+}
+
+type Execution = Result<(), (usize, String)>;
+
+fn failure(i: usize, bindings: &[Binding<'_>], message: &str) -> (usize, String) {
+    let mut status = String::new();
+    for binding in bindings {
+        status.push_str(&format!("{}={}: ", binding.names, binding.value));
+    }
+    status.push_str(message);
+    (i, status)
+}
+
+fn execute<'a>(
+    records: &[&[&'a str]],
+    range: std::ops::Range<usize>,
+    mut db: Connections,
+    mut bindings: Vec<Binding<'a>>,
+) -> Execution {
+    let mut loops = vec![];
+    let mut last_sql = None;
+    let mut i = range.start;
+    while i < range.end {
+        let lines = records[i];
+        let header: Vec<_> = lines[0].split_ascii_whitespace().collect();
+        let single_line = lines.len() == 1;
+        let result = match header.as_slice() {
+            ["load", path] if single_line => db.load(path, &bindings),
+            ["restart"] if single_line => db.replace(Session::restart),
+            ["require", name] if single_line => require(name),
+            ["concurrentloop", ..] if db.parallel => Err("nested concurrentloop".into()),
+            ["concurrentloop", ..] if single_line => {
+                let frame = Loop::new(i, &header).map_err(|e| failure(i, &bindings, &e))?;
+                let end = loop_end(records, i).map_err(|e| failure(i, &bindings, e))?;
+                concurrent(&db.default, frame, &bindings, |session, inherited| {
+                    let worker = Connections {
+                        default: session,
+                        named: HashMap::new(),
+                        parallel: true,
+                    };
+                    execute(records, i + 1..end, worker, inherited)
+                })?;
+                last_sql = Some(i);
+                i = end;
+                Ok(())
+            }
+            ["loop" | "foreach", ..] if single_line => Loop::new(i, &header).map(|frame| {
+                bindings.push(frame.binding);
+                loops.push((frame.start, frame.remaining));
+            }),
+            ["endloop"] if single_line => match loops.last_mut() {
+                None => Err("unmatched endloop".into()),
+                Some((start, _)) if last_sql <= Some(*start) => Err("empty loop body".into()),
+                Some((start, remaining)) => {
+                    if let Some(value) = remaining.next() {
+                        bindings.last_mut().unwrap().value = value;
+                        i = *start;
+                    } else {
+                        loops.pop();
+                        bindings.pop();
+                    }
+                    Ok(())
+                }
+            },
+            _ => record(&mut db, &header, lines, &bindings).map(|()| last_sql = Some(i)),
+        };
+        result.map_err(|e| failure(i, &bindings, &e))?;
+        i += 1;
+    }
+    if let Some((start, _)) = loops.first() {
+        return Err((*start, "missing endloop".into()));
+    }
+    if last_sql.is_none() {
+        if db.parallel {
+            return Err(failure(range.start - 1, &bindings, "empty loop body"));
+        }
+        return Err((range.end, "no SQL records".into()));
+    }
+    db.named.clear();
+    db.default.close().map_err(|e| (range.end, e))
+}
+
+fn loop_end(records: &[&[&str]], start: usize) -> Result<usize, &'static str> {
+    let mut depth = 0;
+    for (i, lines) in records.iter().enumerate().skip(start + 1) {
+        if lines.len() != 1 {
+            continue;
+        }
+        let mut header = lines[0].split_ascii_whitespace();
+        match header.next() {
+            Some("concurrentloop") => return Err("nested concurrentloop"),
+            Some("loop" | "foreach") => depth += 1,
+            Some("endloop") if header.next().is_none() => {
+                if depth == 0 {
+                    return if i == start + 1 {
+                        Err("empty loop body")
+                    } else {
+                        Ok(i)
+                    };
+                }
+                depth -= 1;
+            }
+            _ => {}
         }
     }
-    (records.len(), records.len(), "PASS".into())
+    Err("missing endloop")
+}
+
+fn concurrent<'a>(
+    db: &Session,
+    frame: Loop<'a>,
+    outer: &[Binding<'a>],
+    body: impl Fn(Session, Vec<Binding<'a>>) -> Execution + Sync,
+) -> Execution {
+    // Bound simultaneous stacks within the worker budget. Never serialize overflow.
+    const MAX_THREADS: usize = 64;
+    let fail = |message: &str| failure(frame.start, outer, message);
+    if frame.remaining.len() >= MAX_THREADS || frame.binding.names.contains(',') {
+        return Err(fail("unsupported concurrentloop width or variable"));
+    }
+    // Release all connections together only after every spawn succeeds.
+    let gate = std::sync::Mutex::new(false);
+    std::thread::scope(|scope| {
+        let mut ready = gate.lock().unwrap();
+        let mut workers = vec![];
+        for value in std::iter::once(frame.binding.value).chain(frame.remaining) {
+            let mut bindings = outer.to_vec();
+            bindings.push(Binding {
+                names: frame.binding.names,
+                value,
+            });
+            let session = db.connect();
+            let (gate, body) = (&gate, &body);
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    if !*gate.lock().unwrap() {
+                        return Err((frame.start, "concurrentloop cancelled".into()));
+                    }
+                    body(session, bindings)
+                })
+                .map_err(|e| fail(&format!("cannot spawn concurrentloop: {e}")))?;
+            workers.push(worker);
+        }
+        *ready = true;
+        drop(ready);
+        // Join in binding order so scheduling doesn't select the diagnostic.
+        let mut result = Ok(());
+        for worker in workers {
+            result = result.and(
+                worker
+                    .join()
+                    .unwrap_or_else(|_| Err(fail("concurrentloop worker panicked"))),
+            );
+        }
+        result
+    })
 }
 
 fn inventory(dir: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -288,6 +665,8 @@ fn main() -> io::Result<()> {
         let count = &mut counts[usize::from(path.extension().unwrap() == "test_slow")];
         count.1 += 1;
         let out = Command::new("timeout")
+            // Keep glibc's per-thread arena reservations from crowding out worker stacks.
+            .env("MALLOC_ARENA_MAX", "2")
             .args([
                 "-s",
                 "KILL",
@@ -323,6 +702,368 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_replaces_every_connection_and_only_restores_commits() {
+        let input = "load {TEST_DIR}/one-2.db
+# start fresh
+statement ok
+create table t(i int, s varchar default 'old')
+
+statement ok writer
+begin
+
+statement ok writer
+insert into t(i) values (1), (2)
+
+statement ok writer
+commit
+
+statement ok
+delete from t where i=1
+
+statement ok writer
+begin
+
+statement ok writer
+delete from t
+
+statement ok
+begin
+
+statement ok
+drop table t
+
+restart
+
+query IT writer
+select * from t
+----
+2\told
+
+statement ok writer
+insert into t(i) values (3)
+
+statement ok
+alter table t rename to u
+
+restart
+
+query IT
+select * from u order by i
+----
+2\told
+3\told
+
+load {TEST_DIR}/one-2.db
+
+statement ok writer
+create table u(k int)";
+        assert_eq!(run(input).2, "PASS");
+    }
+
+    #[test]
+    fn load_validates_the_expanded_label() {
+        let run_loop = |name: &str| {
+            run(&format!(
+            "foreach x {name}\n\nload {{TEST_DIR}}/{{x}}.test.duckdb\n\nstatement ok\ncreate table t(i int)\n\nendloop"
+        )).2
+        };
+        assert_eq!(run_loop("中文 another"), "PASS");
+        assert_ne!(run_loop("../escape"), "PASS");
+    }
+
+    #[test]
+    fn lifecycle_is_strict_and_does_not_count_as_sql() {
+        let query = "query I\nselect 1\n----\n1";
+        let load = "load {TEST_DIR}/x.db";
+        for bad in [
+            "load /tmp/x.db",
+            "load x.db",
+            "load :memory:",
+            "load {TEST_DIR}/.db",
+            "load {TEST_DIR}/../x.db",
+            "load {TEST_DIR}/a/b.db",
+            r"load {TEST_DIR}/a\b.db",
+            "load {TEST_DIR}/x.db readonly",
+            "load {TEST_DIR}/x.db readwrite v1.5.0",
+            "load {TEST_DIR}/x.db\nextra",
+            "restart extra",
+            "restart\nextra",
+        ] {
+            assert_ne!(
+                run(&format!("{load}\n\n{bad}\n\n{query}")).2,
+                "PASS",
+                "{bad}"
+            );
+        }
+        assert_ne!(run(&format!("restart\n\n{query}")).2, "PASS");
+        assert_ne!(run(&format!("{load}\n\nrestart")).2, "PASS");
+        for directive in [load, "restart"] {
+            for body in [
+                format!("loop i 0 1\n\n{directive}\n\nendloop"),
+                format!("concurrentloop i 0 1\n\n{directive}\n\n{query}\n\nendloop"),
+            ] {
+                assert_ne!(run(&format!("{load}\n\n{body}\n\n{query}")).2, "PASS");
+            }
+        }
+    }
+    #[test]
+    fn transactions_overlap_on_separate_connections() {
+        use std::{
+            sync::{Mutex, mpsc},
+            time::Duration,
+        };
+        let mut db = Session::default();
+        db.execute_one("create table t(i int)").unwrap();
+        let frame = Loop::new(0, &["concurrentloop", "id", "0", "2"]).unwrap();
+        let (tx0, rx0) = mpsc::channel();
+        let (tx1, rx1) = mpsc::channel();
+        let receivers = [Mutex::new(rx0), Mutex::new(rx1)];
+        let senders = [tx0, tx1];
+        concurrent(&db, frame, &[], |mut session, bindings| {
+            session.execute_one("begin").unwrap();
+            session.execute_one("insert into t values (1)").unwrap();
+            let id = bindings[0].value.parse::<usize>().unwrap();
+            senders[1 - id].send(()).unwrap();
+            receivers[id]
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let rows = session.execute_one("select i from t").unwrap();
+            assert_eq!(rows.rows.len(), 1);
+            session.execute_one("commit").unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.execute_one("select i from t").unwrap().rows.len(), 2);
+    }
+
+    #[test]
+    fn concurrent_workers_inherit_bindings_but_not_transactions() {
+        let input = "statement ok
+create table t(i int)
+
+statement ok
+begin
+
+statement ok
+insert into t values (99)
+
+foreach x 10 20
+
+concurrentloop id 1 3
+# Each connection sees only committed rows.
+query I rowsort
+select i from t where i = 99
+----
+
+statement ok
+begin
+
+loop j 0 2
+
+statement ok
+insert into t values ({x} + ${id} + {j})
+
+endloop
+
+statement ok
+commit
+
+endloop
+
+endloop
+
+statement ok
+rollback
+
+query II
+select count(*), sum(i) from t
+----
+8\t136";
+        assert_eq!(run(input).2, "PASS");
+    }
+
+    #[test]
+    fn concurrent_failures_keep_the_physical_record_and_bindings() {
+        let input = "concurrentloop i 1 4\n\nloop j 1 2\n\nquery I\nselect {i}\n----\n1\n\nendloop\n\nendloop";
+        let (prefix, total, error) = run(input);
+        assert_eq!((prefix, total), (2, 5));
+        assert!(
+            error.starts_with("record 3: i=2: j=1: row 1 column 1"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn concurrent_loops_fail_closed() {
+        for body in [
+            "",
+            "require skip_reload",
+            "statement ok con\nselect 1",
+            "query I con\nselect 1\n----\n1",
+            "statement error\nbad sql",
+            "onlyif i=0\nstatement ok\nselect 1",
+            "concurrentloop k 1 3\n\nstatement ok\nselect 1\n\nendloop",
+            "loop k 1 3\n\nstatement ok\nselect 1",
+        ] {
+            let input = format!("concurrentloop i 0 2\n\n{body}\n\nendloop");
+            assert_ne!(run(&input).2, "PASS", "{body}");
+        }
+        assert_ne!(
+            run("concurrentloop i 0 65\n\nstatement ok\nselect 1\n\nendloop").2,
+            "PASS"
+        );
+    }
+
+    #[test]
+    fn foreach_accepts_comparison_operators_and_literal_braces() {
+        let input = "foreach op < <= <>\n\nquery I\nselect 1 {op} 2\n----\n1\n\nendloop";
+        assert_eq!(run(input).2, "PASS");
+        let input = "foreach v '{abc}'\n\nquery T\nselect {v}\n----\n{abc}\n\nendloop";
+        assert_eq!(run(input).2, "PASS");
+        assert!(tokens(&["'{DATA_DIR}'"]).is_err());
+    }
+
+    #[test]
+    fn comments_can_separate_loop_directives_from_records() {
+        let input = "loop i 0 1\n# nested\nforeach n 2\n# check\nquery I\nselect {i}+{n}\n----\n2\n\nendloop\n# outer\nendloop\n# after\nquery I\nselect 3\n----\n3";
+        assert_eq!(run(input), (6, 6, "PASS".into()));
+        assert_ne!(run(&input.replace("select 3", "select 4")).2, "PASS");
+    }
+
+    #[test]
+    fn nested_loops_share_the_session_and_preserve_order() {
+        let input = "statement ok
+create table t (n int)
+
+loop i 1 3
+# Two iterations
+
+foreach x,y 1,2 3,4
+
+statement ok
+insert into t values ({i} * 100 + ${x} * 10 + {y})
+
+endloop
+
+endloop
+
+query I
+select n from t
+----
+112
+134
+212
+234";
+        assert_eq!(run(input), (7, 7, "PASS".into()));
+    }
+
+    #[test]
+    fn checks_each_iteration_without_rewriting_expected_values() {
+        let input = "foreach n 1 2\n\nquery I\nselect {n}\n----\n1\n\nendloop";
+        let (prefix, total, error) = run(input);
+        assert_eq!((prefix, total), (1, 3));
+        assert!(error.contains("record 2: n=2: row 1 column 1"), "{error}");
+        assert_ne!(
+            run("foreach n a\n\nquery T\nselect '{n}'\n----\n{n}\n\nendloop").2,
+            "PASS"
+        );
+        assert_eq!(tokens(&["<NUMERIC>"]).unwrap().len(), 12);
+        let input = "foreach t <numeric>\n\nquery T\nselect '{t}'\n----\ntinyint\n\nendloop";
+        assert!(run(input).2.contains("t=smallint: row 1"));
+    }
+
+    #[test]
+    fn rejects_malformed_or_unsupported_loops() {
+        let query = "query I\nselect 1\n----\n1";
+        for header in [
+            "loop i 0 0",
+            "loop i 2 1",
+            "loop i -1 2",
+            "loop i 1 bad",
+            "loop i 0 1 extra",
+            "foreach n",
+            "foreach x,y 1,2 3",
+            "foreach x,y 1,2,3",
+            "foreach n <variable:x>",
+            "foreach n <compression>",
+            "foreach n a !a",
+            "concurrentloop i 0 0",
+            "loop i 0 1\nrequire xyz",
+        ] {
+            assert_ne!(
+                run(&format!("{header}\n\n{query}\n\nendloop")).2,
+                "PASS",
+                "{header}"
+            );
+        }
+        for body in [
+            "",
+            "require xyz",
+            "skipif duckdb",
+            "load",
+            "continue",
+            "halt",
+        ] {
+            assert_ne!(
+                run(&format!("loop i 0 1\n\n{body}\n\nendloop\n\n{query}")).2,
+                "PASS"
+            );
+        }
+        assert_ne!(run(&format!("loop i 0 1\n\n{query}")).2, "PASS");
+        assert_ne!(run(&format!("{query}\n\nendloop")).2, "PASS");
+    }
+
+    #[test]
+    fn requirements_preserve_the_session_and_check_all_sql() {
+        let input = "require noforcestorage\n\nstatement ok\ncreate table t(i int)\n\n\
+                     require skip_reload\n# keep the table\nstatement ok\ninsert into t values (7)\n\n\
+                     require no_force_storage\n\nquery I\nselect i from t\n----\n7";
+        assert_eq!(run(input), (6, 6, "PASS".into()));
+        assert!(
+            run(&input.replace("----\n7", "----\n8"))
+                .2
+                .contains("record 6: row 1")
+        );
+    }
+
+    #[test]
+    fn checks_the_worker_target() {
+        for (name, present) in [
+            ("64bit", size_of::<usize>() == 8),
+            ("linux", env::consts::OS == "linux"),
+            ("windows", env::consts::OS == "windows"),
+            ("NOTWINDOWS", env::consts::OS != "windows"),
+        ] {
+            let input = format!("require {name}\n\nquery I\nselect 1\n----\n1");
+            let (passed, _, status) = run(&input);
+            assert_eq!(status == "PASS", present, "{name}");
+            assert_eq!(passed, if present { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn requirements_cannot_replace_sql_or_hide_other_directives() {
+        let query = "query I\nselect 1\n----\n1";
+        assert_ne!(run("require skip_reload").2, "PASS");
+        for bad in [
+            "require",
+            "require skip_reload extra",
+            "require skip_reload\nstatement ok\ninvalid",
+            "require skip_reload\n# comment\nskipif duckdb",
+            "require parquet",
+            "require vector_size 2048",
+            "require ram 16gb",
+            "require skip_reload\n\nrestart",
+            "loop i 0 1\n\nrequire skip_reload\n\nendloop",
+        ] {
+            assert_ne!(run(&format!("{query}\n\n{bad}")).2, "PASS", "{bad}");
+        }
+    }
+
     #[test]
     fn exact_decimal_and_flat_row_checks() {
         assert_eq!(run("query II\nselect 1.20,2.00\n----\n1.2\n2").2, "PASS");
@@ -394,7 +1135,7 @@ mod tests {
                 "Overflow on abs(-9223372036854775808)",
             ),
             (
-                "select sum(170141183460469231731687303715884105727) from range(2)",
+                "select sum(i) from (values (170141183460469231731687303715884105727),(1)) t(i)",
                 "Overflow in HUGEINT addition",
             ),
             (
@@ -441,6 +1182,10 @@ mod tests {
                 "select 170141183460469231731687303715884105727 + 1",
                 "Overflow in HUGEINT addition",
             ),
+            (
+                "select sum(170141183460469231731687303715884105727) from range(2)",
+                "Overflow in HUGEINT addition",
+            ),
             ("select '0xFF'::int", "Conversion Error"),
             ("select '0xFF'::utinyint", "Conversion Error"),
             ("select '1_0'::uhugeint", "Conversion Error"),
@@ -481,10 +1226,56 @@ mod tests {
     }
 
     #[test]
+    fn names_select_independent_transactions_across_records() {
+        let input = "statement ok
+create table t(i int)
+
+statement ok writer
+begin
+
+statement ok writer
+insert into t values (7)
+
+query I reader
+select count(*) from t
+----
+0
+
+query I writer
+select i from t
+----
+7
+
+statement ok writer
+commit
+
+query I rowsort
+select i from t
+----
+7
+
+statement error reader
+select 'bad'::int
+----
+invalid numeric cast";
+        assert_eq!(run(input).2, "PASS");
+        assert_ne!(
+            run(&input.replace("query I writer", "query I reader")).2,
+            "PASS"
+        );
+    }
+
+    #[test]
     fn rejects_incomplete_or_incorrect_files() {
         for bad in [
             "",
             "# only",
+            "query I valuesort\nselect 1\n----\n1",
+            "query I rowsort label\nselect 1\n----\n1",
+            "require skip_reload",
+            "statement ok con1 extra\nselect 1",
+            "statement error con1\nunsupported",
+            "query I con1\nselect 2; select 1\n----\n1",
             "query I\nvalues (2),(1)\n----\n1\n2",
             "query I\nselect 1/2\n----\n0.6",
             "statement error\nselect 'bad'::int; unsupported\n----\ninvalid numeric cast",

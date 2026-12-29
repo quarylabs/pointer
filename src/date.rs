@@ -2,7 +2,9 @@ use super::{Error, Expr, Parser, Result, Token, Type, Value};
 use std::fmt;
 
 /// Signed days since 1970-01-01. DuckDB reserves ±INT_MAX, not INT_MIN.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Date(i32);
 
 const FORMAT: Error = Error::Conversion("invalid date field format");
@@ -231,6 +233,32 @@ pub(super) enum Part {
 }
 
 impl Part {
+    pub(super) fn sql_name(self) -> &'static str {
+        match self {
+            Self::Year => "year",
+            Self::Quarter => "quarter",
+            Self::Month => "month",
+            Self::Day => "day",
+            Self::Dow => "dow",
+            Self::IsoDow => "isodow",
+            Self::Doy => "doy",
+            Self::Week => "week",
+            Self::IsoYear => "isoyear",
+            Self::YearWeek => "yearweek",
+            Self::Era => "era",
+            Self::Decade => "decade",
+            Self::Century => "century",
+            Self::Millennium => "millennium",
+            Self::Hour => "hour",
+            Self::Minute => "minute",
+            Self::Second => "second",
+            Self::Millisecond => "millisecond",
+            Self::Microsecond => "microsecond",
+            Self::Epoch => "epoch",
+            Self::Julian => "julian",
+        }
+    }
+
     fn parse(name: &str) -> Option<Self> {
         use Part::*;
         Some(match name {
