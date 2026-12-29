@@ -140,6 +140,7 @@ impl Parser {
             && (w.quote_style.is_none()
                 || (w.quote_style == Some('"') && matches!(function, TextFn::Overlay)))
         {
+            let allow_placing = w.quote_style.is_none() && matches!(function, TextFn::Overlay);
             self.tokens.next();
             self.tokens.next();
             let mut args = vec![self.expr(0, depth + 1)?];
@@ -152,7 +153,7 @@ impl Parser {
                     _ => arg,
                 })
             };
-            if matches!(function, TextFn::Overlay) && self.keyword("placing") {
+            if allow_placing && self.keyword("placing") {
                 args.push(argument(self, args.len())?);
                 self.require("from")?;
                 args.push(argument(self, args.len())?);

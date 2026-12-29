@@ -44,6 +44,7 @@ fn overlay_binds_all_arguments_and_propagates_nulls() {
         "select overlay('abc','x')",
         "select overlay('abc','x',1,2,3)",
         "select overlay('abc' placing 'x', 1)",
+        r#"select "overlay"('abc' placing 'x' from 2)"#,
         "select overlay(s,r,p,r) from t where false",
         "select overlay('abc','x',2::hugeint)",
         "select overlay('abc','x',1,'2'::varchar)",
