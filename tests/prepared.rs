@@ -1479,3 +1479,23 @@ fn searched_case_display_leaves_literal_text_untouched() {
         }
     }
 }
+
+#[test]
+fn casts_around_predicates_open_before_inner_arithmetic() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 1::int + 2 is null::varchar, 1 + 2 in (1, 3)::varchar")
+        .unwrap();
+    for view in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        let out = db
+            .execute_one(&format!("select statement from {view}"))
+            .unwrap();
+        let Text(sql) = &out.rows[0][0] else { panic!() };
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            db.execute_one("execute p").unwrap().rows
+        );
+    }
+}
