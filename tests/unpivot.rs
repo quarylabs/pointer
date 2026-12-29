@@ -1,6 +1,23 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn casts_can_be_grouped_in_both_forms() {
+    for sql in [
+        "UNPIVOT (SELECT 1 a, 'x' b) ON (a::VARCHAR), b",
+        "FROM (SELECT 1 a, 'x' b) UNPIVOT (v FOR n IN ((a::VARCHAR), b))",
+    ] {
+        let out = Session::default().execute_one(sql).unwrap();
+        assert_eq!(
+            out.rows,
+            [
+                vec![Text("a".into()), Text("1".into())],
+                vec![Text("b".into()), Text("x".into())]
+            ]
+        );
+    }
+}
+
+#[test]
 fn projected_source_aliases_preserve_spelling_for_regex_and_labels() {
     let out = Session::default()
         .execute_one(r#"UNPIVOT (SELECT * FROM (VALUES (1,2)) t("Ab",b)) ON COLUMNS('A')"#)

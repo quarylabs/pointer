@@ -95,6 +95,10 @@ impl Parser {
     fn unpivot_selectors(&mut self) -> Result<Vec<Selector>> {
         let mut selectors = vec![];
         loop {
+            let mut groups = 0;
+            while self.eat(Token::LParen) {
+                groups += 1;
+            }
             let wrapped = self.function("columns");
             let columns = if self.eat(Token::Mul) {
                 let mut except = HashSet::new();
@@ -137,10 +141,17 @@ impl Parser {
             if wrapped {
                 self.expect(Token::RParen)?;
             }
-            let cast = self
-                .eat(Token::DoubleColon)
-                .then(|| self.ty())
-                .transpose()?;
+            let mut cast = None;
+            loop {
+                if cast.is_none() && self.eat(Token::DoubleColon) {
+                    cast = Some(self.ty()?);
+                }
+                if groups == 0 {
+                    break;
+                }
+                self.expect(Token::RParen)?;
+                groups -= 1;
+            }
             let label = if self.keyword("as") {
                 Some(match self.tokens.next() {
                     Some(Token::Word(w)) => w.value,
