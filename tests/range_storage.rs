@@ -145,3 +145,18 @@ fn metadata_edits_keep_the_range_snapshot() {
         );
     }
 }
+
+#[test]
+fn range_aggregates_bind_the_visible_column_name() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select * from range(1000001) r(i)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select count(x), sum(a.x) from t a(x)")
+            .unwrap()
+            .rows,
+        [vec![BigInt(1_000_001), HugeInt(500_000_500_000)]]
+    );
+    assert!(db.execute_one("select sum(i) from t a(x)").is_err());
+    assert!(db.execute_one("select count(*) from t a(x,y)").is_err());
+}

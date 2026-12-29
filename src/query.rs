@@ -2062,7 +2062,6 @@ impl Catalog {
             && items.iter().all(|item| matches!(item, Item::Aggregate(..)))
             && let [from] = sources.as_slice()
             && from.joins.is_empty()
-            && from.first.columns.is_empty()
             && let Relation::Table(name) = &from.first.relation
             && let Some(table) = self.tables.get(name)
             && let Some(range) = table.range_batch()
@@ -2076,8 +2075,17 @@ impl Catalog {
             columns,
             rows,
         } = if let Some((table, _)) = range {
+            let source = &sources[0].first;
+            if source.columns.len() > 1 {
+                return Err("too many column aliases".into());
+            }
+            let name = source.columns.first().unwrap_or(&table.table.data.names[0]);
             Input {
-                names: table.bindings(sources[0].first.qualifier().unwrap()),
+                names: vec![super::Binding::new(
+                    source.qualifier().map(str::to_owned),
+                    name.clone(),
+                    0,
+                )],
                 columns: table.table.types.clone(),
                 rows: Cow::Owned(vec![]),
             }
