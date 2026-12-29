@@ -1,6 +1,6 @@
 use pointer::{
     Session,
-    Value::{Bool, Int, Null, Text},
+    Value::{BigInt, Bool, Int, Null, Text},
 };
 
 #[test]
@@ -455,4 +455,19 @@ fn empty_writes_do_not_evaluate_default_casts() {
             .is_err()
     );
     assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(1), Int(1)]]);
+}
+
+#[test]
+fn replayed_negation_preserves_wide_operand() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable n=1;
+        create table t(v bigint default -(2147483648)-getvariable('n'));
+        insert into t values(default)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from t").unwrap().rows,
+        [[BigInt(-2147483649)]]
+    );
 }

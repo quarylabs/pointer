@@ -187,7 +187,7 @@ impl Expr {
             }
             Self::Neg(x) => {
                 let operand = x.default_sql()?;
-                if operand.starts_with('-') {
+                if matches!(x.as_ref(), Self::Literal(_)) || operand.starts_with('-') {
                     format!("-({operand})")
                 } else {
                     format!("-{operand}")
