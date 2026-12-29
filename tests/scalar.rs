@@ -530,6 +530,13 @@ fn update_skips_unused_scalar_projections_but_binds_them() {
             (select (select 1 where cast(s as int)=1) from (values ('bad')) a(s)),2)",
     )
     .unwrap();
+    for limit in [0, 1] {
+        let sql = format!(
+            "update t set x=if(false,(select x from (values ('1'),('bad')) v(k)
+             where cast(k as int)>0 limit {limit}),2)"
+        );
+        assert_eq!(db.execute_one(&sql).is_ok(), limit == 0);
+    }
 }
 
 #[test]

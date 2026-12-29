@@ -529,17 +529,15 @@ impl Prepared {
         };
         // Release a self-contained scan before materializing sibling inputs.
         // A failed local bind is retried with the enclosing scope at bind time.
+        let skip_scan = catalog.schema_only || (unused && probe.limit == 0);
         if let Ok(local) = probe.bound(&names, &columns) {
-            return local.materialize(
-                if catalog.schema_only { &[] } else { &rows },
-                skip_projection,
-            );
+            return local.materialize(if skip_scan { &[] } else { &rows }, skip_projection);
         }
         // A discarded scalar may reference the outer row only in its
         // projection. Its independent predicate still runs on the local scan.
         if unused
             && kind == Kind::Scalar
-            && !catalog.schema_only
+            && !skip_scan
             && let Some(mut filter) = probe.filter.clone()
             && filter.bind(&names, &columns).is_ok()
         {
