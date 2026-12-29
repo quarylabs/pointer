@@ -6,10 +6,38 @@ use std::sync::{Arc, OnceLock};
 
 pub(super) enum Action {
     Statement(Statement),
-    NullOrder(NullOrder),
+    Order {
+        session: bool,
+        setting: OrderSetting,
+    },
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
+}
+
+pub(super) enum OrderSetting {
+    Direction(Option<bool>),
+    Nulls(Option<NullOrder>),
+}
+
+fn parse_direction(value: &str) -> Result<bool> {
+    let value = value.to_ascii_lowercase();
+    match value.as_str() {
+        "asc" | "ascending" => Ok(false),
+        "desc" | "descending" => Ok(true),
+        _ => Err(format!(
+            "Unrecognized parameter for option DEFAULT_ORDER \"{value}\". Expected ASC or DESC."
+        )),
+    }
+}
+
+impl OrderSetting {
+    fn apply(self, defaults: &mut super::query::OrderDefaults) {
+        match self {
+            Self::Direction(value) => defaults.descending = value,
+            Self::Nulls(value) => defaults.null_order = value,
+        }
+    }
 }
 
 // A batch parses up front. Resolve names in expression order at statement
@@ -80,11 +108,8 @@ impl Parser {
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
-        if null_order {
-            if global {
-                return Err("global null order is not supported".into());
-            }
-        } else {
+        let direction = name == "default_order";
+        if !null_order && !direction {
             super::threads::check_name(&name)?;
             if session {
                 return Err("threads is a global setting".into());
@@ -94,17 +119,25 @@ impl Parser {
             self.expect(Token::Eq)?;
         }
         let default = reset || (!pragma && self.keyword("default"));
-        if null_order {
-            let order = if default {
-                NullOrder::default()
+        if null_order || direction {
+            let value = if default {
+                None
             } else {
-                match self.tokens.next() {
-                    Some(Token::SingleQuotedString(s)) => NullOrder::parse(&s)?,
-                    Some(Token::Word(w)) => NullOrder::parse(&w.value)?,
-                    _ => return Err("expected null order".into()),
+                if direction && (self.keyword_at(0, "asc") || self.keyword_at(0, "desc")) {
+                    return Err("expected quoted ASC or DESC".into());
                 }
+                Some(match self.tokens.next() {
+                    Some(Token::SingleQuotedString(s)) => s,
+                    Some(Token::Word(w)) => w.value,
+                    _ => return Err("expected order setting".into()),
+                })
             };
-            return Ok(Action::NullOrder(order));
+            let setting = if direction {
+                OrderSetting::Direction(value.as_deref().map(parse_direction).transpose()?)
+            } else {
+                OrderSetting::Nulls(value.as_deref().map(NullOrder::parse).transpose()?)
+            };
+            return Ok(Action::Order { session, setting });
         }
         let value = if default {
             None
@@ -184,7 +217,13 @@ impl Session {
     ) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
-            Action::NullOrder(order) => self.default_null_order = order,
+            Action::Order { session, setting } => {
+                if session {
+                    setting.apply(&mut self.order_defaults);
+                } else {
+                    setting.apply(&mut self.committed.lock().unwrap().order_defaults);
+                }
+            }
             Action::Statement(stmt) => {
                 return self
                     .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {

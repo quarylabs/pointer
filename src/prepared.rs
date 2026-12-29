@@ -9,6 +9,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
+    pub(super) uses_current_setting: bool,
     highest_position: usize,
     slots: HashMap<String, Slot>,
 }
@@ -19,12 +20,16 @@ pub(super) enum Action {
         String,
         Vec<(Option<String>, Expr)>,
         Option<Arc<OnceLock<i32>>>,
+        Option<super::query::OrderSlot>,
         Vec<Lookup>,
     ),
     Deallocate(String),
 }
 
-pub(super) struct Template(Vec<Token>);
+pub(super) struct Template {
+    tokens: Vec<Token>,
+    order: Option<super::query::OrderSlot>,
+}
 
 impl Parameters {
     fn named(&self) -> bool {
@@ -37,7 +42,8 @@ impl Template {
     // parameter slots and statement-local settings, never from argument text.
     fn instantiate(&self) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
-            tokens: self.0.clone().into_iter(),
+            tokens: self.tokens.clone().into_iter(),
+            current_order: self.order.clone(),
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -98,8 +104,18 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
-            let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
+            let mut template = Template {
+                tokens: self.tokens.by_ref().take(len).collect(),
+                order: None,
+            };
+            let (command, params) = template.instantiate()?;
+            // Parameters and current_setting force a rebind at EXECUTE.
+            if params.slots.is_empty()
+                && !params.uses_current_setting
+                && let Command::Sql(_, _, order, _) = command
+            {
+                template.order = order;
+            }
             return Ok(Some(Action::Prepare(name, template)));
         }
         if self.keyword("deallocate") {
@@ -131,6 +147,7 @@ impl Parser {
             name,
             args,
             self.current_threads.take(),
+            self.current_order.take(),
             std::mem::take(&mut self.lookups),
         )))
     }
@@ -140,12 +157,15 @@ impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
             Action::Prepare(name, template) => {
+                if let Some(slot) = &template.order {
+                    slot.get_or_init(|| self.order_defaults());
+                }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads, lookups) => {
+            Action::Execute(name, args, threads, order, lookups) => {
                 let template = self
                     .prepared
                     .get(&name)
@@ -156,6 +176,9 @@ impl Session {
                 }
                 if let Some(value) = threads {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                }
+                if let Some(slot) = order {
+                    slot.get_or_init(|| self.order_defaults());
                 }
                 self.resolve_variables(lookups)?;
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {

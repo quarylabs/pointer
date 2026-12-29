@@ -32,7 +32,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
-    default_null_order: query::NullOrder,
+    order_defaults: query::OrderDefaults,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,
@@ -42,6 +42,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    order_defaults: query::OrderDefaults,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -53,7 +54,7 @@ struct Parser {
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
-    current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
+    current_order: Option<query::OrderSlot>,
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
@@ -149,12 +150,23 @@ impl Parser {
         } else if let Some(call) = self.regexp(depth)? {
             call
         } else if self.function("current_setting") {
+            if let Some(params) = &mut self.parameters {
+                params.uses_current_setting = true;
+            }
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
             };
-            threads::check_name(&name)?;
             self.expect(Token::RParen)?;
-            Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            let name = name.to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "default_order" | "default_null_order" | "null_order"
+            ) {
+                Expr::OrderSetting(name, self.current_order.get_or_insert_default().clone())
+            } else {
+                threads::check_name(&name)?;
+                Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            }
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -316,6 +328,7 @@ enum Expr {
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
+    OrderSetting(String, query::OrderSlot),
     Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
@@ -343,7 +356,11 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::Threads(_)
+            | Self::OrderSetting(..) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -437,7 +454,7 @@ impl Expr {
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::In(_) | Self::Like(..) => Type::Bool,
-            Self::Concat(_) => Type::Text,
+            Self::Concat(_) | Self::OrderSetting(..) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
@@ -605,6 +622,9 @@ impl Expr {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
+            Self::OrderSetting(name, slot) => Ok(Value::Text(
+                slot.get().expect("statement settings").value(name).into(),
+            )),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),

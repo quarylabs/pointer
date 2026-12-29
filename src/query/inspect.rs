@@ -215,6 +215,7 @@ impl Expr {
                 x.default_sql()?,
                 if *not { "NOT " } else { "" }
             ),
+            Self::OrderSetting(name, _) => format!("current_setting('{name}')"),
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
                 let (_, value) = slot.get().ok_or("invalid column default")?;
