@@ -432,8 +432,52 @@ fn render(
     occurrences: Vec<String>,
     insert_source: Option<(usize, usize)>,
 ) -> String {
-    use sqlparser::keywords::Keyword;
     use std::fmt::Write;
+    const CALLS: &[&str] = &[
+        "abs",
+        "getvariable",
+        "current_setting",
+        "row_number",
+        "concat",
+        "coalesce",
+        "cast",
+        "nullif",
+        "if",
+        "ifnull",
+    ];
+    const KEYWORDS: &[&str] = &[
+        "select",
+        "insert",
+        "into",
+        "values",
+        "on",
+        "conflict",
+        "do",
+        "nothing",
+        "returning",
+        "from",
+        "where",
+        "as",
+        "over",
+        "order",
+        "by",
+        "limit",
+        "and",
+        "or",
+        "is",
+        "not",
+        "null",
+        "true",
+        "false",
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
+    ];
+    let insert_source = insert_source.filter(|&(start, _)| {
+        matches!(&tokens[tokens.len()-start], Token::Word(w) if w.value.eq_ignore_ascii_case("values"))
+    });
     let mut names = occurrences.into_iter();
     let mut sql = String::new();
     let mut space = false;
@@ -457,8 +501,25 @@ fn render(
             Token::Word(w) if w.quote_style == Some('"') => {
                 write!(sql, "\"{}\"", w.value.replace('"', "\"\"")).unwrap()
             }
-            Token::Word(w) if w.quote_style.is_none() && w.keyword != Keyword::NoKeyword => {
-                sql.push_str(&w.value.to_ascii_uppercase())
+            Token::Word(w) if w.quote_style.is_none() => {
+                // The tokenizer also flags valid identifiers (e.g. date) as keywords.
+                let word = w.value.to_ascii_lowercase();
+                if matches!(tokens.get(i + 1), Some(Token::LParen))
+                    && CALLS.contains(&word.as_str())
+                {
+                    sql.push_str(match word.as_str() {
+                        "cast" => "CAST",
+                        "coalesce" => "COALESCE",
+                        _ => &word,
+                    });
+                    space = false;
+                    continue;
+                }
+                if KEYWORDS.contains(&word.as_str()) {
+                    sql.push_str(&word.to_ascii_uppercase());
+                } else {
+                    sql.push_str(&w.value);
+                }
             }
             _ => write!(sql, "{token}").unwrap(),
         }

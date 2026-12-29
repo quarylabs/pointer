@@ -571,6 +571,33 @@ fn repeated_values_parameters_keep_the_changed_row_count_type() {
 }
 
 #[test]
+fn rendered_select_sources_and_window_aliases_replay() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int);
+        prepare p as insert into t select 3 returning abs(i), getvariable('x');
+        prepare q as select date from (select row_number() over () as date) s",
+    )
+    .unwrap();
+    let statements = db
+        .execute_one("select name, statement from duckdb_prepared_statements() order by name")
+        .unwrap();
+    assert_eq!(
+        statements.rows[0][1],
+        Text("INSERT INTO t SELECT 3 RETURNING abs(i), getvariable('x')".into())
+    );
+    for row in statements.rows {
+        let [Text(name), Text(sql)] = row.as_slice() else {
+            panic!()
+        };
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            db.execute_one(&format!("execute {name}")).unwrap().rows
+        );
+    }
+}
+
+#[test]
 fn rendered_source_stops_before_conflict_and_returning() {
     let mut db = Session::default();
     db.execute(r#"create table t("a""b" int primary key);
