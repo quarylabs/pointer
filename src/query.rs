@@ -2096,11 +2096,12 @@ impl Catalog {
             match item {
                 Item::Window(mut window, alias) => {
                     types.push(window.bind(&names, &columns)?);
-                    out.names.push(
-                        alias
-                            .map(|a| a.to_ascii_lowercase())
-                            .unwrap_or_else(|| format!("expr{}", exprs.len())),
-                    );
+                    let mut name = alias.unwrap_or_else(|| format!("expr{}", exprs.len()));
+                    // Ranking aliases retain their original spelling for CTAS.
+                    if window.is_lead() {
+                        name.make_ascii_lowercase();
+                    }
+                    out.names.push(name);
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
                 }

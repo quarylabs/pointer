@@ -240,6 +240,10 @@ impl Window {
         Ok(Type::Int)
     }
 
+    pub(super) fn is_lead(&self) -> bool {
+        matches!(self.function, Function::Lead(_))
+    }
+
     pub(super) fn simple_lead(&self) -> Option<(&str, i64)> {
         if self.keys.is_empty()
             && let Function::Lead(lead) = &self.function
