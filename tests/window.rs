@@ -199,6 +199,21 @@ fn window_extrema_widen_before_outer_arithmetic() {
 }
 
 #[test]
+fn qualify_shares_list_extrema_until_filtering() {
+    let sql = format!(
+        "select max(regexp_extract_all(case when i=0 then '{}' end, '.')) over ()
+         from range(4000) t(i) qualify i=0",
+        "a".repeat(1024)
+    );
+    let result = Session::default().execute_one(&sql).unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0][0],
+        pointer::Value::TextList(vec![Some("a".into()); 1024])
+    );
+}
+
+#[test]
 fn qualify_shares_large_text_extrema_until_filtering() {
     let mut db = Session::default();
     db.execute_one("create table docs as select i as id, 'a' as body from range(50000) t(i)")

@@ -317,7 +317,7 @@ impl Window {
         let mut indices: Vec<_> = (0..rows.len()).collect();
         indices.sort_by(|&a, &b| compare(a, b, keys.len()));
         let mut shared = deferred
-            .filter(|_| matches!(self.result_type, Type::Text | Type::Mixed))
+            .filter(|_| matches!(self.result_type, Type::Text | Type::TextList | Type::Mixed))
             .map(|columns| {
                 columns.push(PartitionValues {
                     slot,
