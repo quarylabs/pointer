@@ -113,3 +113,9 @@ fn query_source_reads_one_query_with_registered_parameters() {
         assert!(session.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn adjacent_backticks_start_a_quoted_token() {
+    check("select 1 as`a    b`", "", "SELECT 1 AS `a    b`");
+    check("select a`z     x` from t", "", "SELECT a `z     x`\nFROM t");
+}

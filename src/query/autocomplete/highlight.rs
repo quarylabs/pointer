@@ -164,7 +164,7 @@ pub(super) fn scan<'a>(
                         c.is_ascii_whitespace()
                             || OPERATORS.contains(&c)
                             || (c != b'$' && SINGLE.contains(&c))
-                            || b"';\".".contains(&c)
+                            || b"';\"`.".contains(&c)
                     })
                     .unwrap_or(b.len());
                 (n, "IDENTIFIER")
