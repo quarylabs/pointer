@@ -100,7 +100,14 @@ impl Parser {
             Err(format!("expected {t}, got {}", self.peek()).into())
         }
     }
+    fn zoned_timestamp_type(&self) -> bool {
+        self.at_keyword(0, "timestamp")
+            && self.at_keyword(1, "with")
+            && self.at_keyword(2, "time")
+            && self.at_keyword(3, "zone")
+    }
     fn ty(&mut self) -> Result<Type> {
+        let zoned = self.zoned_timestamp_type();
         let mut ty = match self.tokens.next() {
             Some(Token::Word(w))
                 if matches!(
@@ -109,6 +116,10 @@ impl Parser {
                 ) =>
             {
                 self.decimal_type()
+            }
+            Some(_) if zoned => {
+                self.tokens.nth(2);
+                Ok(Type::TimestampTz)
             }
             Some(Token::Word(w)) => Type::parse(&w.value),
             _ => return Err("expected type".into()),
@@ -276,15 +287,15 @@ impl Parser {
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
             Expr::Cast(Box::new(x), ty, fallible)
-        } else if let [Token::Word(w), Token::SingleQuotedString(_), ..] = self.tokens.as_slice()
-            && matches!(
+        } else if self.zoned_timestamp_type()
+            || matches!(self.tokens.as_slice(), [Token::Word(w), Token::SingleQuotedString(_), ..] if matches!(
                 w.value.to_ascii_lowercase().as_str(),
-                "decimal" | "numeric" | "dec" | "date" | "timestamp" | "datetime"
-            )
+                "decimal" | "numeric" | "dec" | "date" | "timestamp" | "datetime" | "timestamptz"
+            ))
         {
             let ty = self.ty()?;
             let Some(Token::SingleQuotedString(text)) = self.tokens.next() else {
-                unreachable!()
+                return Err("expected timestamp literal".into());
             };
             Expr::Cast(Box::new(Expr::Literal(Value::Text(text))), ty, false)
         } else if self.keyword("true") {
@@ -678,6 +689,24 @@ impl Expr {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 let types = args.each_ref().map(|arg| arg.ty(columns));
+                if types.contains(&Type::TimestampTz) {
+                    // Bind one instant for both comparisons, even with mixed bounds.
+                    for (arg, ty) in args.iter_mut().zip(types) {
+                        if ty == Type::TimestampTz || ty == Type::Null {
+                            continue;
+                        }
+                        let text_input = ty == Type::Text
+                            && matches!(
+                                arg,
+                                Self::Literal(_) | Self::Parameter(_) | Self::Variable(_)
+                            );
+                        if !ty.temporal() && !text_input {
+                            return Err("incompatible TIMESTAMPTZ BETWEEN operands".into());
+                        }
+                        arg.coerce(Type::TimestampTz);
+                    }
+                    return Ok(());
+                }
                 if types
                     .iter()
                     .any(|ty| matches!(ty, Type::BigNum | Type::Decimal(..)))
@@ -746,9 +775,10 @@ impl Expr {
                         op,
                         Token::Eq | Token::Neq | Token::Gt | Token::Lt | Token::GtEq | Token::LtEq
                     ) {
-                        if ![a, b].iter().all(|t| {
-                            matches!(t, Type::Null | Type::Date | Type::Timestamp | Type::Text)
-                        }) {
+                        if ![a, b]
+                            .iter()
+                            .all(|t| t.temporal() || matches!(t, Type::Null | Type::Text))
+                        {
                             return Err("incompatible temporal comparison".into());
                         }
                     } else {

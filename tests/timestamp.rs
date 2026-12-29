@@ -285,3 +285,138 @@ fn described_variable_list_default_is_reusable_sql() {
         ["[[infinity, '1970-01-01 00:00:00'], []]", "TIMESTAMP[][]"]
     );
 }
+
+#[test]
+fn zoned_offsets_shift_instants_but_not_plain_timestamps() {
+    assert_eq!(
+        row("select '2025-01-01T08:00:00+08'::timestamp,
+            '2025-01-01T08:00:00+08'::timestamptz,
+            timestamp with time zone '2024-03-01 00:00+05:41:16',
+            timestamptz '2020-12-31 23:59:59.9999995-0215',
+            timestamptz '1969-12-31 23:59:59.1234565-00:00:01',
+            timestamptz '2000-01-01 24:00+01:30'::varchar"),
+        [
+            "2025-01-01 08:00:00",
+            "2025-01-01 00:00:00+00",
+            "2024-02-29 18:18:44+00",
+            "2021-01-01 02:15:00+00",
+            "1970-01-01 00:00:00.123456+00",
+            "2000-01-01 22:30:00+00",
+        ]
+    );
+}
+
+#[test]
+fn zoned_casts_and_calendar_use_utc() {
+    assert_eq!(
+        row("select typeof(t), epoch(t), hour(t), t::date, t::timestamp,
+            t = date 'epoch', t = timestamp 'epoch', t = '1970-01-01 01:00+01',
+            '1970-01-01 00:00Z' = t, t = timestamptz '1970-01-01 00:00 UTC',
+            [t, date 'epoch', timestamp 'infinity'], timestamptz '-infinity',
+            isinf(timestamptz 'inf'), null::timestamptz
+            from (select cast('1969-12-31 19:00-05' as timestamp with time zone) as t) a"),
+        [
+            "TIMESTAMP WITH TIME ZONE",
+            "0.0",
+            "0",
+            "1970-01-01",
+            "1970-01-01 00:00:00",
+            "true",
+            "true",
+            "true",
+            "true",
+            "true",
+            "['1970-01-01 00:00:00+00', '1970-01-01 00:00:00+00', infinity]",
+            "-infinity",
+            "true",
+            "NULL",
+        ]
+    );
+}
+
+#[test]
+fn zoned_offsets_are_strict_and_cannot_overflow_or_create_infinity() {
+    for suffix in [
+        "+5",
+        "+05:",
+        "+05:30:",
+        "+24",
+        "-0060",
+        "+01:60",
+        "-01:02:60",
+        "+05:30:1",
+        "+053015",
+        "+05:é",
+        "+01junk",
+        " Europe/Amsterdam",
+    ] {
+        let sql = format!("'2020-01-01 12:30:45{suffix}'");
+        assert_eq!(
+            row(&format!("select try_cast({sql} as timestamptz)")),
+            ["NULL"]
+        );
+        assert!(
+            Session::default()
+                .execute_one(&format!("select {sql}::timestamptz"))
+                .is_err()
+        );
+    }
+    for value in [
+        "294247-01-10 04:00:54.775806-01",
+        "290309-12-21 (BC) 19:59:05.224192+01",
+        "294247-01-10 04:00:53.775807-00:00:01",
+        "290309-12-21 (BC) 19:59:06.224193+00:00:01",
+    ] {
+        assert_eq!(
+            row(&format!("select try_cast('{value}' as timestamptz)")),
+            ["NULL"]
+        );
+    }
+}
+
+#[test]
+fn between_uses_one_instant_for_mixed_timestamp_bounds() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable lo = '2025-01-01 00:00';
+        prepare p as select $1 between getvariable('lo') and timestamptz '2025-01-01 01:00'",
+    )
+    .unwrap();
+    let out = db.execute_one("execute p('2025-01-01 08:00+08')").unwrap();
+    assert_eq!(out.rows[0][0].to_string(), "true");
+    assert_eq!(
+        row(
+            "select '2025-01-01 08:00+08' between timestamp '2025-01-01 07:00'
+            and timestamptz '2025-01-01 01:00',
+            '2025-01-01 08:00+08' between timestamptz '2025-01-01 00:00'
+            and timestamp '2025-01-01 01:00'"
+        ),
+        ["false", "true"]
+    );
+    assert!(
+        Session::default()
+            .execute_one(
+                "select 'epoch'::varchar between timestamp 'epoch' and timestamptz 'epoch'"
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn zoned_storage_groups_and_orders_by_instant() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table events(t timestamp with time zone);
+        insert into events values ('1970-01-01 00:00'), ('1970-01-01 03:00+03'),
+            ('1970-01-01 00:00+00:01'), (date 'epoch')",
+    )
+    .unwrap();
+    let out = db
+        .restart()
+        .unwrap()
+        .execute_one("select t,count(*) from events group by t order by t")
+        .unwrap();
+    assert_eq!(out.rows.len(), 2);
+    assert_eq!(out.rows[0][0].to_string(), "1969-12-31 23:59:00+00");
+    assert_eq!(out.rows[1][1].to_string(), "3");
+}
