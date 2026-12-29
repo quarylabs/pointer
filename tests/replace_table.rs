@@ -47,6 +47,30 @@ fn ctas_reads_local_rows_and_publishes_only_on_commit() {
 }
 
 #[test]
+fn replacement_reports_rows_and_preserves_declared_names() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select 1 as i").unwrap();
+    let count = db
+        .execute_one("create or replace table T as select i as NewKey from t")
+        .unwrap();
+    assert_eq!(count.names, ["Count"]);
+    assert_eq!(count.rows, [vec![Value::BigInt(1)]]);
+    assert_eq!(
+        db.execute_one("show tables").unwrap().rows,
+        [vec![Value::Text("T".into())]]
+    );
+    assert_eq!(
+        db.execute_one("describe t").unwrap().rows[0][0],
+        Value::Text("NewKey".into())
+    );
+    let count = db
+        .execute_one("create or replace table t as select * from t where false")
+        .unwrap();
+    assert_eq!(count.rows, [vec![Value::BigInt(0)]]);
+    assert!(values(&mut db).is_empty());
+}
+
+#[test]
 fn failed_replacements_leave_the_original_table_intact() {
     let mut db = Session::default();
     db.execute("create table t(i int); insert into t values (7)")
@@ -55,6 +79,7 @@ fn failed_replacements_leave_the_original_table_intact() {
         "create table t(j int)",
         "create table t as select 2",
         "create or replace table if not exists t(j int)",
+        "create or replace table if not exists t as select 2 as j",
         "create or replace table t(j int default 'bad')",
         "create or replace table t as select missing from t",
         "create or replace table t as select i as j, i as j from t",
