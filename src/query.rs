@@ -867,7 +867,7 @@ impl Parser {
             _ => Err("expected identifier".into()),
         }
     }
-    fn relation_alias_name(&mut self) -> Result<String> {
+    fn relation_name(&mut self) -> Result<String> {
         match self.tokens.next() {
             Some(Token::Word(w)) => Ok(w.value.to_ascii_lowercase()),
             Some(Token::SingleQuotedString(name)) => Ok(name.to_ascii_lowercase()),
@@ -1320,10 +1320,10 @@ impl Parser {
                 ..Query::default()
             })
         } else {
-            Relation::Table(self.ident()?)
+            Relation::Table(self.relation_name()?)
         };
         let alias = if self.keyword("as") {
-            let name = self.relation_alias_name()?;
+            let name = self.relation_name()?;
             if name.is_empty() {
                 return Err("Empty table alias name not supported".into());
             }
@@ -1334,7 +1334,7 @@ impl Parser {
         let mut columns = vec![];
         if alias.is_some() && self.eat(Token::LParen) {
             loop {
-                columns.push(self.relation_alias_name()?);
+                columns.push(self.relation_name()?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
