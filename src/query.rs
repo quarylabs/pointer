@@ -1533,13 +1533,14 @@ impl Catalog {
     }
 
     fn query_for_destination(&self, q: Query, inserting: bool) -> Result<Table> {
-        self.query_with_aliases(q, inserting, &mut vec![])
+        self.query_with_aliases(q, inserting, false, &mut vec![])
     }
 
     fn query_with_aliases(
         &self,
         mut q: Query,
         inserting: bool,
+        compared_by_parent: bool,
         aliases: &mut Vec<Vec<String>>,
     ) -> Result<Table> {
         let limit = q
@@ -1592,6 +1593,11 @@ impl Catalog {
             });
         }
         let union = q.terms.len() > 1;
+        // Only standalone UNION ALL chains can defer casts to the destination.
+        let compare = compared_by_parent
+            || q.ops
+                .iter()
+                .any(|op| !matches!(op, set::SetOp::Union { all: true }));
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         let (
@@ -1600,9 +1606,11 @@ impl Catalog {
                 data: mut result,
             },
             mut branches,
-        ) = set::evaluate(q.terms, q.ops, |term, prior, nested| {
+        ) = set::evaluate(q.terms, q.ops, compare, |term, prior, nested| {
             Ok(match term {
-                Term::Nested(query) => self.query_with_aliases(*query, inserting, nested)?,
+                Term::Nested(query) => {
+                    self.query_with_aliases(*query, inserting, compare, nested)?
+                }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {

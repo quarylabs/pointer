@@ -71,6 +71,10 @@ fn common_types_before_comparison() {
     for (sql, expected) in [
         ("select 1 union select 1.0::double", Real(1.0)),
         ("select true intersect select 1", Int(1)),
+        (
+            "(select true union all select 2) intersect select 1",
+            Int(1),
+        ),
         ("select 1 intersect select '1'", Text("1".into())),
         (
             "values (1),(2.0::double) intersect select '1.0'",

@@ -32,12 +32,9 @@ impl Parser {
 pub(super) fn evaluate(
     terms: Vec<Term>,
     ops: Vec<SetOp>,
+    compare: bool,
     mut run: impl FnMut(Term, usize, &mut Vec<Vec<String>>) -> Result<Table>,
 ) -> Result<(Table, Vec<Vec<String>>)> {
-    // UNION ALL alone defers floating and mixed casts to the destination.
-    let compare = ops
-        .iter()
-        .any(|op| !matches!(op, SetOp::Union { all: true }));
     let mut names = Vec::new();
     let mut terms = terms.into_iter();
     let mut next = |prior| -> Result<Table> {
