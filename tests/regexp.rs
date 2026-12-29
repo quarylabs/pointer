@@ -222,3 +222,20 @@ fn describe_preserves_regex_default_arguments() {
         Value::Text("regexp_extract('A', '(a)', 1, 'i')".into())
     );
 }
+
+#[test]
+fn try_cast_preserves_constant_capture_indices() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select regexp_extract('abc','(a)',try_cast('1' as integer))")
+            .unwrap()
+            .rows,
+        [vec![Value::Text("a".into())]]
+    );
+    assert!(
+        db.execute_one(
+            "select regexp_extract('abc','(a)',try_cast(i as integer)) from range(2) t(i)"
+        )
+        .is_err()
+    );
+}
