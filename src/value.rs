@@ -255,6 +255,12 @@ impl Value {
             return Ok(Self::Null);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
+            // Mixed columns can hide an ENUM from the binder.
+            if matches!(op, Gt | Lt | GtEq | LtEq)
+                && matches!((&self, &r), (Self::Enum(_), _) | (_, Self::Enum(_)))
+            {
+                self.ty().check_ordering(&r.ty())?;
+            }
             let ord = match (&self, &r) {
                 (
                     Self::Enum(_),
