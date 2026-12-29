@@ -168,6 +168,28 @@ fn peer_selection_tracks_the_name_not_the_detached_tables() {
 }
 
 #[test]
+fn detached_peer_can_still_change_global_settings() {
+    let mut db = Session::default();
+    let mut peer = db.connect();
+    peer.execute("ATTACH ':memory:' AS x; USE x").unwrap();
+    db.execute_one("DETACH x").unwrap();
+    assert!(
+        peer.execute_one("DETACH IF EXISTS X")
+            .unwrap_err()
+            .contains("default database")
+    );
+    let read = "SELECT current_setting('threads')";
+    let initial = db.execute_one(read).unwrap().rows;
+    peer.execute_one("SET GLOBAL threads=2").unwrap();
+    assert_eq!(db.execute_one(read).unwrap().rows, [[Int(2)]]);
+    assert!(peer.execute_one(read).is_err());
+    peer.execute_one("PRAGMA threads=3").unwrap();
+    assert_eq!(db.execute_one(read).unwrap().rows, [[Int(3)]]);
+    peer.execute_one("RESET threads").unwrap();
+    assert_eq!(db.execute_one(read).unwrap().rows, initial);
+}
+
+#[test]
 fn pending_writes_never_publish_into_a_replacement_attachment() {
     let mut db = Session::default();
     let mut peer = db.connect();

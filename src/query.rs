@@ -164,7 +164,6 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
-    Threads(Option<Expr>),
     Create(
         String,
         Vec<String>,
@@ -195,12 +194,36 @@ pub(super) struct Query {
 }
 
 impl Query {
-    pub(super) fn source_free(&self) -> bool {
+    // Even without FROM, functions and operators bind against the selected catalog.
+    pub(super) fn literal_only(&self) -> bool {
+        fn literal(expr: &Expr) -> bool {
+            match expr {
+                Expr::Literal(_) => true,
+                Expr::Cast(inner, _) => literal(inner),
+                _ => false,
+            }
+        }
         self.inputs.is_empty()
+            && self.order.is_empty()
+            && self.limit.is_none()
+            && self.offset.is_none()
             && self.terms.iter().all(|term| match term {
-                Term::Values(_) => true,
-                Term::Select { sources, .. } => sources.is_empty(),
-                Term::Grouped(inner) => inner.source_free(),
+                Term::Values(rows) => rows.iter().flatten().all(literal),
+                Term::Select {
+                    items,
+                    sources,
+                    filter,
+                    group: None,
+                    qualify: None,
+                    ..
+                } => {
+                    sources.is_empty()
+                        && filter.as_ref().is_none_or(literal)
+                        && items
+                            .iter()
+                            .all(|item| matches!(item, Item::Expression(expr, _) if literal(expr)))
+                }
+                Term::Grouped(inner) => inner.literal_only(),
                 _ => false,
             })
     }
@@ -1579,7 +1602,6 @@ impl Catalog {
             }
         }
         match stmt {
-            Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, if_missing) => {
                 let mut result = Output {

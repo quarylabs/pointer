@@ -5,6 +5,7 @@ use super::{
 };
 
 pub(super) enum Action {
+    Threads(Option<Expr>),
     Statement(Statement),
     NullOrder(NullOrder),
     Reset(String),
@@ -114,7 +115,7 @@ impl Parser {
         } else {
             Some(self.expr(0, 0)?)
         };
-        Ok(Action::Statement(Statement::Threads(value)))
+        Ok(Action::Threads(value))
     }
 
     pub(super) fn action(&mut self) -> Result<Action> {
@@ -201,11 +202,12 @@ impl Session {
     ) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::Threads(value) => self.committed.lock().unwrap().threads.set(value)?,
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
                 return self.with_catalog(
                     matches!(stmt, Statement::Read(_)),
-                    matches!(&stmt, Statement::Read(q) if q.source_free()),
+                    matches!(&stmt, Statement::Read(q) if q.literal_only()),
                     |catalog, pending| catalog.run(stmt, pending),
                 );
             }
@@ -217,8 +219,9 @@ impl Session {
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self
-                    .with_catalog(true, query.source_free(), |catalog, _| catalog.query(query))?;
+                let mut table = self.with_catalog(true, query.literal_only(), |catalog, _| {
+                    catalog.query(query)
+                })?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());
