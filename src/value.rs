@@ -250,6 +250,18 @@ impl Value {
             .and_then(|n| Self::from_integer(n, self.ty().common(r.ty())))
             .ok_or_else(|| "integer overflow".into());
         }
+        // Convert integers directly to f32: rounding through f64 can change the remainder.
+        if *op == Mod {
+            match (&self, &r) {
+                (Self::Float(a), b) if let Some(n) = b.integer() => {
+                    return Ok(Self::Float(a % n as f32));
+                }
+                (a, Self::Float(b)) if let Some(n) = a.integer() => {
+                    return Ok(Self::Float(n as f32 % b));
+                }
+                _ => {}
+            }
+        }
         if let (Self::Float(a), Self::Float(b)) = (&self, &r) {
             return Ok(Self::Float(match op {
                 Plus => a + b,

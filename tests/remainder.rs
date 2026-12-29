@@ -60,3 +60,17 @@ fn filter_does_not_protect_remainder_arguments() {
         [vec![BigInt(1)]]
     );
 }
+
+#[test]
+fn mixed_float_remainder_rounds_integers_once_even_in_constant_expressions() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select 9007199791611905::bigint%3::float, 9007199791611905::hugeint%3::float,
+            regexp_extract('ab','(a)(b)',(16777217%2::float)::int)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Float(0.0), Float(0.0), Text("ab".into())]]
+    );
+}

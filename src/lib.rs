@@ -424,17 +424,12 @@ impl Expr {
             }
             _ => {}
         }
-        // A floating derived column can still contain integer rows.
+        // A DOUBLE derived column can still contain integer rows.
         if let Self::Binary(l, Token::Mod, r) = self {
-            let (a, b) = (l.ty(columns), r.ty(columns));
-            let target = match (a, b) {
-                (Type::Float, t) | (t, Type::Float) if t.integer() => Type::Float,
-                _ => a.common(b),
-            };
-            if matches!(target, Type::Float | Type::Double) {
-                for operand in [l, r] {
+            for operand in [l, r] {
+                if operand.ty(columns) == Type::Double {
                     let inner = std::mem::replace(operand.as_mut(), Self::Literal(Value::Null));
-                    **operand = Self::Cast(Box::new(inner), target);
+                    **operand = Self::Cast(Box::new(inner), Type::Double);
                 }
             }
         }
@@ -464,6 +459,9 @@ impl Expr {
                 }
                 _ => match (l.ty(columns), r.ty(columns)) {
                     (Type::Float, Type::Float) => Type::Float,
+                    (Type::Float, t) | (t, Type::Float) if *op == Token::Mod && t.integer() => {
+                        Type::Float
+                    }
                     _ if *op == Token::Div => Type::Double,
                     (a, b) if a.integer() && b.integer() => a.common(b),
                     (Type::Null, t) | (t, Type::Null) => t,
