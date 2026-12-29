@@ -129,7 +129,7 @@ pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
     // A string literal can adopt an established type, but a leading string
     // establishes VARCHAR and an explicit VARCHAR never acts as a literal.
     if matches!(expr, Expr::Literal(Value::Text(_)))
-        && (left.integer() || matches!(left, Float | Double | Bool | Blob))
+        && (left.integer() || matches!(left, Float | Double | Bool | Blob | Uuid))
     {
         return left;
     }

@@ -126,3 +126,15 @@ fn uuid_variable_default_is_reusable_sql() {
         [vec![Uuid(0x00112233_4455_6677_8899_aabbccddeeff)]]
     );
 }
+
+#[test]
+fn values_membership_adopts_uuid_for_trailing_string_literal() {
+    let mut db = Session::default();
+    let sql = "select uuid '00112233445566778899aabbccddeeff' in
+        (values (uuid '00000000000000000000000000000000'), ('00112233445566778899AABBCCDDEEFF'))";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Bool(true)]]);
+    assert!(
+        db.execute_one(&sql.replace("00112233445566778899AABBCCDDEEFF", "bad"))
+            .is_err()
+    );
+}
