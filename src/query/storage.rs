@@ -34,7 +34,7 @@ enum Page {
 const NULL_WORD: i64 = i64::MIN;
 const PAGE_CELLS: usize = 16_384;
 
-fn page_rows(width: usize) -> usize {
+pub(super) fn page_rows(width: usize) -> usize {
     (PAGE_CELLS / width.max(1)).max(1)
 }
 

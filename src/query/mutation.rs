@@ -288,12 +288,16 @@ impl StoredTable {
             .get_or_init(|| (0..self.next_id).map(|id| (id, 0)).collect())
     }
 
-    pub(super) fn append(&mut self, rows: Vec<crate::Row>) {
-        let end = self.next_id + rows.len() as u64;
+    pub(super) fn extend_ids(&mut self, len: usize) {
+        let end = self.next_id + len as u64;
         if let Some(versions) = self.versions.get_mut() {
             versions.extend((self.next_id..end).map(|id| (id, 0)));
         }
         self.next_id = end;
+    }
+
+    pub(super) fn append(&mut self, rows: Vec<crate::Row>) {
+        self.extend_ids(rows.len());
         if self.table.data.rows.is_empty() {
             self.table.data.rows = rows;
         } else {
@@ -314,6 +318,9 @@ impl StoredTable {
     pub(crate) fn merge(&mut self, base: &Self, local: &Self) -> Result<()> {
         if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
             return Err("transaction conflict: schema changed".into());
+        }
+        if self.merge_runs(base, local) {
+            return Ok(());
         }
         self.expand(0)?;
         let mut deleted = vec![];
@@ -708,6 +715,9 @@ impl Catalog {
             }
             return stored.update_range(&name, change);
         }
+        if stored.int_pages().is_some() && matches!(change, Mutation::DropColumn(..)) {
+            return Self::mutate_rows(stored, name, change, None);
+        }
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
@@ -862,6 +872,9 @@ impl Catalog {
                 }
                 if stored.constraints.iter().any(|key| key.indexes(i)) {
                     return Err("cannot drop a key column".into());
+                }
+                if stored.int_pages().is_some() {
+                    stored.drop_int_column(i);
                 }
                 stored.constraints.retain_mut(|key| key.drop_column(i));
                 stored.table.data.names.remove(i);

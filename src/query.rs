@@ -1667,11 +1667,11 @@ impl Catalog {
                 }
                 return self.mutate(name, change);
             }
-            Statement::Insert(name, columns, q, alias, conflict, returning) => {
+            Statement::Insert(name, columns, mut q, alias, conflict, returning) => {
                 if columns.is_none()
                     && conflict.is_none()
                     && returning.is_empty()
-                    && let Some(output) = self.compact_insert(&name, &q)?
+                    && let Some(output) = self.compact_insert(&name, &mut q)?
                 {
                     return Ok(output);
                 }
@@ -2064,9 +2064,14 @@ impl Catalog {
             && from.joins.is_empty()
             && let Relation::Table(name) = &from.first.relation
             && let Some(table) = self.tables.get(name)
-            && let Some(range) = table.range_batch()
-        {
-            Some((table, range))
+            && (table.range_batch().is_some()
+                || table.int_pages().is_some()
+                    && items.iter().all(|item| {
+                        matches!(item, Item::Aggregate(agg, _) if !agg.distinct
+                        && matches!(agg.kind, AggregateKind::Sum)
+                        && matches!(agg.arg, Expr::Column(..)))
+                    })) {
+            Some(table)
         } else {
             None
         };
@@ -2074,18 +2079,17 @@ impl Catalog {
             names,
             columns,
             rows,
-        } = if let Some((table, _)) = range {
+        } = if let Some(table) = range {
             let source = &sources[0].first;
-            if source.columns.len() > 1 {
+            let mut names = table.bindings(source.qualifier().unwrap());
+            if source.columns.len() > names.len() {
                 return Err("too many column aliases".into());
             }
-            let name = source.columns.first().unwrap_or(&table.table.data.names[0]);
+            for (binding, alias) in names.iter_mut().zip(&source.columns) {
+                binding.name.clone_from(alias);
+            }
             Input {
-                names: vec![super::Binding::new(
-                    source.qualifier().map(str::to_owned),
-                    name.clone(),
-                    0,
-                )],
+                names,
                 columns: table.table.types.clone(),
                 rows: Cow::Owned(vec![]),
             }
@@ -2244,9 +2248,16 @@ impl Catalog {
         if self.schema_only {
             return Ok(Table { types, data: out });
         }
-        if let Some((_, range)) = range {
+        if let Some(table) = range {
             for (slot, agg, _) in &aggregates {
-                out.rows[0][*slot] = range.reduce(agg)?;
+                out.rows[0][*slot] = if let Some(range) = table.range_batch() {
+                    range.reduce(agg)?
+                } else {
+                    let Expr::Slot(i) = agg.arg else {
+                        unreachable!()
+                    };
+                    Value::HugeInt(table.int_pages().unwrap().iter().map(|p| p.sum(i)).sum())
+                };
             }
             return Ok(Table { types, data: out });
         }

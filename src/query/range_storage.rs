@@ -6,7 +6,7 @@ use super::{
 use crate::{Binding, Output};
 use std::sync::Arc;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct RangeColumn {
     start: i64,
     step: i64,
