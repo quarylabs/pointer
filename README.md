@@ -15,6 +15,13 @@ SQL
 Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The library exposes
 `Session::execute` (batch) and `Session::execute_one` (one statement).
 
+`Session::export_parquet(sql, &mut sink)` evaluates one read-only query and
+writes one nullable INTEGER column as Snappy Parquet to a fresh Rust
+`Write + Send` sink (for example, a `Vec<u8>`). The bound type is required
+even for empty and all-NULL results: use `SELECT NULL::INTEGER AS i`, not
+bare NULL. Discard partial output on error. This does not enable SQL COPY
+or grant SQL access to files.
+
 ## Scope
 
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.

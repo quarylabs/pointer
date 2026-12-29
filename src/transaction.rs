@@ -149,23 +149,32 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(action, current_threads, current_null_order, lookups) => {
-                if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
-                    return Err("transaction is aborted".into());
-                }
-                // Batches parse up front, but settings are stable only within a statement.
-                if let Some(value) = current_null_order {
-                    value.get_or_init(|| self.default_null_order);
-                }
-                if let Some(value) = current_threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
-                }
-                return self
-                    .execute_action(action, lookups)
-                    .inspect_err(|_| self.abort());
-            }
+            Command::Sql(..) => return self.run_sql(command, Self::execute_action),
         }
         Ok(Output::default())
+    }
+
+    pub(super) fn run_sql<T>(
+        &mut self,
+        command: Command,
+        execute: impl FnOnce(&mut Self, Action) -> Result<T>,
+    ) -> Result<T> {
+        let Command::Sql(action, current_threads, current_null_order, lookups) = command else {
+            return Err("expected a query".into());
+        };
+        if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
+            return Err("transaction is aborted".into());
+        }
+        // Batches parse up front, but settings are stable only within a statement.
+        if let Some(value) = current_null_order {
+            value.get_or_init(|| self.default_null_order);
+        }
+        if let Some(value) = current_threads {
+            value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+        }
+        self.resolve_variables(lookups)
+            .and_then(|()| execute(self, action))
+            .inspect_err(|_| self.abort())
     }
 
     pub(super) fn with_catalog<T>(

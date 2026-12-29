@@ -1,0 +1,106 @@
+use bytes::Bytes;
+use parquet::{
+    basic::{Compression, Type},
+    file::{
+        reader::{FileReader, SerializedFileReader},
+        statistics::Statistics,
+    },
+    record::Field,
+};
+use pointer::Session;
+use std::io::{self, Write};
+
+fn export(db: &mut Session, sql: &str) -> SerializedFileReader<Bytes> {
+    let mut bytes = Vec::new();
+    db.export_parquet(sql, &mut bytes).unwrap();
+    SerializedFileReader::new(bytes.into()).unwrap()
+}
+
+#[test]
+fn nullable_integer_preserves_alias_order_and_statistics() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); begin; insert into t values (42), (null), (-7), (42)")
+        .unwrap();
+    let file = export(&mut db, r#"select i as "My Column" from t"#);
+    let column = file.metadata().row_group(0).column(0);
+    assert_eq!(column.column_descr().name(), "My Column");
+    assert_eq!(column.column_type(), Type::INT32);
+    assert_eq!(column.column_descr().max_def_level(), 1);
+    assert_eq!(column.compression(), Compression::SNAPPY);
+    let Statistics::Int32(stats) = column.statistics().unwrap() else {
+        panic!()
+    };
+    assert_eq!(stats.min_opt(), Some(&-7));
+    assert_eq!(stats.max_opt(), Some(&42));
+    assert_eq!(stats.null_count_opt(), Some(1));
+    let rows: Vec<_> = file
+        .get_row_iter(None)
+        .unwrap()
+        .map(|row| row.unwrap().into_columns().remove(0).1)
+        .collect();
+    assert_eq!(
+        rows,
+        [Field::Int(42), Field::Null, Field::Int(-7), Field::Int(42)]
+    );
+}
+
+#[test]
+fn bound_type_survives_empty_and_all_null_results() {
+    let mut db = Session::default();
+    for count in [0, 2] {
+        let file = export(
+            &mut db,
+            &format!("select null::integer as i from range({count})"),
+        );
+        let metadata = file.metadata().file_metadata();
+        assert_eq!(metadata.num_rows(), count);
+        let column = metadata.schema_descr().column(0);
+        assert_eq!(column.name(), "i");
+        assert_eq!(column.physical_type(), Type::INT32);
+        assert_eq!(column.max_def_level(), 1);
+        if count == 0 {
+            assert_eq!(file.num_row_groups(), 0);
+        } else {
+            let stats = file.metadata().row_group(0).column(0).statistics().unwrap();
+            assert_eq!(stats.null_count_opt(), Some(2));
+            assert!(stats.min_bytes_opt().is_none());
+            assert!(stats.max_bytes_opt().is_none());
+        }
+    }
+}
+
+#[test]
+fn rejects_other_schemas_and_non_queries_before_writing() {
+    let mut db = Session::default();
+    for sql in [
+        "select null i",
+        "select null::bigint i",
+        "select 'x' limit 0",
+        "select 1, 2",
+        "select 1; select 2",
+        "create table t(i int)",
+        "copy (select 1) to 'ignored.parquet'",
+    ] {
+        let mut bytes = Vec::new();
+        assert!(db.export_parquet(sql, &mut bytes).is_err(), "{sql}");
+        assert!(bytes.is_empty());
+    }
+    assert!(db.execute_one("select * from t").is_err());
+}
+
+#[test]
+fn reports_sink_failure_on_close() {
+    struct Sink;
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+    let err = Session::default()
+        .export_parquet("select 1 i", Sink)
+        .unwrap_err();
+    assert!(err.contains("flush failed"), "{err}");
+}

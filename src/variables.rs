@@ -177,12 +177,7 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn execute_action(
-        &mut self,
-        action: Action,
-        lookups: Vec<Lookup>,
-    ) -> Result<Output> {
-        self.resolve_variables(lookups)?;
+    pub(super) fn execute_action(&mut self, action: Action) -> Result<Output> {
         match action {
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {

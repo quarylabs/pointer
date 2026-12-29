@@ -5,8 +5,12 @@ edition = "2024"
 default-run = "pointer"
 
 [dependencies]
+parquet = { version = "60.2.0", default-features = false, features = ["snap"] }
 regex = "1.12.2"
 rmp-serde = "1.3"
 serde = { version = "1", features = ["derive"] }
 sqlparser = { version = "0.58", default-features = false, features = ["std"] }
 tempfile = "3.23"
+
+[dev-dependencies]
+bytes = "1"
