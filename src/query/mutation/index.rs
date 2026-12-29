@@ -13,16 +13,24 @@ pub(super) struct Index {
 }
 
 impl Index {
+    fn entries(
+        slot: usize,
+        rows: &[crate::Row],
+        ids: impl Iterator<Item = u64>,
+    ) -> impl Iterator<Item = (GroupKey, u64)> {
+        rows.iter().zip(ids).filter_map(move |(row, id)| {
+            let value = &row[slot];
+            (!matches!(value, Value::Null)).then(|| (key(value), id))
+        })
+    }
+
     pub(super) fn extend(&mut self, rows: &[crate::Row], ids: impl Iterator<Item = u64>) {
         if rows.is_empty() {
             return;
         }
         let postings = Arc::make_mut(&mut self.postings);
-        for (row, id) in rows.iter().zip(ids) {
-            let value = &row[self.slot];
-            if !matches!(value, Value::Null) {
-                postings.entry(key(value)).or_default().push(id);
-            }
+        for (key, id) in Self::entries(self.slot, rows, ids) {
+            postings.entry(key).or_default().push(id);
         }
     }
 }
@@ -77,16 +85,22 @@ impl Catalog {
         if let Some(index) = stored.indexes.iter_mut().find(|i| i.slot == slot) {
             index.names.insert(name);
         } else {
-            let mut index = Index {
+            let mut postings = HashMap::<GroupKey, Vec<u64>>::new();
+            let ids = stored.versions().iter().map(|v| v.0);
+            for (key, id) in Index::entries(slot, &stored.table.data.rows, ids) {
+                postings
+                    .try_reserve(1)
+                    .map_err(|_| "not enough memory for index")?;
+                let list = postings.entry(key).or_default();
+                list.try_reserve(1)
+                    .map_err(|_| "not enough memory for index")?;
+                list.push(id);
+            }
+            stored.indexes.push(Index {
                 slot,
                 names: HashSet::from([name]),
-                postings: Default::default(),
-            };
-            index.extend(
-                &stored.table.data.rows,
-                stored.versions().iter().map(|v| v.0),
-            );
-            stored.indexes.push(index);
+                postings: Arc::new(postings),
+            });
         }
         stored.schema = Arc::new(());
         Ok(())
