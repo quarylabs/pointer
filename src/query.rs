@@ -184,16 +184,15 @@ pub(super) enum Statement {
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
-#[derive(Clone, Copy, PartialEq)]
-enum Destination {
+enum Destination<'a> {
     Read,
     Insert,
-    Exists,
+    Exists(Vec<&'a SortKey>),
 }
 
 enum Projection<'a> {
     All { prior_rows: usize },
-    Exists(&'a [SortKey]),
+    Exists(&'a [&'a SortKey]),
 }
 
 #[derive(Default)]
@@ -1713,15 +1712,20 @@ impl Catalog {
     fn query_for_destination(
         &self,
         mut q: Query,
-        destination: Destination,
+        destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
+        // A grouped SELECT must retain sort keys from every enclosing level.
+        let inserting = matches!(destination, Destination::Insert);
+        let required = match destination {
+            Destination::Exists(mut keys) if q.terms.len() == 1 => {
+                keys.extend(&q.order);
+                Some(keys)
+            }
+            _ => None,
+        };
         for mut input in std::mem::take(&mut q.inputs) {
-            if destination == Destination::Exists
-                && q.order.is_empty()
-                && q.terms.len() == 1
-                && input.projected
-            {
+            if required.as_ref().is_some_and(Vec::is_empty) && input.projected {
                 input.unused = true;
             }
             input.materialize(self)?;
@@ -1788,12 +1792,9 @@ impl Catalog {
                 data,
             } = match term {
                 Term::Grouped(query) => {
-                    let inner =
-                        if !union && q.order.is_empty() && destination == Destination::Exists {
-                            Destination::Exists
-                        } else {
-                            Destination::Read
-                        };
+                    let inner = required
+                        .clone()
+                        .map_or(Destination::Read, Destination::Exists);
                     self.query_for_destination(*query, inner, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables => self.show_tables(),
@@ -1838,8 +1839,10 @@ impl Catalog {
                     group,
                     qualify,
                 } => {
-                    let projection = if destination == Destination::Exists && !distinct && !union {
-                        Projection::Exists(&q.order)
+                    let projection = if let Some(keys) = &required
+                        && !distinct
+                    {
+                        Projection::Exists(keys)
                     } else {
                         // DISTINCT only determines its contribution after deduplication.
                         Projection::All {
@@ -1923,7 +1926,7 @@ impl Catalog {
             data: result,
         };
         // Resolve UNION types before rounding DISTINCT results for reads.
-        if has_distinct && destination != Destination::Insert {
+        if has_distinct && !inserting {
             table.promote_wide_doubles()?;
         }
         Ok(table)
