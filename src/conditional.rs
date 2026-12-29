@@ -171,14 +171,14 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: usize) -> bool {
+    pub(super) fn depends_only_on(&self, slots: &[usize]) -> bool {
         self.operand
             .as_ref()
-            .is_none_or(|x| x.depends_only_on(slot))
-            && self.fallback.depends_only_on(slot)
+            .is_none_or(|x| x.depends_only_on(slots))
+            && self.fallback.depends_only_on(slots)
             && self.arms.iter().all(|a| {
-                a.result.depends_only_on(slot)
-                    && a.tests.iter().all(|(_, x)| x.depends_only_on(slot))
+                a.result.depends_only_on(slots)
+                    && a.tests.iter().all(|(_, x)| x.depends_only_on(slots))
             })
     }
 

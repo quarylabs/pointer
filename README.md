@@ -77,9 +77,16 @@ The Rust regex crate implements a subset of DuckDB's RE2 behavior; syntax,
 limits and diagnostics can differ. No byte-mode \C, named struct extraction,
 or general list operations.
 
-Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
+After filtering, GROUP BY accepts a list of input columns, GROUPING SETS
+(e.g. `GROUPING SETS ((a,b), a, ())`) or CUBE (all subsets of a column list).
+Duplicate sets produce separate groups. Omitted keys project as NULL without
+changing aggregate inputs. Each empty set emits a grand total even on empty
+input. Up to 65,535 sets (15 CUBE columns) and one million output rows are
+supported. No ROLLUP, nested grouping operators or GROUPING().
+
+COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
-project alongside expressions of the group key or constants when grouped.
+project alongside expressions of grouping columns or constants when grouped.
 Each of these single-expression aggregates accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
@@ -215,7 +222,7 @@ for new queries. Joins, aggregation and sorting remain serial. This is separate
 from the test runner's concurrent connections.
 
 This is a materializing prototype for small trusted inputs. No durable storage,
-optimizer, multi-key grouping or extensions.
+optimizer or extensions.
 Types are checked mostly at evaluation, not planned statically. Decimal literals
 use f64, FLOAT casts round through f32, UNION ALL checks width but only
 partially applies type promotion, and identifier, cast and error behavior are incomplete.

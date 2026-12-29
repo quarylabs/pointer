@@ -1,0 +1,83 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn cube_keeps_distinct_inputs_and_real_nulls_separate_from_subtotals() {
+    let out = Session::default()
+        .execute_one(
+            "select a,b,count(distinct a),sum(b)
+         from (values (1,2),(1,2),(null,2),(1,null),(2,3)) t(a,b)
+         where b=2 or b is null group by cube(a,b) order by all",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), Int(2), BigInt(1), HugeInt(4)],
+            vec![Int(1), Null, BigInt(1), HugeInt(4)],
+            vec![Int(1), Null, BigInt(1), Null],
+            vec![Null, Int(2), BigInt(0), HugeInt(2)],
+            vec![Null, Int(2), BigInt(1), HugeInt(6)],
+            vec![Null, Null, BigInt(0), HugeInt(2)],
+            vec![Null, Null, BigInt(1), HugeInt(6)],
+            vec![Null, Null, BigInt(1), Null],
+        ]
+    );
+}
+
+#[test]
+fn duplicate_sets_have_independent_reductions() {
+    let out = Session::default()
+        .execute_one(
+            "select coalesce(a,-1),count(distinct a),avg(a),arg_max(a,b)
+         from (values(1,2),(1,3),(2,4)) t(a,b)
+         group by grouping sets ((a),(),a) order by all",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(-1), BigInt(2), Real(4. / 3.), Int(2)],
+            vec![Int(1), BigInt(1), Real(1.), Int(1)],
+            vec![Int(1), BigInt(1), Real(1.), Int(1)],
+            vec![Int(2), BigInt(1), Real(2.), Int(2)],
+            vec![Int(2), BigInt(1), Real(2.), Int(2)],
+        ]
+    );
+}
+
+#[test]
+fn only_empty_sets_survive_empty_input() {
+    let out = Session::default()
+        .execute_one(
+            "select a,count(*),sum(a) from (values(1)) t(a)
+         where false group by grouping sets ((),a,())",
+        )
+        .unwrap();
+    assert_eq!(out.rows, vec![vec![Null, BigInt(0), Null]; 2]);
+}
+
+#[test]
+fn many_identical_sets_do_not_recurse() {
+    let sets = vec!["(a)"; 5000].join(",");
+    let out = Session::default()
+        .execute_one(&format!(
+            "select count(*) from (select count(*) from (select 1 a) t
+         group by grouping sets ({sets})) q"
+        ))
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(5000)]]);
+}
+
+#[test]
+fn grouping_validates_all_keys_before_execution() {
+    let mut db = Session::default();
+    for sql in [
+        "select count(*) group by cube()",
+        "select count(*) group by grouping sets ()",
+        "select b from (values(1,2)) t(a,b) where false group by cube(a)",
+        "select a from (values(1)) t(a) group by grouping sets ((a),(bogus))",
+        "select count(*) from (values(1)) t(a) group by cube(a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
