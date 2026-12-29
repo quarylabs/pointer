@@ -5,6 +5,24 @@ fn csv(text: &'static str) -> Session {
 }
 
 #[test]
+fn temporary_databases_keep_the_host_reader_across_restart() {
+    let sql = "from read_csv('test') select distinct id where id > 1";
+    let mut db = csv("id\n1\n2\n2").load_temporary().unwrap();
+    assert_eq!(db.execute_one(sql).unwrap().rows, vec![vec![Int(2)]]);
+    let mut reopened = db.restart().unwrap();
+    assert_eq!(reopened.execute_one(sql).unwrap().rows, vec![vec![Int(2)]]);
+    assert!(
+        Session::default()
+            .load_temporary()
+            .unwrap()
+            .restart()
+            .unwrap()
+            .execute_one(sql)
+            .is_err()
+    );
+}
+
+#[test]
 fn matching_varchar_names_override_castability() {
     let sql = "from read_csv('test', columns={'name':'varchar'})";
     for input in ["Name\nAlice", "Alice"] {
