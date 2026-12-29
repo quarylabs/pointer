@@ -1900,7 +1900,7 @@ impl Catalog {
         }
         Ok(table)
     }
-    fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
+    fn scan(&self, mut source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
@@ -1914,6 +1914,12 @@ impl Catalog {
                 let expanded = q.expands_columns;
                 let mut table = self.query(q)?;
                 if expanded {
+                    if source.columns.len() > table.data.names.len() {
+                        return Err("too many column aliases".into());
+                    }
+                    for (name, alias) in table.data.names.iter_mut().zip(source.columns.drain(..)) {
+                        *name = alias;
+                    }
                     columns::unique_names(&mut table.data.names);
                 }
                 table.promote_wide_doubles()?;

@@ -117,3 +117,11 @@ fn limits_apply_across_the_entire_projection_before_evaluation() {
     let sql = format!("select {items} from (select {source}) where false");
     assert_eq!(db.execute_one(&sql).unwrap_err(), "COLUMNS expansion limit");
 }
+
+#[test]
+fn partial_aliases_precede_duplicate_suffixes() {
+    let out = Session::default()
+        .execute_one("select x_1 from (select columns(*) as x from (select 1 a,2 b,3 c)) t(y)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(3)]]);
+}
