@@ -1,0 +1,147 @@
+use pointer::{
+    Session,
+    Value::{Int, Null},
+};
+
+#[test]
+fn both_phases_run_once_even_for_empty_source() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); insert into t values(7);
+        create table l(phase int,n int);
+        create trigger b before insert on t for each statement insert into l select 0,count(*) from t;
+        create trigger a after insert on t insert into l select 1,count(*) from t;
+        insert into t values(2),(2),(null);
+        insert into t select 3 where false").unwrap();
+    assert_eq!(
+        db.execute_one("select * from l").unwrap().rows,
+        [
+            vec![Int(0), Int(1)],
+            vec![Int(1), Int(4)],
+            vec![Int(0), Int(4)],
+            vec![Int(1), Int(4)]
+        ]
+    );
+}
+
+#[test]
+fn before_writes_are_visible_to_the_insert_source() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int); create table l(x int);
+        create trigger b before insert on t insert into l select 3;
+        insert into t select x from l",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(3)]]
+    );
+}
+
+#[test]
+fn new_is_per_row_but_count_sees_the_whole_batch() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int); insert into t values(7);
+        create table l(x int,n int);
+        create trigger a after insert on t for each row insert into l select new.x,count(*) from t;
+        insert into t values(2),(2),(null);
+        insert into t select 3 where false",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from l order by x").unwrap().rows,
+        [
+            vec![Int(2), Int(4)],
+            vec![Int(2), Int(4)],
+            vec![Null, Int(4)]
+        ]
+    );
+}
+
+#[test]
+fn failed_select_action_discards_target_and_earlier_action() {
+    for phase in ["before", "after"] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(x int); insert into t values(7);
+            create table l(x int); create table u(x int unique); insert into u values(7);
+            create trigger a {phase} insert on t insert into l select x from t;
+            create trigger z {phase} insert on t insert into u select x from t"
+        ))
+        .unwrap();
+        let err = db.execute_one("insert into t values(2),(3)").unwrap_err();
+        assert!(err.contains("Constraint Error"));
+        for table in ["t", "u"] {
+            assert_eq!(
+                db.execute_one(&format!("select * from {table}"))
+                    .unwrap()
+                    .rows,
+                [vec![Int(7)]]
+            );
+        }
+        assert!(db.execute_one("select * from l").unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn creation_binds_without_writing() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); create table l(x int)")
+        .unwrap();
+    for body in ["select bad from t", "select 1,2", "select * from missing"] {
+        assert!(
+            db.execute_one(&format!(
+                "create trigger a after insert on t insert into l {body}"
+            ))
+            .is_err()
+        );
+    }
+    db.execute_one("create trigger a after insert on t insert into l select 1")
+        .unwrap();
+    assert!(db.execute_one("select * from l").unwrap().rows.is_empty());
+}
+
+#[test]
+fn nested_before_precedes_action_scan_and_failure_discards_every_write() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int); create table l(x int unique); create table s(x int);
+        create trigger b before insert on l insert into s values(42);
+        create trigger a after insert on t insert into l select x from s;
+        insert into t values(1)",
+    )
+    .unwrap();
+    assert!(db.execute_one("insert into t values(2)").is_err());
+    for name in ["l", "s"] {
+        assert_eq!(
+            db.execute_one(&format!("select x from {name}"))
+                .unwrap()
+                .rows,
+            [vec![Int(42)]]
+        );
+    }
+    assert_eq!(
+        db.execute_one("select x from t").unwrap().rows,
+        [vec![Int(1)]]
+    );
+}
+
+#[test]
+fn alphabetical_actions_see_preceding_writes_and_preserve_empty_row_batch() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); create table l(x int); create table s(x int); create table u(x int);
+        create trigger z after insert on l insert into u select x from s;
+        create trigger a after insert on l insert into s select count(*) from l;
+        create trigger r after insert on t for each row insert into l select new.x + 1 where new.x > 0;
+        insert into t values(1),(1),(null);
+        insert into t select 3 where false").unwrap();
+    assert_eq!(
+        db.execute_one("select * from l").unwrap().rows,
+        [vec![Int(2)], vec![Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one("select * from u").unwrap().rows,
+        [vec![Int(2)], vec![Int(2)], vec![Int(2)]]
+    );
+}

@@ -163,6 +163,21 @@ mutation returns one BIGINT named `Count`, including zero for no matches.
 UPDATE counts matches even when values do not change. UPDATE FROM counts
 every matching pair, including repeated matches for one target.
 
+In-memory tables support `CREATE TRIGGER name BEFORE|AFTER INSERT ON t
+[FOR EACH STATEMENT] INSERT INTO log ...`, and AFTER INSERT with FOR EACH ROW.
+Actions take one positional VALUES tuple of literals or direct NEW fields,
+or an INSERT SELECT without session settings. Row actions must reference NEW.
+BEFORE runs before reading the input; AFTER sees the full inserted batch.
+Each phase runs in trigger-name order. A statement action runs once even for
+empty input. A row action collects its results into one nested INSERT, so
+nested statement actions also run once. All writes succeed or fail together.
+
+Triggers cannot mix row and statement actions on one table, form cycles,
+use ON CONFLICT or transition tables, or survive checkpoints. Creation is
+disabled in temporary databases. Drop the source table to remove its triggers;
+ALTER on participating tables and DROP of referenced tables are blocked.
+SELECT actions are parsed again per firing (per input row for row actions).
+
 CREATE TABLE accepts inline and composite PRIMARY KEY and UNIQUE constraints
 and column NOT NULL. Any NULL component is invalid for primary keys and
 exempts a row from a UNIQUE check. ALTER TABLE ADD PRIMARY KEY checks existing

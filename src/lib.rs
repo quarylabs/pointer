@@ -51,6 +51,7 @@ struct Catalog {
 #[derive(Default)]
 struct Parser {
     projection: Option<Vec<query::Aggregate>>,
+    trigger_scope: Option<Box<query::TriggerScope>>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -187,7 +188,14 @@ impl Parser {
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
-                        Expr::Column(Some(name), self.ident()?)
+                        let column = self.ident()?;
+                        if name == "new"
+                            && let Some(scope) = &mut self.trigger_scope
+                        {
+                            scope.new_column(column)?
+                        } else {
+                            Expr::Column(Some(name), column)
+                        }
                     } else {
                         Expr::Column(None, name)
                     }

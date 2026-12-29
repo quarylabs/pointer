@@ -1,4 +1,5 @@
 mod conflict;
+pub(super) mod trigger;
 use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
 pub(crate) use conflict::ConflictClause;
@@ -7,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
 pub(crate) struct StoredTable {
+    pub(super) triggers: Arc<Vec<trigger::Trigger>>,
     schema: Arc<()>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
@@ -232,6 +234,7 @@ impl StoredTable {
             table,
             defaults,
             constraints: vec![],
+            triggers: Arc::default(),
             schema: Arc::new(()),
             versions: OnceLock::new(),
             next_id,
@@ -257,10 +260,14 @@ impl StoredTable {
         }
     }
 
+    fn same_definition(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.schema, &other.schema) && Arc::ptr_eq(&self.triggers, &other.triggers)
+    }
+
     // Copy-on-write can detach a table even when no rows match.
     pub(crate) fn unchanged_from(&self, base: &Self) -> bool {
         std::ptr::eq(self, base)
-            || (Arc::ptr_eq(&self.schema, &base.schema)
+            || (self.same_definition(base)
                 && self.next_id == base.next_id
                 && (self.versions.get().is_none() && base.versions.get().is_none()
                     || self.versions() == base.versions()))
@@ -268,7 +275,7 @@ impl StoredTable {
 
     // Rebase local edits onto the latest committed rows, never rerunning predicates.
     pub(crate) fn merge(&mut self, base: &Self, local: &Self) -> Result<()> {
-        if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
+        if !self.same_definition(base) || !local.same_definition(base) {
             return Err("transaction conflict: schema changed".into());
         }
         let mut deleted = vec![];

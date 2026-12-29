@@ -84,6 +84,7 @@ impl Transaction {
                 return Err("transaction conflict: table created".into());
             }
         }
+        next.validate_triggers()?;
         *committed = next;
         Ok(())
     }
