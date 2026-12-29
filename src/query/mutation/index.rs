@@ -88,9 +88,11 @@ impl Catalog {
             let mut postings = HashMap::<GroupKey, Vec<u64>>::new();
             let ids = stored.versions().iter().map(|v| v.0);
             for (key, id) in Index::entries(slot, &stored.table.data.rows, ids) {
-                postings
-                    .try_reserve(1)
-                    .map_err(|_| "not enough memory for index")?;
+                if postings.len() == postings.capacity() && !postings.contains_key(&key) {
+                    postings
+                        .try_reserve(1)
+                        .map_err(|_| "not enough memory for index")?;
+                }
                 let list = postings.entry(key).or_default();
                 list.try_reserve(1)
                     .map_err(|_| "not enough memory for index")?;
