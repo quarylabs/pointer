@@ -1654,12 +1654,26 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                if columns.is_none()
-                    && conflict.is_none()
-                    && returning.is_empty()
-                    && let Some(output) = self.compact_insert(&name, &q)?
-                {
-                    return Ok(output);
+                if columns.is_none() && conflict.is_none() && returning.is_empty() {
+                    if !self.schema_only
+                        && q.inputs.is_empty()
+                        && q.order.is_empty()
+                        && q.limit.is_none()
+                        && q.offset.is_none()
+                        && q.direct_scan() == Some(name.as_str())
+                        && let Some(table) = self.tables.get_mut(&name)
+                        && table.can_copy_rows()?
+                    {
+                        let count = table.len();
+                        StoredTable::double_rows(table)?;
+                        return Ok(Output {
+                            names: vec!["Count".into()],
+                            rows: vec![vec![Value::BigInt(count as i64)]],
+                        });
+                    }
+                    if let Some(output) = self.compact_insert(&name, &q)? {
+                        return Ok(output);
+                    }
                 }
                 let data = self.query_for_destination(q, true, None)?.data;
                 let table = self
@@ -1934,11 +1948,21 @@ impl Catalog {
             }
             Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
         };
-        if source.columns.len() > table.data.names.len() {
-            return Err("too many column aliases".into());
-        }
         if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
+        }
+        self.bind_input(table, qualifier, source.columns, filter)
+    }
+
+    fn bind_input<'a>(
+        &self,
+        table: Cow<'a, Table>,
+        qualifier: Option<String>,
+        aliases: Vec<String>,
+        filter: &mut Option<Expr>,
+    ) -> Result<Input<'a>> {
+        if aliases.len() > table.data.names.len() {
+            return Err("too many column aliases".into());
         }
         let names: Vec<_> = table
             .data
@@ -1946,11 +1970,7 @@ impl Catalog {
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                super::Binding::new(
-                    qualifier.clone(),
-                    source.columns.get(i).unwrap_or(name).clone(),
-                    i,
-                )
+                super::Binding::new(qualifier.clone(), aliases.get(i).unwrap_or(name).clone(), i)
             })
             .collect();
         if let Some(predicate) = filter {
@@ -2041,11 +2061,37 @@ impl Catalog {
                 }
             }
         }
+        // Only a direct reduction can safely read a single physical period.
+        let repeated = if let [source] = sources.as_slice()
+            && source.joins.is_empty()
+            && filter.is_none()
+            && group.is_none()
+            && qualify.is_none()
+            && items
+                .iter()
+                .all(|item| matches!(item, Item::Aggregate(agg, _) if !agg.distinct))
+            && let Relation::Table(name) = &source.first.relation
+            && let Some(stored) = self.tables.get(name)
+            && stored.len() > MAX_PRODUCT_ROWS
+            && stored.repeated()
+        {
+            Some(stored)
+        } else {
+            None
+        };
         let Input {
             names,
             columns,
             rows,
-        } = if sources.len() == 1 && sources[0].joins.is_empty() {
+        } = if let Some(stored) = repeated {
+            let source = sources.pop().unwrap().first;
+            self.bind_input(
+                Cow::Borrowed(&stored.table),
+                source.qualifier().map(str::to_owned),
+                source.columns,
+                &mut filter,
+            )?
+        } else if sources.len() == 1 && sources[0].joins.is_empty() {
             self.scan(sources.pop().unwrap().first, &mut filter)?
         } else {
             let input = self.scan_sources(sources)?;
@@ -2198,6 +2244,12 @@ impl Catalog {
             }
         }
         if self.schema_only {
+            return Ok(Table { types, data: out });
+        }
+        if let Some(table) = repeated {
+            for (slot, agg, _) in &aggregates {
+                out.rows[0][*slot] = agg.reduce_period(&rows, &columns, table.len())?;
+            }
             return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.

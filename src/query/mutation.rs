@@ -1,4 +1,5 @@
 mod conflict;
+mod self_copy;
 use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
 pub(crate) use conflict::ConflictClause;
@@ -245,7 +246,7 @@ impl StoredTable {
     }
 
     pub(super) fn install_batch(&mut self, batch: Arc<super::compact::Batch>) {
-        self.next_id += batch.len as u64;
+        self.next_id += batch.len() as u64;
         self.batch = Some(batch);
     }
 
