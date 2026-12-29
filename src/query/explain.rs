@@ -146,8 +146,28 @@ impl Expr {
     }
 }
 
+// Derived bindings use the executor's output name, not the displayed SQL.
+struct PlanColumn {
+    name: String,
+    label: String,
+    ty: Type,
+}
+
+impl PlanColumn {
+    fn projected(alias: Option<String>, name: String, label: String, ty: Type) -> Self {
+        match alias {
+            Some(label) => Self {
+                name: label.to_ascii_lowercase(),
+                label,
+                ty,
+            },
+            None => Self { name, label, ty },
+        }
+    }
+}
+
 impl Query {
-    fn bind_plan(self, ops: &mut Vec<Op>) -> Result<(String, Type)> {
+    fn bind_plan(self, ops: &mut Vec<Op>) -> Result<PlanColumn> {
         let [
             Term::Select {
                 distinct: false,
@@ -172,34 +192,42 @@ impl Query {
             return Err(UNSUPPORTED.into());
         }
         let qualifier = source.first.qualifier().map(str::to_owned);
-        let (name, ty) = match source.first.relation {
+        let mut input = match source.first.relation {
             Relation::Range(kind, args) if args.iter().all(Expr::plan_constant) => {
                 let scan = RangeScan::bind(kind, args)?;
                 ops.push(Op::Scan(scan.kind, scan.cardinality()));
-                (kind.name().to_owned(), Type::BigInt)
+                PlanColumn {
+                    name: kind.name().into(),
+                    label: kind.name().into(),
+                    ty: Type::BigInt,
+                }
             }
             Relation::Derived(query) => query.bind_plan(ops)?,
             _ => return Err(UNSUPPORTED.into()),
         };
-        let name = source.first.columns.into_iter().next().unwrap_or(name);
-        let names = [Binding::new(qualifier.clone(), name.clone(), 0)];
-        let types = [ty];
+        if let Some(name) = source.first.columns.into_iter().next() {
+            input.label = name.clone();
+            input.name = name.to_ascii_lowercase();
+        }
+        let names = [Binding::new(qualifier.clone(), input.name.clone(), 0)];
+        let types = [input.ty];
         if let Some(predicate) = &mut filter {
             predicate.bind(&names, &types)?;
-            ops.push(predicate.plan_filter(&name, &types)?);
+            ops.push(predicate.plan_filter(&input.label, &types)?);
         }
-        let (expression, ty, identity) = match item {
+        let (output, identity) = match item {
             Item::QualifiedStar(q) if qualifier.as_ref() != Some(&q) => {
                 return Err("unknown qualifier".into());
             }
-            Item::Star | Item::QualifiedStar(_) => (name, ty, true),
+            Item::Star | Item::QualifiedStar(_) => (input, true),
             Item::Expression(mut expr, alias) => {
                 expr.bind(&names, &types)?;
-                let label = expr.plan_label(&name)?;
+                let identity = matches!(expr, Expr::Slot(0));
+                let name = if identity { input.name } else { "expr0".into() };
+                let label = expr.plan_label(&input.label)?;
                 (
-                    alias.unwrap_or(label),
-                    expr.ty(&types),
-                    matches!(expr, Expr::Slot(0)),
+                    PlanColumn::projected(alias, name, label, expr.ty(&types)),
+                    identity,
                 )
             }
             Item::Aggregate(mut agg, alias)
@@ -207,15 +235,18 @@ impl Query {
             {
                 agg.arg.bind(&names, &types)?;
                 let ty = agg.bind_type(agg.arg.ty(&types))?;
-                let arg = agg.arg.plan_label(&name)?;
-                let label = alias.unwrap_or_else(|| format!("sum({arg})"));
+                let arg = agg.arg.plan_label(&input.label)?;
+                let label = format!("sum({arg})");
                 ops.push(Op::Sum(arg));
-                (label, ty, true)
+                (
+                    PlanColumn::projected(alias, "expr0".into(), label, ty),
+                    true,
+                )
             }
             _ => return Err(UNSUPPORTED.into()),
         };
         ops.push(Op::Project {
-            expression: expression.clone(),
+            expression: output.label.clone(),
             identity,
             pushed_limit: false,
         });
@@ -225,7 +256,7 @@ impl Query {
             }
             ops.push(Op::Limit(limit.count(usize::MAX, false)?));
         }
-        Ok((expression, ty))
+        Ok(output)
     }
 
     pub(super) fn explain(self, mode: ExplainOutput) -> Result<Output> {

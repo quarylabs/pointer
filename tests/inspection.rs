@@ -460,3 +460,17 @@ fn explain_preserves_grouping_with_bound_operands() {
         assert!(plan.contains("(i > 0) AND (i < 4)"), "{plan}");
     }
 }
+
+#[test]
+fn explain_uses_select_output_names_for_derived_bindings() {
+    let mut db = Session::default();
+    for query in [
+        "select expr0 from (select sum(i) from range(3) t(i))",
+        "select expr0 from (select range + 1 from range(3))",
+        "select x from (select sum(i) as X from range(3) t(i))",
+        "select x from (select range as X from range(3))",
+    ] {
+        db.execute_one(query).unwrap();
+        explain(&mut db, query);
+    }
+}
