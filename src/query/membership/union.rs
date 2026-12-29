@@ -159,7 +159,10 @@ impl Plan {
             for expr in arm.filter.iter_mut().chain([&mut arm.projection]) {
                 expr.bind(&scope, &columns)?;
             }
-            ty = ty.common(arm.projection.ty(&columns));
+            ty = super::union_type(ty, arm.projection.ty(&columns));
+        }
+        if ty == Type::Mixed {
+            return Err("incompatible IN input types".into());
         }
         let mut aggregate = self.aggregate.clone();
         aggregate
@@ -212,12 +215,7 @@ impl Bound {
                 }
                 check_union_size(count, 1)?;
                 count += 1;
-                let projected = arm.projection.eval(&joined)?;
-                let row = [if self.ty == Type::Mixed {
-                    projected
-                } else {
-                    super::coerce(projected, self.ty)?
-                }];
+                let row = [super::coerce(arm.projection.eval(&joined)?, self.ty)?];
                 let value = arg.eval(&row)?;
                 if value != Value::Null {
                     kind.update(&mut state, value, result_type, &row, 0)?;

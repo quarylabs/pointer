@@ -1639,6 +1639,19 @@ fn parenthesized_limit_applies_after_correlated_reduction() {
 }
 
 #[test]
+fn derived_union_sum_coerces_values_before_reducing() {
+    let rows = Session::default()
+        .execute_one(
+            "select (select sum(x) from (select true union all select 2) u(x)),
+                (select sum(x) from (select o.i union all select 0::float) u(x))
+         from (values (16777217)) o(i)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![HugeInt(3), Real(16777216.0)]]);
+}
+
+#[test]
 fn derived_union_sum_binds_every_arm_per_row() {
     let mut db = Session::default();
     for arms in [
