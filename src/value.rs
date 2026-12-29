@@ -179,16 +179,16 @@ impl Value {
     }
     fn cast_numeric_text(mut s: String, t: Type) -> Result<Self> {
         if t.integer() {
-            let radix = match s.trim_ascii_start().as_bytes() {
+            let radix = match s.trim_start_matches(numeric_space).as_bytes() {
                 [b'0', b'x' | b'X', ..] => 16,
                 [b'0', b'b' | b'B', ..] => 2,
                 _ => 10,
             };
             remove_digit_separators(&mut s, radix)?;
             let n = if radix == 10 {
-                parse_integer(s.trim_ascii())?
+                parse_integer(s.trim_matches(numeric_space))?
             } else {
-                let digits = &s.trim_ascii_start()[2..];
+                let digits = &s.trim_start_matches(numeric_space)[2..];
                 if digits.starts_with(['+', '-']) {
                     return Err("invalid numeric cast".into());
                 }
@@ -203,11 +203,13 @@ impl Value {
             let padding = float_separator_padding(&s);
             remove_digit_separators(&mut s, 10)?;
             if padding > 0 {
-                let end = s.find(['.', 'e', 'E']).unwrap_or(s.trim_ascii_end().len());
+                let end = s
+                    .find(['.', 'e', 'E'])
+                    .unwrap_or(s.trim_end_matches(numeric_space).len());
                 s.insert_str(end, &"0".repeat(padding));
             }
         }
-        let s = s.trim_ascii();
+        let s = s.trim_matches(numeric_space);
         if t == Type::Float {
             s.parse().map(Self::Float)
         } else {
@@ -309,12 +311,20 @@ impl Value {
     }
 }
 
+fn numeric_space(c: char) -> bool {
+    c.is_ascii_whitespace() || c == '\x0b'
+}
+
 // Pinned DuckDB fast_float counts the remaining whole-part bytes as
 // exponent positions after consuming 19 significant digits and a separator.
 fn float_separator_padding(s: &str) -> usize {
     let mut significant = 0;
     let mut padding = 0;
-    for b in s.trim_ascii_start().trim_start_matches(['+', '-']).bytes() {
+    for b in s
+        .trim_start_matches(numeric_space)
+        .trim_start_matches(['+', '-'])
+        .bytes()
+    {
         match b {
             b'_' if significant > 19 => padding += 1,
             b'_' => (),
