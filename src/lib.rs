@@ -170,6 +170,10 @@ impl Parser {
             let input = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::BitLength(Box::new(input))
+        } else if self.function("octet_length") {
+            let input = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::OctetLength(Box::new(input))
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -341,6 +345,7 @@ enum Expr {
     Abs(Box<Expr>),
     BitString(Box<Expr>, Box<Expr>),
     BitLength(Box<Expr>),
+    OctetLength(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -362,7 +367,7 @@ impl Expr {
             Self::Slot(i) => *i == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::BitLength(x) => x.depends_only_on(slot),
+            Self::BitLength(x) | Self::OctetLength(x) => x.depends_only_on(slot),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
@@ -387,6 +392,12 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::OctetLength(input) => {
+                input.bind_scope(names, aliases, offset, input_width, columns)?;
+                if input.ty(columns) != Type::Bit {
+                    return Err("Binder Error: octet_length expects a BIT".into());
+                }
+            }
             Self::BitLength(input) | Self::BitString(input, _) => {
                 input.bind_scope(names, aliases, offset, input_width, columns)?;
                 if !matches!(input.ty(columns), Type::Text | Type::Bit | Type::Null) {
@@ -472,7 +483,7 @@ impl Expr {
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::BitString(..) => Type::Bit,
-            Self::BitLength(_) => Type::BigInt,
+            Self::BitLength(_) | Self::OctetLength(_) => Type::BigInt,
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
@@ -652,6 +663,11 @@ impl Expr {
             Self::BitString(input, length) => {
                 BitString::padded(input.eval(row)?, length.eval(row)?)
             }
+            Self::OctetLength(input) => match input.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Bit(bits) => Ok(Value::BigInt(bits.octet_length())),
+                _ => Err("octet_length expects a BIT".into()),
+            },
             Self::BitLength(input) => match input.eval(row)? {
                 Value::Null => Ok(Value::Null),
                 Value::Bit(bits) => Ok(Value::BigInt(bits.bit_length())),

@@ -44,6 +44,7 @@ rejects wider inputs, even with leading zeroes. For example, `'11111111'::BIT::I
 is 255 but `(-1)::BIT::INT` is -1. `bitstring(value, length)` left-pads
 BIT or nonempty binary text with zeroes and never truncates. `bit_length`
 counts digits for BIT and eight bits per UTF-8 byte for VARCHAR.
+`octet_length` counts bytes for BIT, rounding partial bytes up.
 
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).

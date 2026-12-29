@@ -38,6 +38,10 @@ impl BitString {
         self.0.len() as i64
     }
 
+    pub(crate) fn octet_length(&self) -> i64 {
+        self.0.len().div_ceil(8) as i64
+    }
+
     pub(crate) fn padded(input: Value, length: Value) -> Result<Value> {
         if matches!(input, Value::Null) || matches!(length, Value::Null) {
             return Ok(Value::Null);

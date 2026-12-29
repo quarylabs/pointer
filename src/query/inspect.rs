@@ -199,6 +199,7 @@ impl Expr {
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::BitLength(x) => format!("bit_length({})", x.default_sql()?),
+            Self::OctetLength(x) => format!("octet_length({})", x.default_sql()?),
             Self::BitString(x, n) => {
                 format!("bitstring({}, {})", x.default_sql()?, n.default_sql()?)
             }

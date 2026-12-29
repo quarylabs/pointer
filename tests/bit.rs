@@ -1,6 +1,39 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn octet_length_counts_partial_bytes_and_requires_bit() {
+    let mut db = Session::default();
+    db.execute(
+        "create table bit_sizes (b bit);
+                insert into bit_sizes values ('0'), ('00000000'), ('000000001'), ('xFFFF'), (null)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select octet_length(b) from bit_sizes")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![BigInt(1)],
+            vec![BigInt(1)],
+            vec![BigInt(2)],
+            vec![BigInt(2)],
+            vec![Null]
+        ]
+    );
+    let out = db
+        .execute_one("select octet_length(bitstring('1', 203)), octet_length(null::bit)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(26), Null]]);
+    for input in ["null", "'1'", "'1'::varchar", "1"] {
+        assert!(
+            db.execute_one(&format!("select octet_length({input})"))
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn bitstring_pads_binary_digits_and_preserves_bit_type() {
     let mut db = Session::default();
     db.execute(
