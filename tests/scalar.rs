@@ -922,3 +922,22 @@ fn coalesce_respects_negation_and_conditional_fallback_widths() {
         assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]], "{sql}");
     }
 }
+
+#[test]
+fn first_rank_preserves_membership_filters_without_evaluating_unused_keys() {
+    let mut db = Session::default();
+    let sql = "select row_number() over(order by i) r from (select (select 'bad'::int) i where 1 in (select 1)) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(1)]]);
+    assert!(
+        db.execute_one(&sql.replace("in (select 1)", "in (select 2)"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    for expr in ["missing", "'bad'::int"] {
+        assert!(
+            db.execute_one(&sql.replace("in (select 1)", &format!("in (select {expr})")))
+                .is_err()
+        );
+    }
+}
