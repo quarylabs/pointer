@@ -69,7 +69,8 @@ fn arithmetic_binds_fitting_literals_but_widens_typed_operands() {
         "select 32767::smallint + 1::tinyint",
         "select (-128)::tinyint // -1",
         "select abs((-32768)::smallint)",
-        "select -((-128)::tinyint)",
+        "select -v from (values ((-128)::tinyint)) t(v)",
+        "select -((-170141183460469231731687303715884105728)::hugeint)",
     ] {
         assert_eq!(
             db.execute_one(sql).unwrap_err(),
@@ -217,4 +218,27 @@ fn narrow_thread_counts_keep_the_setting_limits() {
         [vec![Int(2)]]
     );
     db.execute_one("set threads=3::smallint").unwrap();
+}
+
+#[test]
+fn constant_minimum_negation_promotes_one_width() {
+    // test/sql/optimizer/expression/test_negation_limits.test
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select -((-128)::tinyint), -((-32768)::smallint),
+            -((-2147483648)::int), -((-9223372036854775808)::bigint),
+            -((-64)::tinyint + (-64)::tinyint), -((-100)::tinyint)"
+        )
+        .unwrap()
+        .rows,
+        [vec![
+            SmallInt(128),
+            Int(32768),
+            BigInt(2147483648),
+            HugeInt(9223372036854775808),
+            SmallInt(128),
+            TinyInt(100)
+        ]]
+    );
 }

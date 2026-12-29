@@ -303,7 +303,7 @@ impl InferredType {
 }
 
 impl Expr {
-    fn depends_only_on(&self, slot: usize) -> bool {
+    fn depends_only_on(&self, slot: Option<usize>) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
             Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
@@ -311,7 +311,7 @@ impl Expr {
                 args.iter().all(|arg| arg.depends_only_on(slot))
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
-            Self::Slot(i) => *i == slot,
+            Self::Slot(i) => Some(*i) == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
@@ -396,7 +396,23 @@ impl Expr {
                     arg.bind_visible(names, aliases, offset, visible, columns)?;
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::Neg(x) => {
+                x.bind_visible(names, aliases, offset, visible, columns)?;
+                // Only a constant minimum can change the result width at bind time.
+                if x.depends_only_on(None)
+                    && let Ok(value) = x.eval(&[])
+                {
+                    let wider = match value {
+                        Value::TinyInt(i8::MIN) => Type::SmallInt,
+                        Value::SmallInt(i16::MIN) => Type::Int,
+                        Value::Int(i32::MIN) => Type::BigInt,
+                        Value::BigInt(i64::MIN) => Type::HugeInt,
+                        _ => return Ok(()),
+                    };
+                    **x = Self::Literal(value.cast(wider)?);
+                }
+            }
+            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.bind_visible(names, aliases, offset, visible, columns)?
             }
             Self::Between(args) => {
