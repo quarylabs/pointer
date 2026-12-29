@@ -243,6 +243,15 @@ impl Matcher<'_> {
             true
         } else {
             match name {
+                "NumberLiteral" if self.labels.is_some() => {
+                    // The lexer already checked digit separators and signs.
+                    // Like DuckDB, reject extra dots or exponents, not large values.
+                    let mut parts = token?.split(['e', 'E']);
+                    self.labels.as_ref()?.get(i) == Some(&"NUMBER_LITERAL")
+                        && parts.next()?.matches('.').count() <= 1
+                        && !parts.next().is_some_and(|exponent| exponent.contains('.'))
+                        && parts.next().is_none()
+                }
                 "NumberLiteral" => token?.parse::<f64>().is_ok(),
                 "StringLiteral" if self.labels.is_some() => {
                     self.labels.as_ref()?.get(i) == Some(&"STRING_LITERAL")

@@ -144,3 +144,27 @@ fn outer_dollar_strings_and_table_binding() {
     db.execute_one(&format!("from sql_tokenize('select {}')", "(".repeat(500)))
         .unwrap();
 }
+
+#[test]
+fn numeric_context_uses_sql_syntax_not_float_parsing() {
+    check(
+        "select nan, 1_000 from items",
+        &[
+            (0, "KEYWORD", "select"),
+            (7, "COLUMN_NAME", "nan"),
+            (10, "OPERATOR", ","),
+            (12, "NUMBER_LITERAL", "1_000"),
+            (18, "KEYWORD", "from"),
+            (23, "TABLE_NAME", "items"),
+        ],
+    );
+    check(
+        "select 1.2.3 from x",
+        &[
+            (0, "KEYWORD", "select"),
+            (7, "NUMBER_LITERAL", "1.2.3"),
+            (13, "KEYWORD", "from"),
+            (18, "IDENTIFIER", "x"),
+        ],
+    );
+}
