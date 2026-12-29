@@ -11,7 +11,10 @@ pub(super) fn scan(
     filter: Option<&Expr>,
     mut consume: impl FnMut(&[&Row]) -> Result<()>,
 ) -> Result<()> {
-    let mut selected = Vec::with_capacity(STANDARD_VECTOR_SIZE.min(rows.len()));
+    let mut selected = Vec::new();
+    selected
+        .try_reserve_exact(STANDARD_VECTOR_SIZE.min(rows.len()))
+        .map_err(|_| projection_error())?;
     for batch in rows.chunks(STANDARD_VECTOR_SIZE) {
         selected.clear();
         let result = batch.iter().try_for_each(|row| -> Result<()> {
@@ -29,18 +32,37 @@ pub(super) fn scan(
     Ok(())
 }
 
+pub(super) fn projection_error() -> String {
+    "not enough memory for projection".into()
+}
+
+pub(super) fn project_row(
+    exprs: &[Expr],
+    row: &[crate::Value],
+    oom: &mut dyn FnMut() -> String,
+) -> Result<Row> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(exprs.len()).map_err(|_| oom())?;
+    for expr in exprs {
+        values.push(expr.eval_with_oom(row, oom)?);
+    }
+    Ok(values)
+}
+
 // Gather one column across all selected lanes at a time. Computed expressions
 // retain the scalar evaluator's row order and diagnostics.
 pub(super) fn project_batch(
     selected: &[&Row],
     slots: Option<&[usize]>,
     output: &mut [Row],
-    project: &impl Fn(&[crate::Value]) -> Result<Row>,
+    exprs: &[Expr],
+    error: &mut String,
 ) -> Result<()> {
+    // The caller reserves the diagnostic before any rows are materialized.
+    let mut oom = || std::mem::take(error);
     if let Some(slots) = slots {
         for row in output.iter_mut() {
-            row.try_reserve_exact(slots.len())
-                .map_err(|_| "not enough memory for projection")?;
+            row.try_reserve_exact(slots.len()).map_err(|_| oom())?;
         }
         for &slot in slots {
             for (row, source) in output.iter_mut().zip(selected) {
@@ -49,7 +71,7 @@ pub(super) fn project_batch(
         }
     } else {
         for (row, source) in output.iter_mut().zip(selected) {
-            *row = project(source)?;
+            *row = project_row(exprs, source, &mut oom)?;
         }
     }
     Ok(())

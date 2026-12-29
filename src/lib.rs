@@ -537,29 +537,42 @@ impl Expr {
         self.eval(&[])
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
+        self.eval_with_oom(row, &mut || "not enough memory for CONCAT".into())
+    }
+
+    fn eval_with_oom(&self, row: &[Value], oom: &mut dyn FnMut() -> String) -> Result<Value> {
         match self {
             Self::Concat(args) => {
                 use std::fmt::Write;
-                let mut text = String::with_capacity(24);
+                struct Buffer(String);
+                impl Write for Buffer {
+                    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                        self.0.try_reserve(s.len()).map_err(|_| std::fmt::Error)?;
+                        self.0.push_str(s);
+                        Ok(())
+                    }
+                }
+                let mut text = Buffer(String::new());
+                text.0.try_reserve_exact(24).map_err(|_| oom())?;
                 for arg in args {
                     let value = match arg {
                         Self::Literal(v) => v,
                         Self::Slot(i) => &row[*i],
                         _ => {
                             if let Some(n) = arg.bigint(row) {
-                                write!(text, "{n}").unwrap();
+                                write!(text, "{n}").map_err(|_| oom())?;
                                 continue;
                             }
-                            &arg.eval(row)?
+                            &arg.eval_with_oom(row, oom)?
                         }
                     };
                     match value {
                         Value::Null => {}
-                        Value::Text(s) => text.push_str(s),
-                        v => write!(text, "{v}").unwrap(),
+                        Value::Text(s) => text.write_str(s).map_err(|_| oom())?,
+                        v => write!(text, "{v}").map_err(|_| oom())?,
                     }
                 }
-                Ok(Value::Text(text))
+                Ok(Value::Text(text.0))
             }
             Self::Case(case) => case.eval(row),
             Self::Coalesce(args, ty) => {

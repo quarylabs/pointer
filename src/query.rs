@@ -2068,16 +2068,7 @@ impl Catalog {
                 }
             }
         }
-        let project = |row: &[Value]| -> Result<super::Row> {
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(exprs.len())
-                .map_err(|_| "not enough memory for projection")?;
-            for expr in &exprs {
-                values.push(expr.eval(row)?);
-            }
-            Ok(values)
-        };
+        let project = |row: &[Value]| scan::project_row(&exprs, row, &mut scan::projection_error);
         let hidden = qualify.as_ref().map_or(0, |q| q.windows.len());
         if let Some(q) = &mut qualify {
             if windows.is_empty() && q.windows.is_empty() {
@@ -2179,9 +2170,13 @@ impl Catalog {
                     _ => None,
                 })
                 .collect();
+            out.rows
+                .try_reserve_exact(input.len())
+                .map_err(|_| scan::projection_error())?;
             out.rows.resize_with(input.len(), Vec::new);
             self.threads.for_rows(&mut out.rows, |offset, chunk| {
                 let mut written = 0;
+                let mut error = scan::projection_error();
                 scan::scan(
                     &input[offset..offset + chunk.len()],
                     filter.as_ref(),
@@ -2191,7 +2186,8 @@ impl Catalog {
                             selected,
                             slots.as_deref(),
                             &mut chunk[written..end],
-                            &project,
+                            &exprs,
+                            &mut error,
                         )?;
                         written = end;
                         Ok(())
@@ -2206,6 +2202,7 @@ impl Catalog {
         if group.is_none() && aggregates.is_empty() {
             out.rows = rows.into_owned();
             self.threads.for_rows(&mut out.rows, |_, chunk| {
+                let mut error = scan::projection_error();
                 for row in chunk {
                     if let Some(x) = &filter
                         && !x.matches_filter(row, true)?
@@ -2213,7 +2210,7 @@ impl Catalog {
                         // A projection always has at least one column.
                         *row = Vec::new();
                     } else {
-                        *row = project(row)?;
+                        *row = scan::project_row(&exprs, row, &mut || std::mem::take(&mut error))?;
                     }
                 }
                 Ok(())
