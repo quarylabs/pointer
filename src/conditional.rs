@@ -151,7 +151,7 @@ impl Parser {
             return Err("expected two arguments to ifnull".into());
         }
         for (index, inputs) in pending {
-            super::membership::Input::prune_coalesce(&mut self.inputs[inputs], &args, index);
+            super::membership::Input::prune_coalesce(&mut self.inputs, inputs, &args, index);
         }
         Ok(Expr::Coalesce(args, Type::Null))
     }
