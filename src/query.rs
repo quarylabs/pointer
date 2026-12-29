@@ -1551,13 +1551,17 @@ impl Query {
 struct Inputs {
     unsigned: bool,
     bignum: bool,
-    decimal: bool,
+    decimal: Option<Type>,
+    floating: bool,
 }
 impl Inputs {
     fn include(&mut self, ty: Type) {
         self.unsigned |= ty.unsigned();
         self.bignum |= ty == Type::BigNum;
-        self.decimal |= matches!(ty, Type::Decimal(..));
+        if matches!(ty, Type::Decimal(..)) {
+            self.decimal = Some(ty);
+        }
+        self.floating |= matches!(ty, Type::Float | Type::Double);
     }
 }
 
@@ -1578,7 +1582,9 @@ fn coerce_input_rows(
             || inputs.is_some_and(|columns| {
                 matches!(ty, Type::BigNum | Type::Decimal(..))
                     || (ty == Type::Double
-                        && (columns[i].unsigned || columns[i].bignum || columns[i].decimal))
+                        && (columns[i].unsigned
+                            || columns[i].bignum
+                            || columns[i].decimal.is_some()))
             })
         {
             for row in rows.iter_mut() {
@@ -2005,13 +2011,19 @@ impl Catalog {
         // Parentheses preserve branch aliases for an enclosing ORDER BY.
         branches.extend(grouped_aliases);
         if union || (has_values && !q.membership) {
-            if !inserting
-                && types
-                    .iter()
-                    .zip(&inputs)
-                    .any(|(&ty, input)| input.bignum && ty == Type::Mixed)
-            {
-                return Err("incompatible BIGNUM column types".into());
+            for (ty, input) in types.iter_mut().zip(&inputs) {
+                if !inserting && input.bignum && *ty == Type::Mixed {
+                    return Err("incompatible BIGNUM column types".into());
+                }
+                // Direct inserts sort the original values before the destination cast.
+                // A signed/UHUGEINT pair alone can infer DOUBLE without any floats.
+                if inserting && *ty == Type::Double && !input.floating {
+                    if input.bignum {
+                        *ty = Type::BigNum;
+                    } else if let Some(decimal) = input.decimal {
+                        *ty = decimal.common(Type::UHugeInt);
+                    }
+                }
             }
             // Direct inserts avoid intermediate DOUBLE, DECIMAL and BIGNUM casts.
             coerce_input_rows(

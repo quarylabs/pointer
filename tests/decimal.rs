@@ -239,3 +239,23 @@ fn decimal_between_uses_float_bounds_at_single_precision() {
         ["false", "true"]
     );
 }
+
+#[test]
+fn direct_insert_sorts_exact_keys_before_destination_cast() {
+    let source = "values (-1),(9007199254740992::uhugeint),(9007199254740993.0)";
+    let mut db = Session::default();
+    db.execute(&format!(
+        "create table d(x decimal(40,1)); insert into d {source} order by 1 desc limit 1"
+    ))
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select x from d").unwrap().rows[0][0].to_string(),
+        "9007199254740993.0"
+    );
+    assert_eq!(
+        row(&format!(
+            "select typeof(x), x from ({source}) v(x) order by x desc limit 1"
+        )),
+        ["DOUBLE", "9007199254740992.0"]
+    );
+}
