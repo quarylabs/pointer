@@ -117,6 +117,28 @@ fn aggregates_repeat_on_original_rows_and_ignore_null_arguments() {
 }
 
 #[test]
+fn windows_share_wide_integer_reductions() {
+    check(
+        "select sum(v) over (), avg(v) over ()
+         from (values (9223372036854775807),(-9223372036854775806)) t(v)",
+        &["1,0.5", "1,0.5"],
+    );
+    check(
+        "select sum(v) over () from (values (9223372036854775807),(1)) t(v)",
+        &["9223372036854775808", "9223372036854775808"],
+    );
+}
+
+#[test]
+fn qualify_binds_hidden_extremum_as_text() {
+    check(
+        "select id from (values (1,'a'), (2,'z')) t(id,s)
+         qualify max(s) over () like 'z%' order by id",
+        &["1", "2"],
+    );
+}
+
+#[test]
 fn aggregates_see_filtered_rows_before_qualify_and_limit() {
     check(
         "select i, sum(i+1) over (partition by i%2, 1) as total,
@@ -156,6 +178,10 @@ fn reject_invalid_aggregate_windows_before_execution() {
         "select 1 from range(0) qualify min(missing) over () = 1",
         "select count(*) over (), sum(1)",
         "select count(*) over (order by 1)",
+        "select avg(1) over (order by 1)",
+        "select min(1) over (order by 1)",
+        "select sum(distinct 1) over ()",
+        "select product(1) over ()",
         "select sum(1) over (partition by 1 rows 1 preceding)",
         "select min(1) over (range between unbounded preceding and current row)",
         "select count(*) over (groups current row)",
@@ -171,6 +197,31 @@ fn window_extrema_widen_before_outer_arithmetic() {
         "select m + 1 from (select min(v) over () as m
            from (values (2147483647),(2147483648.0)) t(v)) s",
         &["2147483648.0", "2147483648.0"],
+    );
+}
+
+#[test]
+fn list_extrema_order_prefixes_and_null_elements() {
+    check(
+        "select min(xs) over (), max(xs) over ()
+         from (select regexp_extract_all(s, '(a)?b', 1) as xs
+               from (values ('abab'),('ab'),('b')) t(s)) lists limit 1",
+        &["[a],[NULL]"],
+    );
+}
+
+#[test]
+fn qualify_shares_list_extrema_until_filtering() {
+    let sql = format!(
+        "select max(regexp_extract_all(case when i=0 then '{}' end, '.')) over ()
+         from range(4000) t(i) qualify i=0",
+        "a".repeat(1024)
+    );
+    let result = Session::default().execute_one(&sql).unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0][0],
+        pointer::Value::TextList(vec![Some("a".into()); 1024])
     );
 }
 
@@ -194,6 +245,21 @@ fn qualify_shares_large_text_extrema_until_filtering() {
          from (values (1,1,'b'),(2,2,null),(3,1,'a'),(4,2,'c')) t(id,k,s)
          qualify lo = s and max(s) over (partition by k) >= lo",
         &["3,a", "4,c"],
+    );
+}
+
+#[test]
+fn ordered_wide_sum_and_whole_partition_average() {
+    check(
+        "select id, sum(v) over (order by k), avg(v) over ()
+         from (values (1,2,1),(2,1,2147483647),(3,2,2),(4,3,null)) t(id,k,v)
+         order by id",
+        &[
+            "1,2147483650,715827883.3333334",
+            "2,2147483647,715827883.3333334",
+            "3,2147483650,715827883.3333334",
+            "4,2147483650,715827883.3333334",
+        ],
     );
 }
 
@@ -359,17 +425,106 @@ fn prepared_qualify_rebinds_parameters_before_limited_table_sort() {
          prepare q as select i, rank() over (order by i) as r from t qualify r = ?",
     )
     .unwrap();
+    use pointer::Value::{BigInt, Int};
     for (sql, expected) in [
-        ("execute p(2)", vec![3]),
-        ("execute p(1)", vec![4]),
-        ("execute q(3)", vec![2, 3]),
+        ("execute p(2)", vec![BigInt(3)]),
+        ("execute p(1)", vec![BigInt(4)]),
+        ("execute q(3)", vec![BigInt(2), Int(3)]),
     ] {
-        assert_eq!(
-            db.execute_one(sql).unwrap().rows,
-            [expected
-                .into_iter()
-                .map(pointer::Value::Int)
-                .collect::<Vec<_>>()]
-        );
+        assert_eq!(db.execute_one(sql).unwrap().rows, [expected]);
     }
+}
+
+#[test]
+fn qualify_not_between_binds_alias_and_source_after_hidden_rank() {
+    check(
+        "select i, rank() over (order by i) as r from range(5) t(i)
+         qualify not (r between i and 3) and row_number() over (order by i desc) <= 3
+         order by i",
+        &["3,4", "4,5"],
+    );
+}
+
+#[test]
+fn window_aliases_bind_case_insensitively_and_keep_catalog_spelling() {
+    check(
+        "select total from (select sum(i) over () as Total from range(3) t(i)
+           qualify Total between 2 and 4) s limit 1",
+        &["3"],
+    );
+    let mut db = Session::default();
+    db.execute_one("create table w as select count(*) over () as RowCount")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("describe w").unwrap().rows[0][0].to_string(),
+        "RowCount"
+    );
+}
+
+#[test]
+fn derived_window_aliases_keep_declared_case_through_ctas() {
+    let mut db = Session::default();
+    db.execute_one("create table w as select * from (select row_number() over () as RowNum, count(*) over () as RowCount) t").unwrap();
+    let columns = db.execute_one("describe w").unwrap().rows;
+    assert_eq!(columns[0][0].to_string(), "RowNum");
+    assert_eq!(columns[1][0].to_string(), "RowCount");
+}
+
+#[test]
+fn update_from_uses_only_qualified_source_rows() {
+    use pointer::Value::Int;
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int, v int);
+         insert into t values (1,0),(2,0);
+         update t set v=s.n from (
+             select k,n from (values (1,4),(1,9),(2,7)) src(k,n)
+             qualify row_number() over (partition by k order by n desc) = 1
+         ) s where t.id=s.k",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select id,v from t order by id")
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(9)], vec![Int(2), Int(7)]]
+    );
+}
+
+#[test]
+fn qualify_disjunction_binds_regex_alias_after_hidden_rank() {
+    check(
+        "select s as label from (values ('a'), ('b'), ('c')) t(s)
+         qualify row_number() over (order by s) = 1 or regexp_matches(label, '^c')
+         order by label",
+        &["a", "c"],
+    );
+}
+
+#[test]
+fn qualify_like_binds_source_after_hidden_rank() {
+    check(
+        "select cast(s as int) as n from (values ('1'), ('bad'), ('3')) t(s)
+         qualify (row_number() over () = 1 and n > 0) or s like '3'",
+        &["1", "3"],
+    );
+}
+
+#[test]
+fn qualify_ilike_binds_aliases_in_all_operands() {
+    check(
+        "select s as label, 'a!_%' as pat, '!' as esc
+         from (values ('A_b'), ('abc'), (null)) t(s)
+         qualify row_number() over () > 0 and label ilike alias.pat escape esc",
+        &["A_b,a!_%,!"],
+    );
+}
+
+#[test]
+fn qualify_disjunction_skips_alias_behind_false_guard() {
+    check(
+        "select cast(s as int) as n from (values ('1'), ('bad'), ('3')) t(s)
+         qualify (row_number() over () = 1 and n > 0) or s = '3'",
+        &["1", "3"],
+    );
 }
