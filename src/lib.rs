@@ -585,8 +585,12 @@ impl Expr {
                 if matches!(function, StructFn::Subscript)
                     && !matches!(args[0].ty(columns), Type::Struct(_))
                 {
-                    let ty = ListFn::Extract.bind(args, columns)?;
-                    *self = Self::ListCall(ListFn::Extract, std::mem::take(args), ty);
+                    let op = match args[0].ty(columns) {
+                        Type::Map(_) => ListFn::MapLookup,
+                        _ => ListFn::Extract,
+                    };
+                    let ty = op.bind(args, columns)?;
+                    *self = Self::ListCall(op, std::mem::take(args), ty);
                 } else {
                     *ty = function.bind(args, columns)?;
                 }
