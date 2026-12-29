@@ -5,6 +5,7 @@ mod mutation;
 mod reduction;
 mod storage;
 mod window;
+use super::prepared::InputType;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, Returning, StoredTable};
@@ -280,13 +281,16 @@ impl Query {
 // that RETURNING can reuse values bound at PREPARE.
 #[derive(Default)]
 pub(super) struct SourceSignature {
-    types: Vec<(String, usize, Option<Type>)>,
+    types: Vec<(String, usize, Option<InputType>)>,
     rebind: bool,
     occurrences: usize,
 }
 
 impl SourceSignature {
-    pub(super) fn reusable(self, tokens: &[Token]) -> Option<Vec<(String, usize, Option<Type>)>> {
+    pub(super) fn reusable(
+        self,
+        tokens: &[Token],
+    ) -> Option<Vec<(String, usize, Option<InputType>)>> {
         // A slot can also occur outside the expressions we inferred (e.g. WHERE).
         let total = tokens
             .iter()
@@ -305,11 +309,11 @@ struct SourceParameters {
     index: usize,
     rebind: bool,
     occurrences: usize,
-    types: HashMap<SlotId, (usize, Option<Type>)>,
+    types: HashMap<SlotId, (usize, Option<InputType>)>,
 }
 
 impl SourceParameters {
-    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<Type>) {
+    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<InputType>) {
         self.occurrences += 1;
         self.rebind |= self
             .types
@@ -362,8 +366,8 @@ impl SourceParameters {
         let (_, ty) = self
             .types
             .entry(Arc::as_ptr(slot))
-            .or_insert((self.index, Some(common)));
-        self.rebind |= *ty != Some(common);
+            .or_insert((self.index, Some(InputType::Native(common))));
+        self.rebind |= *ty != Some(InputType::Native(common));
         Some(())
     }
 
@@ -373,7 +377,7 @@ impl SourceParameters {
             Expr::In(predicate) => predicate.infer_parameters(self)?,
             Expr::Cast(inner, ty) => {
                 if let Expr::Parameter(slot) = inner.as_ref() {
-                    self.bind(slot, Some(*ty));
+                    self.bind(slot, Some(InputType::Native(*ty)));
                 } else {
                     self.infer(inner)?;
                 }
@@ -384,7 +388,7 @@ impl SourceParameters {
                 args.iter()
                     .map(|expr| (expr, super::conditional::BranchRole::Result)),
             )?,
-            Expr::Literal(value) => value.ty(),
+            Expr::Literal(value) | Expr::Decimal(value, ..) => value.ty(),
             Expr::Neg(x) | Expr::Abs(x) => self.infer(x)?,
             Expr::NullIf(left, right) => {
                 // DuckDB expands the left argument twice.
@@ -395,7 +399,9 @@ impl SourceParameters {
                     if matches!(ty, Type::Null | Type::Mixed) {
                         return None;
                     }
-                    self.bind(slot, Some(ty));
+                    let input = InputType::of(left, ty);
+                    self.rebind |= input.is_none();
+                    self.bind(slot, input);
                 } else {
                     self.infer(right)?;
                 }

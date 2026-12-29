@@ -114,9 +114,9 @@ impl Parser {
             if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
                 && !matches!(rest.first(), Some(Token::DoubleColon))
             {
-                let value = Value::number(&format!("-{n}"))?;
+                let value = Expr::number(&format!("-{n}"))?;
                 self.tokens.next();
-                Expr::Literal(value)
+                value
             } else {
                 Expr::Neg(Box::new(self.expr(7, depth + 1)?))
             }
@@ -178,7 +178,7 @@ impl Parser {
         } else {
             match self.tokens.next() {
                 Some(Token::Placeholder(key)) => self.placeholder(&key)?,
-                Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
+                Some(Token::Number(n, false)) => Expr::number(&n)?,
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
@@ -322,6 +322,7 @@ enum Expr {
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
+    Decimal(Value, usize, usize),
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
@@ -335,6 +336,21 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
+    fn number(text: &str) -> Result<Self> {
+        let value = Value::number(text)?;
+        let unsigned = text.trim_start_matches('-');
+        if let Some((whole, fraction)) = unsigned.split_once('.')
+            && !unsigned.contains(['e', 'E'])
+        {
+            return Ok(Self::Decimal(
+                value,
+                whole.len() + fraction.len(),
+                fraction.len(),
+            ));
+        }
+        Ok(Self::Literal(value))
+    }
+
     fn depends_only_on(&self, slot: usize) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
@@ -344,7 +360,11 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => *i == slot,
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::Decimal(..)
+            | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
@@ -435,7 +455,7 @@ impl Expr {
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
-            Self::Literal(v) => v.ty(),
+            Self::Literal(v) | Self::Decimal(v, ..) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
@@ -560,7 +580,7 @@ impl Expr {
                 let mut text = String::with_capacity(24);
                 for arg in args {
                     let value = match arg {
-                        Self::Literal(v) => v,
+                        Self::Literal(v) | Self::Decimal(v, ..) => v,
                         Self::Slot(i) => &row[*i],
                         _ => {
                             if let Some(n) = arg.bigint(row) {
@@ -605,7 +625,7 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
-            Self::Literal(v) => Ok(v.clone()),
+            Self::Literal(v) | Self::Decimal(v, ..) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),

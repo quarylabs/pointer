@@ -114,7 +114,7 @@ impl Parser {
 
 fn constant_group(expr: &Expr) -> bool {
     match expr {
-        Expr::Literal(_) => true,
+        Expr::Literal(_) | Expr::Decimal(..) => true,
         Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => constant_group(x),
         Expr::Binary(l, _, r) => constant_group(l) && constant_group(r),
         _ => false,

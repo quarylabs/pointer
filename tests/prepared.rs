@@ -348,6 +348,33 @@ fn repeated_source_parameters_force_returning_to_rebind() {
 }
 
 #[test]
+fn nullif_reuses_returning_only_for_matching_literal_types() {
+    for (left, matching, different) in [
+        ("1.0", "3.0", "3::double"),
+        ("-1.0", "3.0", "30.0"),
+        ("1.00", "3.00", "3.0"),
+        ("1.0::double", "3::double", "3.0"),
+        ("1.0::double", "3e0", "3.0 + 2"),
+        ("1e0", "3::double", "3.0"),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i double);
+             prepare p as insert into t values (nullif({left}, $1)) returning getvariable('x');
+             set variable x=7"
+        ))
+        .unwrap();
+        for (arg, expected) in [(different, Int(7)), (matching, Null)] {
+            assert_eq!(
+                db.execute_one(&format!("execute p({arg})")).unwrap().rows,
+                [[expected]],
+                "{left}, {arg}"
+            );
+        }
+    }
+}
+
+#[test]
 fn conditional_source_parameters_bind_in_expression_order() {
     for (source, integer, bigint) in [
         ("case when true then $1 else $1::int end", Null, Int(7)),
