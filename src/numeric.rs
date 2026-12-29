@@ -96,6 +96,7 @@ impl NumericFn {
                 continue;
             }
             let valid = match self {
+                Self::IsNan if t == Type::BigNum => true,
                 Self::Binom | Self::Factorial => t.integer() && t.common(Type::Int) == Type::Int,
                 Self::BitCount | Self::Gcd | Self::Lcm => t.integer() && t != Type::UHugeInt,
                 _ => t.integer() || matches!(t, Type::Float | Type::Double | Type::Decimal(..)),

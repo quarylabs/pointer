@@ -45,18 +45,24 @@ impl Cosine {
             if !child.integer()
                 && !matches!(
                     child,
-                    Type::Null | Type::Decimal(..) | Type::Float | Type::Double
+                    Type::Null | Type::Decimal(..) | Type::BigNum | Type::Float | Type::Double
                 )
             {
                 return Err(format!("{name}: expected numeric elements").into());
             }
         }
-        let ty = if children.contains(&Type::Double) {
-            Type::Double
-        } else if children.contains(&Type::Float) {
-            Type::Float
-        } else if fixed && !types.contains(&Type::Null) {
+        if fixed
+            && !types.contains(&Type::Null)
+            && !children.contains(&Type::Float)
+            && !children.contains(&Type::Double)
+        {
             return Err(format!("{name}: Arguments must be arrays of FLOAT or DOUBLE").into());
+        }
+        let ty = if children.contains(&Type::Float)
+            && !children.contains(&Type::Double)
+            && !children.contains(&Type::BigNum)
+        {
+            Type::Float
         } else {
             Type::Double
         };
