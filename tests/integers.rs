@@ -406,3 +406,14 @@ fn mixed_union_keeps_distinct_integers_until_the_destination_cast() {
         ]
     );
 }
+
+#[test]
+fn folding_preserves_column_default_sql() {
+    let mut db = Session::default();
+    db.execute_one("create table t(b boolean default (1+2=3))")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("describe t").unwrap().rows[0][4],
+        Text("((1 + 2) = 3)".into())
+    );
+}

@@ -202,11 +202,13 @@ impl Parser {
 pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Option<String>)> {
     match expr {
         Some(mut x) => {
+            // Binding can fold comparisons; retain the defining SQL for DESCRIBE.
+            let sql = x.default_sql();
             x.bind(&[], &[])?;
             let value = x.eval(&[])?;
             // Validate now, but preserve the constant if the column later changes type.
             value.clone().cast(ty)?;
-            Ok((value, Some(x.default_sql()?)))
+            Ok((value, Some(sql?)))
         }
         None => Ok((Value::Null, None)),
     }
