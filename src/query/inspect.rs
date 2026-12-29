@@ -196,7 +196,13 @@ impl Expr {
                 }
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
-            Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
+            Self::Cast(x, ty, display) => {
+                let name = match display {
+                    Some(name) => name.clone(),
+                    None => ty.sql_name()?,
+                };
+                format!("CAST({} AS {name})", x.default_sql()?)
+            }
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
             Self::Or(l, r) => format!("({} OR {})", l.default_sql()?, r.default_sql()?),

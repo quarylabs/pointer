@@ -60,7 +60,10 @@ bracketed lists ignore NULL elements and an empty list or subquery never matches
 even for a NULL probe. Subqueries are materialized once per enclosing query
 or UPDATE/DELETE. Correlated and multi-column membership are unsupported.
 CONCAT accepts one or more arguments and skips NULLs, returning an empty string if all are NULL.
-Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
+Text types (VARCHAR, TEXT, STRING, NVARCHAR, BPCHAR and CHAR/CHARACTER variants)
+accept an optional signed BIGINT length in declarations and casts. As in DuckDB,
+the length neither truncates nor pads values, and DESCRIBE reports VARCHAR.
+Text supports LIKE and ILIKE, their NOT forms,
 and optional ESCAPE. Patterns match the entire value: `_` consumes one
 Unicode scalar, `%` any sequence. ESCAPE takes one byte or an empty string
 to disable escaping (the default). ILIKE uses simple lowercase, not collation.

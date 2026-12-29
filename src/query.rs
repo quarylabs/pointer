@@ -2121,14 +2121,19 @@ impl Catalog {
                 }
                 Item::Expression(mut x, alias) => {
                     out.names
-                        .push(
-                            alias
-                                .map(|a| a.to_ascii_lowercase())
-                                .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
-                                    _ => format!("expr{}", exprs.len()),
-                                }),
-                        );
+                        .push(alias.map(|a| a.to_ascii_lowercase()).unwrap_or_else(|| {
+                            match &x {
+                                Expr::Column(_, n) => n.clone(),
+                                Expr::Cast(input, _, Some(name)) => match input.as_ref() {
+                                    Expr::Column(Some(t), n) => format!("CAST({t}.{n} AS {name})"),
+                                    Expr::Column(None, n) => format!("CAST({n} AS {name})"),
+                                    _ => x
+                                        .default_sql()
+                                        .unwrap_or_else(|_| format!("expr{}", exprs.len())),
+                                },
+                                _ => format!("expr{}", exprs.len()),
+                            }
+                        }));
                     x.bind(&names, &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
