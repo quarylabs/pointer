@@ -246,3 +246,19 @@ fn carriage_return_ends_line_comment_before_nested_comment() {
         );
     }
 }
+
+#[test]
+fn backticks_end_words_and_shield_comment_markers() {
+    let sql = "select 1 AS`a/*b*/`, 2 AS`c/*`";
+    let out = Session::default().execute_one(sql).unwrap();
+    assert_eq!(out.names, ["a/*b*/", "c/*"]);
+    check(
+        "select 1 AS`a/*b*/`",
+        &[
+            (0, "KEYWORD", "select"),
+            (7, "NUMBER_LITERAL", "1"),
+            (9, "KEYWORD", "AS"),
+            (11, "IDENTIFIER", "`a/*b*/`"),
+        ],
+    );
+}
