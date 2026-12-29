@@ -70,7 +70,11 @@ outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. USING matches all listed keys by equality and emits each key once
 in its left position for * and bare references (right value for RIGHT,
 coalesced for FULL). Qualified columns and table.* retain both inputs.
-No lateral references, hash joins or filter pushdown.
+Integer range and generate_series arguments can reference earlier rows in comma
+products and the left input of CROSS, INNER and LEFT joins, with optional
+LATERAL. The product cap counts all generated candidates before ON filtering.
+Only CROSS joins may follow a correlated comma source in the same join chain.
+No other lateral references, hash joins or filter pushdown.
 
 String filters support NOT, regexp_matches (search) and regexp_full_match.
 regexp_extract returns one capture (default 0, constant index 0–9);

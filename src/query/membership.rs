@@ -212,7 +212,7 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn depends_only_on(&self, slot: usize) -> bool {
+    pub(crate) fn depends_only_on(&self, slot: Option<usize>) -> bool {
         self.probe.depends_only_on(slot)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,

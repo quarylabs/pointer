@@ -1,0 +1,104 @@
+use pointer::{Session, Value::*};
+
+#[test]
+fn comma_series_binds_previous_columns() {
+    let out = Session::default()
+        .execute_one("SELECT * FROM (SELECT 1 UNION ALL SELECT 0 UNION ALL SELECT 2) AS _(x), generate_series(1, x) AS __(y) ORDER BY x, y")
+        .unwrap();
+    assert_eq!(out.names, ["x", "y"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), BigInt(1)],
+            vec![Int(2), BigInt(1)],
+            vec![Int(2), BigInt(2)],
+        ]
+    );
+}
+
+#[test]
+fn chained_series_bind_expressions_and_preserve_duplicates() {
+    let out = Session::default()
+        .execute_one(
+            "select t.x, r.*, generate_series from (values (2,-2),(2,-2),(null,-1)) t(x,s)
+         cross join lateral range(t.x+1,0,s) r(y), generate_series(2,y) order by all",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["x", "y", "generate_series"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(2), BigInt(3), BigInt(2)],
+            vec![Int(2), BigInt(3), BigInt(2)],
+            vec![Int(2), BigInt(3), BigInt(3)],
+            vec![Int(2), BigInt(3), BigInt(3)],
+        ]
+    );
+}
+
+#[test]
+fn left_lateral_pads_empty_null_and_filtered_inputs() {
+    let out = Session::default()
+        .execute_one(
+            "select * from (values (0),(1),(2),(null)) t(n)
+            left join range(n) r(i) on i=1 order by n",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(0), Null],
+            vec![Int(1), Null],
+            vec![Int(2), BigInt(1)],
+            vec![Null, Null]
+        ]
+    );
+}
+
+#[test]
+fn inner_join_filters_generated_rows() {
+    let out = Session::default()
+        .execute_one(
+            "select t.x, s.y from range(3) t(x) join generate_series(x,4) s(y) on y=x+2 order by x",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![BigInt(0), BigInt(2)],
+            vec![BigInt(1), BigInt(3)],
+            vec![BigInt(2), BigInt(4)],
+        ]
+    );
+}
+
+#[test]
+fn lateral_binding_and_limits_apply_before_filtering() {
+    for sql in [
+        "from range(0) r(i), range(missing)",
+        "from range(0) r(i), range(i, 'x')",
+        "from range(2) a(i), range(2) b(i), range(i)",
+        "from range(2) a(i) right join range(i) on true",
+        "from range(2) a(i) full join range(i) on true",
+        "from range(2) a(i) semi join range(i) on true",
+        "from range(2) a(i), generate_series(1,3,i)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+    for (sql, reason) in [
+        (
+            "from range(2) a(i), range(i) r(x,y)",
+            "too many column aliases",
+        ),
+        (
+            "from range(1) a(i), generate_series(i,1000000) limit 1",
+            "range limit",
+        ),
+        (
+            "from range(2) a(i) join range(i,i+500001) on false limit 1",
+            "cross product limit",
+        ),
+    ] {
+        assert_eq!(Session::default().execute_one(sql).unwrap_err(), reason);
+    }
+}
