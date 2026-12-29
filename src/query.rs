@@ -1766,12 +1766,14 @@ impl Catalog {
             }
             Statement::Mutate(name, change) => return self.mutate(name, change),
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let slots = self
+                let target = self
                     .tables
                     .get(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?
-                    .insert_slots(columns)?;
-                let data = self.query_for_destination(q, true)?.data;
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                let data = self
+                    .query_for_destination(q, Some(&target.table.types), slots.as_deref())?
+                    .data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1807,10 +1809,16 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, false)
+        self.query_for_destination(q, None, None)
     }
 
-    fn query_for_destination(&self, mut q: Query, inserting: bool) -> Result<Table> {
+    fn query_for_destination(
+        &self,
+        mut q: Query,
+        destination: Option<&[Type]>,
+        slots: Option<&[usize]>,
+    ) -> Result<Table> {
+        let inserting = destination.is_some();
         let limit = q
             .limit
             .take()
@@ -1864,6 +1872,7 @@ impl Catalog {
         // Use declared types, not the rows surviving LIMIT or a filter.
         #[derive(Default)]
         struct Inputs {
+            boolean: bool,
             unsigned: bool,
             bignum: bool,
             decimal: Option<Type>,
@@ -1871,6 +1880,7 @@ impl Catalog {
         }
         impl Inputs {
             fn include(&mut self, ty: Type) {
+                self.boolean |= ty == Type::Bool;
                 self.unsigned |= ty.unsigned();
                 self.bignum |= ty == Type::BigNum;
                 if matches!(ty, Type::Decimal(..)) {
@@ -2025,13 +2035,23 @@ impl Catalog {
                         _ => {}
                     }
                 }
+                let ordered_boolean =
+                    input.boolean && types[i].integer() && !union && !q.order.is_empty();
+                if ordered_boolean && let Some(destination) = destination {
+                    let slot = match slots {
+                        Some(slots) => *slots.get(i).ok_or("wrong insert width")?,
+                        None => i,
+                    };
+                    types[i] = destination.get(slot).ok_or("wrong insert width")?.clone();
+                }
                 let ty = types[i].clone();
-                if ((!inserting || union)
-                    && (ty.integer()
-                        || matches!(
-                            ty,
-                            Type::Date | Type::Timestamp | Type::List(..) | Type::Struct(_)
-                        )))
+                if ordered_boolean
+                    || ((!inserting || union)
+                        && (ty.integer()
+                            || matches!(
+                                ty,
+                                Type::Date | Type::Timestamp | Type::List(..) | Type::Struct(_)
+                            )))
                     || (!inserting && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!inserting
                         && ty == Type::Double
