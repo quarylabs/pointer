@@ -4,22 +4,40 @@ use crate::ListFn;
 #[derive(Clone)]
 pub(crate) struct Formats {
     patterns: Vec<Vec<Item>>,
+    format_sql: String,
     tolerant: bool,
 }
 
 impl Formats {
     pub(super) fn new(format: Expr, tolerant: bool) -> Result<Self> {
-        let patterns = match format {
+        let patterns = match &format {
             Expr::Literal(Value::Null) => Vec::new(),
             Expr::ListCall(ListFn::Pack, items, _) => {
                 if items.is_empty() {
                     return Err("strptime requires at least one format".into());
                 }
-                items.into_iter().map(compile).collect::<Result<_>>()?
+                items.iter().map(compile).collect::<Result<_>>()?
             }
             other => vec![compile(other)?],
         };
-        Ok(Self { patterns, tolerant })
+        Ok(Self {
+            patterns,
+            format_sql: format.default_sql()?,
+            tolerant,
+        })
+    }
+
+    pub(crate) fn default_sql(&self, input: &Expr) -> Result<String> {
+        let name = if self.tolerant {
+            "try_strptime"
+        } else {
+            "strptime"
+        };
+        Ok(format!(
+            "{name}({}, {})",
+            input.default_sql()?,
+            self.format_sql
+        ))
     }
 
     pub(crate) fn eval(&self, input: Value) -> Result<Value> {
@@ -59,7 +77,7 @@ enum Item {
     Field(char),
 }
 
-fn compile(expr: Expr) -> Result<Vec<Item>> {
+fn compile(expr: &Expr) -> Result<Vec<Item>> {
     let Expr::Literal(Value::Text(pattern)) = expr else {
         return Err("strptime requires a constant VARCHAR format or list of formats".into());
     };

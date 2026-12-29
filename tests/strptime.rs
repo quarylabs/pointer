@@ -7,6 +7,32 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn parses_visible_aliases() {
+    assert_eq!(
+        row(
+            "select '2024' as y qualify row_number() over () = 1 and strptime(y, '%Y') is not null"
+        ),
+        ["2024"]
+    );
+}
+
+#[test]
+fn preserves_defaults_after_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute_one(
+        "create table events(id int,
+        ts timestamp default strptime('2024''060', ['%x', '%Y''%j']),
+        missing timestamp default try_strptime('bad', '%Y'))",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute_one("insert into events(id) values (1)").unwrap();
+    let out = db.execute_one("select ts, missing from events").unwrap();
+    assert_eq!(out.rows[0][0].to_string(), "2024-02-29 00:00:00");
+    assert_eq!(out.rows[0][1].to_string(), "NULL");
+}
+
+#[test]
 fn parses_dates_clocks_names_and_literals() {
     assert_eq!(
         row(

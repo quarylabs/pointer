@@ -166,3 +166,31 @@ fn ordered_insert_uses_promoted_keys_without_rounding_stored_values() {
         "9007199254740993.0"
     );
 }
+
+#[test]
+fn distinct_decimal_aggregates_use_promoted_scale() {
+    assert_eq!(
+        row("select count(distinct x), min(distinct x), max(distinct x),
+             sum(distinct x), product(distinct x)
+             from (values (2), (2.0), (3), (null)) t(x)"),
+        ["2", "2.0", "3.0", "5.0", "6.0"]
+    );
+    assert_eq!(
+        row("select sum(distinct case when x=1 then 1.20 else 1.2 end) from range(3) t(x)"),
+        ["1.20"]
+    );
+}
+
+#[test]
+fn described_defaults_preserve_decimal_literal_precision() {
+    let mut db = Session::default();
+    db.execute_one("create table t(x decimal default decimal_division(1, 3.), y decimal default 002.30, z decimal default .5)").unwrap();
+    let columns = db.execute_one("describe t").unwrap();
+    let defaults = columns
+        .rows
+        .iter()
+        .map(|r| r[4].to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(defaults, ["decimal_division(1, 3.)", "002.30", ".5"]);
+    assert_eq!(row(&format!("select {}", defaults[0])), ["0.333333"]);
+}
