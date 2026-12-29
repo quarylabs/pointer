@@ -760,7 +760,7 @@ fn float_division_distinguishes_decimal_literals_from_double() {
     let out = db
         .execute_one(
             "select 2e38::float / 0.1, 2e38::float / 0.1::double, 2e38::float / 1e-1,
-                1::float / -0.3, 0.1 / 3::float, 1.0 / 2.0",
+                1::float / -0.3, 0.1 / 3::float, 1.0 / 2.0, 2e38::float / -(0.1)",
         )
         .unwrap();
     let finite = Real(f64::from(2e38_f32) / 0.1);
@@ -773,6 +773,7 @@ fn float_division_distinguishes_decimal_literals_from_double() {
             Float(1. / -0.3),
             Float(0.1 / 3.),
             Real(0.5),
+            Float(f32::NEG_INFINITY),
         ]]
     );
 }

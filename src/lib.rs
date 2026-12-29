@@ -344,7 +344,9 @@ impl Expr {
 
     fn bind_division_operand(&mut self, other: &Self, columns: &[Type]) {
         // Fixed-point literals can bind to FLOAT; exponent literals and DOUBLE casts cannot.
-        if let Self::DecimalLiteral(n) = self
+        if let Self::Neg(inner) = self {
+            inner.bind_division_operand(other, columns);
+        } else if let Self::DecimalLiteral(n) = self
             && other.ty(columns) == Type::Float
         {
             *self = Self::Cast(Box::new(Self::Literal(Value::Real(*n))), Type::Float);
