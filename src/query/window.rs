@@ -1,4 +1,6 @@
-use super::{Aggregate, Expr, Item, Parser, Result, SortKey, Token, Type, Value};
+use super::{
+    Aggregate, AggregateKind, Expr, Item, Parser, Reduction, Result, SortKey, Token, Type, Value,
+};
 use crate::Row;
 use std::cmp::Ordering;
 
@@ -10,8 +12,58 @@ pub(super) struct PartitionValues {
 }
 
 pub(crate) struct Qualify {
-    predicates: Vec<(Expr, Vec<usize>)>,
+    predicate: Predicate,
     pub(super) windows: Vec<Window>,
+}
+
+// Keep alias evaluation behind the same short-circuit as matches_filter.
+enum Predicate {
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Leaf(Expr, Vec<usize>),
+}
+
+impl Predicate {
+    fn new(expr: Expr) -> Self {
+        match expr {
+            Expr::And(l, r) => Self::And(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
+            Expr::Or(l, r) => Self::Or(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
+            expr => Self::Leaf(expr, vec![]),
+        }
+    }
+
+    fn bind(
+        &mut self,
+        names: &[crate::Binding],
+        aliases: &mut [super::SelectAlias],
+        offset: usize,
+        input_width: usize,
+        columns: &[crate::Type],
+    ) -> Result<()> {
+        match self {
+            Self::And(l, r) | Self::Or(l, r) => {
+                l.bind(names, aliases, offset, input_width, columns)?;
+                r.bind(names, aliases, offset, input_width, columns)
+            }
+            Self::Leaf(expr, slots) => {
+                expr.bind_scope(names, aliases, offset, input_width, columns)?;
+                for alias in aliases {
+                    if std::mem::take(&mut alias.used) {
+                        slots.push(alias.slot);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn matches(&self, eval: &mut impl FnMut(&Expr, &[usize]) -> Result<bool>) -> Result<bool> {
+        match self {
+            Self::And(l, r) => Ok(l.matches(eval)? && r.matches(eval)?),
+            Self::Or(l, r) => Ok(l.matches(eval)? || r.matches(eval)?),
+            Self::Leaf(expr, slots) => eval(expr, slots),
+        }
+    }
 }
 
 impl Parser {
@@ -22,19 +74,8 @@ impl Parser {
         self.qualify_windows = Some(Vec::new());
         let predicate = self.expr(0, 0)?;
         let windows = self.qualify_windows.take().unwrap();
-        // Keep alias evaluation behind the same short-circuit as matches_filter.
-        fn split(expr: Expr, predicates: &mut Vec<(Expr, Vec<usize>)>) {
-            if let Expr::And(left, right) = expr {
-                split(*left, predicates);
-                split(*right, predicates);
-            } else {
-                predicates.push((expr, vec![]));
-            }
-        }
-        let mut predicates = vec![];
-        split(predicate, &mut predicates);
         Ok(Some(Box::new(Qualify {
-            predicates,
+            predicate: Predicate::new(predicate),
             windows,
         })))
     }
@@ -57,22 +98,19 @@ impl Parser {
 impl Qualify {
     pub(super) fn bind(
         &mut self,
-        names: &[(Option<String>, String)],
-        columns: &[Type],
+        names: &[crate::Binding],
         aliases: &mut [super::SelectAlias],
+        columns: &[crate::Type],
+        types: &[crate::Type],
     ) -> Result<()> {
+        let mut scope = Vec::new();
         for window in &mut self.windows {
-            window.bind(names, columns)?;
+            scope.push(window.bind(names, columns)?);
         }
-        for (predicate, slots) in &mut self.predicates {
-            predicate.bind_scope(names, aliases, self.windows.len())?;
-            for alias in aliases.iter_mut() {
-                if std::mem::take(&mut alias.used) {
-                    slots.push(alias.slot);
-                }
-            }
-        }
-        Ok(())
+        scope.extend_from_slice(columns);
+        scope.extend_from_slice(types);
+        self.predicate
+            .bind(names, aliases, self.windows.len(), columns.len(), &scope)
     }
 
     pub(super) fn filter(
@@ -87,7 +125,7 @@ impl Qualify {
         // Predicate slots: unprojected windows, source columns, then SELECT aliases.
         let mut scope = Vec::new();
         let mut kept = 0;
-        'rows: for (i, row) in input.iter().enumerate() {
+        for (i, row) in input.iter().enumerate() {
             scope.clear();
             scope.extend(output[i].drain(exprs.len()..));
             scope.extend_from_slice(row);
@@ -101,15 +139,15 @@ impl Qualify {
                 };
                 scope[target] = column.values[column.partition_of[i]].clone();
             }
-            for (predicate, slots) in &self.predicates {
+            if !self.predicate.matches(&mut |predicate, slots| {
                 for &slot in slots {
                     if !window_slots.contains(&slot) {
                         scope[offset + slot] = exprs[slot].eval(row)?;
                     }
                 }
-                if !predicate.matches_filter(&scope)? {
-                    continue 'rows;
-                }
+                predicate.matches_filter(&scope, false)
+            })? {
+                continue;
             }
             let mut values = project(row)?;
             for &slot in window_slots {
@@ -132,7 +170,6 @@ enum Ranking {
 enum Function {
     Ranking(Ranking),
     Aggregate(Aggregate),
-    Average(Expr),
 }
 
 pub(crate) struct Window {
@@ -149,9 +186,7 @@ impl Parser {
         };
         if !self.keyword("over") {
             return match function {
-                Function::Aggregate(agg) if !matches!(agg, Aggregate::Max(_)) => {
-                    Ok(Some(Item::Aggregate(agg, self.alias()?)))
-                }
+                Function::Aggregate(agg) => Ok(Some(Item::Aggregate(agg, self.alias()?))),
                 _ => Err("expected OVER".into()),
             };
         }
@@ -166,23 +201,8 @@ impl Parser {
             Function::Ranking(Ranking::Rank)
         } else if self.function("dense_rank") {
             Function::Ranking(Ranking::DenseRank)
-        } else if self.function("count") {
-            let arg = if self.eat(Token::Mul) || self.peek() == &Token::RParen {
-                None
-            } else {
-                Some(self.expr(0, 0)?)
-            };
-            Function::Aggregate(Aggregate::Count(arg))
-        } else if self.function("sum") {
-            Function::Aggregate(Aggregate::Sum(self.expr(0, 0)?))
-        } else if self.function("min") {
-            Function::Aggregate(Aggregate::Min(self.expr(0, 0)?))
-        } else if self.function("max") {
-            Function::Aggregate(Aggregate::Max(self.expr(0, 0)?))
-        } else if self.function("avg") {
-            Function::Average(self.expr(0, 0)?)
         } else {
-            return Ok(None);
+            return Ok(self.aggregate()?.map(Function::Aggregate));
         };
         self.expect(Token::RParen)?;
         Ok(Some(function))
@@ -194,6 +214,19 @@ impl Parser {
     }
 
     fn window_spec(&mut self, function: Function) -> Result<Window> {
+        if let Function::Aggregate(agg) = &function
+            && (agg.distinct
+                || !matches!(
+                    agg.kind,
+                    AggregateKind::Count
+                        | AggregateKind::Sum
+                        | AggregateKind::Min
+                        | AggregateKind::Max
+                        | AggregateKind::Reduce(Reduction::Avg { .. })
+                ))
+        {
+            return Err("unsupported window aggregate".into());
+        }
         self.expect(Token::LParen)?;
         let mut keys = vec![];
         if self.keyword("partition") {
@@ -202,7 +235,7 @@ impl Parser {
                 keys.push(SortKey {
                     column: self.expr(0, 0)?,
                     descending: false,
-                    nulls_first: false,
+                    null_order: super::NullPlacement::Explicit(false),
                 });
                 if !self.eat(Token::Comma) {
                     break;
@@ -236,22 +269,14 @@ impl Parser {
 }
 
 impl Window {
-    pub(super) fn bind(
-        &mut self,
-        names: &[(Option<String>, String)],
-        columns: &[Type],
-    ) -> Result<Type> {
+    pub(super) fn bind(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<Type> {
         for key in &mut self.keys {
-            key.column.bind(names)?;
+            key.column.bind(names, columns)?;
         }
         self.result_type = match &mut self.function {
-            Function::Aggregate(agg) => agg.bind(names, columns)?,
-            Function::Average(x) => {
-                x.bind(names)?;
-                match x.ty(columns) {
-                    Type::Int | Type::Float | Type::Double | Type::Null => Type::Double,
-                    _ => return Err("expected number in AVG".into()),
-                }
+            Function::Aggregate(agg) => {
+                agg.arg.bind(names, columns)?;
+                agg.bind_type(agg.arg.ty(columns))?
             }
             _ => Type::Int,
         };
@@ -259,10 +284,11 @@ impl Window {
     }
 
     pub(super) fn apply(
-        self,
+        mut self,
         rows: &[&Row],
         output: &mut [Row],
         slot: usize,
+        columns: &[Type],
         deferred: Option<&mut Vec<PartitionValues>>,
     ) -> Result<()> {
         // Evaluate keys once, after WHERE. Validate before infallible sorting.
@@ -276,13 +302,14 @@ impl Window {
             for value in values.iter().filter(|v| **v != Value::Null) {
                 value.compare(sample.get_or_insert(value))?;
             }
-            keys.push((key, values));
+            let ty = key.column.ty(columns);
+            keys.push((key, values, ty));
         }
 
         let compare = |a: usize, b: usize, count: usize| {
             keys.iter()
                 .take(count)
-                .map(|(key, values)| key.compare(&values[a], &values[b]))
+                .map(|(key, values, ty)| key.compare_as(&values[a], &values[b], *ty))
                 .find(|ord| !ord.is_eq())
                 .unwrap_or(Ordering::Equal)
         };
@@ -299,35 +326,25 @@ impl Window {
                 });
                 columns.last_mut().unwrap()
             });
-        for partition in indices.chunk_by(|&a, &b| compare(a, b, self.partition_len).is_eq()) {
-            let value = match &self.function {
+        for (group, partition) in indices
+            .chunk_by(|&a, &b| compare(a, b, self.partition_len).is_eq())
+            .enumerate()
+        {
+            let value = match &mut self.function {
                 Function::Aggregate(agg) => {
                     let mut state = agg.initial();
                     for &i in partition {
-                        agg.update(&mut state, rows[i], self.result_type)?;
+                        let value = agg.arg.eval(rows[i])?;
+                        if value != Value::Null {
+                            agg.update(&mut state, value, self.result_type, rows[i], group)?;
+                        }
                     }
-                    if matches!(agg, Aggregate::Min(_) | Aggregate::Max(_))
-                        && self.result_type == Type::Double
-                    {
+                    if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
+                        super::reduction::average(state, counts, group)
+                    } else if self.result_type == Type::Double {
                         state.cast(Type::Double)?
                     } else {
                         state
-                    }
-                }
-                Function::Average(x) => {
-                    let mut sum = 0.0;
-                    let mut count = 0;
-                    for &i in partition {
-                        let value = x.eval(rows[i])?;
-                        if value != Value::Null {
-                            sum += value.real()?;
-                            count += 1;
-                        }
-                    }
-                    if count == 0 {
-                        Value::Null
-                    } else {
-                        Value::Real(sum / f64::from(count))
                     }
                 }
                 Function::Ranking(kind) => {
