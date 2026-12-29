@@ -18,6 +18,16 @@ impl Type {
     pub fn integer(&self) -> bool {
         matches!(self, Self::Int | Self::BigInt | Self::HugeInt)
     }
+    pub(crate) fn check_ordering(&self, other: &Self) -> Result<()> {
+        if matches!((self, other), (Self::Enum(_), t) | (t, Self::Enum(_))
+            if t.integer() || matches!(t, Self::Float | Self::Double | Self::Bool))
+        {
+            return Err(
+                "ordering an enum and a number or boolean requires an explicit cast".into(),
+            );
+        }
+        Ok(())
+    }
     pub fn common(self, other: Self) -> Self {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,

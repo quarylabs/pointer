@@ -429,11 +429,14 @@ impl Expr {
                 }
             }
             Self::Between(args) => {
-                let mut common = Type::Null;
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
-                    common = common.common(x.ty(columns));
                 }
+                let [value, lower, upper] = args.each_ref().map(|x| x.ty(columns));
+                value.check_ordering(&lower)?;
+                value.check_ordering(&upper)?;
+                lower.check_ordering(&upper)?;
+                let common = value.common(lower).common(upper);
                 // Both bounds must compare in the same domain.
                 if common == Type::Text {
                     for x in args.iter_mut() {
@@ -443,6 +446,11 @@ impl Expr {
                         }
                     }
                 }
+            }
+            Self::Binary(l, Token::Lt | Token::Gt | Token::LtEq | Token::GtEq, r) => {
+                l.bind_scope(names, aliases, offset, input_width, columns)?;
+                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                l.ty(columns).check_ordering(&r.ty(columns))?;
             }
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;

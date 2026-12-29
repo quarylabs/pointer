@@ -272,6 +272,36 @@ fn between_uses_one_domain_for_both_bounds() {
 }
 
 #[test]
+fn ordering_numbers_against_enums_requires_an_explicit_cast() {
+    let mut db = Session::default();
+    db.execute("create type e as enum ('2','1'); create table t(v e)")
+        .unwrap();
+    for sql in [
+        "select '1'::e < 2",
+        "select 2 > '1'::e",
+        "select NULL::e <= 1::double",
+        "select v >= 0 from t",
+        "select '1'::e < true",
+        "select '1'::e between 0 and 2",
+        "select '1'::e between '0' and 2",
+        "select 1 between '0' and '2'::e",
+    ] {
+        assert!(
+            db.execute_one(sql).unwrap_err().contains("explicit cast"),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        cells(
+            &mut db,
+            "select '1'::e = 1, '1'::e <> 2, '1'::e::integer < 2,
+            '1'::e::integer between 0 and 2, '1'::e < '2'::e"
+        ),
+        ["true", "true", "true", "true", "false"]
+    );
+}
+
+#[test]
 fn scalar_membership_coerces_enum_labels_regardless_of_candidate_order() {
     let mut db = Session::default();
     db.execute_one("create type e as enum ('01','03')").unwrap();
