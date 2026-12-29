@@ -124,9 +124,9 @@ impl Parser {
             let length = self.text_length()?;
             self.eat(Token::Comma);
             self.expect(Token::RParen)?;
-            name = format!("{name}({length})");
+            return Ok((ty, Some(format!("{name}({length})"))));
         }
-        Ok((ty, Some(name)))
+        Ok((ty, None))
     }
     fn text_length(&mut self) -> Result<String> {
         let mut negative = false;

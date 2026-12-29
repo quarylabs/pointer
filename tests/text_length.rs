@@ -99,3 +99,12 @@ fn cast_labels_bind_case_insensitively_without_colliding_in_storage() {
         .unwrap_err();
     assert!(err.contains("duplicate column"));
 }
+
+#[test]
+fn bare_text_casts_keep_existing_projection_names() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("select expr0 from (select 1::text)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![text("1")]]);
+}
