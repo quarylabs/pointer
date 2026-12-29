@@ -29,6 +29,7 @@ pub(super) struct Select {
     alias: Option<String>,
     aliases: Vec<String>,
     width: usize,
+    derived: bool,
 }
 
 impl Scan {
@@ -36,6 +37,7 @@ impl Scan {
         match source.relation {
             Relation::Derived(q) if Select::supported(&q) => {
                 let mut select = Select::prepare(catalog, q)?;
+                select.derived = true;
                 select.alias = source.alias;
                 select.aliases = source.columns;
                 select.fold(catalog.schema_only)
@@ -124,6 +126,7 @@ impl Select {
             alias: None,
             aliases: vec![],
             width: 0,
+            derived: false,
         })
     }
 
@@ -263,6 +266,9 @@ impl Select {
             if rows.len() < self.limit {
                 rows.push(values);
             }
+        }
+        if self.derived {
+            crate::query::promote_wide_doubles(&self.schema.columns, &mut rows)?;
         }
         let mut output = self.schema.clone();
         output.rows = Cow::Owned(rows);

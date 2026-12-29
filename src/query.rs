@@ -802,18 +802,22 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
     Ok(Table::range(kind, rows))
 }
 
-impl Table {
-    fn promote_wide_doubles(&mut self) -> Result<()> {
-        for (i, &ty) in self.types.iter().enumerate() {
-            if ty == Type::Double {
-                for row in &mut self.data.rows {
-                    if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
-                        row[i] = row[i].clone().cast(ty)?;
-                    }
+fn promote_wide_doubles(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
+    for (i, &ty) in types.iter().enumerate() {
+        if ty == Type::Double {
+            for row in rows.iter_mut() {
+                if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
+                    row[i] = row[i].clone().cast(ty)?;
                 }
             }
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+impl Table {
+    fn promote_wide_doubles(&mut self) -> Result<()> {
+        promote_wide_doubles(&self.types, &mut self.data.rows)
     }
 
     fn range(kind: RangeKind, rows: Vec<super::Row>) -> Self {

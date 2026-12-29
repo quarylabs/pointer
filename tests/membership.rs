@@ -476,3 +476,15 @@ fn mixed_case_derived_alias_shadows_outer_column() {
         .unwrap();
     assert_eq!(result.rows, [vec![Bool(false)]]);
 }
+
+#[test]
+fn derived_membership_promotes_wide_doubles_before_parent_casts() {
+    let result = Session::default()
+        .execute_one(
+            "select 9007199254740993 in (select x::bigint from
+             (select t.i + 9007199254740992 as x) d)
+         from (values (1),(2::double)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(false)], vec![Bool(false)]]);
+}
