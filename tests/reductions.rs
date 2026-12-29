@@ -55,6 +55,18 @@ fn cartesian_reductions_preserve_empty_inputs_and_wide_sums() {
 fn cartesian_fallback_keeps_binding_and_materialization_limits() {
     let mut db = Session::default();
     assert_eq!(
+        db.execute_one("select sum(i) from range(4) a(i) join range(2) b(j) on i=j")
+            .unwrap()
+            .rows,
+        [vec![HugeInt(1)]]
+    );
+    assert_eq!(
+        db.execute_one("select n+1 from (select count(*) as n from range(2), range(3)) t")
+            .unwrap()
+            .rows,
+        [vec![BigInt(7)]]
+    );
+    assert_eq!(
         db.execute_one("select sum(i), sum(i+j) from range(2) a(i), range(3) b(j)")
             .unwrap()
             .rows,
@@ -68,7 +80,7 @@ fn cartesian_fallback_keeps_binding_and_materialization_limits() {
         "select sum(i+j) from range(1001) a(i), range(1000) b(j)",
         "select sum(i) from range(1001) a(i), range(1000) b(j) where j=1",
         "select sum(i) from range(1001) a(i), range(1000) b(j) group by j",
-        "select sum(i) from range(1001) a(i) join range(1000) b(j) on i=j",
+        "select sum(i) from range(1001) a(i) join range(1000) b(j) on i>j",
     ] {
         assert!(
             db.execute_one(sql)
