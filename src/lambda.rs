@@ -22,14 +22,21 @@ pub(super) struct ListLambda {
 impl Parser {
     // The leading expression needs lambda scope before we consume FOR.
     pub(super) fn is_comprehension(&self) -> bool {
+        let tokens = self.tokens.as_slice();
         let mut nesting = 0;
-        for (i, token) in self.tokens.as_slice().iter().enumerate() {
+        for (i, token) in tokens.iter().enumerate() {
             match token {
                 Token::LBracket | Token::LParen => nesting += 1,
                 Token::RBracket | Token::RParen if nesting == 0 => break,
                 Token::RBracket | Token::RParen => nesting -= 1,
                 Token::Comma if nesting == 0 => break,
-                _ if nesting == 0 && self.at_keyword(i, "for") => return true,
+                _ if nesting == 0
+                    && i > 0
+                    && tokens[i - 1] != Token::Period
+                    && self.at_keyword(i, "for") =>
+                {
+                    return true;
+                }
                 _ => {}
             }
         }

@@ -33,6 +33,10 @@ fn comprehension_maps_typed_lists_and_keeps_original_positions() {
 #[test]
 fn comprehension_scopes_captures_and_nested_lists() {
     assert_eq!(
+        row(r#"select [t.for], [t.for+x for x in [1]] from (values (1)) t("for")"#),
+        ["[1]", "[2]"]
+    );
+    assert_eq!(
         row("select [[x+y for y in [1,2] if y<=x] for x in [1,2]],
              [x for x in [x*2 for x in [1,2,3]] if x>2],
              [x+t.x+i for x,i in xs if x>lo], [x+1 for x in [1,2]][2],
