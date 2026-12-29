@@ -155,6 +155,10 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
+        } else if self.function("error") {
+            let message = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Error(Box::new(message))
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -324,6 +328,7 @@ enum Expr {
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
+    Error(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -348,6 +353,7 @@ impl Expr {
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)
             }
+            Self::Error(message) => message.depends_only_on(slot),
             Self::In(p) => p.depends_only_on(slot),
             Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
@@ -380,6 +386,12 @@ impl Expr {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 *ty = conditional::result_type(args.iter(), columns)?;
+            }
+            Self::Error(message) => {
+                message.bind_scope(names, aliases, offset, input_width, columns)?;
+                if !matches!(message.ty(columns), Type::Text | Type::Null) {
+                    return Err("error() requires a VARCHAR message".into());
+                }
             }
             Self::Regex(call) => {
                 call.bind_pattern()?;
@@ -430,6 +442,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
+            Self::Error(_) => Type::Null,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
@@ -578,6 +591,11 @@ impl Expr {
                 Ok(Value::Text(text))
             }
             Self::Case(case) => case.eval(row),
+            Self::Error(message) => match message.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Text(text) => Err(format!("Invalid Input Error: {text}")),
+                _ => Err("error() requires a VARCHAR message".into()),
+            },
             Self::Coalesce(args, ty) => {
                 for arg in args {
                     let value = arg.eval(row)?;
