@@ -1,6 +1,29 @@
 use pointer::{Session, Value::Int};
 
 #[test]
+fn single_quoted_relation_and_column_aliases() {
+    let mut db = Session::default();
+    db.execute("create table integers(i int); insert into integers values (1)")
+        .unwrap();
+    for sql in [
+        "select t.k from integers as 't'('k')",
+        "select t.k from integers t('k')",
+        "select t.i from integers as 'T'",
+        r#"select "a'b".k from (values (0, 1)) as 'A''B'(j, 'K')"#,
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(1)]], "{sql}");
+    }
+    for sql in [
+        "select * from 'integers'",
+        "select * from integers 't'",
+        "select * from integers as ''",
+        "update integers as 't' set i = t.i",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn implicit_table_aliases_accept_nonreserved_keywords() {
     let mut db = Session::default();
     for alias in ["days", "HOURS", "Format", "timestamp", "rows", "abs"] {
