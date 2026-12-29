@@ -176,7 +176,13 @@ pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
     {
         return left;
     }
-    match (left, expr.ty(&[])) {
+    typed_input(left, expr.ty(&[]))
+}
+
+// Unlike UNION and scalar tuples, typed inputs do not widen BOOLEAN to floats.
+fn typed_input(left: Type, right: Type) -> Type {
+    use Type::*;
+    match (left, right) {
         (Bool, Float | Double) | (Float | Double, Bool) => Mixed,
         (a, b) => input_type(a, b),
     }
@@ -200,11 +206,15 @@ fn input_type(left: Type, right: Type) -> Type {
 }
 
 fn comparison_type(left: Type, right: Type) -> Result<Type> {
+    comparison_with(left, right, typed_input)
+}
+
+fn comparison_with(left: Type, right: Type, common: fn(Type, Type) -> Type) -> Result<Type> {
     use Type::*;
     let ty = match (left, right) {
         (Null, t) | (t, Null) => t,
         (Text, t) | (t, Text) => t,
-        (a, b) => input_type(a, b),
+        (a, b) => common(a, b),
     };
     if ty == Mixed {
         return Err("incompatible IN types".into());
@@ -217,7 +227,7 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
         Value::Bool(b) if ty.integer() || matches!(ty, Type::Float | Type::Double) => {
             Value::Int(i32::from(b)).cast(ty)
         }
-        Value::Text(s) if ty == Type::Bool => match s.trim().to_ascii_lowercase().as_str() {
+        Value::Text(s) if ty == Type::Bool => match s.to_ascii_lowercase().as_str() {
             "true" | "t" | "yes" | "y" | "1" => Ok(Value::Bool(true)),
             "false" | "f" | "no" | "n" | "0" => Ok(Value::Bool(false)),
             _ => Err("invalid boolean cast".into()),
@@ -308,7 +318,7 @@ impl Predicate {
             Candidates::Expressions(xs) => {
                 for x in xs {
                     bind(x)?;
-                    ty = comparison_type(ty, x.ty(columns))?;
+                    ty = comparison_with(ty, x.ty(columns), input_type)?;
                 }
             }
         }
@@ -507,7 +517,6 @@ impl Prepared {
         outer: &[crate::Binding],
         types: &[Type],
         offset: usize,
-        visible: usize,
     ) -> Result<Expr> {
         let (names, columns, probe) = match self {
             Self::Constant(expr) => return Ok(expr.clone()),
@@ -517,28 +526,24 @@ impl Prepared {
                 probe,
             } => (names, columns, probe),
         };
-        // Bare names and table aliases shadow independently. Keep every slot
+        // Bare names and qualified names shadow independently. Keep every slot
         // in row order even when its name is hidden by a nearer scope.
         let mut scope = names.clone();
-        // QUALIFY reserves the leading slots for unprojected window ranks.
-        scope.resize_with(scope.len() + offset, || crate::Binding {
-            table: None,
-            name: String::new(),
-            bare: false,
-        });
-        for (i, mut b) in outer.iter().cloned().enumerate() {
-            b.bare &= i < visible;
-            if names.iter().any(|local| local.name == b.name && local.bare) {
-                b.bare = false;
+        // QUALIFY reserves leading slots for unprojected window ranks.
+        for mut b in outer.iter().cloned() {
+            if names
+                .iter()
+                .any(|local| local.name == b.name && local.visible.is_some())
+            {
+                b.visible = None;
             }
-            // A qualified scalar reference can fall back to an outer column
-            // when the inner alias exists but lacks that column.
-            if names.iter().any(|local| {
-                local.table == b.table && (probe.scalar_type.is_none() || local.name == b.name)
-            }) {
+            if names
+                .iter()
+                .any(|local| local.table == b.table && local.name == b.name)
+            {
                 b.table = None;
             }
-            scope.push(b);
+            scope.push(b.offset(columns.len() + offset));
         }
         let mut columns = columns.clone();
         columns.extend_from_slice(types);
