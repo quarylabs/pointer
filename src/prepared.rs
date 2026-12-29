@@ -63,16 +63,30 @@ impl InputType {
             Expr::Literal(value) => Self::Native(value.ty()),
             Expr::Cast(_, ty) => Self::Native(*ty),
             Expr::Neg(x) | Expr::Abs(x) | Expr::NullIf(x, _) => Self::of(x, runtime),
-            Expr::Case(case) if runtime == Type::Double => {
+            Expr::Case(case) if matches!(runtime, Type::Double | Type::Mixed) => {
                 Self::branches(case.source_expressions().filter_map(|(expr, role)| {
                     (role == super::conditional::BranchRole::Result).then_some(expr)
                 }))
             }
-            Expr::Coalesce(args, _) if runtime == Type::Double => Self::branches(args.iter()),
-            Expr::Binary(l, op @ (Token::Plus | Token::Minus | Token::Mul | Token::Mod), r)
-                if runtime == Type::Double =>
-            {
-                Self::of(l, runtime).combine(Self::of(r, runtime), Some(op))
+            Expr::Coalesce(args, _) if matches!(runtime, Type::Double | Type::Mixed) => {
+                Self::branches(args.iter())
+            }
+            Expr::Variable(slot) | Expr::Parameter(slot) => {
+                Self::Native(slot.get().map_or(runtime, |v| v.0))
+            }
+            Expr::Binary(l, op, r) => {
+                if matches!(
+                    op,
+                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
+                ) {
+                    return Self::Native(Type::Bool);
+                }
+                let left = Self::of(l, Type::Mixed);
+                let right = Self::of(r, Type::Mixed);
+                if [left, right].contains(&Self::Native(Type::Mixed)) {
+                    return Self::Native(runtime);
+                }
+                left.combine(right, Some(op))
             }
             _ => Self::Native(runtime),
         }
@@ -97,6 +111,13 @@ impl InputType {
     pub(super) fn combine(self, other: Self, op: Option<&Token>) -> Self {
         use InputType::*;
         match (self, other) {
+            (Native(Type::Double), _) | (_, Native(Type::Double)) => Native(Type::Double),
+            (Native(Type::Float), _) | (_, Native(Type::Float)) => Native(Type::Float),
+            _ if matches!(op, Some(Token::Div)) => Native(Type::Double),
+            (Decimal(..), _) | (_, Decimal(..)) if matches!(op, Some(Token::DuckIntDiv)) => {
+                Native(Type::Double)
+            }
+            (Native(Type::Null), Native(Type::Null)) if op.is_some() => Native(Type::BigInt),
             (Native(Type::Null), Decimal(..)) | (Decimal(..), Native(Type::Null))
                 if op.is_some() =>
             {
