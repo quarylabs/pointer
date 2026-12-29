@@ -15,6 +15,7 @@ pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
 }
 
 pub(crate) enum Reduction {
+    QuantileCont(super::quantile::Quantile),
     Avg {
         counts: Vec<usize>,
         sum_type: Type,
@@ -143,6 +144,16 @@ impl Parser {
                 counts: vec![],
                 sum_type: Type::Double,
             }
+        } else if self.function("quantile_cont") {
+            let arg = self.expr(0, 0)?;
+            self.expect(Token::Comma)?;
+            let fraction = self.expr(0, 0)?.eval_constant()?.real()?;
+            self.expect(Token::RParen)?;
+            let quantile = super::quantile::Quantile::new(fraction)?;
+            return Ok(Some(Aggregate::reduction(
+                arg,
+                Reduction::QuantileCont(quantile),
+            )));
         } else if self.function("first") || self.function("arbitrary") {
             return self.positional(Endpoint::First);
         } else if self.function("last") {
@@ -204,6 +215,7 @@ impl Parser {
 impl Reduction {
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
+            Self::QuantileCont(quantile) => quantile.bind(input),
             Self::Avg { sum_type, .. } => {
                 *sum_type = match input {
                     Type::Decimal(..) => input,
@@ -251,6 +263,7 @@ impl Reduction {
                 }
             }
             _ if value == Value::Null => (),
+            Self::QuantileCont(quantile) => quantile.push(value, group)?,
             Self::Avg { counts, sum_type } => {
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);

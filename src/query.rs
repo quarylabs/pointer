@@ -2,6 +2,7 @@ mod constraint;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
+mod quantile;
 mod reduction;
 mod storage;
 mod window;
@@ -2518,6 +2519,12 @@ impl Catalog {
                         return Err(super::Error::Overflow("Overflow in SUM of DECIMAL".into()));
                     }
                 }
+            }
+            if let AggregateKind::Reduce(Reduction::QuantileCont(mut quantile)) = agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    row[i] = quantile.finish(group);
+                }
+                continue;
             }
             if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
                 for (group, row) in out.rows.iter_mut().enumerate() {
