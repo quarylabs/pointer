@@ -397,3 +397,22 @@ fn conditional_source_parameters_bind_in_expression_order() {
         set variable x=7").unwrap();
     assert_eq!(db.execute_one("execute p(true)").unwrap().rows, [[Null]]);
 }
+
+#[test]
+fn returning_rebinds_when_a_source_parameter_is_also_in_the_filter() {
+    for (filter, expected) in [("$1 > 0", Int(7)), ("$1::int > 0", Int(7)), ("true", Null)] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i int);
+            prepare p as insert into t select case when true then $1 else 3 end
+                where {filter} returning getvariable('x');
+            set variable x=7"
+        ))
+        .unwrap();
+        assert_eq!(
+            db.execute_one("execute p(3)").unwrap().rows,
+            [[expected]],
+            "{filter}"
+        );
+    }
+}

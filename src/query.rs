@@ -250,6 +250,7 @@ impl Query {
         Some(SourceSignature {
             types,
             rebind: binder.rebind,
+            occurrences: binder.occurrences,
         })
     }
 }
@@ -260,11 +261,17 @@ impl Query {
 pub(super) struct SourceSignature {
     types: Vec<(String, usize, Option<Type>)>,
     rebind: bool,
+    occurrences: usize,
 }
 
 impl SourceSignature {
-    pub(super) fn reusable(self) -> Option<Vec<(String, usize, Option<Type>)>> {
-        (!self.rebind).then_some(self.types)
+    pub(super) fn reusable(self, tokens: &[Token]) -> Option<Vec<(String, usize, Option<Type>)>> {
+        // A slot can also occur outside the expressions we inferred (e.g. WHERE).
+        let total = tokens
+            .iter()
+            .filter(|t| matches!(t, Token::Placeholder(_)))
+            .count();
+        (!self.rebind && total == self.occurrences).then_some(self.types)
     }
 }
 
@@ -276,11 +283,13 @@ type SlotId = *const std::sync::OnceLock<(Type, Value)>;
 struct SourceParameters {
     index: usize,
     rebind: bool,
+    occurrences: usize,
     types: HashMap<SlotId, (usize, Option<Type>)>,
 }
 
 impl SourceParameters {
     fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<Type>) {
+        self.occurrences += 1;
         self.rebind |= self
             .types
             .insert(Arc::as_ptr(slot), (self.index, ty))
@@ -300,6 +309,7 @@ impl SourceParameters {
             if role != BranchRole::Comparison
                 && let Expr::Parameter(slot) = expr
             {
+                self.occurrences += 1;
                 self.rebind |= self.types.contains_key(&Arc::as_ptr(slot));
                 pending.push((slot, role));
             } else {

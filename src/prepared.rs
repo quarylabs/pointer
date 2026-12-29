@@ -146,7 +146,7 @@ impl Parser {
                     {
                         source
                             .insert_parameter_types(&params.slots)
-                            .and_then(|signature| signature.reusable())
+                            .and_then(|signature| signature.reusable(&template.tokens))
                     } else {
                         None
                     };
