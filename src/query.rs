@@ -1454,14 +1454,22 @@ impl Query {
     }
 }
 
-// Ordinary queries defer floating casts to their destination. Subqueries
-// used by predicates need a common type before sorting or projecting.
-fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
+// Preserve exact integers until the destination cast unless a predicate or
+// a VALUES column with string literals needs a common type before sorting.
+fn coerce_input_rows(
+    types: &[Type],
+    rows: &mut [super::Row],
+    membership: bool,
+    numeric_strings: &[bool],
+) -> Result<()> {
     for (i, &ty) in types.iter().enumerate() {
         if membership && ty == Type::Mixed {
             return Err("incompatible IN input types".into());
         }
-        if membership || matches!(ty, Type::BigInt | Type::HugeInt) {
+        if membership
+            || numeric_strings.get(i) == Some(&true)
+            || matches!(ty, Type::BigInt | Type::HugeInt)
+        {
             for row in rows.iter_mut() {
                 if row[i].ty() != ty {
                     row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
@@ -1752,7 +1760,7 @@ impl Catalog {
         let mut grouped_aliases = vec![];
         let union = q.terms.len() > 1;
         let mut has_distinct = false;
-        let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
+        let standalone = !inserting && !union && !q.membership;
         for term in q.terms {
             let Table {
                 types: branch_types,
@@ -1763,35 +1771,54 @@ impl Catalog {
                 }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
-                Term::Values(rows) => {
+                Term::Values(mut rows) => {
                     let width = rows[0].len();
                     let mut types = vec![Type::Null; width];
+                    // Track the ordered type from the first row: a string can appear
+                    // after several numeric rows, or before the final widening.
+                    let mut ordered = vec![Type::Null; width];
+                    let mut numeric_strings = vec![false; width];
+                    for row in &mut rows {
+                        if row.len() != width {
+                            return Err("inconsistent VALUES width".into());
+                        }
+                        for (i, expr) in row.iter_mut().enumerate() {
+                            expr.bind(&[], &[])?;
+                            let next = expr.ty(&[]);
+                            if standalone {
+                                let numeric = |t: Type| {
+                                    t.integer() || matches!(t, Type::Float | Type::Double)
+                                };
+                                numeric_strings[i] |= (ordered[i] == Type::Text && numeric(next))
+                                    || (numeric(ordered[i]) && next == Type::Text);
+                            }
+                            if standalone || q.membership {
+                                ordered[i] = membership::values_type(ordered[i], next, expr);
+                            }
+                            if numeric_strings[i] && ordered[i] == Type::Mixed {
+                                return Err("incompatible VALUES input types".into());
+                            }
+                            types[i] = if q.membership || numeric_strings[i] {
+                                ordered[i]
+                            } else {
+                                types[i].common(next)
+                            };
+                        }
+                    }
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for mut row in rows {
-                        if row.len() != width {
-                            return Err("inconsistent VALUES width".into());
-                        }
-                        for expr in &mut row {
-                            expr.bind(&[], &[])?;
-                        }
-                        if !self.schema_only {
+                    if !self.schema_only && (!standalone || limit != Some(0)) {
+                        for row in rows {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
-                        for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = if q.membership {
-                                membership::values_type(*ty, &expr)
-                            } else {
-                                ty.common(expr.ty(&[]))
-                            };
-                        }
                     }
-                    // Resolve VALUES before UNION can widen the branch to VARCHAR.
-                    if q.membership {
-                        coerce_input_rows(&types, &mut data.rows, true)?;
+                    // Cast to the final width before sorting. Ordinary UNION combines
+                    // branch types first; IN resolves each branch independently.
+                    if !union || q.membership {
+                        coerce_input_rows(&types, &mut data.rows, q.membership, &numeric_strings)?;
                     }
                     Table { types, data }
                 }
@@ -1850,8 +1877,8 @@ impl Catalog {
         }
         // Parentheses preserve branch aliases for an enclosing ORDER BY.
         branches.extend(grouped_aliases);
-        if union || (has_values && !q.membership) {
-            coerce_input_rows(&types, &mut result.rows, q.membership)?;
+        if union {
+            coerce_input_rows(&types, &mut result.rows, q.membership, &[])?;
         }
         if !q.order.is_empty() {
             let compare = order_by(&q.order, &branches, &result.rows, &types)?;
