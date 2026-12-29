@@ -23,7 +23,7 @@ pub(crate) fn summarize(arg: &Expr, columns: &[Type], rows: &[Row]) -> Result<Ex
                 Ok(value) => stats.add(&value)?,
                 Err(error) => {
                     // Bind the schema but defer the fault for CASE, COALESCE and TYPEOF.
-                    let schema = Stats::new(&ty)?.finish(&ty, 0)?.ty();
+                    let schema = Stats::new(&ty)?.finish(&ty, None)?.ty();
                     return Ok(Expr::StructCall(
                         crate::StructFn::FailedStats(Box::new(error)),
                         vec![],
@@ -33,7 +33,10 @@ pub(crate) fn summarize(arg: &Expr, columns: &[Type], rows: &[Row]) -> Result<Ex
             }
         }
     }
-    Ok(Expr::Literal(stats.finish(&ty, keys.len())?))
+    // Empty and schema-only scans must still bind fields on direct columns.
+    let distinct = (matches!(arg, Expr::Slot(_)) && (rows.is_empty() || !keys.is_empty()))
+        .then_some(keys.len());
+    Ok(Expr::Literal(stats.finish(&ty, distinct)?))
 }
 
 // Only evaluate deterministic expressions while binding the projection.
@@ -111,12 +114,12 @@ impl Stats {
         Ok(())
     }
 
-    fn finish(self, ty: &Type, distinct: usize) -> Result<Value> {
+    fn finish(self, ty: &Type, distinct: Option<usize>) -> Result<Value> {
         let mut fields = vec![];
         if let Type::Struct(schema) = ty {
             let mut children = vec![];
             for ((name, child_ty), child) in schema.fields.iter().zip(self.children) {
-                children.push((name.clone(), child.finish(child_ty, 0)?));
+                children.push((name.clone(), child.finish(child_ty, None)?));
             }
             fields.push((
                 Some("child_stats".into()),
@@ -126,10 +129,10 @@ impl Stats {
             fields.push((Some("min".into()), bound(self.min)));
             fields.push((Some("max".into()), bound(self.max)));
         }
-        if let Some(shortest) = self.shortest {
+        if *ty == Type::Text {
             fields.push((Some("has_unicode".into()), Value::Bool(self.unicode)));
             for (key, n) in [
-                ("min_string_length", shortest),
+                ("min_string_length", self.shortest.unwrap_or_default()),
                 ("max_string_length", self.longest),
                 ("total_string_length", self.total),
             ] {
@@ -138,7 +141,7 @@ impl Stats {
         }
         fields.push((Some("has_null".into()), Value::Bool(self.null)));
         fields.push((Some("has_no_null".into()), Value::Bool(self.valid)));
-        if distinct > 0 {
+        if let Some(distinct) = distinct {
             fields.push((
                 Some("approx_unique".into()),
                 Value::UBigInt(distinct as u64),

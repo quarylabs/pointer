@@ -148,3 +148,21 @@ fn stats_are_projection_constants_not_aggregates() {
         assert!(db.execute_one(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn empty_scans_keep_column_statistics_fields() {
+    let mut db = Session::default();
+    db.execute("create table t(i int, v varchar); insert into t values (1, 'a')")
+        .unwrap();
+    let projection = "select stats(i).approx_unique, stats(v).max_string_length from t";
+    assert!(
+        db.execute_one(&format!("{projection} where i=8"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    let create = format!("create table if not exists summaries as {projection}");
+    db.execute_one(&create).unwrap();
+    db.execute_one(&create).unwrap();
+    assert_eq!(row(&mut db, "select * from summaries"), ["1", "1"]);
+}
