@@ -61,7 +61,9 @@ impl Postings {
     ) -> std::result::Result<(), std::collections::TryReserveError> {
         match self {
             Self::Hash(map) => {
-                map.try_reserve(1)?;
+                if map.len() == map.capacity() && !map.contains_key(&key) {
+                    map.try_reserve(1)?;
+                }
                 let list = map.entry(key).or_default();
                 list.try_reserve(1)?;
                 list.push(id);
@@ -717,15 +719,31 @@ mod art_tests {
     }
 
     #[test]
-    fn share_only_same_method_postings_after_restart() {
+    fn restart_preserves_art_and_exact_wide_keys() {
         let mut db = Session::default().load_temporary().unwrap();
+        db.execute(
+            "create table t(k bigint); insert into t values (9007199254740992),(9007199254740993);
+             create index a on t using art(k); create index h on t(k)",
+        )
+        .unwrap();
+        let mut db = db.restart().unwrap();
+        db.execute("drop index h").unwrap();
+        assert!(matches!(
+            *db.committed.lock().unwrap().tables["t"].indexes[0].postings,
+            Postings::Art(_)
+        ));
+        probe(&mut db, "k=9007199254740993", 1);
+    }
+
+    #[test]
+    fn share_only_same_method_postings() {
+        let mut db = Session::default();
         db.execute(
             "create table t(k int); create index h on t(k);
              create index a on t using art(k); create index b on t using art(k);
              insert into t values (1),(2); update t set k=1 where k=2",
         )
         .unwrap();
-        let mut db = db.restart().unwrap();
         {
             let catalog = db.committed.lock().unwrap();
             let indexes = &catalog.tables["t"].indexes;

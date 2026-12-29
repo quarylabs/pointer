@@ -108,9 +108,8 @@ impl Art {
         mut key: &[u8],
         id: u64,
     ) -> Result<(), std::collections::TryReserveError> {
-        // One split and one leaf at most, including the initial root.
-        self.nodes.try_reserve(2)?;
         if self.nodes.is_empty() {
+            self.nodes.try_reserve(1)?;
             self.nodes.push(Node::default());
         }
         let mut at = 0;
@@ -128,6 +127,7 @@ impl Art {
                 node.prefix = old.prefix[..shared].into();
                 old.prefix = old.prefix[shared + 1..].into();
                 let next = self.nodes.len();
+                self.nodes.try_reserve(1)?;
                 self.nodes.push(old);
                 self.nodes[at].children.insert(edge, next);
             }
@@ -141,6 +141,7 @@ impl Art {
                 key = rest;
             } else {
                 let next = self.nodes.len();
+                self.nodes.try_reserve(1)?;
                 self.nodes.push(Node {
                     prefix: rest.into(),
                     ids: vec![id],
