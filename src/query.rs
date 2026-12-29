@@ -2,6 +2,7 @@ mod constraint;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
+mod quantile;
 mod reduction;
 mod storage;
 mod window;
@@ -2527,6 +2528,13 @@ impl Catalog {
         match rows {
             Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
+        }
+        for (i, agg, _) in &mut aggregates {
+            if let AggregateKind::Reduce(Reduction::QuantileCont(quantile)) = &mut agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    row[*i] = quantile.finish(group);
+                }
+            }
         }
         for &(i, ref agg, _) in &aggregates {
             if matches!(agg.kind, AggregateKind::Sum) && matches!(types[i], Type::Decimal(..)) {
