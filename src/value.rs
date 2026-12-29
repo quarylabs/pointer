@@ -155,22 +155,15 @@ impl Value {
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
-        if t.integer() {
-            if let Some(n) = self.integer() {
-                return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
-            }
-            if let Self::Text(s) = &self {
-                let n = parse_integer(s.trim())?;
-                return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
-            }
+        if let Self::Text(s) = self {
+            return Self::cast_numeric_text(s, t);
         }
-        let n = match &self {
-            Self::Text(s) => s
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| "invalid numeric cast")?,
-            _ => self.real()?,
-        };
+        if t.integer()
+            && let Some(n) = self.integer()
+        {
+            return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
+        }
+        let n = self.real()?;
         let rounded = n.round_ties_even();
         match t {
             _ if t.integer() && (i128::MIN as f64..-(i128::MIN as f64)).contains(&rounded) => {
@@ -183,6 +176,44 @@ impl Value {
             Type::Double => Ok(Self::Real(n)),
             _ => Err("integer out of range".into()),
         }
+    }
+    fn cast_numeric_text(mut s: String, t: Type) -> Result<Self> {
+        if t.integer() {
+            let radix = match s.trim_ascii_start().as_bytes() {
+                [b'0', b'x' | b'X', ..] => 16,
+                [b'0', b'b' | b'B', ..] => 2,
+                _ => 10,
+            };
+            remove_digit_separators(&mut s, radix)?;
+            let n = if radix == 10 {
+                parse_integer(s.trim_ascii())?
+            } else {
+                let digits = &s.trim_ascii_start()[2..];
+                if digits.starts_with(['+', '-']) {
+                    return Err("invalid numeric cast".into());
+                }
+                i128::from_str_radix(digits, radix).map_err(|_| "invalid numeric cast")?
+            };
+            return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
+        }
+        if !matches!(t, Type::Float | Type::Double) {
+            return Err("invalid numeric cast".into());
+        }
+        if s.contains('_') {
+            let padding = float_separator_padding(&s);
+            remove_digit_separators(&mut s, 10)?;
+            if padding > 0 {
+                let end = s.find(['.', 'e', 'E']).unwrap_or(s.trim_ascii_end().len());
+                s.insert_str(end, &"0".repeat(padding));
+            }
+        }
+        let s = s.trim_ascii();
+        if t == Type::Float {
+            s.parse().map(Self::Float)
+        } else {
+            s.parse().map(Self::Real)
+        }
+        .map_err(|_| "invalid numeric cast".into())
     }
     pub(crate) fn unary(self, abs: bool) -> Result<Self> {
         if let Some(n) = self.integer() {
@@ -276,6 +307,38 @@ impl Value {
             _ => unreachable!(),
         }))
     }
+}
+
+// Pinned DuckDB fast_float counts the remaining whole-part bytes as
+// exponent positions after consuming 19 significant digits and a separator.
+fn float_separator_padding(s: &str) -> usize {
+    let mut significant = 0;
+    let mut padding = 0;
+    for b in s.trim_ascii_start().trim_start_matches(['+', '-']).bytes() {
+        match b {
+            b'_' if significant > 19 => padding += 1,
+            b'_' => (),
+            b'0' if significant == 0 => (),
+            b'0'..=b'9' => significant += 1,
+            _ => break,
+        }
+    }
+    padding
+}
+
+fn remove_digit_separators(s: &mut String, radix: u32) -> Result<()> {
+    if !s.contains('_') {
+        return Ok(());
+    }
+    let bytes = s.as_bytes();
+    let digit = |b: &u8| char::from(*b).is_digit(radix);
+    for (i, _) in s.match_indices('_') {
+        if i == 0 || !digit(&bytes[i - 1]) || !bytes.get(i + 1).is_some_and(digit) {
+            return Err("invalid numeric cast".into());
+        }
+    }
+    s.retain(|c| c != '_');
+    Ok(())
 }
 
 // Text rounds half away from zero. Shift the decimal point before rounding
