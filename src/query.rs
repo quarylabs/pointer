@@ -1257,7 +1257,7 @@ impl Parser {
             }
         }
         if terms.len() > 1 && self.inputs.len() != page_start {
-            return Err("Subquery in LIMIT/OFFSET not supported in set operation".into());
+            self.bind_error = Some("Subquery in LIMIT/OFFSET not supported in set operation");
         }
         self.query_depth = previous_depth;
         Ok(Query {

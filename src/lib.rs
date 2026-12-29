@@ -50,6 +50,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -716,7 +717,7 @@ impl Session {
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }
-            results.push(stmt);
+            results.push(parser.bind_error.take().map_or(stmt, Command::BindError));
         }
         Ok(results)
     }

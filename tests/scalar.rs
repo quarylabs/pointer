@@ -747,3 +747,25 @@ fn qualify_source_alias_after_wildcard_takes_precedence_over_rank() {
         assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)], [Int(2)]]);
     }
 }
+
+#[test]
+fn invalid_set_pagination_does_not_cancel_a_preceding_commit() {
+    for prefix in ["", "prepare p as "] {
+        for page in ["limit", "offset"] {
+            let mut db = Session::default();
+            let mut peer = db.connect();
+            db.execute("create table t(i int); begin; insert into t values(1)")
+                .unwrap();
+            let batch = format!("commit; {prefix}select 1 union all select 2 {page} (select 1)");
+            assert_eq!(
+                db.execute(&batch).unwrap_err(),
+                "Subquery in LIMIT/OFFSET not supported in set operation"
+            );
+            assert_eq!(
+                peer.execute_one("select * from t").unwrap().rows,
+                [[Int(1)]]
+            );
+            assert!(db.execute_one("execute p").is_err());
+        }
+    }
+}
