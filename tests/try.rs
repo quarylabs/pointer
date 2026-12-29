@@ -112,3 +112,25 @@ fn try_preserves_regex_binding_and_recovers_child_casts() {
         [vec![Null]]
     );
 }
+
+#[test]
+fn try_recovers_wide_integer_and_nested_predicate_failures() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select try(case when x::int > 0 then 1 else 2 end),
+                try(x::int::varchar like '2'), try(x::bigint + 1), try(x::hugeint)
+         from (values ('bad'), ('2'), ('9223372036854775807'), ('1e60')) t(x)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![Null, Null, Null, Null],
+            vec![Int(1), Bool(true), BigInt(3), HugeInt(2)],
+            vec![Null, Null, Null, HugeInt(i64::MAX.into())],
+            vec![Null, Null, Null, Null],
+        ]
+    );
+}
