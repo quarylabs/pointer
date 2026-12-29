@@ -1,6 +1,42 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn methods_bind_the_receiver_before_chaining() {
+    let result = Session::default()
+        .execute_one(
+            "select a.y.abs() + b.y.abs(), a.abs, s.lower().trim().replace('a','b').repeat('2')
+             from (values (-2, 7, ' A ')) a(y,abs,s), (values (-3)) b(y)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(5), Int(7), Text("bb".into())]]);
+}
+
+#[test]
+fn methods_preserve_nulls_and_trim_only_space_separators() {
+    let result = Session::default()
+        .execute_one(
+            "select trim('\u{a0}X\u{3000}'), (' \tX\n ').trim(), (null::varchar).trim().lower()",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![Text("X".into()), Text("\tX\n".into()), Null]]
+    );
+}
+
+#[test]
+fn methods_do_not_drop_qualifiers_or_extra_arguments() {
+    for sql in [
+        "select missing.y.abs() from (values (-2)) a(y)",
+        "select y.abs() from (values (-2)) a(y), (values (-3)) b(y)",
+        "select y.abs(1) from (values (-2)) a(y)",
+        "select y.nosuchfunc() from (values (-2)) a(y)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn text_calls_distinguish_merged_and_qualified_using_keys() {
     let result = Session::default()
         .execute_one(

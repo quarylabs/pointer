@@ -173,6 +173,7 @@ impl Expr {
                     TextFn::Lower => "lower",
                     TextFn::Repeat => "repeat",
                     TextFn::Replace => "replace",
+                    TextFn::Trim => "trim",
                 };
                 format!("{name}({})", args.join(", "))
             }
