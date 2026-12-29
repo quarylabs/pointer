@@ -15,6 +15,7 @@ pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
 }
 
 pub(crate) enum Reduction {
+    ApproxQuantile(Box<super::quantile::Quantiles>),
     Avg {
         counts: Vec<usize>,
         sum_type: Type,
@@ -47,6 +48,31 @@ impl Aggregate {
 
 impl Parser {
     pub(super) fn reduction(&mut self) -> Result<Option<Aggregate>> {
+        let type_of = self.at_keyword(2, "approx_quantile")
+            && self.tokens.as_slice().get(3) == Some(&Token::LParen)
+            && self.function("typeof");
+        if self.function("approx_quantile") {
+            let arg = self.expr(0, 0)?;
+            self.expect(Token::Comma)?;
+            let mut fractions = self.expr(0, 0)?;
+            fractions.bind(&[], &[])?;
+            self.expect(Token::RParen)?;
+            use super::quantile::{Projection, Quantiles};
+            let projection = if type_of {
+                self.expect(Token::RParen)?;
+                Projection::TypeOf
+            } else if self.keyword("is") {
+                self.require("null")?;
+                Projection::IsNull
+            } else {
+                Projection::Value
+            };
+            let q = Quantiles::new(fractions.eval(&[])?, projection)?;
+            return Ok(Some(Aggregate::reduction(
+                arg,
+                Reduction::ApproxQuantile(Box::new(q)),
+            )));
+        }
         let kind = if self.function("avg") || self.function("mean") {
             Reduction::Avg {
                 counts: vec![],
@@ -113,6 +139,7 @@ impl Parser {
 impl Reduction {
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
+            Self::ApproxQuantile(q) => q.bind(input),
             Self::Avg { sum_type, .. } => {
                 *sum_type = match input {
                     Type::Decimal(..) => input,
@@ -167,6 +194,7 @@ impl Reduction {
                 }
             }
             _ if value == Value::Null => (),
+            Self::ApproxQuantile(q) => q.add(group, value)?,
             Self::AnyValue => {
                 if *state == Value::Null {
                     *state = value;

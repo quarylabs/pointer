@@ -1,6 +1,7 @@
 mod constraint;
 mod inspect;
 mod mutation;
+mod quantile;
 mod reduction;
 mod storage;
 mod window;
@@ -2501,6 +2502,12 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::ApproxQuantile(mut q)) = agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    row[i] = q.finish(group)?;
+                }
+                continue;
+            }
             if matches!(agg.kind, AggregateKind::Sum) && matches!(types[i], Type::Decimal(..)) {
                 for row in &out.rows {
                     if let Value::Decimal(d) = &row[i]
