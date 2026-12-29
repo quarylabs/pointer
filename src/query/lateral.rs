@@ -175,7 +175,7 @@ impl Projection {
 
     pub(super) fn evaluate(&self, left: &Row, columns: &[Type]) -> Result<Vec<Row>> {
         if let Some(filter) = &self.filter
-            && !filter.matches_filter(left, false)?
+            && !filter.matches_filter(left, true)?
         {
             return Ok(vec![]);
         }

@@ -160,3 +160,11 @@ fn lateral_aliases_are_case_insensitive() {
         &["0,1"],
     );
 }
+
+#[test]
+fn lateral_where_uses_numeric_truthiness() {
+    check(
+        "from (values (0),(1),(null)) t(i), lateral (select i where i) s",
+        &["1,1"],
+    );
+}
