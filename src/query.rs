@@ -736,6 +736,13 @@ struct Source {
     columns: Vec<String>,
 }
 impl Source {
+    fn schema(&self) -> Option<&str> {
+        match &self.relation {
+            Relation::Table(name) if self.alias.is_none() => Some(&name.schema),
+            _ => None,
+        }
+    }
+
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(&name.table),
@@ -1049,13 +1056,17 @@ impl Parser {
             }
             let sources = self.parse_from_clause(0)?;
             if !sources.is_empty() {
-                let mut names = HashSet::from([alias.as_deref().unwrap_or(&name.table)]);
+                let target = match alias.as_deref() {
+                    Some(alias) => (None, alias),
+                    None => (Some(name.schema.as_ref()), name.table.as_ref()),
+                };
+                let mut names = HashSet::from([target]);
                 for item in &sources {
                     for source in
                         std::iter::once(&item.first).chain(item.joins.iter().map(|(_, s, _)| s))
                     {
                         if let Some(q) = source.qualifier()
-                            && !names.insert(q)
+                            && !names.insert((source.schema(), q))
                         {
                             return Err(format!("duplicate table alias {q}"));
                         }

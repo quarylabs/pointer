@@ -99,3 +99,17 @@ fn schemas_publish_atomically_and_survive_restart_even_when_empty() {
         Text("i".into())
     );
 }
+
+#[test]
+fn update_distinguishes_unaliased_sources_by_schema() {
+    let mut db = Session::default();
+    db.execute(
+        "create schema a; create schema b;
+                create table a.t as select 1 as v;
+                create table b.t as select 2 as n;
+                update a.t set v=n from b.t",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("from a.t").unwrap().rows, [vec![Int(2)]]);
+    assert!(db.execute_one("update a.t set v=3 from a.t").is_err());
+}
