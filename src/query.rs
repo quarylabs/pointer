@@ -30,6 +30,10 @@ enum GroupKey {
 
 impl GroupKey {
     fn new(value: &Value) -> Self {
+        Self::typed(value, value.ty())
+    }
+
+    fn typed(value: &Value, ty: Type) -> Self {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
@@ -37,7 +41,7 @@ impl GroupKey {
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::Int(_) | Value::BigInt(_) | Value::HugeInt(_) => {
                 let n = value.integer().unwrap();
-                if !(-(1_i128 << 53)..=(1_i128 << 53)).contains(&n) {
+                if ty != Type::Double && !(-(1_i128 << 53)..=(1_i128 << 53)).contains(&n) {
                     return Self::Integer(n.to_ne_bytes());
                 }
                 n as f64
@@ -240,9 +244,6 @@ impl SortKey {
     }
 }
 impl<C> SortKey<C> {
-    fn compare(&self, a: &Value, b: &Value) -> std::cmp::Ordering {
-        self.compare_as(a, b, a.ty().common(b.ty()))
-    }
     fn compare_as(&self, a: &Value, b: &Value, ty: Type) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
@@ -643,6 +644,19 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
 }
 
 impl Table {
+    fn promote_wide_doubles(&mut self) -> Result<()> {
+        for (i, &ty) in self.types.iter().enumerate() {
+            if ty == Type::Double {
+                for row in &mut self.data.rows {
+                    if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
+                        row[i] = row[i].clone().cast(ty)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn range(kind: RangeKind, rows: Vec<super::Row>) -> Self {
         Self {
             types: vec![Type::BigInt],
@@ -1347,7 +1361,7 @@ impl Catalog {
         }
         let page = page_indices(rows.len(), offset, limit, |&a, &b| {
             for &(i, key) in &keys {
-                let ord = key.compare(&rows[a][i], &rows[b][i]);
+                let ord = key.compare_as(&rows[a][i], &rows[b][i], table.types[i]);
                 if !ord.is_eq() {
                     return ord;
                 }
@@ -1457,7 +1471,7 @@ impl Catalog {
             }
             Statement::Mutate(name, change) => return self.mutate(name, change),
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let data = self.query(q)?.data;
+                let data = self.query_for_destination(q, true)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1492,7 +1506,11 @@ impl Catalog {
         }
         Ok(Output::default())
     }
-    pub(super) fn query(&self, mut q: Query) -> Result<Table> {
+    pub(super) fn query(&self, q: Query) -> Result<Table> {
+        self.query_for_destination(q, false)
+    }
+
+    fn query_for_destination(&self, mut q: Query, inserting: bool) -> Result<Table> {
         let limit = q
             .limit
             .take()
@@ -1546,6 +1564,7 @@ impl Catalog {
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let union = q.terms.len() > 1;
+        let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         for term in q.terms {
             let Table {
@@ -1590,9 +1609,15 @@ impl Catalog {
                     let prior = if distinct { 0 } else { result.rows.len() };
                     let mut table = self.select(items, sources, filter, group, qualify, prior)?;
                     if distinct {
+                        has_distinct = true;
                         let mut seen = HashSet::new();
                         table.data.rows.retain(|row| {
-                            seen.insert(row.iter().map(GroupKey::new).collect::<Vec<_>>())
+                            seen.insert(
+                                row.iter()
+                                    .zip(&table.types)
+                                    .map(|(value, &ty)| GroupKey::typed(value, ty))
+                                    .collect::<Vec<_>>(),
+                            )
                         });
                     }
                     table
@@ -1654,10 +1679,15 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
-        Ok(Table {
+        let mut table = Table {
             types,
             data: result,
-        })
+        };
+        // Resolve UNION types before rounding DISTINCT results for reads.
+        if has_distinct && !inserting {
+            table.promote_wide_doubles()?;
+        }
+        Ok(table)
     }
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
@@ -1671,15 +1701,7 @@ impl Catalog {
             ),
             Relation::Derived(q) => {
                 let mut table = self.query(q)?;
-                for (i, &ty) in table.types.iter().enumerate() {
-                    if ty == Type::Double {
-                        for row in &mut table.data.rows {
-                            if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
-                                row[i] = row[i].clone().cast(ty)?;
-                            }
-                        }
-                    }
-                }
+                table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
@@ -1842,7 +1864,7 @@ impl Catalog {
                     // Extrema are duplicate-insensitive, so don't retain their inputs.
                     let seen = (agg.distinct
                         && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))
-                    .then(Distinct::default);
+                    .then(|| (Distinct::default(), agg.arg.ty(&columns)));
                     aggregates.push((exprs.len() - 1, agg, seen));
                 }
                 Item::Star => {
@@ -1938,7 +1960,7 @@ impl Catalog {
                 }
             }
             for (slot, window) in windows {
-                window.apply(&selected, &mut out.rows, slot)?;
+                window.apply(&selected, &mut out.rows, slot, &columns)?;
             }
             if let Some(q) = qualify {
                 q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
@@ -2017,14 +2039,17 @@ impl Catalog {
                 0
             };
             for (i, agg, seen) in &mut aggregates {
-                let value = agg.arg.eval(&row)?;
+                let mut value = agg.arg.eval(&row)?;
                 if value == Value::Null {
                     continue;
                 }
-                if let Some(seen) = seen
-                    && !seen.insert(index, &value)?
-                {
-                    continue;
+                if let Some((seen, input)) = seen {
+                    if *input == Type::Double {
+                        value = value.cast(Type::Double)?;
+                    }
+                    if !seen.insert(index, &value)? {
+                        continue;
+                    }
                 }
                 agg.update(&mut out.rows[index][*i], value, types[*i])?;
             }
