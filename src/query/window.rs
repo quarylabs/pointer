@@ -8,14 +8,14 @@ pub(crate) struct Qualify {
 }
 
 // Keep alias evaluation behind the same short-circuit as matches_filter.
-enum Predicate {
+pub(super) enum Predicate {
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
     Leaf(Expr, Vec<usize>),
 }
 
 impl Predicate {
-    fn new(expr: Expr) -> Self {
+    pub(super) fn new(expr: Expr) -> Self {
         match expr {
             Expr::And(l, r) => Self::And(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
             Expr::Or(l, r) => Self::Or(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
@@ -23,7 +23,7 @@ impl Predicate {
         }
     }
 
-    fn bind(
+    pub(super) fn bind(
         &mut self,
         names: &[crate::Binding],
         aliases: &mut [super::SelectAlias],
@@ -48,7 +48,10 @@ impl Predicate {
         }
     }
 
-    fn matches(&self, eval: &mut impl FnMut(&Expr, &[usize]) -> Result<bool>) -> Result<bool> {
+    pub(super) fn matches(
+        &self,
+        eval: &mut impl FnMut(&Expr, &[usize]) -> Result<bool>,
+    ) -> Result<bool> {
         match self {
             Self::And(l, r) => Ok(l.matches(eval)? && r.matches(eval)?),
             Self::Or(l, r) => Ok(l.matches(eval)? || r.matches(eval)?),

@@ -90,3 +90,14 @@ fn reject_invalid_references_even_on_empty_input() {
             .is_err()
     );
 }
+
+#[test]
+fn guards_short_circuit_scalar_aliases_after_aggregation() {
+    let result = Session::default()
+        .execute_one(
+            "select cast(a as int) as n from (values ('1'),('x')) t(a)
+         group by a having count(*) = 1 and a <> 'x' and n=1",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(1)]]);
+}

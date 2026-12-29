@@ -320,7 +320,7 @@ impl<C> SortKey<C> {
 }
 pub(super) struct GroupBy {
     key: Expr,
-    having: Option<Expr>,
+    having: Option<window::Predicate>,
     hidden: usize,
 }
 
@@ -1202,7 +1202,7 @@ impl Parser {
                     };
                     if self.keyword("having") {
                         self.having_aggregates = Some(vec![]);
-                        group.having = Some(self.expr(0, 0)?);
+                        group.having = Some(window::Predicate::new(self.expr(0, 0)?));
                         let aggregates = self.having_aggregates.take().unwrap();
                         group.hidden = aggregates.len();
                         items.extend(aggregates.into_iter().map(|agg| Item::Aggregate(agg, None)));
@@ -2275,13 +2275,11 @@ impl Catalog {
                 scope.push(columns[slot]);
                 exprs.push(Expr::Slot(slot));
             }
-            predicate.bind_scope(&grouped, &mut aliases, hidden_aggregates, 0, &scope)?;
+            predicate.bind(&grouped, &mut aliases, hidden_aggregates, 0, &scope)?;
             out.names.truncate(width);
             // Do not evaluate unrelated SELECT expressions on rejected groups.
             for (i, expr) in exprs[..width].iter_mut().enumerate() {
-                if matches!(expr, Expr::Slot(_) | Expr::Literal(_))
-                    || aliases.iter().any(|a| a.used && a.slot == i)
-                {
+                if matches!(expr, Expr::Slot(_) | Expr::Literal(_)) {
                     continue;
                 }
                 if !expr.depends_only_on(group_slot.unwrap_or(columns.len())) {
@@ -2508,11 +2506,18 @@ impl Catalog {
                 let row = &mut out.rows[i];
                 let projected = &mut row[..width + hidden_aggregates];
                 projected.rotate_right(hidden_aggregates);
-                if predicate.matches_filter(row, true)? {
-                    row[..width + hidden_aggregates].rotate_left(hidden_aggregates);
-                    if let Some(slot) = group_slot {
-                        input[slot] = row.pop().unwrap();
+                if let Some(slot) = group_slot {
+                    input[slot] = row[width + hidden_aggregates].clone();
+                }
+                if predicate.matches(&mut |leaf, slots| {
+                    for &slot in slots {
+                        if let Ok(i) = deferred.binary_search_by_key(&slot, |(index, _)| *index) {
+                            row[hidden_aggregates + slot] = deferred[i].1.eval(&input)?;
+                        }
                     }
+                    leaf.matches_filter(row, true)
+                })? {
+                    row[..width + hidden_aggregates].rotate_left(hidden_aggregates);
                     row.truncate(width);
                     for (slot, expr) in &deferred {
                         row[*slot] = expr.eval(&input)?;
