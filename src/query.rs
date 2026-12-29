@@ -1,3 +1,4 @@
+mod compact;
 mod constraint;
 mod inspect;
 mod mutation;
@@ -1463,7 +1464,11 @@ impl Catalog {
         if !from.joins.is_empty() || !from.first.columns.is_empty() {
             return None;
         }
-        let table = &self.tables.get(name)?.table;
+        let stored = self.tables.get(name)?;
+        if stored.batch.is_some() {
+            return None;
+        }
+        let table = &stored.table;
         let rows = &table.data.rows;
         if rows.len() > MAX_PRODUCT_ROWS {
             return None;
@@ -1608,11 +1613,21 @@ impl Catalog {
             }
             Statement::Mutate(name, change) => return self.mutate(name, change),
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
+                if columns.is_none()
+                    && conflict.is_none()
+                    && returning.is_empty()
+                    && let Some(output) = self.compact_insert(&name, &q)?
+                {
+                    return Ok(output);
+                }
                 let data = self.query_for_destination(q, true)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
+                if table.batch.is_some() {
+                    Arc::make_mut(table).expand()?;
+                }
                 let mutation::PreparedInsert {
                     rows,
                     updates,
@@ -1658,6 +1673,15 @@ impl Catalog {
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
         if !self.schema_only
+            && q.order.is_empty()
+            && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
+            && let Some(name) = q.direct_scan()
+            && let Some(stored) = self.tables.get(name)
+            && stored.batch.is_some()
+        {
+            return stored.page(offset, n);
+        }
+        if !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
             && let Some(page) = self.projected_page(&q, offset, n)
@@ -1674,7 +1698,7 @@ impl Catalog {
             && let Some(name) = q.direct_scan()
             && let Some(stored) = self.tables.get(name)
         {
-            let table = &stored.table;
+            let table = stored.scan_table(false)?;
             let rows = &table.data.rows;
             if rows.len() > MAX_PRODUCT_ROWS {
                 return Err("cross product limit".into());
@@ -1829,13 +1853,11 @@ impl Catalog {
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
-            Relation::Table(n) => Cow::Borrowed(
-                &self
-                    .tables
-                    .get(&n)
-                    .ok_or_else(|| format!("unknown table {n}"))?
-                    .table,
-            ),
+            Relation::Table(n) => self
+                .tables
+                .get(&n)
+                .ok_or_else(|| format!("unknown table {n}"))?
+                .scan_table(self.schema_only)?,
             Relation::Derived(q) => {
                 let mut table = self.query(q)?;
                 table.promote_wide_doubles()?;

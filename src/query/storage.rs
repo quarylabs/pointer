@@ -216,10 +216,18 @@ impl Catalog {
                     .cloned()
                     .zip(stored.default_sql.iter().cloned())
                     .collect(),
-                count: rows.len(),
+                count: stored.len(),
             };
             rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
-            write_rows(&mut writer, rows, schema.types.len())?;
+            let width = schema.types.len();
+            if stored.batch.is_some() {
+                let size = page_rows(width);
+                for offset in (0..stored.len()).step_by(size) {
+                    write_rows(&mut writer, &stored.page(offset, size)?.data.rows, width)?;
+                }
+            } else {
+                write_rows(&mut writer, rows, width)?;
+            }
         }
         writer.flush().map_err(storage_error)
     }
