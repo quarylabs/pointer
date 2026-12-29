@@ -22,6 +22,22 @@ fn custom_quotes_drive_detection_and_null_handling() {
 }
 
 #[test]
+fn consistent_delimiter_takes_priority_over_skipping_a_preamble() {
+    let rows = csv("a,b;c\nd;e|x\nf;g|y")
+        .execute_one("from read_csv_auto('test', header=false)")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![
+            vec![Text("a,b".into()), Text("c".into())],
+            vec![Text("d".into()), Text("e|x".into())],
+            vec![Text("f".into()), Text("g|y".into())],
+        ]
+    );
+}
+
+#[test]
 fn preamble_detection_requires_consistent_data_and_an_implicit_delimiter() {
     let sql = "from read_csv_auto('test', header=false)";
     assert_eq!(

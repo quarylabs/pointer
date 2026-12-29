@@ -139,18 +139,20 @@ const DELIMITERS: [char; 4] = [',', ';', '|', '\t'];
 
 impl Scan {
     fn records(&self, input: &str) -> Result<(usize, Vec<Record>)> {
-        let result = self.scan_records(input, None);
-        // A single-field preamble can mislead first-record detection. Require
-        // two consistent multi-column records before accepting another dialect.
-        if result.is_err()
-            && self.delimiter.is_none()
-            && self.header != Some(true)
-            && self.skip == 0
-            && self.columns.is_empty()
-        {
+        let result = self.scan_records(input, self.delimiter, false);
+        if result.is_ok() || self.delimiter.is_some() {
+            return result;
+        }
+        // Prefer a consistent dialect that preserves every record over one
+        // that treats the first single-field record as a preamble.
+        for preamble in [false, true] {
+            if preamble && (self.header == Some(true) || self.skip != 0 || !self.columns.is_empty())
+            {
+                break;
+            }
             for candidate in DELIMITERS {
                 if self.separator(candidate, None)
-                    && let Ok((0, rows)) = self.scan_records(input, Some(candidate))
+                    && let Ok((0, rows)) = self.scan_records(input, Some(candidate), preamble)
                     && rows.len() >= 2
                     && rows[0].len() > 1
                 {
@@ -164,10 +166,9 @@ impl Scan {
     fn scan_records(
         &self,
         input: &str,
-        preamble_delim: Option<char>,
+        mut delim: Option<char>,
+        mut preamble: bool,
     ) -> Result<(usize, Vec<Record>)> {
-        let mut delim = preamble_delim.or(self.delimiter);
-        let mut preamble = preamble_delim.is_some();
         let mut leading_blanks = 0;
         let mut chars = input.chars().peekable();
         let mut records: Vec<Record> = Vec::new();
