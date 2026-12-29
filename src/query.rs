@@ -1609,8 +1609,11 @@ impl Catalog {
                     }
                     return Err(format!("table {name} already exists"));
                 }
-                let aliases = q.declared_aliases(self);
+                let aliases = (!q.preserve_names).then(|| q.declared_aliases(self));
                 let mut table = self.query(q)?;
+                if aliases.is_none() {
+                    columns::unique_names(&mut table.data.names);
+                }
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
                     if !seen.insert(col) {
@@ -1625,7 +1628,7 @@ impl Catalog {
                     }
                 }
                 for name in &mut table.data.names {
-                    if let Some(alias) = aliases.get(name) {
+                    if let Some(alias) = aliases.as_ref().and_then(|a| a.get(name)) {
                         name.clone_from(alias);
                     }
                 }
