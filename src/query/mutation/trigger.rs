@@ -1,4 +1,4 @@
-use super::super::{MAX_PRODUCT_ROWS, Relation, Statement};
+use super::super::{MAX_PRODUCT_ROWS, NullOrder, Relation, Statement};
 use super::{Arc, Catalog, Expr, Output, Parser, Result, Token, Value};
 use crate::Row;
 use std::collections::{HashMap, HashSet};
@@ -194,6 +194,7 @@ impl Catalog {
         tokens: Vec<Token>,
         source: &super::Table,
         row: Option<&Row>,
+        null_order: NullOrder,
     ) -> Result<(super::Table, HashSet<String>)> {
         let mut scope = TriggerScope::default();
         if let Some(values) = row {
@@ -212,9 +213,11 @@ impl Catalog {
         if parser.peek() != &Token::EOF
             || !parser.lookups.is_empty()
             || parser.current_threads.is_some()
-            || parser.current_null_order.is_some()
         {
             return Err("unsupported trigger SELECT clause or session setting".into());
+        }
+        if let Some(order) = parser.current_null_order {
+            order.get_or_init(|| null_order);
         }
         let scope = parser.trigger_scope.unwrap();
         if row.is_some() && !scope.referenced_new {
@@ -227,6 +230,7 @@ impl Catalog {
         &mut self,
         name: String,
         mut trigger: Trigger,
+        null_order: NullOrder,
     ) -> Result<()> {
         if self.checkpoint.is_some() {
             return Err("trigger persistence unsupported".into());
@@ -247,7 +251,7 @@ impl Catalog {
                     .each_row
                     .then(|| vec![Value::Null; source.table.types.len()]);
                 let (result, reads) =
-                    scope.select_action(tokens.clone(), &source.table, row.as_ref())?;
+                    scope.select_action(tokens.clone(), &source.table, row.as_ref(), null_order)?;
                 for read in reads {
                     let table = self.tables.get(&read).ok_or("unknown trigger input")?;
                     trigger.dependencies.insert(read, table.schema.clone());
@@ -289,10 +293,40 @@ impl Catalog {
         Ok(())
     }
 
+    // Check the firing paths before evaluating even an empty or fallible source.
+    // A statement action between two row actions does not break the cascade.
+    pub(in crate::query) fn check_trigger_insert<'a>(
+        &'a self,
+        name: &'a str,
+        returning: bool,
+    ) -> Result<()> {
+        let mut pending = vec![(name, false)];
+        let mut visited = HashSet::new();
+        while let Some((table, under_row)) = pending.pop() {
+            if !visited.insert((table, under_row)) {
+                continue;
+            }
+            for t in self.tables[table].triggers.iter() {
+                if t.each_row && table == name && returning {
+                    return Err(
+                        "Not implemented Error: RETURNING with FOR EACH ROW triggers unsupported"
+                            .into(),
+                    );
+                }
+                if t.each_row && under_row {
+                    return Err("Not implemented Error: cascading row triggers unsupported".into());
+                }
+                pending.push((&t.destination, under_row || t.each_row));
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::query) fn triggered_append(
         &mut self,
         name: &str,
         depth: usize,
+        null_order: NullOrder,
         prepare: impl FnOnce(&Catalog) -> Result<super::PreparedInsert>,
     ) -> Result<Output> {
         if depth >= 32 {
@@ -306,14 +340,20 @@ impl Catalog {
         let triggers = source.triggers.clone();
         let start = source.table.data.rows.len();
         for t in triggers.iter().filter(|t| t.before) {
-            self.fire_insert(t, &source.table, &[], depth)?;
+            self.fire_insert(t, &source.table, &[], depth, null_order)?;
         }
         drop(source);
         let insert = prepare(self)?;
         Arc::make_mut(self.tables.get_mut(name).unwrap()).append(insert.rows);
         for t in triggers.iter().filter(|t| !t.before) {
             let source = self.tables[name].clone();
-            self.fire_insert(t, &source.table, &source.table.data.rows[start..], depth)?;
+            self.fire_insert(
+                t,
+                &source.table,
+                &source.table.data.rows[start..],
+                depth,
+                null_order,
+            )?;
         }
         Ok(insert.output)
     }
@@ -324,8 +364,9 @@ impl Catalog {
         source: &super::Table,
         new: &[Row],
         depth: usize,
+        null_order: NullOrder,
     ) -> Result<()> {
-        self.triggered_append(&t.destination, depth + 1, |catalog| {
+        self.triggered_append(&t.destination, depth + 1, null_order, |catalog| {
             let dest = &catalog.tables[&t.destination];
             let mut data = Output {
                 names: dest.table.data.names.clone(),
@@ -335,7 +376,8 @@ impl Catalog {
             let mut evaluate = |input: Option<&Row>| -> Result<()> {
                 let fields = match &t.action {
                     Action::Select(tokens) => {
-                        let (result, _) = catalog.select_action(tokens.clone(), source, input)?;
+                        let (result, _) =
+                            catalog.select_action(tokens.clone(), source, input, null_order)?;
                         if result.types.len() != dest.table.types.len() {
                             return Err("wrong trigger insert width".into());
                         }

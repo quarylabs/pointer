@@ -214,3 +214,56 @@ fn concurrent_ddl_cannot_publish_a_cycle_or_silently_miss_an_action() {
     assert_eq!(count(&mut peer, "l"), Value::BigInt(1));
     assert_eq!(count(&mut peer, "t"), Value::BigInt(1));
 }
+
+#[test]
+fn returning_depends_on_the_outer_tables_trigger_granularity() {
+    for phase in ["before", "after"] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(x int); create table l(x int); create table z(x int);
+            create trigger a {phase} insert on t insert into l values(8);
+            create trigger b after insert on l for each row insert into z values(new.x)"
+        ))
+        .unwrap();
+        for input in ["values(1)", "select 2 where false", "values('bad')"] {
+            let err = db
+                .execute_one(&format!("insert into l {input} returning *"))
+                .unwrap_err();
+            assert!(err.contains("RETURNING"), "{err}");
+        }
+        assert_eq!(count(&mut db, "l"), Value::BigInt(0));
+        assert_eq!(count(&mut db, "z"), Value::BigInt(0));
+        let out = db
+            .execute_one("insert into t values(1),(2) returning x")
+            .unwrap();
+        assert_eq!(out.rows, [vec![Value::Int(1)], vec![Value::Int(2)]]);
+        assert_eq!(count(&mut db, "z"), Value::BigInt(1));
+    }
+}
+
+#[test]
+fn cascading_rows_fail_at_insert_even_through_statement_actions() {
+    for nested in [
+        "create trigger b after insert on l for each row insert into z values(new.x)",
+        "create trigger b before insert on l insert into s values(1);
+         create trigger c after insert on s for each row insert into z values(new.x)",
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(x int); create table l(x int);
+            create table s(x int); create table z(x int);
+            create trigger a after insert on t for each row insert into l values(new.x);
+            {nested}"
+        ))
+        .unwrap();
+        for input in ["select 1 where false", "values(2)", "values('bad')"] {
+            let err = db
+                .execute_one(&format!("insert into t {input}"))
+                .unwrap_err();
+            assert!(err.contains("cascading row triggers"), "{err}");
+        }
+        for name in ["t", "l", "s", "z"] {
+            assert_eq!(count(&mut db, name), Value::BigInt(0));
+        }
+    }
+}

@@ -157,3 +157,34 @@ fn derived_new_projection_preserves_column_name() {
         [vec![Int(42)], vec![Null]]
     );
 }
+
+#[test]
+fn limited_trigger_sorts_use_firing_session_even_when_nested() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); create table l(x int); create table s(x int);
+        create table z(x int); insert into s values(7),(null);
+        create trigger a after insert on t insert into l select x from s order by x limit 1;
+        create trigger b after insert on l insert into z select x from s order by x desc limit 1;
+        create trigger c after insert on l insert into z select x from s order by x nulls last limit 1").unwrap();
+    let mut peer = db.connect();
+    peer.execute("set default_null_order=nulls_first; insert into t values(1)")
+        .unwrap();
+    db.execute_one("insert into t values(2)").unwrap();
+    peer.execute("reset default_null_order; insert into t values(3)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from l").unwrap().rows,
+        [vec![Null], vec![Int(7)], vec![Int(7)]]
+    );
+    assert_eq!(
+        db.execute_one("select * from z").unwrap().rows,
+        [
+            vec![Null],
+            vec![Int(7)],
+            vec![Int(7)],
+            vec![Int(7)],
+            vec![Int(7)],
+            vec![Int(7)]
+        ]
+    );
+}

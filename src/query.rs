@@ -1592,6 +1592,7 @@ impl Catalog {
         &mut self,
         stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
+        null_order: NullOrder,
     ) -> Result<Output> {
         if let Statement::Mutate(name, change, _) = &stmt {
             self.check_trigger_change(name, change)?;
@@ -1611,7 +1612,7 @@ impl Catalog {
             }
         }
         match stmt {
-            Statement::Trigger(name, trigger) => self.install_trigger(name, trigger)?,
+            Statement::Trigger(name, trigger) => self.install_trigger(name, trigger, null_order)?,
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, if_missing) => {
@@ -1696,12 +1697,13 @@ impl Catalog {
                     .get(&name)
                     .is_some_and(|table| !table.triggers.is_empty())
                 {
+                    self.check_trigger_insert(&name, !returning.is_empty())?;
                     if conflict.is_some() {
                         return Err("ON CONFLICT with triggers unsupported".into());
                     }
                     // BEFORE actions may write to the input of this INSERT SELECT.
                     let mut staged = self.clone();
-                    let output = staged.triggered_append(&name, 0, |catalog| {
+                    let output = staged.triggered_append(&name, 0, null_order, |catalog| {
                         let data = catalog.query_for_destination(q, true, None)?.data;
                         catalog.tables[&name].prepare_insert(
                             alias.as_deref().unwrap_or(&name),

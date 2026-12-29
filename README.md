@@ -166,7 +166,9 @@ every matching pair, including repeated matches for one target.
 In-memory tables support `CREATE TRIGGER name BEFORE|AFTER INSERT ON t
 [FOR EACH STATEMENT] INSERT INTO log ...`, and AFTER INSERT with FOR EACH ROW.
 Actions take one positional VALUES tuple of literals or direct NEW fields,
-or an INSERT SELECT without session settings. Row actions must reference NEW.
+or an INSERT SELECT. Sorts use the firing session’s NULL order unless explicit.
+Row actions must reference NEW. INSERT RETURNING works with statement triggers
+but not row triggers. Cascading row actions are rejected at INSERT time.
 BEFORE runs before reading the input; AFTER sees the full inserted batch.
 Each phase runs in trigger-name order. A statement action runs once even for
 empty input. A row action collects its results into one nested INSERT, so
