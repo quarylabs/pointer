@@ -560,9 +560,9 @@ impl Value {
                 .ok_or_else(|| Error::integer_conversion(self.ty(), t, &self));
         }
         if let Self::Bool(b) = self
-            && t.integer()
+            && (t.integer() || matches!(t, Type::Float | Type::Double))
         {
-            return Self::from_integer(i128::from(b), &t).ok_or("invalid boolean cast".into());
+            return Self::Int(i32::from(b)).cast_to(&t);
         }
         let n = self.real()?;
         let rounded = n.round_ties_even();
