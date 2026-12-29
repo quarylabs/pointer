@@ -20,6 +20,7 @@ pub(super) enum NumericFn {
     Lcm,
     Sign,
     SignBit,
+    IsNan,
     DecimalDivision,
     Floor,
     Ceil,
@@ -47,6 +48,7 @@ impl NumericFn {
             "lcm" | "least_common_multiple" => Self::Lcm,
             "sign" => Self::Sign,
             "signbit" => Self::SignBit,
+            "isnan" => Self::IsNan,
             "decimal_division" => Self::DecimalDivision,
             "floor" => Self::Floor,
             "ceil" | "ceiling" => Self::Ceil,
@@ -105,7 +107,7 @@ impl NumericFn {
         }
         Ok(match self {
             Self::BitCount if matches!(ty, Type::HugeInt | Type::UBigInt) => Type::SmallInt,
-            Self::SignBit => Type::Bool,
+            Self::SignBit | Self::IsNan => Type::Bool,
             Self::BitCount | Self::Sign => Type::TinyInt,
             Self::Gcd | Self::Lcm => ty.common(Type::BigInt),
             Self::Binom | Self::Factorial => Type::HugeInt,
@@ -152,6 +154,7 @@ impl NumericFn {
         Ok(match self {
             Self::Positive => x.cast(ty)?,
             Self::SignBit => Value::Bool(x.real()?.is_sign_negative()),
+            Self::IsNan => Value::Bool(x.real()?.is_nan()),
             Self::DecimalDivision => super::Decimal::divide(x, y, ty)?,
             Self::BitCount => {
                 let bits = match x {

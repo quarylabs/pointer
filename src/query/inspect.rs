@@ -206,6 +206,7 @@ impl Expr {
                     Pipe => return Ok(format!("({})", args.join(" || "))),
                     Reverse => "list_reverse",
                     Flatten => "flatten",
+                    Cosine(op) => op.name(),
                 };
                 format!("{name}({})", args.join(", "))
             }
@@ -240,6 +241,7 @@ impl Expr {
                     NumericFn::Lcm => "lcm",
                     NumericFn::Sign => "sign",
                     NumericFn::SignBit => "signbit",
+                    NumericFn::IsNan => "isnan",
                     NumericFn::DecimalDivision => "decimal_division",
                     NumericFn::Floor => "floor",
                     NumericFn::Ceil => "ceil",
