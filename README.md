@@ -64,6 +64,10 @@ join. Each derived table is filtered before the join adds unmatched rows.
 Correlated JOIN conditions, lateral references to sibling sources, grouping,
 aggregates, DISTINCT, QUALIFY, ORDER BY, OFFSET, set operations, correlated
 VALUES and multi-column membership are unsupported.
+The six comparison operators (=, <>, <, <=, >, >=) also accept ANY or ALL
+over uncorrelated single-column subqueries. ANY returns true on the first true
+comparison and ALL returns false on the first false one. Otherwise a NULL
+comparison yields NULL. Empty inputs give false for ANY and true for ALL.
 Parenthesized SELECT, FROM and VALUES expressions require one column. Zero rows
 produce a typed NULL, one returns its value, and more than one raises an error
 after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.

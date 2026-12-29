@@ -245,8 +245,15 @@ impl Parser {
                     break;
                 }
                 let op = self.tokens.next().unwrap();
-                let right = self.expr(prec + 1, depth + 1)?;
-                left = Expr::Binary(Box::new(left), op, Box::new(right));
+                if prec == 3
+                    && (self.at_keyword(0, "any") || self.at_keyword(0, "all"))
+                    && self.tokens.as_slice().get(1) == Some(&Token::LParen)
+                {
+                    left = self.quantified(left, op, depth)?;
+                } else {
+                    let right = self.expr(prec + 1, depth + 1)?;
+                    left = Expr::Binary(Box::new(left), op, Box::new(right));
+                }
             }
             chain += 1;
             if chain > 64 {

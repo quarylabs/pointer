@@ -192,7 +192,10 @@ enum Destination {
 }
 
 enum Projection<'a> {
-    All { prior_rows: usize },
+    All {
+        prior_rows: usize,
+        order: &'a mut [SortKey],
+    },
     Exists(&'a [SortKey]),
 }
 
@@ -272,6 +275,7 @@ impl NullOrder {
 }
 
 enum SortColumn {
+    Hidden(usize),
     All,
     Name(String),
     Position(usize),
@@ -280,6 +284,7 @@ enum SortColumn {
 impl SortKey {
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
+            SortColumn::Hidden(i) => *i,
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
@@ -1872,6 +1877,11 @@ impl Catalog {
                     } else {
                         // DISTINCT only determines its contribution after deduplication.
                         Projection::All {
+                            order: if distinct || union {
+                                &mut []
+                            } else {
+                                &mut q.order
+                            },
                             prior_rows: if distinct { 0 } else { result.rows.len() },
                         }
                     };
@@ -1944,6 +1954,13 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        if types.len() > result.names.len() {
+            types.truncate(result.names.len());
+            for row in &mut result.rows {
+                row.truncate(result.names.len());
+            }
+        }
+
         if let Some(aliases) = outer_aliases {
             aliases.extend(branches);
         }
@@ -2178,7 +2195,23 @@ impl Catalog {
         // QUALIFY still evaluates referenced aliases itself. Only the final
         // projection can omit values, and ORDER BY must keep its keys.
         let (prior_rows, required) = match projection {
-            Projection::All { prior_rows } => (prior_rows, None),
+            Projection::All { prior_rows, order } => {
+                // Keep input sort keys out of the visible schema and positional ORDER BY.
+                if group.is_none() && aggregates.is_empty() {
+                    for key in order {
+                        if let SortColumn::Name(name) = &key.column
+                            && !out.names.contains(name)
+                        {
+                            let mut expr = Expr::Column(None, name.clone());
+                            expr.bind(&names, &columns)?;
+                            key.column = SortColumn::Hidden(exprs.len());
+                            types.push(expr.ty(&columns));
+                            exprs.push(expr);
+                        }
+                    }
+                }
+                (prior_rows, None)
+            }
             Projection::Exists(order) => {
                 let mut keep = vec![false; exprs.len()];
                 for key in order {
