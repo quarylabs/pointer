@@ -32,10 +32,13 @@ impl Parser {
                 Token::LParen => depth += 1,
                 Token::RParen if depth == 0 => {
                     self.keyword("virtual");
-                    return Ok(Definition {
+                    let definition = Definition {
                         slot,
                         sql: parts.join(" "),
-                    });
+                    };
+                    // Validate syntax before any statement in this batch runs.
+                    definition.parse()?;
+                    return Ok(definition);
                 }
                 Token::RParen => depth -= 1,
                 _ => {}

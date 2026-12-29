@@ -206,3 +206,14 @@ fn direct_values_sort_by_physical_destination_types_before_generating() {
         assert_eq!(db.execute_one(sql).unwrap().rows, [expected]);
     }
 }
+
+#[test]
+fn malformed_generated_expression_rejects_the_batch_before_writes() {
+    let mut db = Session::default();
+    db.execute_one("create table log(i int)").unwrap();
+    assert!(
+        db.execute("insert into log values (1); create table t(x int, y as (x+))")
+            .is_err()
+    );
+    assert!(db.execute_one("select * from log").unwrap().rows.is_empty());
+}
