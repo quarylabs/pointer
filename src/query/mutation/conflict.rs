@@ -94,8 +94,12 @@ impl StoredTable {
                 b.offset(width)
             }));
             let columns = self.table.types.repeat(2);
-            assignments =
-                self.bind_assignments(context, update.assignments, &bindings, &columns)?;
+            assignments = self.bind_assignments(
+                |default| default.resolve(context).map(Expr::Literal),
+                update.assignments,
+                &bindings,
+                &columns,
+            )?;
             filter = update.filter;
             if let Some(expr) = &mut filter {
                 expr.bind(&bindings, &columns)?;

@@ -235,20 +235,24 @@ impl ColumnDefault {
     }
 
     fn resolve(&self, context: DefaultContext<'_>) -> Result<Value> {
+        self.expression(context)?.eval_constant()
+    }
+
+    fn expression(&self, context: DefaultContext<'_>) -> Result<Expr> {
         match self {
-            Self::Absent => Ok(Value::Null),
-            Self::Constant(value, _) => Ok(value.clone()),
+            Self::Absent => Ok(Expr::Literal(Value::Null)),
+            Self::Constant(value, _) => Ok(Expr::Literal(value.clone())),
             Self::Variable(sql) => {
                 // Binding consumes the AST and fills one-shot variable slots.
                 // Rebuild only the stored expression, never a statement or a value as SQL.
                 let mut parser = Parser::from_sql(sql)?;
-                let mut expr = parser.expr(0, 0)?;
+                let expr = parser.expr(0, 0)?;
                 parser.expect(Token::EOF)?;
                 if let Some(slot) = parser.current_threads {
                     slot.get_or_init(|| context.threads.count());
                 }
                 crate::variables::resolve_variables(context.variables, parser.lookups)?;
-                expr.eval_constant()
+                Ok(expr)
             }
         }
     }
@@ -466,7 +470,7 @@ impl StoredTable {
             }
             let mut defaults = vec![Value::Null; self.defaults.len()];
             for (i, default) in self.defaults.iter().enumerate() {
-                if !slots.contains(&i) {
+                if !data.rows.is_empty() && !slots.contains(&i) {
                     defaults[i] = default.resolve(context)?;
                 }
             }
@@ -585,7 +589,7 @@ impl StoredTable {
 
     fn bind_assignments(
         &self,
-        context: DefaultContext,
+        default_expr: impl Fn(&ColumnDefault) -> Result<Expr>,
         assignments: Vec<(String, Option<Expr>)>,
         bindings: &[crate::Binding],
         columns: &[Type],
@@ -598,7 +602,7 @@ impl StoredTable {
             }
             let mut expr = match expr {
                 Some(expr) => expr,
-                None => Expr::Literal(self.defaults[slot].resolve(context)?),
+                None => default_expr(&self.defaults[slot])?,
             };
             expr.bind(bindings, columns)?;
             updates.push((slot, expr));
@@ -623,8 +627,12 @@ impl StoredTable {
             } => {
                 let name = alias.as_deref().unwrap_or(name);
                 let bindings = self.bindings(name);
-                let updates =
-                    self.bind_assignments(context, assignments, &bindings, &self.table.types)?;
+                let updates = self.bind_assignments(
+                    |default| default.expression(context),
+                    assignments,
+                    &bindings,
+                    &self.table.types,
+                )?;
                 let indices = self.matching_rows(name, filter, tail)?;
                 let rows = &self.table.data.rows;
                 let mut values = vec![];
@@ -826,7 +834,12 @@ impl Catalog {
                     bindings.extend(input.names.iter().cloned().map(|b| b.offset(width)));
                     columns.extend_from_slice(&input.columns);
                 }
-                let updates = stored.bind_assignments(context, assignments, &bindings, &columns)?;
+                let updates = stored.bind_assignments(
+                    |default| default.expression(context),
+                    assignments,
+                    &bindings,
+                    &columns,
+                )?;
                 let (indices, mut values, matched) = if let Some(input) = source {
                     if let Some(expr) = &mut filter {
                         expr.bind(&bindings, &columns)?;

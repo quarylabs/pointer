@@ -436,3 +436,23 @@ fn default_conditional_binds_with_the_writer_type() {
         [[Int(0)], [Int(4)]]
     );
 }
+
+#[test]
+fn empty_writes_do_not_evaluate_default_casts() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable n=1;
+        create table t(id int primary key, v int default cast(getvariable('n') as int));
+        insert into t values (1, 1);
+        set variable n='bad';
+        update t set v=default where id=2;
+        insert into t(id) select 2 where false",
+    )
+    .unwrap();
+    assert!(db.execute_one("update t set v=default where id=1").is_err());
+    assert!(
+        db.execute_one("insert into t values(2,2) on conflict(id) do update set v=default")
+            .is_err()
+    );
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(1), Int(1)]]);
+}
