@@ -747,6 +747,7 @@ impl Source {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
+            Relation::ConnectionCount => Some("duckdb_connection_count"),
             Relation::Derived(_) => None,
         })
     }
@@ -755,6 +756,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
+    ConnectionCount,
     Range(RangeKind, Vec<Expr>),
 }
 
@@ -1336,6 +1338,9 @@ impl Parser {
         } else if self.function("pragma_database_size") {
             self.expect(Token::RParen)?;
             Relation::DatabaseSize
+        } else if self.function("duckdb_connection_count") {
+            self.expect(Token::RParen)?;
+            Relation::ConnectionCount
         } else if let Some(kind) = [RangeKind::Range, RangeKind::GenerateSeries]
             .into_iter()
             .find(|kind| self.function(kind.name()))
@@ -1940,6 +1945,13 @@ impl Catalog {
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
+            Relation::ConnectionCount => Cow::Owned(Table {
+                types: vec![Type::UBigInt],
+                data: Output {
+                    names: vec!["count".into()],
+                    rows: vec![vec![Value::UBigInt(self.connections.strong_count() as u64)]],
+                },
+            }),
             Relation::Range(kind, args) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
