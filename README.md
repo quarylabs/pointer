@@ -51,6 +51,10 @@ categories as VARCHAR columns `keyword_name` and `keyword_category`. A keyword
 can appear in multiple categories. This describes the upstream grammar, not
 which statements Pointer implements.
 
+`duckdb_optimizers()` lists the pinned DuckDB optimizer names in a single
+VARCHAR column, `name`. This is catalog metadata only; Pointer does not run
+these optimizers.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
