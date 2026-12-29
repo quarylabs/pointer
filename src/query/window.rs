@@ -1,4 +1,4 @@
-use super::{Expr, Parser, Result, SortKey, Token, Value};
+use super::{Expr, Parser, Result, SortKey, Token, Type, Value};
 use crate::Row;
 use std::cmp::Ordering;
 
@@ -98,7 +98,7 @@ impl Qualify {
                 key.column.bind(names, columns)?;
             }
         }
-        let mut scope = vec![crate::Type::Int; self.windows.len()];
+        let mut scope: Vec<_> = self.windows.iter().map(Window::ty).collect();
         scope.extend_from_slice(columns);
         scope.extend_from_slice(types);
         self.predicate
@@ -205,13 +205,21 @@ impl Parser {
 }
 
 impl Window {
+    pub(super) fn ty(&self) -> Type {
+        match self.function {
+            Function::RowNumber => Type::BigInt,
+            Function::Rank | Function::DenseRank => Type::Int,
+        }
+    }
+
     pub(super) fn apply(
         self,
         rows: &[&Row],
         output: &mut [Row],
         slot: usize,
-        columns: &[super::Type],
+        columns: &[Type],
     ) -> Result<()> {
+        let result_type = self.ty();
         // Evaluate keys once, after WHERE. Validate before infallible sorting.
         let mut keys = Vec::new();
         for key in self.keys {
@@ -258,7 +266,7 @@ impl Window {
                 Function::DenseRank => dense,
             };
             output[index][slot] =
-                Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
+                Value::from_integer(number as i128, result_type).ok_or("window rank overflow")?;
         }
         Ok(())
     }

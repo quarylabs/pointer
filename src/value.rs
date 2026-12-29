@@ -130,7 +130,7 @@ impl Value {
             _ => None,
         }
     }
-    fn from_integer(n: i128, t: Type) -> Option<Self> {
+    pub(crate) fn from_integer(n: i128, t: Type) -> Option<Self> {
         match t {
             Type::Int => i32::try_from(n).ok().map(Self::Int),
             Type::BigInt => i64::try_from(n).ok().map(Self::BigInt),
