@@ -1019,9 +1019,17 @@ impl Parser {
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
+            let name = self.ident()?;
+            let alias = self.table_alias()?;
+            let sources = self.parse_sources("using", 0)?;
             Ok(Statement::Mutate(
-                self.ident()?,
-                Mutation::Delete(self.filter()?, self.returning()?),
+                name,
+                Mutation::Delete {
+                    alias,
+                    sources,
+                    filter: self.filter()?,
+                    returning: self.returning()?,
+                },
                 std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("alter") {
@@ -1271,8 +1279,11 @@ impl Parser {
         Ok(None)
     }
     fn parse_from_clause(&mut self, depth: u8) -> Result<Vec<FromItem>> {
+        self.parse_sources("from", depth)
+    }
+    fn parse_sources(&mut self, keyword: &str, depth: u8) -> Result<Vec<FromItem>> {
         let mut sources = vec![];
-        if self.keyword("from") {
+        if self.keyword(keyword) {
             loop {
                 let first = self.source(depth)?;
                 let mut joins = vec![];
