@@ -102,3 +102,17 @@ fn grouped_sorts_keep_bare_keyword_aliases() {
         [vec![Int(2)], vec![Int(1)]]
     );
 }
+
+#[test]
+fn nulls_is_an_operand_unless_it_starts_a_placement_clause() {
+    assert_eq!(
+        Session::default()
+            .execute_one(
+                "select count(*) from (values (true),(false),(true)) t(nulls)
+             group by not nulls order by not nulls nulls last"
+            )
+            .unwrap()
+            .rows,
+        [vec![BigInt(2)], vec![BigInt(1)]]
+    );
+}

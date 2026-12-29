@@ -1172,9 +1172,11 @@ impl Parser {
                     && (matches!(
                         self.tokens.as_slice().get(1),
                         None | Some(Token::Comma | Token::RParen | Token::SemiColon | Token::EOF)
-                    ) || ["asc", "desc", "nulls", "limit", "offset"]
-                        .iter()
-                        .any(|word| self.at_keyword(1, word)))
+                    ) || (self.at_keyword(1, "nulls")
+                        && (self.at_keyword(2, "first") || self.at_keyword(2, "last")))
+                        || ["asc", "desc", "limit", "offset"]
+                            .iter()
+                            .any(|word| self.at_keyword(1, word)))
                 {
                     SortColumn::Name(self.ident()?)
                 } else if matches!(terms.as_slice(), [Term::Select { group: Some(_), .. }]) {
