@@ -633,10 +633,27 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
     if len > MAX_PRODUCT_ROWS as i128 {
         return Err("range limit".into());
     }
-    let mut rows = vec![vec![]; len as usize];
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(len as usize)
+        .map_err(|_| "not enough memory for range")?;
+    // A large range needs a separate allocation per value. Probe for the
+    // payload and a destination row buffer before filling millions of cells:
+    // exhausting the heap mid-loop can leave no space to report the error.
+    if len as usize * size_of::<crate::Row>() > crate::threads::PARALLEL_ROW_BYTES {
+        let per_row = size_of::<Value>() + align_of::<Value>() + size_of::<crate::Row>();
+        Vec::<u8>::new()
+            .try_reserve_exact(len as usize * per_row)
+            .map_err(|_| "not enough memory for range")?;
+    }
+    rows.resize_with(len as usize, Vec::new);
     threads.for_rows(&mut rows, |offset, chunk| {
+        // Construct the diagnostic while memory is still available.
+        let error = "not enough memory for range".into();
         for (i, row) in chunk.iter_mut().enumerate() {
-            *row = vec![Value::BigInt((start + (offset + i) as i128 * step) as i64)];
+            if row.try_reserve_exact(1).is_err() {
+                return Err(error);
+            }
+            row.push(Value::BigInt((start + (offset + i) as i128 * step) as i64));
         }
         Ok(())
     })?;
@@ -1393,7 +1410,7 @@ impl Catalog {
                     **slot = Some(batch);
                     return Ok(output);
                 }
-                _ => batch.flush(self),
+                _ => batch.flush(self)?,
             }
         }
         match stmt {
@@ -1487,19 +1504,21 @@ impl Catalog {
                     conflict,
                     returning,
                 )?;
-                if !updates.is_empty() {
-                    Arc::make_mut(table).apply_upsert_updates(updates);
-                }
-                if rows.is_empty() {
+                if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
                 }
                 if let Some(slot) = pending
+                    && updates.is_empty()
                     && table.can_buffer_append()
                     && Arc::strong_count(table) > 1
                 {
                     *slot = Some(PendingAppend::new(name, rows));
                 } else {
-                    Arc::make_mut(table).append(rows);
+                    let table = Arc::make_mut(table);
+                    table.append(rows)?;
+                    if !updates.is_empty() {
+                        table.apply_upsert_updates(updates);
+                    }
                 }
                 return Ok(output);
             }
