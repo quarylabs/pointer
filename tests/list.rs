@@ -320,3 +320,18 @@ fn sort_completed_lists_without_reordering_the_input() {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn list_sort_in_execute_arguments_uses_each_statements_null_order() {
+    let results = Session::default()
+        .execute(
+            "prepare q as select $1;
+             set default_null_order='sqlite';
+             execute q(list_sort([null,1]));
+             set default_null_order='postgres';
+             execute q(list_sort([null,1]));",
+        )
+        .unwrap();
+    assert_eq!(results[2].rows[0][0].to_string(), "[NULL, 1]");
+    assert_eq!(results[4].rows[0][0].to_string(), "[1, NULL]");
+}
