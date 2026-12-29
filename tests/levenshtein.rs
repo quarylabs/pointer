@@ -1,6 +1,6 @@
 use pointer::{
     Session,
-    Value::{Int, Null},
+    Value::{BigInt, Null},
 };
 
 #[test]
@@ -13,7 +13,14 @@ fn counts_scalar_values_without_normalization_or_transposition() {
         .unwrap();
     assert_eq!(
         out.rows,
-        [vec![Int(3), Int(2), Int(2), Int(1), Int(0), Null]]
+        [vec![
+            BigInt(3),
+            BigInt(2),
+            BigInt(2),
+            BigInt(1),
+            BigInt(0),
+            Null
+        ]]
     );
 }
 
@@ -31,11 +38,11 @@ fn compares_nullable_columns_and_literals_in_both_orders() {
     assert_eq!(
         out.rows,
         [
-            vec![Int(2), Int(2), Int(2), Int(0)],
-            vec![Int(1), Int(1), Int(0), Int(1)],
-            vec![Null, Null, Null, Int(1)],
-            vec![Null, Null, Int(1), Null],
-            vec![Int(1), Int(1), Int(3), Int(2)],
+            vec![BigInt(2), BigInt(2), BigInt(2), BigInt(0)],
+            vec![BigInt(1), BigInt(1), BigInt(0), BigInt(1)],
+            vec![Null, Null, Null, BigInt(1)],
+            vec![Null, Null, BigInt(1), Null],
+            vec![BigInt(1), BigInt(1), BigInt(3), BigInt(2)],
         ]
     );
 }
@@ -43,7 +50,7 @@ fn compares_nullable_columns_and_literals_in_both_orders() {
 #[test]
 fn constant_distance_can_select_a_capture_group() {
     let out = Session::default()
-        .execute_one("SELECT regexp_extract('ab', '(a)', editdist3('a','b'))")
+        .execute_one("SELECT regexp_extract('ab', '(a)', CAST(editdist3('a','b') AS INTEGER))")
         .unwrap();
     assert_eq!(out.rows, [vec![pointer::Value::Text("a".into())]]);
 }
@@ -53,6 +60,7 @@ fn rejects_invalid_calls() {
     for sql in [
         "SELECT levenshtein('a')",
         "SELECT editdist3('a','b','c')",
+        "SELECT regexp_extract('ab', '(a)', editdist3('a','b'))",
         "SELECT levenshtein(3,'a')",
         "SELECT editdist3('a',missing)",
     ] {

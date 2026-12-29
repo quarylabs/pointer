@@ -5,7 +5,7 @@ pub(super) fn eval(left: Value, right: Value) -> Result<Value> {
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         (Value::Text(a), Value::Text(b)) => {
             let edits = distance(&a, &b);
-            Ok(Value::Int(
+            Ok(Value::BigInt(
                 edits
                     .try_into()
                     .map_err(|_| "levenshtein distance overflow")?,
