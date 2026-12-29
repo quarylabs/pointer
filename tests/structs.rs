@@ -7,6 +7,85 @@ fn row(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn remap_preserves_list_lengths_and_default_types() {
+    let mut session = Session::default();
+    session
+        .execute(
+            "create table src(id int, items struct(i int)[]);
+        insert into src values (1, [{i: 1}, NULL, {i: 2}]), (2, []), (3, NULL), (4, [{i: 3}]);
+        create table dst as select id, remap_struct(items, NULL::struct(k bigint)[], NULL,
+            struct_pack(list := struct_pack(k := NULL::bigint))) as items from src;",
+        )
+        .unwrap();
+    let out = session
+        .execute_one("select items, typeof(items[1].k) from dst order by id")
+        .unwrap();
+    let expected = [
+        "[{'k': NULL}, {'k': NULL}, {'k': NULL}]",
+        "[]",
+        "NULL",
+        "[{'k': NULL}]",
+    ];
+    assert_eq!(out.rows.len(), expected.len());
+    for (row, value) in out.rows.iter().zip(expected) {
+        assert_eq!(row[0].to_string(), value);
+        assert_eq!(row[1].to_string(), "BIGINT");
+    }
+}
+
+#[test]
+fn remap_limits_repeated_defaults_even_inside_length() {
+    let sql = format!(
+        "select length(remap_struct(xs, NULL::varchar[], NULL,
+        {{list:'{}'}})) from (select list(i) xs from range(4096) t(i)) a",
+        "x".repeat(8192)
+    );
+    assert!(
+        Session::default()
+            .execute_one(&sql)
+            .unwrap_err()
+            .contains("list materialization limit")
+    );
+}
+
+#[test]
+fn remap_nested_sources_and_defaults() {
+    assert_eq!(
+        row("select
+        remap_struct({p:[{i:1},NULL,{i:2}]},NULL::struct(p struct(x bigint,k varchar)[]),
+            {p:('p',{list:('array',{x:'i'})})},{p:{list:{k:NULL::varchar}}}),
+        remap_struct([[{i:1},{i:2}],[],NULL],NULL::struct(k int)[][],
+            {list:('list',{})},{list:{list:{k:NULL::int}}}),
+        remap_struct([1,NULL,3], NULL::int[], NULL, {list:7}),
+        remap_struct({a:1},NULL::struct(x int,y int),{x:'a',y:'a'},NULL)"),
+        [
+            "{'p': [{'x': 1, 'k': NULL}, NULL, {'x': 2, 'k': NULL}]}",
+            "[[{'k': NULL}, {'k': NULL}], [], NULL]",
+            "[7, 7, 7]",
+            "{'x': 1, 'y': 1}"
+        ]
+    );
+}
+
+#[test]
+fn remap_rejects_invalid_plans_before_execution() {
+    for args in [
+        "{a:1}, NULL::struct(x int), NULL, NULL",
+        "{a:1}, NULL::struct(x int), NULL, {x:NULL}",
+        "{a:1}, NULL::struct(x int), {x:'a'}, {x:2}",
+        "{a:1}, NULL::struct(x int), {x:'b'}, NULL",
+        "{a:1}, NULL::struct(x int,y bigint), {x:'a',y:'a'}, NULL",
+        "{a:1}, NULL::struct(x int), NULL, {x:i}",
+        "{a:1}, NULL::struct(x int), {x:i::varchar}, NULL",
+        "{a:1}, NULL::struct(x int[]), NULL, {x:{list:1}}",
+        "{s:{i:1}}, NULL::struct(s struct(i int)), {s:('s',{i:'i'})}, {s:NULL}",
+    ] {
+        let sql = format!("select remap_struct({args}) from range(0) t(i)");
+        assert!(Session::default().execute_one(&sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn ordered_fields_and_nested_access() {
     assert_eq!(
         row("select struct_pack(X := 1, y := [2,3]), {'':4}[''],
@@ -275,6 +354,19 @@ fn untyped_null_field_replays_in_described_default() {
     let mut db = Session::default();
     db.execute("set variable v={x:null}; create table t(s struct(x int) default getvariable('v'))")
         .unwrap();
+    let sql = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(row(&format!("select {sql}")), ["{'x': NULL}"]);
+}
+
+#[test]
+fn described_remap_keeps_typed_null_default() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable n=null::varchar;
+        create table t(s struct(x varchar) default
+            remap_struct({a:1}, null::struct(x varchar),null,{x:getvariable('n')}))",
+    )
+    .unwrap();
     let sql = db.execute_one("describe t").unwrap().rows[0][4].to_string();
     assert_eq!(row(&format!("select {sql}")), ["{'x': NULL}"]);
 }
