@@ -34,6 +34,7 @@ pub struct Output {
 #[derive(Default)]
 pub struct Session {
     session_order: Option<bool>,
+    default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,
@@ -51,6 +52,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: Vec<variables::Lookup>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,

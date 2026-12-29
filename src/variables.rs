@@ -1,12 +1,14 @@
 use super::{
     Expr, Output, Parser, Result, Session, Token, Type, Value,
-    query::{Query, Statement},
+    query::{NullOrder, Query, Statement},
+    threads::Setting,
 };
 use std::sync::{Arc, OnceLock};
 
 pub(super) enum Action {
     Statement(Statement),
     PreserveInsertionOrder(bool, Option<Expr>),
+    NullOrder(NullOrder),
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
@@ -75,6 +77,43 @@ impl Parser {
             if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(keyword))
     }
 
+    fn setting(&mut self, reset: bool, pragma: bool) -> Result<Action> {
+        let global = !pragma && self.keyword("global");
+        let session = !pragma && !global && self.keyword("session");
+        let name = self.ident()?;
+        let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
+        if null_order && global {
+            return Err("global null order is not supported".into());
+        }
+        if !reset && (pragma || !self.keyword("to")) {
+            self.expect(Token::Eq)?;
+        }
+        let default = reset || (!pragma && self.keyword("default"));
+        if null_order {
+            let order = if default {
+                NullOrder::default()
+            } else {
+                match self.tokens.next() {
+                    Some(Token::SingleQuotedString(s)) => NullOrder::parse(&s)?,
+                    Some(Token::Word(w)) => NullOrder::parse(&w.value)?,
+                    _ => return Err("expected null order".into()),
+                }
+            };
+            return Ok(Action::NullOrder(order));
+        }
+        let setting = Setting::parse(&name)?;
+        let value = if default {
+            None
+        } else {
+            Some(self.expr(0, 0)?)
+        };
+        match setting {
+            Setting::Threads if session => Err("threads is a global setting".into()),
+            Setting::Threads => Ok(Action::Statement(Statement::Threads(value))),
+            Setting::PreserveInsertionOrder => Ok(Action::PreserveInsertionOrder(session, value)),
+        }
+    }
+
     pub(super) fn action(&mut self) -> Result<Action> {
         let variable = self.keyword_at(1, "variable");
         let name = if let Some(name) = self.parameter() {
@@ -96,14 +135,13 @@ impl Parser {
                 return Ok(Action::Set(name, Expr::Literal(Value::Text(text))));
             }
             name
+        } else if self.keyword("set") {
+            return self.setting(false, false);
+        } else if self.keyword("reset") {
+            return self.setting(true, false);
+        } else if self.keyword("pragma") {
+            return self.setting(false, true);
         } else {
-            let reset = self.keyword("reset");
-            if reset || self.keyword("set") {
-                return self.setting(reset, false);
-            }
-            if self.keyword("pragma") {
-                return self.setting(false, true);
-            }
             return self.statement().map(Action::Statement);
         };
         if self.peek() == &Token::LParen
@@ -154,6 +192,7 @@ impl Session {
                     self.committed.lock().unwrap().threads.set_order(order);
                 }
             }
+            Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
                 return self
                     .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {

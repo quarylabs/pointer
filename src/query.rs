@@ -215,8 +215,46 @@ impl RowCount {
 struct SortKey<C = SortColumn> {
     column: C,
     descending: bool,
-    nulls_first: bool,
+    null_order: NullPlacement,
 }
+
+enum NullPlacement {
+    Explicit(bool),
+    Session(Arc<std::sync::OnceLock<NullOrder>>),
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum NullOrder {
+    First,
+    #[default]
+    Last,
+    FirstOnAsc,
+    FirstOnDesc,
+}
+
+impl NullOrder {
+    pub(super) fn parse(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "nulls_first" | "nulls first" | "null first" | "first" => Ok(Self::First),
+            "nulls_last" | "nulls last" | "null last" | "last" => Ok(Self::Last),
+            "nulls_first_on_asc_last_on_desc" | "sqlite" | "mysql" => Ok(Self::FirstOnAsc),
+            "nulls_last_on_asc_first_on_desc" | "postgres" => Ok(Self::FirstOnDesc),
+            _ => Err(format!(
+                "Unrecognized parameter for option NULL_ORDER \"{value}\""
+            )),
+        }
+    }
+
+    fn first(self, descending: bool) -> bool {
+        match self {
+            Self::First => true,
+            Self::Last => false,
+            Self::FirstOnAsc => !descending,
+            Self::FirstOnDesc => descending,
+        }
+    }
+}
+
 enum SortColumn {
     All,
     Name(String),
@@ -248,7 +286,14 @@ impl<C> SortKey<C> {
     fn compare_as(&self, a: &Value, b: &Value, ty: Type) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
-            return if self.nulls_first {
+            let first = match &self.null_order {
+                NullPlacement::Explicit(first) => *first,
+                NullPlacement::Session(order) => order
+                    .get()
+                    .expect("statement settings")
+                    .first(self.descending),
+            };
+            return if first {
                 b_null.cmp(&a_null)
             } else {
                 a_null.cmp(&b_null)
@@ -808,34 +853,6 @@ impl Parser {
             Ok(None)
         }
     }
-    pub(super) fn setting(
-        &mut self,
-        reset: bool,
-        pragma: bool,
-    ) -> Result<super::variables::Action> {
-        use super::threads::Setting;
-        use super::variables::Action;
-        let session = !pragma && !self.keyword("global") && self.keyword("session");
-        let setting = Setting::parse(&self.ident()?)?;
-        let value = if reset {
-            None
-        } else {
-            if pragma || !self.keyword("to") {
-                self.expect(Token::Eq)?;
-            }
-            if !pragma && self.keyword("default") {
-                None
-            } else {
-                Some(self.expr(0, 0)?)
-            }
-        };
-        match setting {
-            Setting::Threads if session => Err("threads is global only".into()),
-            Setting::Threads => Ok(Action::Statement(Statement::Threads(value))),
-            Setting::PreserveInsertionOrder => Ok(Action::PreserveInsertionOrder(session, value)),
-        }
-    }
-
     pub(super) fn statement(&mut self) -> Result<Statement> {
         if self.keyword("create") {
             self.require("table")?;
@@ -1093,17 +1110,18 @@ impl Parser {
     }
     fn sort_key<C>(&mut self, column: C) -> Result<SortKey<C>> {
         let descending = !self.keyword("asc") && self.keyword("desc");
-        let nulls_first = self.keyword("nulls")
-            && if self.keyword("first") {
-                true
-            } else {
-                self.require("last")?;
-                false
-            };
+        let null_order = if !self.keyword("nulls") {
+            NullPlacement::Session(self.current_null_order.get_or_insert_default().clone())
+        } else if self.keyword("first") {
+            NullPlacement::Explicit(true)
+        } else {
+            self.require("last")?;
+            NullPlacement::Explicit(false)
+        };
         Ok(SortKey {
             column,
             descending,
-            nulls_first,
+            null_order,
         })
     }
     fn row_count(&mut self) -> Result<RowCount> {

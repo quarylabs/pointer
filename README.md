@@ -25,7 +25,14 @@ arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NUL
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
-NULLS FIRST/LAST (default last). Quote "all" to sort by a column of that name.
+NULLS FIRST/LAST (default last). Use `SET default_null_order='nulls_first'`
+or `RESET default_null_order` to change the session default. The alias
+`null_order`, SET SESSION, PRAGMA assignments and direction-dependent modes
+(`sqlite`/`mysql` and `postgres`) are supported. Explicit NULLS clauses
+override the setting per key. This also applies to window ORDER BY.
+Pointer has only a session default, so unlike DuckDB, unqualified assignments
+and resets affect the same setting as SET SESSION and RESET SESSION.
+Quote "all" to sort by a column of that name.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
