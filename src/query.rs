@@ -416,7 +416,7 @@ impl SourceParameters {
                 }
                 call.ty()
             }
-            Expr::Slot(_) | Expr::Variable(_) | Expr::Threads(_) | Expr::Column(..) => Type::Mixed,
+            _ => Type::Mixed,
         })
     }
 }
