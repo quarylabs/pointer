@@ -114,3 +114,21 @@ fn qualify_cannot_re_evaluate_a_volatile_alias() {
     db.execute_one("select random() r, row_number() over() n from range(10) qualify n=1")
         .unwrap();
 }
+
+#[test]
+fn variable_names_cannot_hide_volatile_defaults() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.42)").unwrap();
+    for expr in ["random()", "setseed(0)"] {
+        let sql = format!("create table t(i int default getvariable(cast({expr} as varchar)))");
+        assert!(
+            db.execute_one(&sql)
+                .unwrap_err()
+                .contains("constant VARCHAR")
+        );
+    }
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.747204143391125)]]
+    );
+}
