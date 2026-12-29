@@ -358,6 +358,19 @@ fn untyped_null_field_replays_in_described_default() {
 }
 
 #[test]
+fn described_remap_keeps_typed_null_default() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable n=null::varchar;
+        create table t(s struct(x varchar) default
+            remap_struct({a:1}, null::struct(x varchar),null,{x:getvariable('n')}))",
+    )
+    .unwrap();
+    let sql = db.execute_one("describe t").unwrap().rows[0][4].to_string();
+    assert_eq!(row(&format!("select {sql}")), ["{'x': NULL}"]);
+}
+
+#[test]
 fn typed_null_variable_keeps_schema_for_field_default() {
     let mut db = Session::default();
     db.execute("set variable n=null::struct(x int); create table t(x int default struct_extract(getvariable('n'),'x'))").unwrap();
