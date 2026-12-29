@@ -334,24 +334,26 @@ enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 impl Expr {
-    fn depends_only_on(&self, slot: Option<usize>) -> bool {
+    fn depends_only_on(&self, slot: Option<usize>, names: &[crate::Binding]) -> bool {
         match self {
-            Self::Case(case) => case.depends_only_on(slot),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
+            Self::Case(case) => case.depends_only_on(slot, names),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot, names)),
             Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().all(|arg| arg.depends_only_on(slot))
+                args.iter().all(|arg| arg.depends_only_on(slot, names))
             }
-            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
+            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot, names)),
             Self::Slot(i) => Some(*i) == slot,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::Column(..) => false,
+            Self::Column(table, name) => names
+                .iter()
+                .any(|b| b.name == *name && b.resolve(table).is_some()),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(slot)
+                x.depends_only_on(slot, names)
             }
-            Self::In(p) => p.depends_only_on(slot),
-            Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
+            Self::In(p) => p.depends_only_on(slot, names),
+            Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot, names)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
+                l.depends_only_on(slot, names) && r.depends_only_on(slot, names)
             }
         }
     }

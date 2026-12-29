@@ -587,13 +587,39 @@ impl Input<'_> {
         }
     }
 
+    // JOIN expressions see the local chain first. Keep the original bindings
+    // intact for SELECT, where comma sources and chain columns are peers.
+    fn join_names(&self, outer: usize) -> Cow<'_, [super::Binding]> {
+        if outer == 0 {
+            return Cow::Borrowed(&self.names);
+        }
+        let mut names = self.names.clone();
+        let (prefix, local) = names.split_at_mut(outer);
+        for b in prefix {
+            if local
+                .iter()
+                .any(|l| l.name == b.name && l.visible.is_some())
+            {
+                b.visible = None;
+            }
+            if local.iter().any(|l| l.name == b.name && l.table == b.table) {
+                b.table = None;
+            }
+        }
+        Cow::Owned(names)
+    }
+
     fn join(
         &mut self,
+        outer: usize,
         kind: Join,
         mut right: Input<'_>,
         condition: Condition,
         lateral: Option<(RangeSpec, Vec<Expr>)>,
     ) -> Result<()> {
+        if outer > 0 && matches!(kind, Join::Right | Join::Full) {
+            return Err("unsupported outer join after correlated source".into());
+        }
         let left_width = self.columns.len();
         let right_width = right.columns.len();
         let left_names = self.names.len();
@@ -606,7 +632,8 @@ impl Input<'_> {
             Condition::On(expr) => predicates.push(expr),
             Condition::Using(keys) => {
                 for key in keys {
-                    let (li, l) = super::Binding::using_key(&self.names, &key)?;
+                    let (li, l) = super::Binding::using_key(&self.names[outer..], &key)?;
+                    let li = li + outer;
                     let (ri, r) = super::Binding::using_key(&right.names, &key)?;
                     let r = left_width + r;
                     predicates.push(Expr::Binary(
@@ -632,7 +659,7 @@ impl Input<'_> {
         self.names
             .extend(right.names.into_iter().map(|b| b.offset(left_width)));
         for expr in &mut predicates {
-            expr.bind(&self.names, &self.columns)?;
+            expr.bind(&self.join_names(outer), &self.columns)?;
         }
         if existence {
             self.names.truncate(left_names);
@@ -752,7 +779,37 @@ impl Source {
     }
 
     fn lateral_range(&self) -> bool {
-        matches!(&self.relation, Relation::Range(_, args) if args.iter().any(|arg| !arg.depends_only_on(None)))
+        self.range_needs_outer(&[])
+    }
+
+    fn range_needs_outer(&self, local: &[super::Binding]) -> bool {
+        matches!(&self.relation, Relation::Range(_, args) if args.iter().any(|arg| !arg.depends_only_on(None, local)))
+    }
+
+    fn range_input(&self) -> Result<Input<'static>> {
+        let Relation::Range(spec, _) = &self.relation else {
+            unreachable!()
+        };
+        let table = Table::range(*spec, vec![]);
+        Ok(Input {
+            names: table.source_bindings(self.qualifier().map(str::to_owned), &self.columns)?,
+            columns: table.types,
+            rows: Cow::Owned(table.data.rows),
+        })
+    }
+
+    fn needs_prefix(&self, local: &[super::Binding], condition: &Condition) -> Result<bool> {
+        if self.range_needs_outer(local) {
+            return Ok(true);
+        }
+        if let Condition::On(expr) = condition
+            && self.lateral_range()
+        {
+            let mut names = local.to_vec();
+            names.extend(self.range_input()?.names);
+            return Ok(!expr.depends_only_on(None, &names));
+        }
+        Ok(false)
     }
 
     fn qualifier(&self) -> Option<&str> {
@@ -2081,55 +2138,58 @@ impl Catalog {
     fn join_source(
         &self,
         left: &mut Input<'_>,
+        outer: usize,
         join: Join,
         source: Source,
         condition: Condition,
     ) -> Result<()> {
         if !source.lateral_range() {
-            return left.join(join, self.scan(source, &mut None)?, condition, None);
+            return left.join(outer, join, self.scan(source, &mut None)?, condition, None);
         }
         if !matches!(join, Join::Cross | Join::Inner | Join::Left) {
             return Err("unsupported lateral join type".into());
         }
-        let qualifier = source.qualifier().map(str::to_owned);
+        let right = source.range_input()?;
         let Relation::Range(spec, mut args) = source.relation else {
             unreachable!()
         };
-        let table = Table::range(spec, vec![]);
-        let names = table.source_bindings(qualifier, &source.columns)?;
+        let names = left.join_names(outer);
         for arg in &mut args {
-            arg.bind(&left.names, &left.columns)?;
+            arg.bind(&names, &left.columns)?;
             if !matches!(arg.ty(&left.columns), Type::Int | Type::BigInt | Type::Null) {
                 return Err("expected integer range bound".into());
             }
         }
-        let right = Input {
-            names,
-            columns: table.types,
-            rows: Cow::Owned(table.data.rows),
-        };
-        left.join(join, right, condition, Some((spec, args)))
+        left.join(outer, join, right, condition, Some((spec, args)))
     }
 
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
+            let mut outer = 0;
             let mut chain = if source.first.lateral_range()
                 && let Some(mut left) = input.take()
             {
-                if source.joins.iter().any(|(kind, _, _)| *kind != Join::Cross) {
-                    return Err("unsupported join chain after lateral comma source".into());
-                }
-                self.join_source(&mut left, Join::Cross, source.first, Condition::Cross)?;
+                outer = left.names.len();
+                self.join_source(&mut left, 0, Join::Cross, source.first, Condition::Cross)?;
                 left
             } else {
                 self.scan(source.first, &mut None)?
             };
             for (kind, right, condition) in source.joins {
-                self.join_source(&mut chain, kind, right, condition)?;
+                // Defer the comma product until the series actually needs it.
+                if input.is_some()
+                    && right.needs_prefix(&chain.names, &condition)?
+                    && let Some(mut left) = input.take()
+                {
+                    outer = left.names.len();
+                    left.join(0, Join::Cross, chain, Condition::Cross, None)?;
+                    chain = left;
+                }
+                self.join_source(&mut chain, outer, kind, right, condition)?;
             }
             if let Some(left) = &mut input {
-                left.join(Join::Cross, chain, Condition::Cross, None)?;
+                left.join(0, Join::Cross, chain, Condition::Cross, None)?;
             } else {
                 input = Some(chain);
             }
@@ -2320,7 +2380,7 @@ impl Catalog {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.depends_only_on(Some(slot))) {
+            if !exprs.iter().all(|x| x.depends_only_on(Some(slot), &[])) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {
