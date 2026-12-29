@@ -151,6 +151,7 @@ impl Type {
             Self::Decimal(w, s) => return Ok(format!("DECIMAL({w},{s})")),
             Self::Text => "VARCHAR",
             Self::Timestamp => "TIMESTAMP",
+            Self::Interval => "INTERVAL",
             Self::List(..) => return Ok(format!("{}[]", self.child()?.sql_name()?)),
             Self::Null => r#""NULL""#,
             Self::Mixed => return Err("invalid stored type".into()),
@@ -216,6 +217,12 @@ impl Expr {
                     Calendar::LastDay => format!("last_day({args})"),
                     Calendar::Part(unit) => format!("date_part('{}', {args})", unit.sql_name()),
                     Calendar::Diff(unit) => format!("date_diff('{}', {args})", unit.sql_name()),
+                    Calendar::Construct(unit) => match unit {
+                        crate::date::Part::Century => format!("to_centuries({args})"),
+                        _ => format!("to_{}s({args})", unit.sql_name()),
+                    },
+                    Calendar::IntervalEpoch { nanos: true } => format!("epoch_ns({args})"),
+                    Calendar::IntervalEpoch { nanos: false } => format!("epoch_us({args})"),
                 }
             }
             Self::Numeric(function, args, _) => {
@@ -300,6 +307,7 @@ impl Expr {
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(Value::Timestamp(t)) => format!("TIMESTAMP '{t}'"),
+            Self::Literal(Value::Interval(i)) => format!("INTERVAL '{i}'"),
             Self::Literal(Value::Date(d)) => format!("DATE '{d}'"),
             Self::Literal(Value::Decimal(d)) => {
                 // Both leading zeros and a trailing point affect inferred precision.

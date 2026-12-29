@@ -35,8 +35,8 @@ macro_rules! sql_types {
 }
 // Integer families are ordered by width for common type inference.
 sql_types!(
-    Null, Bool, Date, Timestamp, TinyInt, SmallInt, Int, BigInt, HugeInt, UTinyInt, USmallInt,
-    UInt, UBigInt, UHugeInt, BigNum, Float, Double, Text
+    Null, Bool, Date, Timestamp, Interval, TinyInt, SmallInt, Int, BigInt, HugeInt, UTinyInt,
+    USmallInt, UInt, UBigInt, UHugeInt, BigNum, Float, Double, Text
 );
 impl Type {
     pub fn temporal(self) -> bool {
@@ -123,6 +123,7 @@ impl Type {
             "bignum" | "varint" => Ok(Self::BigNum),
             "bool" | "boolean" => Ok(Self::Bool),
             "date" => Ok(Self::Date),
+            "interval" => Ok(Self::Interval),
             "timestamp" | "datetime" => Ok(Self::Timestamp),
             "real" | "float" => Ok(Self::Float),
             "double" | "float8" => Ok(Self::Double),
@@ -136,6 +137,7 @@ pub enum Value {
     Bool(bool),
     Date(super::Date),
     Timestamp(super::Timestamp),
+    Interval(super::Interval),
     Null,
     TinyInt(i8),
     SmallInt(i16),
@@ -160,6 +162,7 @@ impl fmt::Display for Value {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Date(d) => d.fmt(f),
             Self::Timestamp(t) => t.fmt(f),
+            Self::Interval(i) => i.fmt(f),
             Self::Null => write!(f, "NULL"),
             Self::TinyInt(n) => write!(f, "{n}"),
             Self::SmallInt(n) => write!(f, "{n}"),
@@ -187,6 +190,7 @@ impl Value {
             Self::Bool(_) => Type::Bool,
             Self::Date(_) => Type::Date,
             Self::Timestamp(_) => Type::Timestamp,
+            Self::Interval(_) => Type::Interval,
             Self::TinyInt(_) => Type::TinyInt,
             Self::SmallInt(_) => Type::SmallInt,
             Self::Int(_) => Type::Int,
@@ -334,6 +338,13 @@ impl Value {
         }
     }
     pub(crate) fn try_cast(self, t: Type) -> Result<Self> {
+        if t == Type::Interval
+            && let Self::Text(s) = self
+        {
+            return Ok(super::Interval::parse(&s)
+                .map(Self::Interval)
+                .unwrap_or(Self::Null));
+        }
         // Conversion errors null the affected element, not the containing list.
         if matches!(t, Type::List(..))
             && let Self::List(list) = self
@@ -363,6 +374,12 @@ impl Value {
                 return Err("expected list".into());
             };
             return super::List::build(t, Arc::unwrap_or_clone(l).values);
+        }
+        if t == Type::Interval {
+            return match self {
+                Self::Text(s) => super::Interval::parse(&s).map(Self::Interval),
+                _ => Err("unsupported INTERVAL cast".into()),
+            };
         }
         if t == Type::Timestamp {
             return self.as_timestamp().map(Self::Timestamp);
@@ -530,6 +547,11 @@ impl Value {
         }
     }
     pub(crate) fn unary(self, abs: bool) -> Result<Self> {
+        if let Self::Interval(i) = self
+            && !abs
+        {
+            return i.negate().map(Self::Interval);
+        }
         if let Self::Decimal(mut d) = self {
             if !abs || d.coefficient.is_negative() {
                 d.coefficient = -d.coefficient;
@@ -603,6 +625,7 @@ impl Value {
             (Self::List(a), Self::List(b)) => a.compare(b),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
+            (Self::Interval(a), Self::Interval(b)) => Ok(a.cmp(b)),
             (Self::Date(a), Self::Date(b)) => Ok(a.cmp(b)),
             (Self::Timestamp(a), Self::Timestamp(b)) => Ok(a.cmp(b)),
             _ => {
@@ -631,6 +654,8 @@ impl Value {
             let ord = match (self, r) {
                 (Self::Timestamp(a), Self::Text(s)) => a.cmp(&super::Timestamp::parse(s)?),
                 (Self::Text(s), Self::Timestamp(b)) => super::Timestamp::parse(s)?.cmp(b),
+                (Self::Interval(a), Self::Text(s)) => a.cmp(&super::Interval::parse(s)?),
+                (Self::Text(s), Self::Interval(b)) => super::Interval::parse(s)?.cmp(b),
                 (Self::Date(a), Self::Text(s)) => a.cmp(&super::Date::parse(s)?),
                 (Self::Text(s), Self::Date(b)) => super::Date::parse(s)?.cmp(b),
                 _ => self.compare_promoted(r)?,
@@ -645,7 +670,9 @@ impl Value {
                 _ => unreachable!(),
             }));
         }
-        if matches!(self, Self::Date(_)) || matches!(r, Self::Date(_)) {
+        if matches!(self, Self::Date(_) | Self::Timestamp(_) | Self::Interval(_))
+            || matches!(r, Self::Date(_) | Self::Timestamp(_) | Self::Interval(_))
+        {
             return super::Date::binary(self, op, r);
         }
         if matches!(self, Self::Decimal(_)) || matches!(r, Self::Decimal(_)) {

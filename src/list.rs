@@ -56,6 +56,13 @@ impl fmt::Display for List {
                     || s.contains([',', ':', '=', '{', '}', '[', ']', '\'', '"', '\\']))
             {
                 write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?;
+            } else if let Value::Interval(span) = v {
+                let text = span.to_string();
+                if text.contains(':') {
+                    write!(f, "'{text}'")?;
+                } else {
+                    f.write_str(&text)?;
+                }
             } else if let Value::Timestamp(t) = v
                 && t.date().finite()
             {

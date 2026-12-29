@@ -25,6 +25,7 @@ enum GroupKey {
     Date(super::Date),
     Text(Box<str>),
     Timestamp(super::Timestamp),
+    Interval(super::Interval),
     List(Box<[GroupKey]>),
     Number(u64),
     Integer([u8; 16]),
@@ -46,6 +47,7 @@ impl GroupKey {
                 return Self::Decimal(Box::new(d.coefficient.clone()), d.scale);
             }
             Value::Text(s) => return Self::Text(s.as_str().into()),
+            Value::Interval(i) => return Self::Interval(*i),
             Value::Timestamp(t) => return Self::Timestamp(*t),
             Value::List(l) => return Self::List(l.values.iter().map(Self::new).collect()),
             Value::Decimal(_) => value.real().expect("validated DOUBLE key"),
@@ -1385,10 +1387,12 @@ fn order_by<'a>(
         for mut slot in key.resolve(branches)? {
             let ty = types[slot];
             // Direct inserts retain exact elements; sort by a common-typed hidden key.
-            if matches!(ty, Type::List(..) | Type::Date | Type::Timestamp)
-                && untyped
-                    .iter()
-                    .any(|r| r[slot] != Value::Null && r[slot].ty() != ty)
+            if matches!(
+                ty,
+                Type::List(..) | Type::Date | Type::Timestamp | Type::Interval
+            ) && untyped
+                .iter()
+                .any(|r| r[slot] != Value::Null && r[slot].ty() != ty)
             {
                 for row in untyped.iter_mut() {
                     row.push(row[slot].clone().cast(ty)?);
@@ -1626,12 +1630,20 @@ impl Catalog {
             }
             Statement::Mutate(name, change) => return self.mutate(name, change),
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let slots = self
+                let target = self
                     .tables
                     .get(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?
-                    .insert_slots(columns)?;
-                let data = self.query_for_destination(q, true)?.data;
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                let types = &target.table.types;
+                let mapped: Vec<_>;
+                let targets = if let Some(indices) = &slots {
+                    mapped = indices.iter().map(|&i| types[i]).collect();
+                    &mapped
+                } else {
+                    types
+                };
+                let data = self.query_for_destination(q, Some(targets))?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1667,10 +1679,11 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, false)
+        self.query_for_destination(q, None)
     }
 
-    fn query_for_destination(&self, mut q: Query, inserting: bool) -> Result<Table> {
+    fn query_for_destination(&self, mut q: Query, targets: Option<&[Type]>) -> Result<Table> {
+        let inserting = targets.is_some();
         let limit = q
             .limit
             .take()
@@ -1767,8 +1780,18 @@ impl Catalog {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
-                        for expr in &mut row {
+                        for (i, expr) in row.iter_mut().enumerate() {
                             expr.bind(&[], &[])?;
+                            // Direct VALUES uses the destination type before ORDER BY and LIMIT.
+                            if !union
+                                && let Some(target) = targets.and_then(|t| t.get(i))
+                                && matches!(
+                                    (target, expr.ty(&[])),
+                                    (Type::Interval, Type::Text) | (Type::Text, Type::Interval)
+                                )
+                            {
+                                expr.coerce(*target);
+                            }
                         }
                         if !self.schema_only {
                             data.rows
@@ -1779,16 +1802,19 @@ impl Catalog {
                             inputs[i].include(next);
                             // Only a later bare string can adopt an established temporal type.
                             let previous = ty.resolve();
-                            if previous.temporal() && matches!(expr, Expr::Literal(Value::Text(_)))
+                            if (previous.temporal() || previous == Type::Interval)
+                                && matches!(expr, Expr::Literal(Value::Text(_)))
                             {
                                 continue;
                             }
                             *ty = ty.combine(super::InferredType::of(&expr, &[]));
                             if (!inserting || union)
-                                && (next == Type::Timestamp || previous == Type::Timestamp)
+                                && [next, previous]
+                                    .iter()
+                                    .any(|t| matches!(t, Type::Timestamp | Type::Interval))
                                 && ty.resolve() == Type::Mixed
                             {
-                                return Err("incompatible TIMESTAMP values".into());
+                                return Err("incompatible temporal values".into());
                             }
                         }
                     }
@@ -1886,7 +1912,10 @@ impl Catalog {
                 let ty = types[i];
                 if ty.integer()
                     || ((!inserting || union)
-                        && matches!(ty, Type::Date | Type::Timestamp | Type::List(..)))
+                        && matches!(
+                            ty,
+                            Type::Date | Type::Timestamp | Type::Interval | Type::List(..)
+                        ))
                     || (!inserting && matches!(ty, Type::BigNum | Type::Decimal(..)))
                     || (!inserting
                         && ty == Type::Double
