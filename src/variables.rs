@@ -22,6 +22,19 @@ pub(super) struct Lookups {
 }
 
 impl Lookups {
+    pub(super) fn bind_division(&self, mode: impl FnOnce() -> DivisionMode) {
+        if let Some(slot) = &self.division {
+            slot.get_or_init(|| {
+                let value = match mode() {
+                    DivisionMode::Floating => Value::Bool(false),
+                    DivisionMode::Integer => Value::Bool(true),
+                    DivisionMode::Null => Value::Null,
+                };
+                (Type::Bool, value)
+            });
+        }
+    }
+
     pub(super) fn division_slot(&mut self) -> super::prepared::Slot {
         self.division.get_or_insert_default().clone()
     }
@@ -226,14 +239,7 @@ impl Session {
     }
 
     pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
-        if let Some(slot) = lookups.division {
-            let value = match self.division_mode() {
-                DivisionMode::Floating => Value::Bool(false),
-                DivisionMode::Integer => Value::Bool(true),
-                DivisionMode::Null => Value::Null,
-            };
-            slot.get_or_init(|| (Type::Bool, value));
-        }
+        lookups.bind_division(|| self.division_mode());
         for mut lookup in lookups.variables {
             let value = match lookup.name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {

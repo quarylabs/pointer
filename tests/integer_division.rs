@@ -192,3 +192,27 @@ fn constant_branches_use_the_statement_division_mode() {
             .is_err()
     );
 }
+
+#[test]
+fn global_changes_cannot_split_a_statement_division_snapshot() {
+    let mut db = Session::default();
+    let mut writer = db.connect();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for _ in 0..100 {
+                writer
+                    .execute("set global integer_division=true; reset global integer_division")
+                    .unwrap();
+            }
+        });
+        for _ in 0..100 {
+            let result = db
+                .execute_one("select current_setting('integer_division'), 3/2")
+                .unwrap();
+            assert!(matches!(
+                result.rows[0].as_slice(),
+                [Bool(true), Int(1)] | [Bool(false), Real(1.5)]
+            ));
+        }
+    });
+}
