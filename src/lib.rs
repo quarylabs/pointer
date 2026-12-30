@@ -757,7 +757,16 @@ impl Expr {
             }
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
-            Self::Neg(x) => x.eval(row)?.unary(false),
+            Self::Neg(x) => {
+                let value = x.eval(row)?;
+                if row.is_empty()
+                    && let Some(wider) = Self::widened_negation(&value)
+                    && x.literal_expression()
+                {
+                    return value.cast(wider)?.unary(false);
+                }
+                value.unary(false)
+            }
             Self::BitNot(x) => x.eval(row)?.bit_not(),
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),

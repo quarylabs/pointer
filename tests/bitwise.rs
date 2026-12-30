@@ -17,6 +17,8 @@ fn shift_width_is_known_before_scalar_branch_pruning() {
         "~(-1 >> 8::tinyint) = -1",
         "~(((-1)::tinyint | 0) >> 8) = -1",
         "~(((-1)::tinyint + 0) >> 8) = -1",
+        "-((-127)::tinyint - 1) = 128",
+        "-(~127::tinyint) >> 7 = 1",
     ] {
         let sql = format!("select if({test}, (select 42), (select 2147483647+1))");
         assert_eq!(
