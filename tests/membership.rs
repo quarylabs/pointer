@@ -1,6 +1,33 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn membership_values_keep_fitting_literals_narrow_before_string_conversion() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select 1 in (values (1::tinyint), (0), ('128'))")
+            .unwrap_err(),
+        "integer out of range"
+    );
+    assert_eq!(
+        db.execute_one("select 1 in (values (1::tinyint), (128), ('128'))")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+}
+
+#[test]
+fn ordered_aggregate_preserves_narrow_values_with_membership_filter() {
+    let result = Session::default()
+        .execute_one(
+            "select first(x order by k) filter (where x in (values (1::smallint), (0)))
+             from (values (0::tinyint, 2), (1::tinyint, 1), (2::tinyint, 0)) t(x,k)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![TinyInt(1)]]);
+}
+
+#[test]
 fn tuple_membership_uses_three_valued_logic() {
     let result = Session::default()
         .execute_one(
@@ -151,6 +178,58 @@ fn row_subqueries_only_propagate_null_for_compatible_rows() {
             .rows,
         [vec![Bool(true), Bool(true)]]
     );
+}
+
+#[test]
+fn row_membership_can_nest_with_scalar_and_exists_inputs() {
+    let result = Session::default()
+        .execute_one(
+            "select ((select 1), (select 2)) in (select 1, (select 2)),
+                    row((select 1 where false), 2) not in (values (1, 2)),
+                    exists(select 1 where (1, 2) in (select 1, 2)),
+                    (select (1, 2) in (select 1, null))",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Null, Bool(true), Null]]);
+}
+
+#[test]
+fn nullable_probes_require_the_same_candidate_for_every_known_field() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select (a,b,c,d) in (values (1,2,3,4),(2,3,4,5),(1,3,5,null),(2,2,4,null))
+         from (values (1,null,4,4),(1,null,3,4),(1,null,5,9),
+                      (1,2,null,9),(1,3,5,9),(2,3,4,5)) t(a,b,c,d)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Bool(false)],
+            vec![Null],
+            vec![Null],
+            vec![Bool(false)],
+            vec![Null],
+            vec![Bool(true)]
+        ]
+    );
+}
+
+#[test]
+fn disjoint_nullable_rows_are_decisively_unequal() {
+    let mut db = Session::default();
+    for (probe, candidate) in [
+        ("i,1", "j+10000,null::int"),
+        ("i,null::int", "j+10000,1"),
+        ("i,null::int,2", "j+10000,1,null::int"),
+    ] {
+        let sql = format!(
+            "select count(*) from range(10000) l(i)
+             where ({probe}) not in (select {candidate} from range(10000) r(j))"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![BigInt(10000)]]);
+    }
 }
 
 #[test]

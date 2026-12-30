@@ -90,8 +90,8 @@ impl Source {
         let names = match &self.relation {
             Relation::Table(name) => catalog.tables.get(name)?.table.data.names.clone(),
             Relation::Derived(q) => q.terms.first()?.output_names(catalog)?,
-            Relation::Range(kind, _) => vec![kind.name().to_owned()],
-            Relation::DatabaseSize => return None,
+            Relation::Range(kind, ..) => vec![kind.name().to_owned()],
+            Relation::DatabaseSize | Relation::Autocomplete(_) => return None,
         };
         for (index, name) in names.into_iter().enumerate() {
             scope.push(Binding::new(
