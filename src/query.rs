@@ -276,7 +276,8 @@ impl RowCount {
             expr.bind(&[], &[])?;
             if expr.literal_expression()
                 && let Ok(value) = expr.eval(&[])
-                && value.integer().is_some_and(|n| n < 0)
+                && let Ok(Value::BigInt(n)) = value.cast(Type::BigInt)
+                && n < 0
             {
                 return Err("expected nonnegative row count".into());
             }
@@ -2311,7 +2312,7 @@ impl Catalog {
                         qualify,
                         SelectProjection {
                             mode: projection,
-                            runtime_end: if streaming && !distinct && required.is_none() {
+                            runtime_end: if streaming && !distinct {
                                 Some(&mut resolve_page)
                             } else {
                                 None

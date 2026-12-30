@@ -558,6 +558,20 @@ fn narrow_negation_does_not_consume_sequences_while_binding() {
 }
 
 #[test]
+fn runtime_page_bounds_filters_for_discarded_projections() {
+    for sql in [
+        "select exists(select 1 from range(6000) where nextval('s')>0 limit (select 1))",
+        "select row_number() over(order by i) r from
+         (select 1 i from range(6000) where nextval('s')>0 limit (select 1)) t qualify r=1",
+    ] {
+        let mut s = Session::default();
+        s.execute("create sequence s maxvalue 2048").unwrap();
+        assert_eq!(s.execute_one(sql).unwrap().rows.len(), 1);
+        scalar(&mut s, "select currval('s')", 2048);
+    }
+}
+
+#[test]
 fn temporary_shadowing_and_qualified_calls() {
     let mut s = Session::default();
     s.execute(
