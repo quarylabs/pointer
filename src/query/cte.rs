@@ -102,7 +102,9 @@ impl Query {
                                 names.insert(name.clone());
                             }
                             Relation::Derived(q) => names.extend(q.dependencies().0),
-                            Relation::Range(..) | Relation::DatabaseSize => {}
+                            Relation::Range(..)
+                            | Relation::Autocomplete(_)
+                            | Relation::DatabaseSize => {}
                         }
                     }
                 }
@@ -164,14 +166,16 @@ impl Catalog {
         rename_columns(&mut table, &cte.columns)?;
         let mut scope = self.clone();
         scope.bind_cte(cte.name, table);
-        Ok(scope.scoped_query(q, self, false, None)?.data)
+        Ok(scope
+            .scoped_query(q, self, super::Destination::Read, None)?
+            .data)
     }
 
     pub(super) fn delete_query(&mut self, mut q: Query) -> Result<Output> {
         // Publish only after every CTE and the outer query have succeeded.
         let mut staged = self.clone();
         let scope = self.with_scope(&mut q, self, Some(&mut staged))?;
-        let result = scope.scoped_query(q, &staged, false, None)?;
+        let result = scope.scoped_query(q, &staged, super::Destination::Read, None)?;
         *self = staged;
         Ok(result.data)
     }
@@ -264,7 +268,10 @@ impl Query {
             }
             let member = self.terms.pop().unwrap();
             let mut inputs = std::mem::take(&mut self.inputs).into_vec();
-            let step_inputs = inputs.split_off(self.anchor_inputs);
+            let mut step_inputs = inputs.split_off(self.anchor_inputs);
+            for input in &mut step_inputs {
+                input.set_fallback_scope(0);
+            }
             self.inputs = inputs.into();
             Some(Query {
                 terms: vec![member],
@@ -275,7 +282,7 @@ impl Query {
         } else {
             None
         };
-        let mut result = scope.scoped_query(self, catalog, false, None)?;
+        let mut result = scope.scoped_query(self, catalog, super::Destination::Read, None)?;
         rename_columns(&mut result, &columns)?;
         let Some(step) = step else {
             result.promote_wide_doubles()?;
@@ -294,7 +301,8 @@ impl Query {
             // Each reference reads only the preceding iteration, never the
             // accumulated output. An anti join can emit rows even on an empty anchor.
             local.bind_cte(name.to_owned(), frontier);
-            let mut next = local.scoped_query(step.clone(), catalog, true, None)?;
+            let mut next =
+                local.scoped_query(step.clone(), catalog, super::Destination::Insert, None)?;
             if next.types.len() != result.types.len() {
                 return Err("UNION width mismatch".into());
             }
