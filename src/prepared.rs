@@ -44,7 +44,10 @@ impl Template {
         };
         let command = parser.sql_command()?;
         parser.expect(Token::EOF)?;
-        Ok((command, parser.parameters.unwrap()))
+        Ok((
+            parser.bind_error.map_or(command, Command::BindError),
+            parser.parameters.unwrap(),
+        ))
     }
 }
 
@@ -103,6 +106,10 @@ impl Parser {
             let (command, params) = template.instantiate()?;
             // Leave runtime slots unbound until EXECUTE initializes them.
             let query = match command {
+                Command::BindError(message) => {
+                    self.bind_error = Some(message);
+                    None
+                }
                 Command::Sql(SqlAction::Statement(Statement::Read(query)), None, _, lookups)
                     if params.slots.is_empty() && lookups.is_empty() =>
                 {
