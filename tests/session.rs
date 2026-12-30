@@ -816,6 +816,21 @@ fn mixed_float_division_rounds_before_both_operators() {
 }
 
 #[test]
+fn float_division_agrees_with_scalar_branch_pruning() {
+    let out = Session::default()
+        .execute_one(
+            "select case when 16777217 / 2::float = 8388608 then (select 42)
+                         else (select 1//0) end,
+                    (select 2e38::float) / 0.1, 127::tinyint // 2, 16777217//(select 2::float)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Int(42), Float(f32::INFINITY), TinyInt(63), Float(8388608.)]]
+    );
+}
+
+#[test]
 fn float_division_keeps_its_type_through_materialization() {
     let mut db = Session::default();
     db.execute(
