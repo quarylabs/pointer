@@ -230,3 +230,14 @@ fn rejected_rows_skip_implicit_keys_and_aggregate_arguments() {
     assert!(results[0].rows.is_empty());
     assert_eq!(results[1].rows, [vec![Null]]);
 }
+
+#[test]
+fn keyless_all_is_not_an_empty_derived_source() {
+    let result = Session::default()
+        .execute_one(
+            "select sum((select 7)) from
+         (select count(*) from range(2) where false group by all) t group by all",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![HugeInt(7)]]);
+}

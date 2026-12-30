@@ -1422,10 +1422,7 @@ impl Parser {
                     membership::Input::folded_predicate(expr, predicate) == Some(false)
                 }) || matches!(sources.as_slice(), [source] if source.joins.is_empty()
                     && source.first.rejects_all(filter.as_ref()));
-                // Keyless GROUP BY ALL can emit a row even when WHERE rejects every input.
-                let global = group.as_ref().is_none_or(|g| g.key.is_none())
-                    && (group.as_ref().is_some_and(|g| g.having.is_some())
-                        || items.iter().any(|item| matches!(item, Item::Aggregate(..))));
+                let global = may_emit_empty_group(group.as_deref(), &items);
                 for input in &mut self.inputs[projection_start..projection_end] {
                     if rejected {
                         // Aggregate arguments and implicit keys never see an input row.
@@ -1772,6 +1769,13 @@ fn top_n<T>(
     best
 }
 
+// GROUP BY ALL may infer no keys and still produce a row over empty input.
+fn may_emit_empty_group(group: Option<&GroupBy>, items: &[Item]) -> bool {
+    group.is_none_or(|g| g.key.is_none())
+        && (group.is_some_and(|g| g.having.is_some())
+            || items.iter().any(|item| matches!(item, Item::Aggregate(..))))
+}
+
 impl Query {
     fn guaranteed_empty(&self) -> bool {
         if matches!(&self.limit, Some(RowCount::Expression(x)) if matches!(**x, Expr::Literal(Value::Int(0))))
@@ -1781,7 +1785,7 @@ impl Query {
         // A global aggregate still produces a row over empty input.
         matches!(self.terms.as_slice(), [Term::Select {filter: Some(filter), group, items, ..}]
             if filter.constant_filter() == Some(false)
-                && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
+                && !may_emit_empty_group(group.as_deref(), items))
     }
 
     fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
