@@ -26,6 +26,20 @@ fn global_aggregates_stream_lateral_products() {
 }
 
 #[test]
+fn exists_prunes_aggregate_arguments_but_keeps_stream_bounds_and_filters() {
+    let mut db = Session::default();
+    let out = db.execute_one(
+        "select exists(select sum(cast('bad' as int)) from range(2) t(i), range(i) r(x) where x=0)",
+    ).unwrap();
+    assert_eq!(out.rows, [vec![Bool(true)]]);
+    assert_eq!(
+        db.execute_one("select exists(select count(*) from range(2) t(i), range(0,3,i) r(x))")
+            .unwrap_err(),
+        "zero range step"
+    );
+}
+
+#[test]
 fn streaming_preserves_range_and_materialization_limits() {
     let mut db = Session::default();
     assert_eq!(
@@ -266,5 +280,25 @@ fn mixed_joins_keep_product_limit_and_defer_independent_products() {
         db.execute_one("from range(1001) a(n), range(1000) b(x) join range(a.n) r(i) on false")
             .unwrap_err(),
         "cross product limit"
+    );
+}
+
+#[test]
+fn narrow_lateral_bounds_and_steps_generate_bigints() {
+    let out = Session::default()
+        .execute_one(
+            "select r.x, g.y from (values (1::tinyint, 5::smallint, 2::tinyint)) t(a,b,s),
+            range(a,b,s) r(x), generate_series(b,r.x,-s) g(y) order by all",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![BigInt(1), BigInt(1)],
+            vec![BigInt(1), BigInt(3)],
+            vec![BigInt(1), BigInt(5)],
+            vec![BigInt(3), BigInt(3)],
+            vec![BigInt(3), BigInt(5)],
+        ]
     );
 }
