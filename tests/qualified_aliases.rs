@@ -189,3 +189,19 @@ fn subquery_aliases_in_exists_preserve_live_inputs() {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn exists_skips_shadowed_subqueries() {
+    let mut db = Session::default();
+    for sql in [
+        "select exists(select (select 1 union all select 2) as x, 1 as x where alias.x=1)",
+        "select exists(select (select 1 union all select 2) as x, 1 as x order by alias.x)",
+        "select exists(select (select 1 union all select 2) as x from (select 1 as x) alias where alias.x=1)",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            [vec![Bool(true)]],
+            "{sql}"
+        );
+    }
+}

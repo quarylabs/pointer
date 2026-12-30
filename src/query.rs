@@ -209,6 +209,7 @@ impl Destination<'_> {
 }
 
 struct SelectProjection<'a> {
+    filtered_inputs: Vec<(String, membership::Input)>,
     order: &'a [SortKey],
     distinct: bool,
     mode: Projection<'a>,
@@ -2004,12 +2005,20 @@ impl Catalog {
             }
             _ => (None, false),
         };
+        let mut filtered_inputs = vec![];
         let mut deferred = HashMap::<usize, Vec<_>>::new();
         for mut input in std::mem::take(&mut q.inputs) {
-            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+            if let (Some(keys), Some(index), [Term::Select { items, filter, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
             {
                 let alias = items[index].alias();
+                let shadowed = alias.is_some_and(|name| {
+                    items[index + 1..].iter().any(|item| {
+                        item.alias()
+                            .is_some_and(|other| other.eq_ignore_ascii_case(name))
+                    })
+                });
+
                 // A preceding wildcard can shift the output ordinal.
                 let shifted = items[..index]
                     .iter()
@@ -2017,15 +2026,22 @@ impl Catalog {
                 let ordered = keys.iter().any(|key| match &key.column {
                     SortColumn::All => true,
                     SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
-                    SortColumn::Name { name, .. } => alias.map_or_else(
+                    SortColumn::Name {
+                        name, qualified, ..
+                    } => alias.map_or_else(
                         || shifted || *name == format!("expr{index}"),
-                        |a| a.eq_ignore_ascii_case(name),
+                        |a| (!qualified || !shadowed) && a.eq_ignore_ascii_case(name),
                     ),
                 });
-                let filtered = alias.is_some_and(|alias| matches!(&q.terms[0],
-                    Term::Select { filter: Some(filter), .. } if !filter.all_nodes(&|node|
-                        !matches!(node, Expr::Column(Some(q), n) if q == "alias" && n.eq_ignore_ascii_case(alias)))));
-                input.unused |= !ordered && !filtered;
+                if !ordered && !shadowed && let (Some(alias), Some(filter)) = (alias, filter)
+                    && !filter.all_nodes(&|node|
+                        !matches!(node, Expr::Column(Some(q), n) if q == "alias" && n.eq_ignore_ascii_case(alias)))
+                {
+                    // A real alias.x column takes priority in WHERE. Wait for the scan.
+                    filtered_inputs.push((alias.to_ascii_lowercase(),input));
+                    continue;
+                }
+                input.unused |= !ordered;
             }
             // A later COALESCE column can widen an otherwise unused scalar.
             // Resolve its type against the scanned source before binding SELECT.
@@ -2168,6 +2184,7 @@ impl Catalog {
                         group,
                         qualify,
                         SelectProjection {
+                            filtered_inputs: std::mem::take(&mut filtered_inputs),
                             order: if union { &[] } else { &q.order },
                             distinct,
                             mode: projection,
@@ -2408,6 +2425,7 @@ impl Catalog {
         mut qualify: Option<Box<Qualify>>,
         SelectProjection {
             mode: projection,
+            filtered_inputs,
             order,
             distinct,
             deferred,
@@ -2467,6 +2485,11 @@ impl Catalog {
             self.bind_filter(&mut filter, deferred, &input.names, &input.columns)?;
             input
         };
+        for (name, mut input) in filtered_inputs {
+            input.unused |= super::Binding::lookup(&names, &Some("alias".into()), &name)?.is_some();
+            input.resolve_fallback(&names, &columns)?;
+            input.materialize(self)?;
+        }
         let group = if let Some(mut key) = group {
             key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
