@@ -576,11 +576,14 @@ impl Expr {
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
-            Self::BitNot(x) => match x.ty(columns) {
-                Type::Null => Type::BigInt,
-                ty => ty,
-            },
+            Self::BitNot(x) => Self::bit_not_type(x.ty(columns)),
             Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
+        }
+    }
+    fn bit_not_type(ty: Type) -> Type {
+        match ty {
+            Type::Null => Type::BigInt,
+            ty => ty,
         }
     }
     fn binary_type(left: Type, op: &Token, right: Type) -> Type {

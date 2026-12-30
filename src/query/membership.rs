@@ -58,6 +58,7 @@ impl ProjectionScope<'_> {
                 Some(wider.unwrap_or(ty))
             }
             Expr::Abs(x) | Expr::Neg(x) | Expr::NullIf(x, _) => self.projection_type(x),
+            Expr::BitNot(x) => self.projection_type(x).map(Expr::bit_not_type),
             Expr::Case(case) => {
                 let mut results = case.results();
                 let first = self.inferred_type(results.next()?)?;

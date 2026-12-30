@@ -1,6 +1,15 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn scalar_complement_preserves_coalesce_width() {
+    let sql = "select coalesce(1,(select 2147483647+1),(select ~1))";
+    assert_eq!(
+        Session::default().execute_one(sql).unwrap().rows,
+        [vec![Int(1)]]
+    );
+}
+
+#[test]
 fn constant_complement_skips_unused_scalar_branch() {
     let sql = "select if(~0 = -1, 1, (select 2147483647+1))";
     assert_eq!(
@@ -11,7 +20,7 @@ fn constant_complement_skips_unused_scalar_branch() {
 
 #[test]
 fn null_bitwise_fallback_widens_coalesce() {
-    for fallback in ["null & null", "(select null & null)"] {
+    for fallback in ["null & null", "(select null & null)", "(select ~null)"] {
         let sql = format!("select coalesce(1,(select 2147483647+1),{fallback})");
         assert_eq!(
             Session::default().execute_one(&sql).unwrap_err(),
