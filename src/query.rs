@@ -308,6 +308,17 @@ enum SortColumn {
 }
 
 impl SortKey {
+    fn orders_item(&self, alias: Option<&str>, slot: Option<usize>) -> Option<bool> {
+        match &self.column {
+            SortColumn::All => Some(true),
+            SortColumn::Position(n) => Some(*n == slot? + 1),
+            SortColumn::Name(name) => Some(match alias {
+                Some(a) => a.eq_ignore_ascii_case(name),
+                None => *name == format!("expr{}", slot?),
+            }),
+        }
+    }
+
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
@@ -1983,14 +1994,31 @@ impl Catalog {
         };
         let mut deferred = HashMap::<usize, Vec<_>>::new();
         let mut projected = HashMap::<usize, Vec<_>>::new();
-        for input in std::mem::take(&mut q.inputs) {
-            // A single SELECT under EXISTS can discard projected inputs, but
-            // their output positions are only known after expanding stars.
-            if required.is_some()
-                && let Some(index) = input.projected
+        for mut input in std::mem::take(&mut q.inputs) {
+            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+                (&required, input.projected, q.terms.as_slice())
             {
-                projected.entry(index).or_default().push(input);
-                continue;
+                // Finish independent subqueries before allocating the outer scan.
+                // Only defer decisions that need an expanded wildcard width.
+                let shifted = items[..index]
+                    .iter()
+                    .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                let alias = items[index].alias();
+                let mut depends_on_slot = false;
+                let ordered = keys.iter().any(|key| {
+                    match key.orders_item(alias, (!shifted).then_some(index)) {
+                        Some(ordered) => ordered,
+                        None => {
+                            depends_on_slot = true;
+                            false
+                        }
+                    }
+                });
+                if !ordered && depends_on_slot {
+                    projected.entry(index).or_default().push(input);
+                    continue;
+                }
+                input.unused |= !ordered;
             }
             // A later COALESCE column can widen an otherwise unused scalar.
             // Resolve its type against the scanned source before binding SELECT.
@@ -2439,15 +2467,9 @@ impl Catalog {
             if let Projection::Exists(keys) = projection
                 && let Some(inputs) = projected.remove(&index)
             {
-                let slot = exprs.len();
-                let ordered = keys.iter().any(|key| match &key.column {
-                    SortColumn::All => true,
-                    SortColumn::Position(n) => *n == slot + 1,
-                    SortColumn::Name(name) => item.alias().map_or_else(
-                        || *name == format!("expr{slot}"),
-                        |a| a.eq_ignore_ascii_case(name),
-                    ),
-                });
+                let ordered = keys
+                    .iter()
+                    .any(|key| key.orders_item(item.alias(), Some(exprs.len())) == Some(true));
                 for mut input in inputs {
                     input.unused |= !ordered;
                     input.resolve_fallback(&names, &columns)?;
