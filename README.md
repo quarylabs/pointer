@@ -19,7 +19,8 @@ Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The librar
 
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
-casts and row executor are Rust. Tables support INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
+casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
+INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
 VARCHAR, BIT (alias BITSTRING), BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
@@ -46,6 +47,17 @@ BIT or nonempty binary text with zeroes and never truncates. `bit_length`
 counts digits for BIT and eight bits per UTF-8 byte for VARCHAR.
 `octet_length` counts bytes for BIT, rounding partial bytes up.
 
+`sql_auto_complete('select strp')` is a table function returning ranked
+`suggestion`, byte offset `suggestion_start`, `suggestion_type`, edit score
+`suggestion_score` (BIGINT here), and nullable `extra_char`. It recognizes
+partial SQL without executing it. User tables and columns reflect the current
+transaction; built-in suggestions use [pinned DuckDB metadata](src/query/autocomplete/README.md)
+and do not imply Pointer implements those functions. The optional
+`max_suggestion_count` and `max_exact_suggestion_count` take nonnegative
+integer literals. No filesystem completion or extension loading. Very long
+or deeply nested inputs, unusual literals and malformed SQL may produce
+incomplete or different suggestions.
+
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
 
@@ -69,6 +81,13 @@ in the candidates. Otherwise a NULL makes the result unknown, except that
 bracketed lists ignore NULL elements and an empty list or subquery never matches,
 even for a NULL probe. Subqueries are materialized once per enclosing query
 or UPDATE/DELETE. Correlated and multi-column membership are unsupported.
+Parenthesized SELECT, FROM and VALUES expressions require one column. Zero rows
+produce a typed NULL, one returns its value, and more than one raises an error
+after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.
+Both are uncorrelated. EXISTS skips unused SELECT expressions but retains
+predicates, sort keys, DISTINCT and UNION ALL projections. Simple constant
+CASE and IF conditions can discard scalar results in unreachable branches
+without skipping binding or predicate checks.
 CONCAT accepts one or more arguments and skips NULLs, returning an empty string if all are NULL.
 Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
 and optional ESCAPE. Patterns match the entire value: `_` consumes one
@@ -117,6 +136,14 @@ additional functions accept DISTINCT.
 
 Range and generate_series values and counts use BIGINT. Integer and boolean
 sums use checked HUGEINT. Floating sums and all products use DOUBLE.
+
+Integer literals start at INT and widen as needed. In integer arithmetic a
+literal that fits a TINYINT or SMALLINT operand adopts its width, unlike
+an explicit INT cast. CASE, COALESCE and VALUES also distinguish fitting
+literals from typed integers during type inference. In VALUES a leading
+integer literal resolves to INT before later rows are considered. BOOLEAN-to-integer
+and integer-to-BOOLEAN casts are not supported. Integer arithmetic checks overflow
+at the wider operand width; integer comparisons and grouping stay exact.
 
 Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
