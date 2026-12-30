@@ -2305,7 +2305,7 @@ impl Catalog {
                         qualify,
                         SelectProjection {
                             mode: projection,
-                            runtime_end: if streaming && !distinct && required.is_none() {
+                            runtime_end: if streaming && !distinct {
                                 Some(&mut resolve_page)
                             } else {
                                 None
