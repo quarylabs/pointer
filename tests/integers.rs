@@ -1,6 +1,19 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn constant_integer_text_filters_prune_unused_scalar_projections() {
+    let mut db = Session::default();
+    for condition in ["2 <> '2'", "'10' < 2", "2 <> '02'::varchar"] {
+        let sql = format!("select (select i from (values (1),(2)) t(i)) where {condition}");
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+    }
+    assert!(
+        db.execute_one("select (values (1),(2)) where 2 = '2'")
+            .is_err()
+    );
+}
+
+#[test]
 fn comparisons_cast_string_literals_to_the_integer_operand() {
     let mut db = Session::default();
     db.execute("create table t(key int); insert into t values (1),(2),(3),(null)")
