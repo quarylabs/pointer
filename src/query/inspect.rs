@@ -13,20 +13,18 @@ impl Query {
                 && let super::Relation::Table(name, ..) = &source.first.relation
                 && let Some(table) = catalog.tables.get(name)
             {
+                let names =
+                    super::columns::stored_names(source.first.columns.clone(), &table.column_names);
                 for item in items {
                     match item {
                         Item::Star | Item::QualifiedStar(_) => {
-                            for column in table.column_names.iter().skip(source.first.columns.len())
-                            {
+                            for column in &names {
                                 aliases.insert(column.to_ascii_lowercase(), column.clone());
                             }
                         }
                         Item::Expression(Expr::Column(_, name), None) => {
-                            if let Some(column) = table
-                                .column_names
-                                .iter()
-                                .skip(source.first.columns.len())
-                                .find(|n| n.eq_ignore_ascii_case(name))
+                            if let Some(column) =
+                                names.iter().find(|n| n.eq_ignore_ascii_case(name))
                             {
                                 aliases.insert(name.clone(), column.clone());
                             }
@@ -134,6 +132,8 @@ impl Type {
     fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Bool => "BOOLEAN",
+            Self::TinyInt => "TINYINT",
+            Self::SmallInt => "SMALLINT",
             Self::Int => "INTEGER",
             Self::BigInt => "BIGINT",
             Self::HugeInt => "HUGEINT",
@@ -225,7 +225,7 @@ impl Expr {
             }
             Self::Column(Some(table), name) => format!("{table}.{name}"),
             Self::Column(None, name) => name.clone(),
-            Self::Columns(_) | Self::Slot(_) | Self::Parameter(_) => {
+            Self::Columns(_) | Self::Slot(_) | Self::Parameter(_) | Self::Scalar(_) => {
                 return Err("invalid column default".into());
             }
         })
