@@ -299,6 +299,21 @@ fn grouped_exists_keeps_required_sort_keys() {
 }
 
 #[test]
+fn grouped_exists_preserves_explicit_order_aliases() {
+    let mut db = Session::default();
+    for sql in [
+        "select exists((select cast('bad' as int) as k, 1 as K) order by k)",
+        "select exists(((select cast('bad' as int) as k, row_number() over() as K)) order by k)",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Bool(true)]]);
+    }
+    assert!(
+        db.execute_one("select exists((select 1 as k, cast('bad' as int) as K) order by k)")
+            .is_err()
+    );
+}
+
+#[test]
 fn exists_prunes_only_unreferenced_scalar_inputs() {
     let mut db = Session::default();
     assert_eq!(

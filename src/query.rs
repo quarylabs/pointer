@@ -213,6 +213,11 @@ struct SortInputs {
     explicit: Vec<usize>,
 }
 
+struct OuterOrder<'a> {
+    aliases: &'a mut Vec<Vec<String>>,
+    inputs: Option<&'a mut SortInputs>,
+}
+
 struct SelectProjection<'a> {
     mode: Projection<'a>,
     sort_inputs: Option<&'a mut SortInputs>,
@@ -1987,12 +1992,12 @@ impl Catalog {
         &self,
         mut q: Query,
         destination: Destination<'_>,
-        outer_aliases: Option<&mut Vec<Vec<String>>>,
+        outer: Option<OuterOrder<'_>>,
     ) -> Result<Table> {
         if !self.schema_only && q.membership && q.guaranteed_empty() {
             let mut scope = self.clone();
             scope.schema_only = true;
-            return scope.query_for_destination(q, destination, outer_aliases);
+            return scope.query_for_destination(q, destination, outer);
         }
         let inserting = matches!(destination, Destination::Insert);
         let (required, needs_order) = match destination {
@@ -2103,9 +2108,10 @@ impl Catalog {
         // Input slot numbers are local to one SELECT, never shared across UNION branches.
         let mut sort_inputs = SortInputs::default();
         let bind_inputs = !union
-            && q.order
-                .iter()
-                .any(|k| matches!(k.column, SortColumn::Name(_)));
+            && (outer.as_ref().is_some_and(|o| o.inputs.is_some())
+                || q.order
+                    .iter()
+                    .any(|k| matches!(k.column, SortColumn::Name(_))));
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         for (index, term) in q.terms.into_iter().enumerate() {
@@ -2121,7 +2127,11 @@ impl Catalog {
                         },
                         None => Destination::Read,
                     };
-                    self.query_for_destination(*query, inner, Some(&mut grouped_aliases))?
+                    let order = OuterOrder {
+                        aliases: &mut grouped_aliases,
+                        inputs: bind_inputs.then_some(&mut sort_inputs),
+                    };
+                    self.query_for_destination(*query, inner, Some(order))?
                 }
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
@@ -2257,8 +2267,11 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
-        if let Some(aliases) = outer_aliases {
-            aliases.extend(branches);
+        if let Some(outer) = outer {
+            outer.aliases.extend(branches);
+            if let Some(inputs) = outer.inputs {
+                *inputs = sort_inputs;
+            }
         }
         let mut table = Table {
             types,
