@@ -409,13 +409,9 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => Some(*i) == slot,
-            // Scalars are independent of the group key but not foldable constants.
-            Self::Scalar(_) => slot.is_some(),
-            Self::Variable(_)
-            | Self::Parameter(_)
-            | Self::Literal(_)
-            | Self::NewColumn(..)
-            | Self::Threads(_) => true,
+            // Scalars and NEW fields are independent of the group key but not foldable constants.
+            Self::Scalar(_) | Self::NewColumn(..) => slot.is_some(),
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(slot)

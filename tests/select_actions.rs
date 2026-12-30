@@ -188,3 +188,19 @@ fn limited_trigger_sorts_use_firing_session_even_when_nested() {
         ]
     );
 }
+
+#[test]
+fn negating_minimum_new_field_aborts_the_batch() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int); create table l(y bigint);
+         create trigger a after insert on t for each row insert into l select -new.x",
+    )
+    .unwrap();
+    let error = db
+        .execute_one("insert into t values(1),(-2147483648)")
+        .unwrap_err();
+    assert!(error.contains("integer overflow"), "{error}");
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+    assert!(db.execute_one("select * from l").unwrap().rows.is_empty());
+}
