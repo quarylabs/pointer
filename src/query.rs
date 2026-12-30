@@ -2107,7 +2107,7 @@ impl Catalog {
                     continue;
                 }
                 let implicit_key = group.as_ref().is_some_and(|g| g.key.is_none())
-                    && matches!(items[index], Item::Expression(..));
+                    && matches!(&items[index], Item::Expression(expr, _) if !expr.depends_only_on(Some(usize::MAX)));
                 input.unused |= !ordered && !implicit_key;
             }
             // A later COALESCE column can widen an otherwise unused scalar.

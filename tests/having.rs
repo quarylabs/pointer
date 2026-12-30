@@ -212,3 +212,11 @@ fn keyless_all_keeps_scalar_values_after_empty_filter() {
     assert_eq!(results[0].rows, [vec![Int(7), BigInt(0)]]);
     assert_eq!(results[1].rows, [vec![Int(7)]]);
 }
+
+#[test]
+fn exists_skips_scalar_only_projections_under_all() {
+    let result = Session::default().execute_one(
+        "select exists(select (select x from range(2) t(x)), count(*) from range(2) group by all)"
+    ).unwrap();
+    assert_eq!(result.rows, [vec![Bool(true)]]);
+}
