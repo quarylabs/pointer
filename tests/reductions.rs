@@ -12,6 +12,10 @@ fn global_reductions_over_cartesian_factors() {
     );
     assert_eq!(result.names[0], "total");
     assert_eq!(
+        db.execute_one("select exists(select count(*), sum(i) from range(5000) a(i), range(5000) b(j) order by 2)").unwrap().rows,
+        [vec![Bool(true)]]
+    );
+    assert_eq!(
         db.execute_one(
             "select sum(i), sum(v), count(v), avg(v), min(i), max(v), sum(n)
              from range(400000) a(i) cross join
