@@ -201,3 +201,15 @@ fn scalar_subqueries_reserve_only_live_projection_streams() {
     assert_eq!(batch[3].rows, [vec![Real(-0.747204143391125)]]);
     assert_eq!(batch[4].rows, [vec![Real(0.44176862017860546)]]);
 }
+
+#[test]
+fn exists_prunes_aggregate_streams_before_reserving_draws() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.42)").unwrap();
+    db.execute_one("select exists(select count(random()))")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select sum(random())").unwrap().rows,
+        [vec![Real(0.747204143391125)]]
+    );
+}
