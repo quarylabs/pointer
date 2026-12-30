@@ -200,3 +200,15 @@ fn exists_preserves_implicit_keys_and_having_aliases() {
     assert_eq!(results[2].rows, [vec![Bool(false)]]);
     assert_eq!(results[3].rows, [vec![Bool(true)]]);
 }
+
+#[test]
+fn keyless_all_keeps_scalar_values_after_empty_filter() {
+    let results = Session::default()
+        .execute(
+            "select (select 7) as x, count(*) from range(2) where false group by all having x=7;
+         select (select 7) as x from range(2) where false group by all having true;",
+        )
+        .unwrap();
+    assert_eq!(results[0].rows, [vec![Int(7), BigInt(0)]]);
+    assert_eq!(results[1].rows, [vec![Int(7)]]);
+}

@@ -1425,10 +1425,11 @@ impl Parser {
                     membership::Input::folded_predicate(expr, predicate) == Some(false)
                 }) || matches!(sources.as_slice(), [source] if source.joins.is_empty()
                     && source.first.rejects_all(filter.as_ref()));
-                if rejected
-                    && (group.is_some()
-                        || !items.iter().any(|item| matches!(item, Item::Aggregate(..))))
-                {
+                // Keyless GROUP BY ALL can emit a row even when WHERE rejects every input.
+                let global = group.as_ref().is_none_or(|g| g.key.is_none())
+                    && (group.as_ref().is_some_and(|g| g.having.is_some())
+                        || items.iter().any(|item| matches!(item, Item::Aggregate(..))));
+                if rejected && !global {
                     for input in &mut self.inputs[projection_start..projection_end] {
                         input.unused = true;
                     }
