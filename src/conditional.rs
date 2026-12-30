@@ -54,7 +54,7 @@ fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option
 impl Parser {
     // Constant CASE arms can discard scalar results, but their queries still
     // bind and evaluate predicates. Row-dependent conditions cannot do this.
-    fn branch(&mut self, depth: u8, unused: bool) -> Result<Expr> {
+    pub(super) fn branch(&mut self, depth: u8, unused: bool) -> Result<Expr> {
         let start = self.inputs.len();
         let result = self.expr(0, depth)?;
         if unused {

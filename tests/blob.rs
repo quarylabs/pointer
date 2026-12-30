@@ -22,6 +22,23 @@ fn binary_session_variables_preserve_bytes_and_bind_lengths() {
 }
 
 #[test]
+fn typeof_binds_scalar_inputs_without_requiring_one_row() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one("select typeof((select blob 'a' from range(2)))")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Text("BLOB".into())]]);
+    for sql in [
+        "select typeof((select missing from range(2)))",
+        "select typeof((select 1,2))",
+        "select octet_length((select blob 'a' from range(2)))",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn typeof_does_not_evaluate_a_discarded_qualify_alias() {
     let rows = Session::default()
         .execute_one(

@@ -167,7 +167,7 @@ impl Parser {
             self.expect(Token::RParen)?;
             Expr::OctetLength(Box::new(x))
         } else if self.function("typeof") {
-            let x = self.expr(0, depth + 1)?;
+            let x = self.branch(depth + 1, true)?;
             self.expect(Token::RParen)?;
             Expr::TypeOf(Box::new(x))
         } else if matches!(
