@@ -1075,3 +1075,21 @@ fn negation_widens_after_narrow_literal_arithmetic() {
         }
     }
 }
+
+#[test]
+fn leading_arithmetic_uses_bound_width_before_scalar_pruning() {
+    let mut db = Session::default();
+    for (ty, expected) in [("tinyint", TinyInt(2)), ("smallint", SmallInt(2))] {
+        let scalar = format!("(select (select 1::{ty} from range(2))+1)");
+        for prior in [format!("1::{ty}+1"), format!("1+1::{ty}")] {
+            let sql = format!("select coalesce({prior},{scalar})");
+            assert_eq!(db.execute_one(&sql).unwrap().rows, [[expected.clone()]]);
+        }
+        let sql = format!("select coalesce(1::{ty}+1::int,{scalar})");
+        assert!(
+            db.execute_one(&sql)
+                .unwrap_err()
+                .contains("More than one row")
+        );
+    }
+}

@@ -57,7 +57,7 @@ impl ProjectionScope<'_> {
                     .and_then(Expr::widened_negation);
                 Some(wider.unwrap_or(ty))
             }
-            Expr::Abs(x) | Expr::Neg(x) => self.projection_type(x),
+            Expr::Abs(x) | Expr::Neg(x) | Expr::NullIf(x, _) => self.projection_type(x),
             Expr::Case(case) => {
                 let mut results = case.results();
                 let first = self.inferred_type(results.next()?)?;
@@ -234,12 +234,16 @@ impl Input {
             Some(Expr::Neg(x)) if x.literal_expression() => (),
             _ => return,
         }
-        let Some(ty) = (ProjectionScope { inputs }).projection_type(arg) else {
+        let scope = ProjectionScope { inputs };
+        let Some(ty) = scope.projection_type(arg) else {
             return;
         };
         // Widening keeps the argument live. A lone leading integer literal
         // can instead adopt its width.
-        let fits = |x: &Expr| x.literal_expression() && ty.common(x.ty(&[])) == ty;
+        let fits = |x: &Expr| {
+            x.literal_expression()
+                && ty.common(scope.projection_type(x).unwrap_or_else(|| x.ty(&[]))) == ty
+        };
         let inline = match &args[..index] {
             [Expr::Literal(v)] if ty.integer() && v.integer().is_some() => {
                 v.clone().cast(ty).is_ok()
