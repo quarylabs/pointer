@@ -210,6 +210,18 @@ fn path_keys_keep_non_quote_escapes_literal() {
 }
 
 #[test]
+fn path_lists_retain_types_across_scalar_subqueries() {
+    assert_eq!(
+        row(
+            "select (select json_exists('{}',['a'])) = json_exists('{}',['x']),
+            json_array_length((select '[1,2]'),['$','missing']),
+            (select json_extract('{}',['a'])) is null"
+        ),
+        [Bool(true), IntList(vec![Some(2), None].into()), Bool(false)]
+    );
+}
+
+#[test]
 fn path_lists_bind_as_typed_membership_operands() {
     assert_eq!(
         row(
