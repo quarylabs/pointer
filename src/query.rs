@@ -2157,8 +2157,7 @@ impl Catalog {
                     qualify,
                 } => {
                     // Only a streaming SELECT can transfer demand to its inputs.
-                    let streaming = required.is_none()
-                        && !union
+                    let streaming = !union
                         && !distinct
                         && q.order.is_empty()
                         && group.is_none()

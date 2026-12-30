@@ -142,3 +142,14 @@ fn limited_positional_scans_resolve_deferred_subqueries() {
         [vec![BigInt(1)]]
     );
 }
+
+#[test]
+fn unordered_exists_limits_positional_input_demand() {
+    let sql = "select exists(select x from
+       (select case when i>=4096 then cast('bad' as bigint) else i end x from range(6000) r(i)) a
+       positional join range(2) b limit 1)";
+    assert_eq!(
+        Session::default().execute_one(sql).unwrap().rows,
+        [vec![Bool(true)]]
+    );
+}
