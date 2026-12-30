@@ -19,7 +19,8 @@ Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The librar
 
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
-casts and row executor are Rust. Tables support INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
+casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
+INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
@@ -99,15 +100,29 @@ with no non-NULL inputs COUNT returns zero and the others return NULL.
 
 Grouped and ungrouped queries also support numeric AVG (DOUBLE),
 BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
-These return NULL on empty input. FIRST and LAST include NULLs in encounter
-order; ANY_VALUE takes the first non-NULL value. ARG_MIN and ARG_MAX ignore
+These return NULL on empty input. FIRST and LAST include NULLs; ANY_VALUE
+takes the first non-NULL value. These three accept independent input orderings
+and filters, e.g. `first(v ORDER BY k DESC NULLS LAST, id) FILTER (WHERE active)`.
+Values and keys are evaluated even on rows excluded by the aggregate
+filter, so invalid casts still raise errors. Without ORDER BY they use
+encounter order. With ORDER BY all three keep the first row on equal keys;
+add a unique final key to break ties. ARG_MIN and ARG_MAX ignore
 rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
 values and accepts a literal separator (default comma, NULL yields NULL);
-output is limited to 64 MiB per aggregate across groups. No aggregate-local
-ORDER BY, FILTER or DISTINCT for these additional functions.
+output is limited to 64 MiB per aggregate across groups. Only FIRST, LAST
+and ANY_VALUE accept aggregate-local ORDER BY and FILTER. None of these
+additional functions accept DISTINCT.
 
 Range and generate_series values and counts use BIGINT. Integer and boolean
 sums use checked HUGEINT. Floating sums and all products use DOUBLE.
+
+Integer literals start at INT and widen as needed. In integer arithmetic a
+literal that fits a TINYINT or SMALLINT operand adopts its width, unlike
+an explicit INT cast. CASE, COALESCE and VALUES also distinguish fitting
+literals from typed integers during type inference. In VALUES a leading
+integer literal resolves to INT before later rows are considered. BOOLEAN-to-integer
+and integer-to-BOOLEAN casts are not supported. Integer arithmetic checks overflow
+at the wider operand width; integer comparisons and grouping stay exact.
 
 Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking

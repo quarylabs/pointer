@@ -44,7 +44,7 @@ fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option
         Some(left) if left.literal_expression() && test.literal_expression() => left
             .eval(&[])
             .ok()?
-            .binary(op, test.eval(&[]).ok()?)
+            .binary(op, &test.eval(&[]).ok()?)
             .ok()
             .map(|v| v == Value::Bool(true)),
         _ => None,
@@ -191,7 +191,11 @@ pub(super) fn result_type<'a>(
     args: impl Iterator<Item = &'a Expr>,
     columns: &[Type],
 ) -> Result<Type> {
-    let ty = args.fold(Type::Null, |ty, x| ty.common(x.ty(columns)));
+    let ty = args
+        .map(|x| super::InferredType::of(x, columns))
+        .reduce(super::InferredType::combine)
+        .unwrap_or(super::InferredType::Typed(Type::Null))
+        .resolve();
     if ty == Type::Mixed {
         return Err("incompatible conditional result types".into());
     }
@@ -200,7 +204,7 @@ pub(super) fn result_type<'a>(
 
 impl Case {
     pub(super) fn results(&self) -> impl Iterator<Item = &Expr> {
-        self.arms.iter().map(|a| &a.result).chain([&self.fallback])
+        std::iter::once(&self.fallback).chain(self.arms.iter().map(|a| &a.result))
     }
 
     pub(super) fn default_sql(&self) -> Result<String> {
@@ -262,7 +266,7 @@ impl Case {
         for arm in &self.arms {
             for (op, test) in &arm.tests {
                 let matches = if let Some(value) = &operand {
-                    value.clone().binary(op, test.eval(row)?)? == Value::Bool(true)
+                    value.binary(op, &test.eval(row)?)? == Value::Bool(true)
                 } else {
                     test.matches_filter(row, true)?
                 };

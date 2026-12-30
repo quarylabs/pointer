@@ -32,6 +32,14 @@ struct ProjectionScope<'a> {
 }
 
 impl ProjectionScope<'_> {
+    fn inferred_type(&self, expr: &Expr) -> Option<crate::InferredType> {
+        use crate::InferredType;
+        match expr {
+            Expr::Literal(Value::Int(n)) => Some(InferredType::Literal(*n)),
+            _ => self.projection_type(expr).map(InferredType::Typed),
+        }
+    }
+
     // Only infer types that are independent of source columns before binding.
     fn projection_type(&self, expr: &Expr) -> Option<Type> {
         use super::{Item, Term};
@@ -45,14 +53,24 @@ impl ProjectionScope<'_> {
                 .and_then(Expr::widened_negation)
                 .or_else(|| self.projection_type(x)),
             Expr::Abs(x) | Expr::Neg(x) => self.projection_type(x),
-            Expr::Case(case) => case.results().try_fold(Type::Null, |ty, result| {
-                Some(ty.common(self.projection_type(result)?))
-            }),
-            Expr::Binary(l, op, r) => Some(Expr::binary_type(
-                self.projection_type(l)?,
-                op,
-                self.projection_type(r)?,
-            )),
+            Expr::Case(case) => {
+                let mut results = case.results();
+                let first = self.inferred_type(results.next()?)?;
+                results
+                    .try_fold(first, |ty, result| {
+                        Some(ty.combine(self.inferred_type(result)?))
+                    })
+                    .map(crate::InferredType::resolve)
+            }
+            Expr::Binary(l, op, r) => {
+                let (left, right) = (self.inferred_type(l)?, self.inferred_type(r)?);
+                let ty = Expr::binary_type(left.resolve(), op, right.resolve());
+                Some(if ty.integer() {
+                    left.combine(right).resolve()
+                } else {
+                    ty
+                })
+            }
             Expr::Scalar(cell) => {
                 let nested = self
                     .inputs
@@ -457,6 +475,14 @@ pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
         && (left.integer() || matches!(left, Float | Double | Bool))
     {
         return left;
+    }
+    if left.integer()
+        && let Expr::Literal(Value::Int(n)) = expr
+    {
+        use crate::InferredType;
+        return InferredType::Typed(left)
+            .combine(InferredType::Literal(*n))
+            .resolve();
     }
     typed_input(left, expr.ty(&[]))
 }

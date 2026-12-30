@@ -575,6 +575,27 @@ fn nested_coalesce_arithmetic_preserves_cardinality_when_widened() {
 }
 
 #[test]
+fn nested_narrow_arithmetic_distinguishes_literals_from_explicit_integers() {
+    let mut db = Session::default();
+    for (ty, prior) in [("tinyint", 128), ("smallint", 32768)] {
+        let nested = format!("(select 1::{ty} from range(2))");
+        for sum in [format!("{nested}+1"), format!("1+{nested}")] {
+            let sql = format!("select coalesce({prior},(select {sum}))");
+            assert!(
+                db.execute_one(&sql)
+                    .unwrap_err()
+                    .contains("More than one row"),
+                "{sql}"
+            );
+        }
+        for rhs in ["1::integer".to_string(), prior.to_string()] {
+            let sql = format!("select coalesce({prior},(select {nested}+{rhs}))");
+            assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(prior)]], "{sql}");
+        }
+    }
+}
+
+#[test]
 fn nested_scalar_width_controls_coalesce_inlining() {
     let mut db = Session::default();
     let scalar = "(select (select 1 from range(2))+1)";
