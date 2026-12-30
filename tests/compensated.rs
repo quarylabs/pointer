@@ -106,6 +106,14 @@ fn distinct_on_another_aggregate_does_not_filter_compensated_inputs() {
 }
 
 #[test]
+fn accepts_narrow_integer_inputs() {
+    let out = Session::default()
+        .execute_one("SELECT fsum(i::TINYINT), favg(i::SMALLINT) FROM range(4) t(i)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Real(6.0), Real(1.5)]]);
+}
+
+#[test]
 fn wide_inputs_and_casts_work_alongside_ordinary_reductions() {
     let out = Session::default()
         .execute_one(

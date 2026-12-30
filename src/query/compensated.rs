@@ -73,13 +73,11 @@ impl Parser {
 
 impl Compensated {
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
-        match input {
-            Type::Int | Type::BigInt | Type::HugeInt | Type::Float | Type::Double | Type::Null => {
-                self.output.bind(&[], &[Type::Double])?;
-                Ok(self.output.ty(&[Type::Double]))
-            }
-            _ => Err("expected numeric argument to FSUM or FAVG".into()),
+        if !input.integer() && !matches!(input, Type::Float | Type::Double | Type::Null) {
+            return Err("expected numeric argument to FSUM or FAVG".into());
         }
+        self.output.bind(&[], &[Type::Double])?;
+        Ok(self.output.ty(&[Type::Double]))
     }
 
     pub(super) fn update(&mut self, value: Value, group: usize) -> Result<()> {
