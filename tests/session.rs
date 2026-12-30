@@ -805,6 +805,14 @@ fn order_by_repeated_columns_uses_bound_input_slots() {
             .rows,
         [vec![Int(1); 2]]
     );
+    assert_eq!(
+        db.execute_one("select jan, jan from t order by jan limit 1 offset 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2); 2]]
+    );
+    db.execute_one("select exists(select jan, jan from t where id > 0 order by jan)")
+        .unwrap();
     let full = db
         .execute_one("select jan as x, jan as x, jan as x from t order by x desc nulls first")
         .unwrap();
@@ -839,6 +847,8 @@ fn order_by_prefers_the_last_explicit_alias_in_a_select() {
          insert into t values (1,30),(2,10),(3,20)",
     )
     .unwrap();
+    db.execute_one("select exists(select x as k, y as K from t order by k)")
+        .unwrap();
     for sql in [
         "select x as k, y as K from t order by k",
         "select x, y as x from t order by x",
