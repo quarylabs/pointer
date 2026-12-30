@@ -308,3 +308,22 @@ fn oversized_edit_releases_partial_page_before_reporting_error() {
         [vec![BigInt(4_194_304), HugeInt(8_388_608)]]
     );
 }
+
+#[test]
+fn ordered_exists_reduces_only_live_period_slots() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (2)")
+        .unwrap();
+    for _ in 0..20 {
+        db.execute_one("insert into t select * from t").unwrap();
+    }
+    assert_eq!(
+        db.execute_one(
+            "select exists(select count(*),sum(i) from t order by 2),
+        exists(select sum(cast('bad' as int)), count(*) as n from t order by n)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true), Bool(true)]]
+    );
+}

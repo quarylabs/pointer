@@ -2749,16 +2749,19 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
-            && aggregates.len() == exprs.len()
+            && (repeated.is_some() || aggregates.len() == exprs.len())
             && let Some(values) = aggregates
                 .iter()
                 .map(|(_, agg, _)| match repeated {
                     Some(table) => agg.reduce_period(&rows, &columns, table.len()),
                     None => agg.reduce(&rows, &columns),
                 })
-                .collect::<Option<_>>()
+                .collect::<Option<Vec<_>>>()
         {
-            out.rows[0] = values;
+            // EXISTS can prune aggregate outputs other than its order keys.
+            for ((slot, _, _), value) in aggregates.iter().zip(values) {
+                out.rows[0][*slot] = value;
+            }
             return Ok(Table { types, data: out });
         }
         if repeated.is_some_and(|table| table.len() > MAX_PRODUCT_ROWS) {
