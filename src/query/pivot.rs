@@ -204,7 +204,7 @@ impl Catalog {
             names,
             columns,
             mut rows,
-        } = scope.scan(source, &mut None)?;
+        } = scope.scan(source, &mut None, Destination::Read, vec![])?;
         // Derived inputs can retain integer values in DOUBLE columns. Normalize
         // before rendering keys, projecting groups or updating extrema.
         if let Cow::Owned(input) = &mut rows {
@@ -221,8 +221,10 @@ impl Catalog {
             let mut references_column = false;
             expr.bind(&names, &columns)?;
             expr.all_slots(&mut |slot| {
-                references_column = true;
-                used[slot] = true;
+                if let Some(slot) = slot {
+                    references_column = true;
+                    used[slot] = true;
+                }
                 true
             });
             Ok(references_column)
