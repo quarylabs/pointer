@@ -103,3 +103,15 @@ fn excluded_spelling_does_not_leak_into_ctas() {
     assert_eq!(rows[0][0], Text("Keep".into()));
     assert_eq!(rows[1][0], Text("rank".into()));
 }
+
+#[test]
+fn empty_star_shifts_an_exists_order_key_left() {
+    let mut db = Session::default();
+    let err = db
+        .execute_one(
+            "select exists(select * exclude i, (select 1 union all select 2)
+        from (select 1 i) t order by 1)",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("More than one row"));
+}
