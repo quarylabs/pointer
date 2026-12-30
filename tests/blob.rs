@@ -70,6 +70,23 @@ fn null_blob_comparisons_distinguish_constants_from_scanned_rows() {
 }
 
 #[test]
+fn null_blob_comparisons_still_require_grouped_operands() {
+    let mut db = Session::default();
+    for expr in ["null::blob = b", "case null::blob when b::blob then 1 end"] {
+        let sql = format!(r"select {expr} from (values (1,'\z')) t(i,b) group by");
+        assert!(
+            db.execute_one(&format!("{sql} i"))
+                .unwrap_err()
+                .contains("ungrouped")
+        );
+        assert_eq!(
+            db.execute_one(&format!("{sql} b")).unwrap().rows,
+            [vec![Null]]
+        );
+    }
+}
+
+#[test]
 fn binary_comparison_casts_only_run_for_evaluated_results() {
     let mut db = Session::default();
     db.execute("create table t(b blob); insert into t values (null)")

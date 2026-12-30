@@ -308,3 +308,20 @@ fn try_cast_does_not_mask_invalid_blob_comparisons() {
         [vec![Null]]
     );
 }
+
+#[test]
+fn folded_uuid_comparisons_still_require_grouped_columns() {
+    let mut db = Session::default();
+    for predicate in ["null::uuid=s", "s=null::uuid"] {
+        let sql = format!("select {predicate} from (values (1,'bad')) t(i,s) group by");
+        assert!(
+            db.execute_one(&format!("{sql} i"))
+                .unwrap_err()
+                .contains("ungrouped")
+        );
+        assert_eq!(
+            db.execute_one(&format!("{sql} s")).unwrap().rows,
+            [vec![Null]]
+        );
+    }
+}
