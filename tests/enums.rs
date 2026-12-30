@@ -336,3 +336,27 @@ fn membership_uses_labels_for_other_domains() {
         ["false", "false", "false", "true", "true"]
     );
 }
+
+#[test]
+fn narrow_integer_comparisons_use_labels_and_check_range() {
+    let mut db = Session::default();
+    db.execute("create type code as enum ('128','1','-128','32768')")
+        .unwrap();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select '1'::code = 1::tinyint, 128::smallint = '128'::code,
+        '128'::code in (1::tinyint,128::smallint), try_cast('128'::code as tinyint),
+        try_cast('32768'::code as smallint), -('-128'::code::tinyint)"
+        ),
+        ["true", "true", "true", "NULL", "NULL", "128"]
+    );
+    assert!(db.execute_one("select '128'::code = 1::tinyint").is_err());
+    assert!(db.execute_one("select 1::tinyint::code").is_err());
+    assert!(
+        db.execute_one("select '1'::code between 1::tinyint and 2::smallint")
+            .is_err()
+    );
+    assert!(db.execute_one("select 1::tinyint < '1'::code").is_err());
+    assert!(db.execute_one("select '1'::code >= 1::smallint").is_err());
+}

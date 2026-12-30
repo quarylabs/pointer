@@ -135,6 +135,8 @@ impl Type {
         Ok(match self {
             Self::Enum(ty) => return Ok(ty.to_string()),
             Self::Bool => "BOOLEAN",
+            Self::TinyInt => "TINYINT",
+            Self::SmallInt => "SMALLINT",
             Self::Int => "INTEGER",
             Self::BigInt => "BIGINT",
             Self::HugeInt => "HUGEINT",
