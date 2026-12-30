@@ -168,3 +168,35 @@ fn group_by_all_widens_keyless_min_before_having() {
         .unwrap();
     assert_eq!(result.rows, [vec![BigInt(2)]]);
 }
+
+#[test]
+fn exists_keeps_having_inputs_but_skips_unused_outputs() {
+    let results = Session::default()
+        .execute(
+            "select exists(select count(*) as n from (values(1),(1)) t(a) group by a having n=2);
+         select exists(select 1 from (values(1),(1)) t(a) group by a having a=1 and count(*)=1);
+         select exists(select (select 2) as x from (values(1)) t(a) group by a having x=2);
+         select exists(select cast(a as int) from (values('x')) t(a) group by a having count(*)=1);
+         select a from (values(1),(1)) t(a) group by a having count(*)=(select 2);",
+        )
+        .unwrap();
+    assert_eq!(results[0].rows, [vec![Bool(true)]]);
+    assert_eq!(results[1].rows, [vec![Bool(false)]]);
+    assert_eq!(results[2].rows, [vec![Bool(true)]]);
+    assert_eq!(results[3].rows, [vec![Bool(true)]]);
+    assert_eq!(results[4].rows, [vec![Int(1)]]);
+}
+
+#[test]
+fn exists_preserves_implicit_keys_and_having_aliases() {
+    let results = Session::default().execute(
+        "select exists(select a, count(*) as n from (values(1),(2)) t(a) group by all having n=2);
+         select exists(select count(*) as n from (values(1),(1)) t(a) group by all having a=1 and n=2);
+         select exists(select count(*) from range(3) group by all having false);
+         select exists(select a+(select 1) as k from (values(1)) t(a) group by all having k=2);"
+    ).unwrap();
+    assert_eq!(results[0].rows, [vec![Bool(false)]]);
+    assert_eq!(results[1].rows, [vec![Bool(true)]]);
+    assert_eq!(results[2].rows, [vec![Bool(false)]]);
+    assert_eq!(results[3].rows, [vec![Bool(true)]]);
+}
