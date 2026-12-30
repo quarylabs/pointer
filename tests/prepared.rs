@@ -565,6 +565,19 @@ fn nullif_reuses_returning_only_for_matching_literal_types() {
         ("1.0::double", "3::double", "3.0"),
         ("1.0::double", "3e0", "3.0 + 2"),
         ("1.0", "3.0", "3.0 + NULL"),
+        ("1::double", "3::double + NULL", "3.0 + NULL"),
+        ("1::double", "NULL + 3::double", "NULL + 3.0"),
+        ("1::double", "3e0 * NULL", "3.0 * NULL"),
+        ("1::double", "(4 / 2) + 1.0", "((4 // 2) + NULL) + 1.0"),
+        (
+            "1::double",
+            "(3::double + NULL) + 2",
+            "(3::float + NULL) + 2",
+        ),
+        ("1::float", "(3::float + NULL) + 2", "3::float + 2::double"),
+        ("1.0 + 2", "((4 // 2) + NULL) + 1.0", "(4 / 2) + 1.0"),
+        ("1.0 + 2::tinyint", "1234.0", "123456.0"),
+        ("1.0 + 2::smallint", "123456.0", "1234.0"),
         ("1e0", "3::double", "3.0"),
     ] {
         let mut db = Session::default();
@@ -850,6 +863,9 @@ fn membership_binds_before_replacing_an_insert() {
         "select 1 in (select i from missing)",
         "values (true) returning b in (missing, false)",
         "values (true) returning b in (select true)",
+        "values (true) returning (select true)",
+        "values ((select true, false)) returning b",
+        "select (select missing) returning b",
         "values (true) returning b in (?, false)",
     ] {
         assert!(
@@ -859,6 +875,23 @@ fn membership_binds_before_replacing_an_insert() {
         );
         assert_eq!(db.execute_one("execute p").unwrap().rows, [[Bool(true)]]);
     }
+}
+
+#[test]
+fn scalar_insert_inputs_bind_without_executing_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); create table u(i int);
+         set variable x=1;
+         prepare p as insert into t select (select 1) returning getvariable('x');
+         prepare q as insert into t select (select i from u) returning getvariable('x');
+         prepare r as insert into t select (select 1 union all select 2) returning i;
+         set variable x=7",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(1)]]);
+    assert_eq!(db.execute_one("execute q").unwrap().rows, [[Int(7)]]);
+    assert!(db.execute_one("execute r").is_err());
 }
 
 #[test]
