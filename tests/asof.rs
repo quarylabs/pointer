@@ -11,6 +11,7 @@ fn nearest_key_in_both_directions_and_operand_orders() {
         ("l.x < r.y", 6),
         ("r.y >= l.x + 1", 6),
         ("r.y + 1 <= l.x", 4),
+        ("l.x + (select 1) >= r.y", 6),
     ] {
         let sql = format!(
             "select r.y from (values (5)) l(x)
