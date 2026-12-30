@@ -5,6 +5,8 @@ fn zero_divisor_depends_on_bound_numeric_type() {
     let mut db = Session::default();
     for sql in [
         "select 1%0",
+        "select 1::tinyint%0::tinyint",
+        "select 1::smallint%0::smallint",
         "select 1%0::bigint",
         "select 1::hugeint%0::hugeint",
     ] {
