@@ -44,8 +44,7 @@ impl ProjectionScope<'_> {
     fn projection_type(&self, expr: &Expr) -> Option<Type> {
         use super::{Item, Term};
         match expr {
-            Expr::Literal(v) => Some(v.ty()),
-            Expr::DecimalLiteral(_) => Some(Type::Double),
+            Expr::Literal(v) | Expr::DecimalLiteral(v) => Some(v.ty()),
             Expr::Cast(_, ty) => Some(*ty),
             Expr::Neg(x) if x.literal_expression() => {
                 // Evaluation before binding still uses INT for fitting literals.

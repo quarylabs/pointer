@@ -334,7 +334,6 @@ enum Expr {
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
-    DecimalLiteral(f64),
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
@@ -347,6 +346,7 @@ enum Expr {
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
+    DecimalLiteral(Value),
 }
 // A lone integer literal can still adopt a narrow type. Two literals
 // together resolve to their ordinary integer type.
@@ -386,7 +386,7 @@ impl InferredType {
 impl Expr {
     fn number(text: &str) -> Result<Self> {
         match Value::number(text)? {
-            Value::Real(n) if !text.contains(['e', 'E']) => Ok(Self::DecimalLiteral(n)),
+            value @ Value::Real(_) if !text.contains(['e', 'E']) => Ok(Self::DecimalLiteral(value)),
             value => Ok(Self::Literal(value)),
         }
     }
@@ -579,8 +579,7 @@ impl Expr {
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
-            Self::Literal(v) => v.ty(),
-            Self::DecimalLiteral(_) => Type::Double,
+            Self::Literal(v) | Self::DecimalLiteral(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
             Self::In(_) | Self::Like(..) => Type::Bool,
@@ -709,7 +708,7 @@ impl Expr {
                 let mut text = String::with_capacity(24);
                 for arg in args {
                     let value = match arg {
-                        Self::Literal(v) => v,
+                        Self::Literal(v) | Self::DecimalLiteral(v) => v,
                         Self::Slot(i) => &row[*i],
                         _ => {
                             if let Some(n) = arg.bigint(row) {
@@ -755,8 +754,7 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
-            Self::Literal(v) => Ok(v.clone()),
-            Self::DecimalLiteral(n) => Ok(Value::Real(*n)),
+            Self::Literal(v) | Self::DecimalLiteral(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
@@ -764,12 +762,12 @@ impl Expr {
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Binary(l, op, r) => {
                 let left = match l.as_ref() {
-                    Self::Literal(v) => v,
+                    Self::Literal(v) | Self::DecimalLiteral(v) => v,
                     Self::Slot(i) => &row[*i],
                     _ => &l.eval(row)?,
                 };
                 let right = match r.as_ref() {
-                    Self::Literal(v) => v,
+                    Self::Literal(v) | Self::DecimalLiteral(v) => v,
                     Self::Slot(i) => &row[*i],
                     _ => &r.eval(row)?,
                 };
