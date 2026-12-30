@@ -422,7 +422,7 @@ impl SourceParameters {
     fn infer(&mut self, expr: &Expr) -> Option<Type> {
         Some(match expr {
             Expr::Parameter(_) => return None,
-            Expr::Scalar(cell) => cell.get()?.0,
+            Expr::Scalar(cell) => cell.get()?.0.runtime(),
             Expr::In(predicate) => predicate.infer_parameters(self)?,
             Expr::Cast(inner, ty) => {
                 if let Expr::Parameter(slot) = inner.as_ref() {
