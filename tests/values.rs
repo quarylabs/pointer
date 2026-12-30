@@ -88,6 +88,16 @@ fn direct_insert_still_uses_destination_types() {
 }
 
 #[test]
+fn fitting_integers_preserve_narrow_width_before_a_string() {
+    let rows = Session::default()
+        .execute_one("values (1::tinyint,1::smallint), (2,2), ('003','004')")
+        .unwrap()
+        .rows;
+    assert_eq!(rows[1], [TinyInt(2), SmallInt(2)]);
+    assert_eq!(rows[2], [TinyInt(3), SmallInt(4)]);
+}
+
+#[test]
 fn a_boolean_prefix_can_widen_to_integer_after_a_string() {
     let mut db = Session::default();
     db.execute_one("create table t as values (true), ('2'), (1)")
