@@ -121,9 +121,11 @@ fn needs_division_mode(expr: &Expr) -> Result<bool> {
 fn capture_index(arg: &Expr) -> Result<Option<usize>> {
     match arg.eval(&[])? {
         Value::Null => Ok(None),
-        Value::Int(n @ 0..=9) => Ok(Some(n as usize)),
-        Value::Int(_) => Err("Group index must be between 0 and 9!".into()),
-        _ => Err("Group index must be a constant integer".into()),
+        value => match value.implicit_int() {
+            Some(n @ 0..=9) => Ok(Some(n as usize)),
+            Some(_) => Err("Group index must be between 0 and 9!".into()),
+            None => Err("Group index must be a constant integer".into()),
+        },
     }
 }
 
@@ -238,8 +240,7 @@ impl Call {
             Kind::All => {
                 let group = match third {
                     None => 0,
-                    Some(Value::Int(n)) => n,
-                    _ => return Err("expected integer group".into()),
+                    Some(value) => value.implicit_int().ok_or("expected integer group")?,
                 };
                 extract_all(re, &input, group)
             }

@@ -274,7 +274,7 @@ impl Reduction {
                     if group >= totals.len() {
                         totals.resize(group + 1, Value::Null);
                     }
-                    let product = value.binary(&Token::Mul, w.clone())?;
+                    let product = value.binary(&Token::Mul, &w)?;
                     accumulate(state, product.ty().integer(), product)?;
                     accumulate(&mut totals[group], w.ty().integer(), w)?;
                 }
@@ -333,7 +333,7 @@ fn accumulate(sum: &mut Value, integer: bool, value: Value) -> Result<()> {
     *sum = if *sum == Value::Null {
         n
     } else {
-        sum.clone().binary(&Token::Plus, n)?
+        sum.binary(&Token::Plus, &n)?
     };
     Ok(())
 }
