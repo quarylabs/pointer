@@ -1666,6 +1666,41 @@ fn top_n<T>(
 }
 
 impl Query {
+    // Only a single VALUES row is a constant projection. Do not infer this
+    // from the materialized row count: a table with one row is still a scan.
+    fn constant_nulls(&self) -> Vec<bool> {
+        self.terms
+            .iter()
+            .map(|term| match term {
+                Term::Values(rows) if rows.len() == 1 => {
+                    rows[0].iter().map(|x| x.constant_null(&[], 0)).collect()
+                }
+                Term::Select { items, sources, .. } => {
+                    if matches!(items.as_slice(), [Item::Star])
+                        && let [source] = sources.as_slice()
+                        && source.joins.is_empty()
+                        && let Relation::Derived(q) = &source.first.relation
+                    {
+                        return q.constant_nulls();
+                    }
+                    items.iter()
+                    .take_while(|item| !matches!(item, Item::Star | Item::QualifiedStar(_)))
+                    .map(|item| matches!(item, Item::Expression(x, _) if x.constant_null(&[], 0)))
+                    .collect()
+                }
+                Term::Grouped(q) => q.constant_nulls(),
+                _ => vec![],
+            })
+            .reduce(|mut left, right| {
+                left.truncate(right.len());
+                for (a, b) in left.iter_mut().zip(right) {
+                    *a &= b;
+                }
+                left
+            })
+            .unwrap_or_default()
+    }
+
     fn guaranteed_empty(&self) -> bool {
         if matches!(&self.limit, Some(RowCount::Expression(x)) if matches!(**x, Expr::Literal(Value::Int(0))))
         {
@@ -2269,6 +2304,7 @@ impl Catalog {
         deferred: Vec<membership::Input>,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
+        let mut constant_nulls = vec![];
         let table = match source.relation {
             Relation::Table(n) => Cow::Borrowed(
                 &self
@@ -2278,6 +2314,7 @@ impl Catalog {
                     .table,
             ),
             Relation::Derived(q) => {
+                constant_nulls = q.constant_nulls();
                 let mut table = self.query_for_destination(q, destination, None)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
@@ -2309,11 +2346,13 @@ impl Catalog {
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                super::Binding::new(
+                let mut binding = super::Binding::new(
                     qualifier.clone(),
                     source.columns.get(i).unwrap_or(name).clone(),
                     i,
-                )
+                );
+                binding.constant_null = constant_nulls.get(i) == Some(&true);
+                binding
             })
             .collect();
         self.bind_filter(filter, deferred, &names, &table.types)?;

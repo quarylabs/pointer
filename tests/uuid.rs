@@ -286,3 +286,25 @@ fn constant_uuid_try_cast_skips_unused_scalar_results() {
         [vec![Int(1)]]
     );
 }
+
+#[test]
+fn try_cast_does_not_mask_invalid_blob_comparisons() {
+    let mut db = Session::default();
+    assert!(
+        db.execute_one(r"select try_cast(('\z'::varchar=null::blob) as integer)")
+            .unwrap_err()
+            .contains("Invalid hex escape")
+    );
+    assert_eq!(
+        db.execute_one(r"select try_cast((null::blob='\z'::varchar) as integer)")
+            .unwrap()
+            .rows,
+        [vec![Null]]
+    );
+    assert_eq!(
+        db.execute_one("select u='bad' from (values(null::uuid)) t(u)")
+            .unwrap()
+            .rows,
+        [vec![Null]]
+    );
+}

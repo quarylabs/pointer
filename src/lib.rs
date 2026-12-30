@@ -292,6 +292,7 @@ struct Binding {
     table: Option<String>,
     name: String,
     slot: usize,
+    constant_null: bool,
     // USING keeps the qualified slot, but redirects or hides the bare name and *.
     visible: Option<usize>,
 }
@@ -303,6 +304,7 @@ impl Binding {
             name,
             slot,
             visible: Some(slot),
+            constant_null: false,
         }
     }
 
@@ -429,17 +431,54 @@ impl Expr {
         }
     }
 
-    fn check_comparison(&self, op: &Token, other: &Self, columns: &[Type]) -> Result<()> {
-        if matches!(op, Token::Lt | Token::LtEq | Token::Gt | Token::GtEq) {
-            match (self.ty(columns), other.ty(columns)) {
-                (Type::Uuid, _) => other.check_ordering(columns, Type::Uuid)?,
-                (_, Type::Uuid) => self.check_ordering(columns, Type::Uuid)?,
-                (Type::Blob, _) => other.check_ordering(columns, Type::Blob)?,
-                (_, Type::Blob) => self.check_ordering(columns, Type::Blob)?,
-                _ => {}
-            }
+    fn constant_null(&self, names: &[Binding], offset: usize) -> bool {
+        match self {
+            Self::Literal(Value::Null) => true,
+            Self::Cast(x, _) | Self::TryCast(x, _) => x.constant_null(names, offset),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.constant_null(names, offset)),
+            Self::Slot(i) => names
+                .iter()
+                .any(|b| b.slot + offset == *i && b.constant_null),
+            _ => false,
         }
-        Ok(())
+    }
+
+    // A simple CASE shares its left operand, so request its cast per test.
+    fn bind_comparison(
+        &self,
+        op: &Token,
+        other: &mut Self,
+        columns: &[Type],
+        names: &[Binding],
+        offset: usize,
+    ) -> Result<bool> {
+        let ordering = matches!(op, Token::Lt | Token::LtEq | Token::Gt | Token::GtEq);
+        if !ordering && !matches!(op, Token::Eq | Token::Neq) {
+            return Ok(false);
+        }
+        match (self.ty(columns), other.ty(columns)) {
+            (Type::Uuid, _) if ordering => other.check_ordering(columns, Type::Uuid)?,
+            (_, Type::Uuid) if ordering => self.check_ordering(columns, Type::Uuid)?,
+            (Type::Blob, ty @ (Type::Text | Type::Blob)) => {
+                if ordering {
+                    other.check_ordering(columns, Type::Blob)?;
+                }
+                if self.constant_null(names, offset) {
+                    *other = Self::Literal(Value::Null);
+                } else if ty == Type::Text {
+                    other.cast_to(Type::Blob);
+                }
+            }
+            (Type::Text, Type::Blob) => {
+                if ordering {
+                    self.check_ordering(columns, Type::Blob)?;
+                }
+                // DuckDB folds a literal on the left before a NULL on the right.
+                return Ok(self.literal_expression() || !other.constant_null(names, offset));
+            }
+            _ => {}
+        }
+        Ok(false)
     }
 
     fn widened_negation(value: &Value) -> Option<Type> {
@@ -513,6 +552,8 @@ impl Expr {
             Self::Case(case) => case.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
+                names,
+                offset,
             )?,
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
@@ -586,9 +627,10 @@ impl Expr {
                     if args[0].ty(columns).common(args[1].ty(columns)) == Type::Text {
                         return Err("incompatible BETWEEN types".into());
                     }
+                    let null_input = args[0].constant_null(names, offset);
                     for x in args.iter_mut() {
                         x.check_ordering(columns, target)?;
-                        if x.ty(columns) == Type::Text {
+                        if !null_input && x.ty(columns) == Type::Text {
                             x.cast_to(target);
                         }
                     }
@@ -597,20 +639,24 @@ impl Expr {
             Self::Binary(l, op, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
+                if l.bind_comparison(op, r, columns, names, offset)? {
+                    l.cast_to(Type::Blob);
+                }
                 if matches!(
                     op,
                     Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
                 ) {
-                    l.check_comparison(op, r, columns)?;
                     let equality = matches!(op, Token::Eq | Token::Neq);
                     let types = (l.ty(columns), r.ty(columns));
                     let null_uuid = (types.0 == Type::Uuid
-                        && l.depends_only_on(None)
-                        && matches!(l.eval(&[]), Ok(Value::Null)))
+                        && (l.constant_null(names, offset)
+                            || (l.depends_only_on(None)
+                                && matches!(l.eval(&[]), Ok(Value::Null)))))
                         || (types.1 == Type::Uuid
                             && !l.depends_only_on(None)
-                            && r.depends_only_on(None)
-                            && matches!(r.eval(&[]), Ok(Value::Null)));
+                            && (r.constant_null(names, offset)
+                                || (r.depends_only_on(None)
+                                    && matches!(r.eval(&[]), Ok(Value::Null)))));
                     match types {
                         // DuckDB folds constants left to right. A constant UUID can
                         // become bytes unless a constant BLOB was visited first.
