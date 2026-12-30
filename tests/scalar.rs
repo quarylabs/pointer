@@ -1052,3 +1052,26 @@ fn filtered_constant_sources_skip_widened_coalesce_without_hiding_errors() {
     let sql = "select coalesce(1,(select 2147483647+1),i) from (values(2::bigint),(4::bigint)) t(i) where i=3";
     assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
 }
+
+#[test]
+fn negation_widens_after_narrow_literal_arithmetic() {
+    let mut db = Session::default();
+    for (ty, max) in [("tinyint", 127), ("smallint", 32767)] {
+        let prefix = format!("select coalesce(1,(select {max}::{ty}+1),");
+        for tail in [
+            format!("-(-{max}::{ty}-1)"),
+            format!("(select -(-{max}::{ty}-1))"),
+        ] {
+            let sql = format!("{prefix}{tail})");
+            assert_eq!(
+                db.execute_one(&sql).unwrap_err(),
+                "integer overflow",
+                "{sql}"
+            );
+            assert!(matches!(
+                db.execute_one(&sql.replace("-1)", "-0)")).unwrap().rows[0][0],
+                TinyInt(1) | SmallInt(1)
+            ));
+        }
+    }
+}
