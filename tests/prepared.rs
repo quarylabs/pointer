@@ -1549,3 +1549,23 @@ fn plain_insert_display_omits_only_the_target_alias() {
         );
     }
 }
+
+#[test]
+fn prepared_values_preserve_narrow_types_for_fitting_literals() {
+    let mut db = Session::default();
+    db.execute_one(
+        "prepare p as values (1::smallint, 2, 1::tinyint, 1::tinyint), (2, 1::smallint, 127, 128)",
+    )
+    .unwrap();
+    for view in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("select result_types from {view}"))
+                .unwrap()
+                .rows,
+            [[types(&["SMALLINT", "INTEGER", "TINYINT", "INTEGER"])]]
+        );
+    }
+}

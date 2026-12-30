@@ -2214,22 +2214,17 @@ impl Catalog {
                         for expr in &mut row {
                             expr.bind(&[], &[])?;
                         }
-                        if self.mode == QueryMode::PreparedMetadata {
-                            for (ty, expr) in types.iter_mut().zip(row) {
-                                *ty = ty.common(expr.infer_type(&[], true));
-                            }
-                            continue;
-                        }
+                        let metadata = self.mode == QueryMode::PreparedMetadata;
                         if self.mode == QueryMode::Execute {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = if q.membership {
+                            *ty = if q.membership && !metadata {
                                 membership::values_type(*ty, &expr)
                             } else {
                                 super::InferredType::Typed(*ty)
-                                    .combine(super::InferredType::of(&expr, &[], false))
+                                    .combine(super::InferredType::of(&expr, &[], metadata))
                                     .resolve()
                             };
                         }
