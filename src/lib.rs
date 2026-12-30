@@ -719,6 +719,8 @@ impl Expr {
                     Ok(value)
                 }
             }
+            // Bind-time constant evaluation has no hidden window slots.
+            Self::Alias(x, _) if row.is_empty() => x.eval(row),
             Self::Alias(x, offset) => x.eval(&row[*offset..]),
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}").into()),

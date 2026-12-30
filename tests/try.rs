@@ -186,3 +186,12 @@ fn try_preserves_narrow_arithmetic_and_scalar_input_types() {
         ]
     );
 }
+
+#[test]
+fn qualify_can_fold_a_negated_constant_alias_before_ranking() {
+    let rows = Session::default()
+        .execute_one("select 1 as n qualify row_number() over () = 1 and try(-n) = -1")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1)]]);
+}
