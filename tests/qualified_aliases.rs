@@ -167,3 +167,25 @@ fn aliased_integer_literals_adopt_the_operand_width() {
         [vec![Int(1), Int(128)]]
     );
 }
+
+#[test]
+fn subquery_aliases_in_exists_preserve_live_inputs() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select exists(select (select 1) as x where alias.x=1),
+            exists(select 1 in (select 1) as x where alias.x),
+            exists(select cast('bad' as int), (select 2) as x order by alias.x)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true), Bool(true), Bool(true)]]
+    );
+    for sql in [
+        "select (select 1) as x, alias.x",
+        "select 1 in (select 1) as x, alias.x",
+        "select exists(select (select 1 union all select 2) as x order by alias.x)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
