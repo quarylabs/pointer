@@ -9,6 +9,10 @@ fn prefix_aliases_use_the_same_binding_as_suffixes() {
             "select 42 as j, 42 as j2, 42 j3",
         ),
         (
+            "select j from (select j: * from (select x: (select 42)) t) d",
+            "select j from (select x as j from (select (select 42) as x) t) d",
+        ),
+        (
             "select small: x < 2 from range(3) t(x) order by small",
             "select x < 2 as small from range(3) t(x) order by small",
         ),
