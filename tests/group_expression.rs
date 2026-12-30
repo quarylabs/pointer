@@ -1,6 +1,20 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn exists_keeps_repeated_group_sorts_without_evaluating_unused_projection() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select exists(select (select 1 union all select 2) from (values(1),(2)) t(i)
+             group by i+i order by i+i, t.i+i offset 1)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true)]]
+    );
+}
+
+#[test]
 fn repeated_keys_bind_to_slots_and_preserve_aggregate_inputs() {
     let mut db = Session::default();
     db.execute("create table t(j integer); insert into t values (5),(4),(5),(null)")

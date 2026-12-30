@@ -319,6 +319,52 @@ fn filters_guard_casts_on_rejected_rows() {
 }
 
 #[test]
+fn scalar_group_inputs_survive_exists_only_when_needed() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select i%2 k,(select 42) from (values(1),(2)) t(i) group by k order by k")
+            .unwrap()
+            .rows,
+        [vec![Int(0), Int(42)], vec![Int(1), Int(42)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select exists(select i%2 k,(select 1 union all select 2)
+                        from (values(1),(2)) t(i) group by k)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true)]]
+    );
+    db.execute("create table integers(i integer); insert into integers values (1),(2),(3),(null)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select (select max(i) from integers) as k, sum(i) from integers group by k"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(3), HugeInt(6)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select exists(select i%(select 2) k from (values(1),(2)) t(i) group by k offset 1),
+            exists(select (select 1 union all select 2) k from (values(1)) t(k) group by k)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true), Bool(true)]]
+    );
+    assert!(
+        db.execute_one(
+            "select exists(select (select 1 union all select 2) k from (values(1)) t(i) group by k)"
+        )
+        .unwrap_err()
+        .contains("More than one row")
+    );
+}
+
+#[test]
 fn computed_group_keys_use_filtered_rows_and_original_aggregate_inputs() {
     let mut db = Session::default();
     db.execute("create table t(i integer); insert into t values (1),(2),(3),(4),(null)")
