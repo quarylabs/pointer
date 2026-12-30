@@ -125,13 +125,6 @@ impl Session {
 
     pub(super) fn run_scoped(&mut self, command: Command) -> Result<Output> {
         match command {
-            Command::Checkpoint => {
-                if self.transaction.is_some() {
-                    self.abort();
-                    return Err("cannot checkpoint inside a transaction".into());
-                }
-                self.flush_checkpoint()?;
-            }
             Command::Conditional(tokens) => {
                 let mut parser = Parser {
                     tokens: tokens.into_iter(),
@@ -139,6 +132,13 @@ impl Session {
                 };
                 let command = parser.command().inspect_err(|_| self.abort())?;
                 return self.run_scoped(command);
+            }
+            Command::Checkpoint => {
+                if self.transaction.is_some() {
+                    self.abort();
+                    return Err("cannot checkpoint inside a transaction".into());
+                }
+                self.flush_checkpoint()?;
             }
             Command::Prepared(action) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
