@@ -144,7 +144,7 @@ impl Session {
                 let mut tx = self.transaction.take().ok_or("no active transaction")?;
                 if matches!(command, Command::Commit) && !tx.aborted {
                     if let Some(batch) = tx.pending.take() {
-                        batch.flush(&mut tx.working);
+                        batch.flush(&mut tx.working)?;
                     }
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
@@ -182,7 +182,7 @@ impl Session {
             return run(&mut self.committed.lock().unwrap(), None);
         };
         if read_only && let Some(batch) = tx.pending.take() {
-            batch.flush(&mut tx.working);
+            batch.flush(&mut tx.working)?;
         }
         run(&mut tx.working, Some(&mut tx.pending))
     }
