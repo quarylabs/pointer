@@ -179,3 +179,20 @@ fn skipped_creation_binds_dynamic_columns() {
     );
     assert_eq!(db.execute_one("from t").unwrap().rows, [vec![Int(1)]]);
 }
+
+#[test]
+fn subqueries_belong_in_the_source_not_pivot_expressions() {
+    let mut db = sample();
+    for query in [
+        "pivot t on k + (select 1)",
+        "create table if not exists t as pivot t on k + (select 1)",
+        "pivot t on (k in (select 1))",
+        "pivot t on k using sum(v + (select 1))",
+    ] {
+        assert!(db.execute_one(query).is_err(), "{query}");
+    }
+    let out = db
+        .execute_one("pivot (select k from t where k = (select 2)) on k")
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(3)]]);
+}

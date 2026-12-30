@@ -22,6 +22,7 @@ struct Axis {
 impl Parser {
     pub(super) fn pivot(&mut self, depth: u8) -> Result<Term> {
         let source = self.source(depth)?;
+        let source_inputs = self.inputs.len();
         let mut axes = vec![];
         if self.keyword("on") {
             loop {
@@ -63,6 +64,9 @@ impl Parser {
         } else {
             None
         };
+        if !axes.is_empty() && self.inputs.len() != source_inputs {
+            return Err("PIVOT expressions cannot contain subqueries".into());
+        }
         let mut groups = vec![];
         if self.keyword("group") {
             self.require("by")?;
