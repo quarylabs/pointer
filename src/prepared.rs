@@ -47,7 +47,10 @@ impl Template {
         };
         let command = parser.sql_command()?;
         parser.expect(Token::EOF)?;
-        Ok((command, parser.parameters.unwrap()))
+        Ok((
+            parser.bind_error.map_or(command, Command::BindError),
+            parser.parameters.unwrap(),
+        ))
     }
 }
 
@@ -114,7 +117,9 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect(), None);
-            template.instantiate()?;
+            if let (Command::BindError(message), _) = template.instantiate()? {
+                self.bind_error = Some(message);
+            }
             return Ok(Some(Action::Prepare(name, template)));
         }
         if self.keyword("deallocate") {

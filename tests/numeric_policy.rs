@@ -209,3 +209,17 @@ fn prepared_conflict_rebinds_but_returning_alone_keeps_policy() {
     assert_eq!(row(&mut db, "select i from t"), [Null]);
     assert_eq!(row(&mut db, "execute ins"), [Real(f64::INFINITY)]);
 }
+
+#[test]
+fn conditional_scalars_wait_for_statement_settings() {
+    let mut db = Session::default();
+    db.execute("set ieee_floating_point_ops=false; set error_on_division_by_zero=false")
+        .unwrap();
+    assert_eq!(
+        row(
+            &mut db,
+            "select coalesce(1/0,42), case when (1/0) is null then (select 7) else 8 end"
+        ),
+        [Real(42.), Int(7)]
+    );
+}
