@@ -45,7 +45,7 @@ impl ProjectionScope<'_> {
         use super::{Item, Term};
         match expr {
             Expr::Literal(v) => Some(v.ty()),
-            Expr::Cast(_, Type::Enum(_), _) => None,
+            Expr::Cast(_, Type::Enum(ty), _) if !ty.is_resolved() => None,
             Expr::Cast(_, ty, _) => Some(ty.clone()),
             Expr::Neg(x) if x.literal_expression() => {
                 // Evaluation before binding still uses INT for fitting literals.

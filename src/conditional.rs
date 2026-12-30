@@ -18,7 +18,7 @@ impl Expr {
         match self {
             Self::Literal(_) => true,
             // Named ENUMs are resolved against the execution catalog, not at parse time.
-            Self::Cast(_, Type::Enum(_), _) => false,
+            Self::Cast(_, Type::Enum(ty), _) if !ty.is_resolved() => false,
             Self::Cast(x, ..) | Self::Abs(x) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
                 x.literal_expression()
             }

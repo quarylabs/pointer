@@ -31,6 +31,10 @@ impl From<EnumType> for Arc<Definition> {
     }
 }
 impl EnumType {
+    pub(crate) fn is_resolved(&self) -> bool {
+        self.0.get().is_some()
+    }
+
     fn definition(&self) -> &Arc<Definition> {
         self.0.get().expect("enum resolved before execution")
     }

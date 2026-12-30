@@ -272,6 +272,19 @@ fn between_uses_one_domain_for_both_bounds() {
 }
 
 #[test]
+fn inline_enum_conditions_skip_unused_scalar_branches() {
+    let mut db = Session::default();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select case 'a'::enum('a','b') when 'a' then 1
+            else (select i from range(2) t(i)) end"
+        ),
+        ["1"]
+    );
+}
+
+#[test]
 fn enum_constants_wait_for_catalog_resolution_in_scalar_queries() {
     let mut db = Session::default();
     db.execute_one("create type e as enum ('a','b')").unwrap();
