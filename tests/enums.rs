@@ -272,6 +272,74 @@ fn between_uses_one_domain_for_both_bounds() {
 }
 
 #[test]
+fn inline_enum_conditions_skip_unused_scalar_branches() {
+    let mut db = Session::default();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select case 'a'::enum('a','b') when 'a' then 1
+            else (select i from range(2) t(i)) end"
+        ),
+        ["1"]
+    );
+}
+
+#[test]
+fn enum_constants_wait_for_catalog_resolution_in_scalar_queries() {
+    let mut db = Session::default();
+    db.execute_one("create type e as enum ('a','b')").unwrap();
+    assert!(
+        db.execute_one(
+            "select coalesce('a'::enum('a','b'),
+            (select abs('b'::enum('a','b'))), 'a'::e)"
+        )
+        .is_err()
+    );
+    assert_eq!(
+        cells(
+            &mut db,
+            "select case 'a'::e when 'a' then (select 'b'::e) end,
+            coalesce('a'::e, (select 'b'::e)), (select 'a'::e) < 'b'::e"
+        ),
+        ["b", "a", "true"]
+    );
+}
+
+#[test]
+fn ordering_numbers_against_enums_requires_an_explicit_cast() {
+    let mut db = Session::default();
+    db.execute("create type e as enum ('2','1'); create table t(v e)")
+        .unwrap();
+    for sql in [
+        "select '1'::e < 2",
+        "select 2 > '1'::e",
+        "select NULL::e <= 1::double",
+        "select v >= 0 from t",
+        "select '1'::e < true",
+        "select case '1'::e when < 2 then 1 else 0 end",
+        "select case v when 1 then 1 when >= 2 then 2 end from t",
+        "select v < 2 from (values ('1'::e),(2)) t(v)",
+        "select 2 > v from (select '1'::e v union all select 2) t",
+        "select '1'::e between 0 and 2",
+        "select '1'::e between '0' and 2",
+        "select 1 between '0' and '2'::e",
+    ] {
+        assert!(
+            db.execute_one(sql).unwrap_err().contains("explicit cast"),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        cells(
+            &mut db,
+            "select '1'::e = 1, '1'::e <> 2, '1'::e::integer < 2,
+            '1'::e::integer between 0 and 2, '1'::e < '2'::e"
+        ),
+        ["true", "true", "true", "true", "false"]
+    );
+}
+
+#[test]
 fn scalar_membership_coerces_enum_labels_regardless_of_candidate_order() {
     let mut db = Session::default();
     db.execute_one("create type e as enum ('01','03')").unwrap();
@@ -301,4 +369,28 @@ fn membership_uses_labels_for_other_domains() {
         ),
         ["false", "false", "false", "true", "true"]
     );
+}
+
+#[test]
+fn narrow_integer_comparisons_use_labels_and_check_range() {
+    let mut db = Session::default();
+    db.execute("create type code as enum ('128','1','-128','32768')")
+        .unwrap();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select '1'::code = 1::tinyint, 128::smallint = '128'::code,
+        '128'::code in (1::tinyint,128::smallint), try_cast('128'::code as tinyint),
+        try_cast('32768'::code as smallint), -('-128'::code::tinyint)"
+        ),
+        ["true", "true", "true", "NULL", "NULL", "128"]
+    );
+    assert!(db.execute_one("select '128'::code = 1::tinyint").is_err());
+    assert!(db.execute_one("select 1::tinyint::code").is_err());
+    assert!(
+        db.execute_one("select '1'::code between 1::tinyint and 2::smallint")
+            .is_err()
+    );
+    assert!(db.execute_one("select 1::tinyint < '1'::code").is_err());
+    assert!(db.execute_one("select '1'::code >= 1::smallint").is_err());
 }

@@ -5,6 +5,8 @@ pub(crate) enum Type {
     Null,
     Mixed,
     Bool,
+    TinyInt,
+    SmallInt,
     Int,
     BigInt,
     HugeInt,
@@ -17,8 +19,30 @@ pub(crate) enum Type {
     TextList,
 }
 impl Type {
+    fn integer_width(&self) -> u8 {
+        match self {
+            Self::TinyInt => 8,
+            Self::SmallInt => 16,
+            Self::Int => 32,
+            Self::BigInt => 64,
+            Self::HugeInt => 128,
+            _ => 0,
+        }
+    }
     pub fn integer(&self) -> bool {
-        matches!(self, Self::Int | Self::BigInt | Self::HugeInt)
+        self.integer_width() != 0
+    }
+    fn numeric(&self) -> bool {
+        self.integer() || matches!(self, Self::Float | Self::Double)
+    }
+    pub(crate) fn check_ordering(&self, other: &Self) -> Result<()> {
+        if matches!((self, other), (Self::Enum(_), t) | (t, Self::Enum(_)) if t.numeric() || *t == Self::Bool)
+        {
+            return Err(
+                "ordering an enum and a number or boolean requires an explicit cast".into(),
+            );
+        }
+        Ok(())
     }
     pub fn common(self, other: Self) -> Self {
         match (self, other) {
@@ -26,23 +50,20 @@ impl Type {
             (a, b) if a == b => a,
             (Self::Enum(_), Self::Text | Self::Enum(_)) | (Self::Text, Self::Enum(_)) => Self::Text,
             (a, b) if a.integer() && b.integer() => {
-                if a == Self::HugeInt || b == Self::HugeInt {
-                    Self::HugeInt
+                if a.integer_width() > b.integer_width() {
+                    a
                 } else {
-                    Self::BigInt
+                    b
                 }
             }
-            (a, b)
-                if (a.integer() || matches!(a, Self::Float | Self::Double))
-                    && (b.integer() || matches!(b, Self::Float | Self::Double)) =>
-            {
-                Self::Double
-            }
+            (a, b) if a.numeric() && b.numeric() => Self::Double,
             _ => Self::Mixed,
         }
     }
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
+            "tinyint" | "int1" => Ok(Self::TinyInt),
+            "smallint" | "int2" | "int16" | "short" => Ok(Self::SmallInt),
             "integer" | "int" | "int4" | "int32" => Ok(Self::Int),
             "bigint" | "int8" | "int64" | "long" => Ok(Self::BigInt),
             "hugeint" | "int128" => Ok(Self::HugeInt),
@@ -58,6 +79,8 @@ impl Type {
 pub enum Value {
     Bool(bool),
     Null,
+    TinyInt(i8),
+    SmallInt(i16),
     Int(i32),
     BigInt(i64),
     HugeInt(i128),
@@ -72,6 +95,8 @@ impl fmt::Display for Value {
         match self {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Null => write!(f, "NULL"),
+            Self::TinyInt(n) => write!(f, "{n}"),
+            Self::SmallInt(n) => write!(f, "{n}"),
             Self::Enum(e) => f.write_str(e.label()),
             Self::Int(n) => write!(f, "{n}"),
             Self::BigInt(n) => write!(f, "{n}"),
@@ -108,6 +133,8 @@ impl Value {
         match self {
             Self::Null => Type::Null,
             Self::Bool(_) => Type::Bool,
+            Self::TinyInt(_) => Type::TinyInt,
+            Self::SmallInt(_) => Type::SmallInt,
             Self::Int(_) => Type::Int,
             Self::BigInt(_) => Type::BigInt,
             Self::HugeInt(_) => Type::HugeInt,
@@ -129,8 +156,18 @@ impl Value {
                 .map_err(|_| "invalid or out of range integer".into())
         }
     }
+    pub(crate) fn implicit_int(&self) -> Option<i32> {
+        match self {
+            Self::TinyInt(n) => Some((*n).into()),
+            Self::SmallInt(n) => Some((*n).into()),
+            Self::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
     pub(crate) fn integer(&self) -> Option<i128> {
         match self {
+            Self::TinyInt(n) => Some((*n).into()),
+            Self::SmallInt(n) => Some((*n).into()),
             Self::Int(n) => Some((*n).into()),
             Self::BigInt(n) => Some((*n).into()),
             Self::HugeInt(n) => Some(*n),
@@ -139,6 +176,8 @@ impl Value {
     }
     fn from_integer(n: i128, t: Type) -> Option<Self> {
         match t {
+            Type::TinyInt => i8::try_from(n).ok().map(Self::TinyInt),
+            Type::SmallInt => i16::try_from(n).ok().map(Self::SmallInt),
             Type::Int => i32::try_from(n).ok().map(Self::Int),
             Type::BigInt => i64::try_from(n).ok().map(Self::BigInt),
             Type::HugeInt => Some(Self::HugeInt(n)),
@@ -147,6 +186,8 @@ impl Value {
     }
     pub(crate) fn real(&self) -> Result<f64> {
         match self {
+            Self::TinyInt(n) => Ok((*n).into()),
+            Self::SmallInt(n) => Ok((*n).into()),
             Self::Int(n) => Ok((*n).into()),
             Self::BigInt(n) => Ok(*n as f64),
             Self::HugeInt(n) => Ok(*n as f64),
@@ -241,30 +282,26 @@ impl Value {
             }
         }
     }
-    pub(crate) fn binary(self, op: &Token, r: Self) -> Result<Self> {
+    pub(crate) fn binary(&self, op: &Token, r: &Self) -> Result<Self> {
         use Token::*;
-        if self == Self::Null || r == Self::Null {
+        if matches!(self, Self::Null) || matches!(r, Self::Null) {
             return Ok(Self::Null);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = match (&self, &r) {
-                (
-                    Self::Enum(_),
-                    Self::Int(_)
-                    | Self::BigInt(_)
-                    | Self::HugeInt(_)
-                    | Self::Float(_)
-                    | Self::Real(_),
-                ) => self.cast(r.ty())?.compare(&r)?,
-                (
-                    Self::Int(_)
-                    | Self::BigInt(_)
-                    | Self::HugeInt(_)
-                    | Self::Float(_)
-                    | Self::Real(_),
-                    Self::Enum(_),
-                ) => self.compare(&r.cast(self.ty())?)?,
-                _ => self.compare(&r)?,
+            // Mixed columns can hide an ENUM from the binder.
+            if matches!(op, Gt | Lt | GtEq | LtEq)
+                && matches!((self, r), (Self::Enum(_), _) | (_, Self::Enum(_)))
+            {
+                self.ty().check_ordering(&r.ty())?;
+            }
+            let ord = match (self, r) {
+                (Self::Enum(_), n) if matches!(op, Eq | Neq) && n.ty().numeric() => {
+                    self.clone().cast(n.ty())?.compare(n)?
+                }
+                (n, Self::Enum(_)) if matches!(op, Eq | Neq) && n.ty().numeric() => {
+                    n.compare(&r.clone().cast(n.ty())?)?
+                }
+                _ => self.compare(r)?,
             };
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
@@ -292,7 +329,7 @@ impl Value {
             .and_then(|n| Self::from_integer(n, self.ty().common(r.ty())))
             .ok_or_else(|| "integer overflow".into());
         }
-        if let (Self::Float(a), Self::Float(b)) = (&self, &r) {
+        if let (Self::Float(a), Self::Float(b)) = (self, r) {
             return Ok(Self::Float(match op {
                 Plus => a + b,
                 Minus => a - b,

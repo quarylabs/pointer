@@ -60,6 +60,19 @@ fn enum_aliases_preserve_label_validation_and_order() {
 }
 
 #[test]
+fn named_defaults_survive_literal_folding_and_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute("create type byte_num as tinyint; create type code as enum ('1','2');
+        create type tag as code; create table t(id int, i byte_num default 1::byte_num, c tag default '2'::tag)").unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute("insert into t(id) values (42)").unwrap();
+    assert_eq!(
+        cells(&mut db, "select i,c,c::byte_num from t"),
+        ["1", "2", "2"]
+    );
+}
+
+#[test]
 fn alias_dependencies_survive_restart() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
