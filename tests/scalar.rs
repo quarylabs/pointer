@@ -846,6 +846,27 @@ fn nested_coalesce_arithmetic_preserves_cardinality_when_widened() {
 }
 
 #[test]
+fn nested_narrow_arithmetic_distinguishes_literals_from_explicit_integers() {
+    let mut db = Session::default();
+    for (ty, prior) in [("tinyint", 128), ("smallint", 32768)] {
+        let nested = format!("(select 1::{ty} from range(2))");
+        for sum in [format!("{nested}+1"), format!("1+{nested}")] {
+            let sql = format!("select coalesce({prior},(select {sum}))");
+            assert!(
+                db.execute_one(&sql)
+                    .unwrap_err()
+                    .contains("More than one row"),
+                "{sql}"
+            );
+        }
+        for rhs in ["1::integer".to_string(), prior.to_string()] {
+            let sql = format!("select coalesce({prior},(select {nested}+{rhs}))");
+            assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(prior)]], "{sql}");
+        }
+    }
+}
+
+#[test]
 fn nested_scalar_width_controls_coalesce_inlining() {
     let mut db = Session::default();
     let scalar = "(select (select 1 from range(2))+1)";
@@ -1349,6 +1370,47 @@ fn qualify_only_discards_correlated_inputs_for_rejected_source_rows() {
         assert_eq!(
             db.execute_one(&live.replace("t.i", "2")).unwrap().rows,
             [[Bool(op == "exists"), Int(1)]]
+        );
+    }
+}
+
+#[test]
+fn negation_widens_after_narrow_literal_arithmetic() {
+    let mut db = Session::default();
+    for (ty, max) in [("tinyint", 127), ("smallint", 32767)] {
+        let prefix = format!("select coalesce(1,(select {max}::{ty}+1),");
+        for tail in [
+            format!("-(-{max}::{ty}-1)"),
+            format!("(select -(-{max}::{ty}-1))"),
+        ] {
+            let sql = format!("{prefix}{tail})");
+            assert_eq!(
+                db.execute_one(&sql).unwrap_err(),
+                "integer overflow",
+                "{sql}"
+            );
+            assert!(matches!(
+                db.execute_one(&sql.replace("-1)", "-0)")).unwrap().rows[0][0],
+                TinyInt(1) | SmallInt(1)
+            ));
+        }
+    }
+}
+
+#[test]
+fn leading_arithmetic_uses_bound_width_before_scalar_pruning() {
+    let mut db = Session::default();
+    for (ty, expected) in [("tinyint", TinyInt(2)), ("smallint", SmallInt(2))] {
+        let scalar = format!("(select (select 1::{ty} from range(2))+1)");
+        for prior in [format!("1::{ty}+1"), format!("1+1::{ty}")] {
+            let sql = format!("select coalesce({prior},{scalar})");
+            assert_eq!(db.execute_one(&sql).unwrap().rows, [[expected.clone()]]);
+        }
+        let sql = format!("select coalesce(1::{ty}+1::int,{scalar})");
+        assert!(
+            db.execute_one(&sql)
+                .unwrap_err()
+                .contains("More than one row")
         );
     }
 }

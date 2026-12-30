@@ -343,9 +343,46 @@ enum Expr {
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
 }
+// A lone integer literal can still adopt a narrow type. Two literals
+// together resolve to their ordinary integer type.
+#[derive(Clone, Copy)]
+enum InferredType {
+    Typed(Type),
+    Literal(i32),
+}
+
+impl InferredType {
+    fn of(expr: &Expr, columns: &[Type]) -> Self {
+        match expr {
+            Expr::Literal(Value::Int(n)) => Self::Literal(*n),
+            _ => Self::Typed(expr.ty(columns)),
+        }
+    }
+
+    fn combine(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Literal(n), Self::Typed(t)) | (Self::Typed(t), Self::Literal(n))
+                if matches!(t, Type::TinyInt | Type::SmallInt) && Value::Int(n).cast(t).is_ok() =>
+            {
+                Self::Typed(t)
+            }
+            _ => Self::Typed(self.resolve().common(next.resolve())),
+        }
+    }
+
+    fn resolve(self) -> Type {
+        match self {
+            Self::Typed(t) => t,
+            Self::Literal(_) => Type::Int,
+        }
+    }
+}
+
 impl Expr {
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
+            Value::TinyInt(i8::MIN) => Some(Type::SmallInt),
+            Value::SmallInt(i16::MIN) => Some(Type::Int),
             Value::Int(i32::MIN) => Some(Type::BigInt),
             Value::BigInt(i64::MIN) => Some(Type::HugeInt),
             _ => None,
@@ -450,7 +487,19 @@ impl Expr {
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::Cast(x, ty) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                // Keep explicit INT casts distinct from untyped integer literals.
+                if ty.integer()
+                    && *ty != Type::Int
+                    && let Self::Literal(v) = x.as_ref()
+                    && v.ty().integer()
+                    && let Ok(value) = v.clone().cast(*ty)
+                {
+                    *self = Self::Literal(value);
+                }
+            }
+            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Between(args) => {
@@ -458,13 +507,33 @@ impl Expr {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+            Self::Binary(l, op, r) => {
+                l.bind_scope(names, aliases, offset, input_width, columns)?;
+                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                // A fitting integer literal takes the other operand's narrow width.
+                if matches!(
+                    op,
+                    Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
+                ) {
+                    l.bind_integer_literal(r, columns);
+                    r.bind_integer_literal(l, columns);
+                }
+            }
+            Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
             }
             _ => {}
         }
         Ok(())
+    }
+    fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
+        if let Self::Literal(Value::Int(n)) = self
+            && let ty @ (Type::TinyInt | Type::SmallInt) = other.ty(columns)
+            && let Ok(value) = Value::Int(*n).cast(ty)
+        {
+            *self = Self::Literal(value);
+        }
     }
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
@@ -657,12 +726,24 @@ impl Expr {
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
-            Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
+            Self::Binary(l, op, r) => {
+                let left = match l.as_ref() {
+                    Self::Literal(v) => v,
+                    Self::Slot(i) => &row[*i],
+                    _ => &l.eval(row)?,
+                };
+                let right = match r.as_ref() {
+                    Self::Literal(v) => v,
+                    Self::Slot(i) => &row[*i],
+                    _ => &r.eval(row)?,
+                };
+                left.binary(op, right)
+            }
             Self::Between(args) => {
                 let [input, lower, upper] = args.as_ref();
                 let value = input.eval(row)?;
-                let ge = value.clone().binary(&Token::GtEq, lower.eval(row)?)?;
-                let le = value.binary(&Token::LtEq, upper.eval(row)?)?;
+                let ge = value.binary(&Token::GtEq, &lower.eval(row)?)?;
+                let le = value.binary(&Token::LtEq, &upper.eval(row)?)?;
                 and(ge, le)
             }
             Self::Not(x) => match x.eval(row)? {
