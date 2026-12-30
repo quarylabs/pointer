@@ -25,6 +25,28 @@ pub(super) enum Batch {
 }
 
 impl Batch {
+    pub(super) fn can_reduce(&self, items: &[Item]) -> bool {
+        match self {
+            Self::Range(_) => true,
+            Self::Computed { .. } => false,
+            Self::Integers(_) => items.iter().all(|item| {
+                matches!(item, Item::Aggregate(agg, _) if !agg.distinct
+                    && matches!(agg.kind, super::AggregateKind::Sum)
+                    && matches!(agg.arg, Expr::Column(..)))
+            }),
+        }
+    }
+
+    pub(super) fn reduce(&self, agg: &super::Aggregate) -> Result<Value> {
+        match self {
+            Self::Range(range) => range.reduce(agg),
+            Self::Integers(pages) if let Expr::Slot(slot) = agg.arg => Ok(Value::HugeInt(
+                pages.iter().map(|page| page.sum(slot)).sum(),
+            )),
+            _ => Err("unsupported compact reduction".into()),
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Computed { len, .. } => *len,
@@ -76,7 +98,7 @@ impl IntPage {
         (i64::from(self.first[slot]) + self.step * (index - self.start) as i64) as i32
     }
 
-    pub(super) fn sum(&self, slot: usize) -> i128 {
+    fn sum(&self, slot: usize) -> i128 {
         (i128::from(self.first[slot]) + i128::from(self.value(slot, self.end - 1)))
             * (self.end - self.start) as i128
             / 2

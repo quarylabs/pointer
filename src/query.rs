@@ -2064,14 +2064,10 @@ impl Catalog {
             && from.joins.is_empty()
             && let Relation::Table(name) = &from.first.relation
             && let Some(table) = self.tables.get(name)
-            && (table.range_batch().is_some()
-                || table.int_pages().is_some()
-                    && items.iter().all(|item| {
-                        matches!(item, Item::Aggregate(agg, _) if !agg.distinct
-                        && matches!(agg.kind, AggregateKind::Sum)
-                        && matches!(agg.arg, Expr::Column(..)))
-                    })) {
-            Some(table)
+            && let Some(batch) = table.batch.as_deref()
+            && batch.can_reduce(&items)
+        {
+            Some((table, batch))
         } else {
             None
         };
@@ -2079,7 +2075,7 @@ impl Catalog {
             names,
             columns,
             rows,
-        } = if let Some(table) = range {
+        } = if let Some((table, compact::Batch::Integers(_))) = range {
             let source = &sources[0].first;
             let mut names = table.bindings(source.qualifier().unwrap());
             if source.columns.len() > names.len() {
@@ -2090,6 +2086,21 @@ impl Catalog {
             }
             Input {
                 names,
+                columns: table.table.types.clone(),
+                rows: Cow::Owned(vec![]),
+            }
+        } else if let Some((table, _)) = range {
+            let source = &sources[0].first;
+            if source.columns.len() > 1 {
+                return Err("too many column aliases".into());
+            }
+            let name = source.columns.first().unwrap_or(&table.table.data.names[0]);
+            Input {
+                names: vec![super::Binding::new(
+                    source.qualifier().map(str::to_owned),
+                    name.clone(),
+                    0,
+                )],
                 columns: table.table.types.clone(),
                 rows: Cow::Owned(vec![]),
             }
@@ -2248,16 +2259,9 @@ impl Catalog {
         if self.schema_only {
             return Ok(Table { types, data: out });
         }
-        if let Some(table) = range {
+        if let Some((_, range)) = range {
             for (slot, agg, _) in &aggregates {
-                out.rows[0][*slot] = if let Some(range) = table.range_batch() {
-                    range.reduce(agg)?
-                } else {
-                    let Expr::Slot(i) = agg.arg else {
-                        unreachable!()
-                    };
-                    Value::HugeInt(table.int_pages().unwrap().iter().map(|p| p.sum(i)).sum())
-                };
+                out.rows[0][*slot] = range.reduce(agg)?;
             }
             return Ok(Table { types, data: out });
         }
