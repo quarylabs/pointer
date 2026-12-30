@@ -103,6 +103,11 @@ pub(super) fn stored_names(mut aliases: Vec<String>, declared: &[String]) -> Vec
     aliases
 }
 
+pub(super) fn may_be_suffixed(name: &str) -> bool {
+    name.rsplit_once('_')
+        .is_some_and(|(_, suffix)| suffix.parse::<usize>().is_ok())
+}
+
 pub(super) fn unique_names(names: &mut [String]) {
     let mut seen = HashMap::new();
     for name in names {

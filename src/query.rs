@@ -775,28 +775,6 @@ impl Source {
             || filter.is_some_and(|expr| self.constant_filter(expr) == Some(false))
     }
 
-    // After ruling out COLUMNS, stars can still shift subsequent aliases.
-    fn static_names(&self, items: &[Item]) -> Option<Vec<String>> {
-        let mut names = Vec::with_capacity(items.len());
-        for (i, item) in items.iter().enumerate() {
-            if matches!(item, Item::Star | Item::QualifiedStar(_)) {
-                return None;
-            }
-            let name = self
-                .columns
-                .get(i)
-                .map(String::as_str)
-                .or_else(|| item.alias())
-                .or(match item {
-                    Item::Expression(Expr::Column(_, n), _) => Some(n.as_str()),
-                    _ => None,
-                })?;
-            names.push(name.to_owned());
-        }
-        columns::unique_names(&mut names);
-        Some(names)
-    }
-
     fn constant_value(&self, expr: &Expr) -> Option<Value> {
         let Expr::Column(table, name) = expr else {
             return expr
@@ -813,19 +791,38 @@ impl Source {
         let Relation::Derived(query) = &self.relation else {
             return None;
         };
-        // Expansion can shift every following derived alias.
-        if query.preserve_names {
+        if query.preserve_names && columns::may_be_suffixed(name) {
             return None;
         }
         let value = match query.terms.as_slice() {
             [Term::Select { items, .. }] => {
-                if !items
-                    .iter()
-                    .all(|item| matches!(item, Item::Expression(..)))
-                {
-                    return None;
+                let mut names = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    let Item::Expression(x, _) = item else {
+                        return None;
+                    };
+                    let column = self
+                        .columns
+                        .get(i)
+                        .map(String::as_str)
+                        .or_else(|| item.alias())
+                        .or(match x {
+                            Expr::Column(_, n) => Some(n.as_str()),
+                            _ => None,
+                        })?;
+                    if query.preserve_names {
+                        // Derived names are suffixed left to right. Only a fixed
+                        // prefix can be addressed safely before expansion.
+                        if !x.literal_expression() && !matches!(x, Expr::Column(..)) {
+                            return None;
+                        }
+                        if column.eq_ignore_ascii_case(name) {
+                            return x.literal_expression().then(|| x.eval(&[]).ok()).flatten();
+                        }
+                    }
+                    names.push(column.to_owned());
                 }
-                let names = self.static_names(items)?;
+                columns::unique_names(&mut names);
                 let slot = names.iter().position(|n| n.eq_ignore_ascii_case(name))?;
                 let Item::Expression(x, _) = &items[slot] else {
                     return None;

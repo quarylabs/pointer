@@ -295,3 +295,16 @@ fn exists_tracks_expanded_sort_keys_and_qualify_aliases() {
     let out = db.execute_one(r#"select exists(select columns(*)+(select 1) as "v_\0",row_number() over () as rn from (select 1 a) qualify v_a=2)"#).unwrap();
     assert_eq!(out.rows, [vec![Value::Bool(true)]]);
 }
+
+#[test]
+fn constant_prefix_before_expansion_can_reject_all_rows() {
+    let mut db = Session::default();
+    let out = db.execute_one("select (select 1 union all select 2) from (select 0 z,columns(*) as x from (select 1 a)) where z=1").unwrap();
+    assert!(out.rows.is_empty());
+}
+
+#[test]
+fn fixed_expansion_alias_does_not_force_unused_rank_keys() {
+    let out = Session::default().execute_one("select row_number() over (order by x) as rn from (select cast(columns(*) as int) as x from (select 'bad' a)) qualify rn=1").unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(1)]]);
+}

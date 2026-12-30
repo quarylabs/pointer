@@ -111,7 +111,9 @@ impl Qualify {
         let Relation::Derived(query) = &source.relation else {
             return false;
         };
-        if query.preserve_names {
+        if query.preserve_names
+            && (!source.columns.is_empty() || super::columns::may_be_suffixed(alias))
+        {
             return false;
         }
         let [Term::Select { items, .. }] = query.terms.as_slice() else {
@@ -133,13 +135,38 @@ impl Qualify {
         let Predicate::Leaf(expr @ Expr::Binary(l, op, r), _) = &self.predicate else {
             return false;
         };
-        let Some(names) = source.static_names(items) else {
-            return false;
-        };
-        if names.iter().any(|name| name.eq_ignore_ascii_case(alias)) {
-            // A source column shadows the window alias. Skip its order keys
-            // only when that column proves no row can survive QUALIFY.
-            return source.constant_filter(expr) == Some(false);
+        let check_suffix = super::columns::may_be_suffixed(alias);
+        let mut names = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            if matches!(item, Item::Star | Item::QualifiedStar(_)) {
+                return false;
+            }
+            let Some(name) = source
+                .columns
+                .get(i)
+                .map(String::as_str)
+                .or_else(|| item.alias())
+            else {
+                return false;
+            };
+            // A capture alias can generate a source name that shadows the rank.
+            if query.preserve_names && name.contains('\\') {
+                return false;
+            }
+            if name.eq_ignore_ascii_case(alias) {
+                // A source column shadows the window alias. Skip its order keys
+                // only when that column proves no row can survive QUALIFY.
+                return source.constant_filter(expr) == Some(false);
+            }
+            if check_suffix {
+                names.push(name.to_owned());
+            }
+        }
+        if check_suffix {
+            super::columns::unique_names(&mut names);
+            if names.iter().any(|name| name.eq_ignore_ascii_case(alias)) {
+                return source.constant_filter(expr) == Some(false);
+            }
         }
         let rank =
             |x: &Expr| matches!(x, Expr::Column(None, name) if name.eq_ignore_ascii_case(alias));
