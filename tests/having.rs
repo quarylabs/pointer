@@ -173,3 +173,37 @@ fn guards_short_circuit_scalar_aliases_after_aggregation() {
         .unwrap();
     assert_eq!(result.rows, [vec![Int(1)]]);
 }
+
+#[test]
+fn exists_keeps_the_implicit_group_and_applies_having() {
+    let results = Session::default()
+        .execute(
+            "select exists(select count(*) from range(0) having false);
+             select exists(select count(*) from range(0) having true);
+             select exists(select (select 2) as x where false having x=2);
+             select exists(select count(*) as n from range(3) where false having n=0);",
+        )
+        .unwrap();
+    assert_eq!(results[0].rows, [vec![Bool(false)]]);
+    for result in &results[1..] {
+        assert_eq!(result.rows, [vec![Bool(true)]]);
+    }
+}
+
+#[test]
+fn exists_keeps_having_inputs_but_skips_unused_outputs() {
+    let results = Session::default()
+        .execute(
+            "select exists(select count(*) as n from (values(1),(1)) t(a) group by a having n=2);
+         select exists(select 1 from (values(1),(1)) t(a) group by a having a=1 and count(*)=1);
+         select exists(select (select 2) as x from (values(1)) t(a) group by a having x=2);
+         select exists(select cast(a as int) from (values('x')) t(a) group by a having count(*)=1);
+         select a from (values(1),(1)) t(a) group by a having count(*)=(select 2);",
+        )
+        .unwrap();
+    assert_eq!(results[0].rows, [vec![Bool(true)]]);
+    assert_eq!(results[1].rows, [vec![Bool(false)]]);
+    assert_eq!(results[2].rows, [vec![Bool(true)]]);
+    assert_eq!(results[3].rows, [vec![Bool(true)]]);
+    assert_eq!(results[4].rows, [vec![Int(1)]]);
+}
