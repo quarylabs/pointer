@@ -192,12 +192,16 @@ impl Qualify {
         output: &mut Vec<Row>,
         exprs: &[Expr],
         ranks: &[usize],
-        project: impl Fn(&[Value]) -> Result<Row>,
+        required: Option<&[bool]>,
     ) -> Result<()> {
         // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
         let mut scope = Vec::new();
+        // NULL is a valid alias result. Track evaluation separately so later
+        // predicates and the final projection never repeat a correlated scan.
+        let mut evaluated = vec![false; exprs.len()];
         let mut kept = 0;
         for (i, row) in input.iter().enumerate() {
+            evaluated.fill(false);
             scope.clear();
             scope.extend(output[i].drain(exprs.len()..));
             scope.extend_from_slice(row);
@@ -205,19 +209,26 @@ impl Qualify {
             scope.extend_from_slice(&output[i]);
             if !self.predicate.matches(&mut |predicate, slots| {
                 for &slot in slots {
-                    if !ranks.contains(&slot) {
+                    if !ranks.contains(&slot) && !evaluated[slot] {
                         scope[offset + slot] = exprs[slot].eval(row)?;
+                        evaluated[slot] = true;
                     }
                 }
                 predicate.matches_filter(&scope, false)
             })? {
                 continue;
             }
-            let mut values = project(row)?;
-            for &slot in ranks {
-                values[slot] = output[i][slot].clone();
+            for (slot, expr) in exprs.iter().enumerate() {
+                if ranks.contains(&slot) || required.is_some_and(|keep| !keep[slot]) {
+                    continue;
+                }
+                output[i][slot] = if evaluated[slot] {
+                    std::mem::replace(&mut scope[offset + slot], Value::Null)
+                } else {
+                    expr.eval(row)?
+                };
             }
-            output[kept] = values;
+            output.swap(kept, i);
             kept += 1;
         }
         output.truncate(kept);
