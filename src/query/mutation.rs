@@ -204,11 +204,13 @@ impl Parser {
 pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Option<String>)> {
     match expr {
         Some(mut x) => {
+            // Binding can fold away casts needed to replay the default.
+            let sql = x.default_sql();
             x.bind(&[], &[])?;
             let value = x.eval(&[])?;
             // Validate now, but preserve the constant if the column later changes type.
             value.clone().cast(ty)?;
-            Ok((value, Some(x.default_sql()?)))
+            Ok((value, Some(sql?)))
         }
         None => Ok((Value::Null, None)),
     }
@@ -288,17 +290,42 @@ impl StoredTable {
             .get_or_init(|| (0..self.next_id).map(|id| (id, 0)).collect())
     }
 
-    pub(super) fn append(&mut self, rows: Vec<crate::Row>) {
+    fn reserve_append(&mut self, additional: usize) -> Result<()> {
+        // Doubling a large table can exceed the address budget even when
+        // the incoming batch fits. Keep amortized growth for small inserts.
+        let stored = &mut self.table.data.rows;
+        if !stored.is_empty() {
+            if additional.saturating_mul(size_of::<crate::Row>()) >= 1024 * 1024 {
+                stored.try_reserve_exact(additional)
+            } else {
+                stored
+                    .try_reserve(additional)
+                    .or_else(|_| stored.try_reserve_exact(additional))
+            }
+            .map_err(|_| "not enough memory for appended rows")?;
+        }
+        if let Some(versions) = self.versions.get_mut() {
+            versions
+                .try_reserve(additional)
+                .map_err(|_| "not enough memory for row versions")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn append(&mut self, rows: Vec<crate::Row>) -> Result<()> {
+        self.reserve_append(rows.len())?;
+        let stored = &mut self.table.data.rows;
         let end = self.next_id + rows.len() as u64;
         if let Some(versions) = self.versions.get_mut() {
             versions.extend((self.next_id..end).map(|id| (id, 0)));
         }
         self.next_id = end;
-        if self.table.data.rows.is_empty() {
-            self.table.data.rows = rows;
+        if stored.is_empty() {
+            *stored = rows;
         } else {
-            self.table.data.rows.extend(rows);
+            stored.extend(rows);
         }
+        Ok(())
     }
 
     // Copy-on-write can detach a table even when no rows match.
@@ -338,11 +365,12 @@ impl StoredTable {
         self.delete(deleted);
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
-        if local.batch.is_some() {
-            self.append(local.page(first, local.len())?.data.rows);
+        let rows = if local.batch.is_some() {
+            local.page(first, local.len())?.data.rows
         } else {
-            self.append(local.table.data.rows[first..].to_vec());
-        }
+            local.table.data.rows[first..].to_vec()
+        };
+        self.append(rows)?;
         // This is still the staged catalog: disjoint edits can collide on a key.
         for key in &self.constraints {
             key.check(self.table.data.rows.iter())?;
@@ -697,12 +725,13 @@ impl PendingAppend {
         Ok(projection.result)
     }
 
-    pub(crate) fn flush(self, catalog: &mut Catalog) {
+    pub(crate) fn flush(self, catalog: &mut Catalog) -> Result<()> {
         let stored = Arc::make_mut(catalog.tables.get_mut(&self.name).unwrap());
-        stored.append(self.rows);
+        stored.append(self.rows)?;
         if let Some(edit) = self.edit {
             stored.apply_edit(edit);
         }
+        Ok(())
     }
 }
 
@@ -951,5 +980,33 @@ impl Catalog {
         }
         stored.schema = Arc::new(());
         Ok(Output::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_growth_and_failed_reservations_preserve_row_ids() {
+        let mut db = crate::Session::default();
+        db.execute("create table t(i int); insert into t values (42)")
+            .unwrap();
+        let mut catalog = db.committed.lock().unwrap();
+        let table = Arc::make_mut(catalog.tables.get_mut("t").unwrap());
+        assert_eq!(table.versions(), [(0, 0)]);
+        assert!(table.reserve_append(usize::MAX).is_err());
+        assert_eq!(table.table.data.rows, [[Value::Int(42)]]);
+        assert_eq!(table.versions(), [(0, 0)]);
+        assert_eq!(table.next_id, 1);
+
+        for _ in 0..3 {
+            table.append(vec![vec![Value::Int(7)]; 50_000]).unwrap();
+        }
+        let rows = &table.table.data.rows;
+        assert_eq!(rows.len(), 150_001);
+        assert!(rows.capacity() < 200_000);
+        assert_eq!(table.versions().len(), rows.len());
+        assert_eq!(table.versions().last(), Some(&(150_000, 0)));
     }
 }
