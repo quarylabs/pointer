@@ -223,3 +223,9 @@ fn conditional_scalars_wait_for_statement_settings() {
         [Real(42.), Int(7)]
     );
 }
+
+#[test]
+fn constant_arithmetic_prunes_unused_scalar_branches() {
+    let mut db = Session::default();
+    assert_eq!(row(&mut db, "select if(4/2=2,7,(select 1%0))"), [Int(7)]);
+}
