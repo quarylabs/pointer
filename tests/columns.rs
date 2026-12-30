@@ -280,3 +280,9 @@ fn expanded_positions_do_not_fold_away_matching_scalar_inputs() {
     let out = Session::default().execute_one("select (select 42) from (select columns(*),0 from (select 1 a,2 b)) t(x,y,z) where y=2").unwrap();
     assert_eq!(out.rows, [vec![Value::Int(42)]]);
 }
+
+#[test]
+fn expanded_source_shadows_rank_alias() {
+    let out = Session::default().execute_one(r#"select row_number() over () as rn from (select columns(*) as "\0" from (select 1 rn)) qualify rn=1"#).unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(1)]]);
+}
