@@ -47,11 +47,9 @@ impl ProjectionScope<'_> {
             Expr::Literal(v) => Some(v.ty()),
             Expr::Cast(_, ty) => Some(*ty),
             Expr::Neg(x) if x.literal_expression() => {
-                // Evaluation before binding still uses INT for fitting literals.
                 let ty = self.projection_type(x)?;
                 let wider = x
-                    .eval(&[])
-                    .ok()
+                    .literal_value()
                     .and_then(|value| value.cast(ty).ok())
                     .as_ref()
                     .and_then(Expr::widened_negation);
