@@ -1,6 +1,19 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn exists_preserves_narrow_overflow_in_truth_tests() {
+    for sql in [
+        "select exists(select 1 where (127::tinyint + 1) is false)",
+        "select exists(select 1 where (127::tinyint + 1) is distinct from 128)",
+    ] {
+        assert_eq!(
+            Session::default().execute_one(sql).unwrap_err(),
+            "integer overflow"
+        );
+    }
+}
+
+#[test]
 fn constant_truth_tests_skip_unused_scalars() {
     let out = Session::default()
         .execute_one(
