@@ -31,7 +31,7 @@ impl Source {
         local: &[crate::Binding],
         condition: &super::Condition,
     ) -> bool {
-        let external = |expr: &Expr| !expr.depends_only_on(None, local);
+        let external = |expr: &Expr| !expr.depends_only_on(crate::DependencyScope::Local(local));
         let names: Vec<_> = match query.terms.as_slice() {
             [Term::Values(rows)] => {
                 if rows.iter().flatten().any(external) {
@@ -75,7 +75,7 @@ impl Source {
             let name = self.columns.get(i).cloned().unwrap_or(name);
             crate::Binding::new(self.alias.clone(), name, i)
         }));
-        !on.depends_only_on(None, &scope)
+        !on.depends_only_on(crate::DependencyScope::Local(&scope))
     }
 }
 
