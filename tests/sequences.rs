@@ -349,6 +349,22 @@ fn qualify_binds_before_sequence_bearing_derived_sources() {
 }
 
 #[test]
+fn first_rank_skips_sequence_keys_and_scalar_binding_preserves_live_values() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let output = s
+        .execute_one(
+            "select nextval('s') n, row_number() over(order by x) r
+             from (select nextval('s') x) t qualify r=1",
+        )
+        .unwrap();
+    assert_eq!(output.rows, [vec![BigInt(1), pointer::Value::Int(1)]]);
+    scalar(&mut s, "select currval('s')", 1);
+    scalar(&mut s, "select (select nextval('s')) limit (select 1)", 2);
+    scalar(&mut s, "select currval('s')", 2);
+}
+
+#[test]
 fn qualify_keeps_live_derived_sequence_inputs() {
     use pointer::Value::Int;
     for (projection, window, predicate, expected) in [

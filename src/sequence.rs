@@ -363,7 +363,8 @@ impl Expr {
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.any_sequence(test) || r.any_sequence(test)
             }
-            Self::Variable(_)
+            Self::Scalar(_)
+            | Self::Variable(_)
             | Self::Parameter(_)
             | Self::Column(..)
             | Self::Slot(_)
