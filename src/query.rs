@@ -2638,7 +2638,10 @@ impl Catalog {
             if ty == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.depends_only_on(group_slot)) {
+            // A computed key occupies a logical slot beyond the inputs. None
+            // tests foldability instead, excluding even uncorrelated scalars.
+            let key_slot = group_slot.unwrap_or(columns.len());
+            if !exprs.iter().all(|x| x.depends_only_on(Some(key_slot))) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {

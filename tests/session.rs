@@ -321,6 +321,21 @@ fn filters_guard_casts_on_rejected_rows() {
 #[test]
 fn scalar_group_inputs_survive_exists_only_when_needed() {
     let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select i%2 k,(select 42) from (values(1),(2)) t(i) group by k order by k")
+            .unwrap()
+            .rows,
+        [vec![Int(0), Int(42)], vec![Int(1), Int(42)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select exists(select i%2 k,(select 1 union all select 2)
+                        from (values(1),(2)) t(i) group by k)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true)]]
+    );
     db.execute("create table integers(i integer); insert into integers values (1),(2),(3),(null)")
         .unwrap();
     assert_eq!(
