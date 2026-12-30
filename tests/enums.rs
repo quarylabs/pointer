@@ -288,6 +288,13 @@ fn inline_enum_conditions_skip_unused_scalar_branches() {
 fn enum_constants_wait_for_catalog_resolution_in_scalar_queries() {
     let mut db = Session::default();
     db.execute_one("create type e as enum ('a','b')").unwrap();
+    assert!(
+        db.execute_one(
+            "select coalesce('a'::enum('a','b'),
+            (select abs('b'::enum('a','b'))), 'a'::e)"
+        )
+        .is_err()
+    );
     assert_eq!(
         cells(
             &mut db,

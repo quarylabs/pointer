@@ -115,14 +115,13 @@ impl Fallback {
                         .projection_type(expr)
                         .is_some_and(|ty| self.ty.clone().common(ty) == self.ty)
             }),
-            Expr::Case(_) => scope
+            Expr::Case(_) | Expr::Cast(..) => scope
                 .projection_type(expr)
                 .is_some_and(|ty| self.ty.clone().common(ty) == self.ty),
             _ if expr.literal_expression() => {
                 let ty = scope.projection_type(expr).unwrap_or_else(|| expr.ty(&[]));
                 self.ty.clone().common(ty) == self.ty
             }
-            Expr::Cast(_, ty, _) => self.ty.clone().common(ty.clone()) == self.ty,
             Expr::Abs(x) | Expr::Neg(x) => self.fits(x, scope),
             Expr::Binary(l, Token::Plus | Token::Minus | Token::Mul, r) if self.ty.integer() => {
                 self.fits(l, scope) && self.fits(r, scope)
