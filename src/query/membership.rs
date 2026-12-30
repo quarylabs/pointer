@@ -424,10 +424,9 @@ impl Parser {
         while tokens.get(first) == Some(&Token::LParen) {
             first += 1;
         }
-        if !["select", "from", "values"]
-            .iter()
-            .any(|k| self.at_keyword(first, k))
-        {
+        let values =
+            self.at_keyword(first, "values") && tokens.get(first + 1) == Some(&Token::LParen);
+        if !self.at_keyword(first, "select") && !self.at_keyword(first, "from") && !values {
             return false;
         }
 
