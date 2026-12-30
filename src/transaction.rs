@@ -6,6 +6,7 @@ use std::{
 };
 
 pub(super) enum Command {
+    BindError(&'static str),
     Prepared(super::prepared::Action),
     Begin,
     Join(String),
@@ -148,7 +149,7 @@ impl Participant {
                 );
             }
             if let Some(batch) = tx.pending.take() {
-                batch.flush(&mut tx.working);
+                batch.flush(&mut tx.working)?;
             }
             tx.publish(&mut committed.lock().unwrap())?;
         }
@@ -248,6 +249,10 @@ impl Session {
                 }
                 self.flush_checkpoint()?;
             }
+            Command::BindError(message) => {
+                self.abort();
+                return Err(message.into());
+            }
             Command::Prepared(action) => {
                 if self
                     .transaction
@@ -330,7 +335,9 @@ impl Session {
             return Err("transaction is aborted".into());
         }
         if read_only && let Some(batch) = tx.pending.take() {
-            batch.flush(&mut tx.working);
+            batch
+                .flush(&mut tx.working)
+                .inspect_err(|_| tx.aborted = true)?;
         }
         run(&mut tx.working, Some(&mut tx.pending)).inspect_err(|_| tx.aborted = true)
     }
