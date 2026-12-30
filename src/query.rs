@@ -709,8 +709,8 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
-            Relation::CheckPeg(_) => Some("check_peg_parser"),
             Relation::Tokenize(_) => Some("sql_tokenize"),
+            Relation::CheckPeg(_) => Some("check_peg_parser"),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
