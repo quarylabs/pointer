@@ -742,7 +742,27 @@ impl Session {
             if parser.eat(Token::SemiColon) {
                 continue;
             }
+            // Constant CASE/IF pruning decides which scalar results to discard.
+            // Validate the batch now, but make that decision under the statement's
+            // own collation, after any preceding SET or RESET.
+            let tokens = parser.tokens.as_slice();
+            let end = tokens
+                .iter()
+                .position(|t| *t == Token::SemiColon)
+                .unwrap_or(tokens.len());
+            let statement = &tokens[..end];
+            let conditional =
+                (0..end).any(|i| parser.at_keyword(i, "case") || parser.at_keyword(i, "if"));
+            let replay = (conditional
+                && statement.iter().enumerate().any(|(i, t)| {
+                    *t == Token::LParen
+                        && ["select", "from", "values"]
+                            .iter()
+                            .any(|k| parser.at_keyword(i + 1, k))
+                }))
+            .then(|| statement.to_vec());
             let stmt = parser.command()?;
+            let stmt = replay.map_or(stmt, Command::Conditional);
             if !parser.inputs.is_empty() {
                 return Err("IN subqueries require a query or mutation".into());
             }

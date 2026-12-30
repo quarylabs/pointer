@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 pub(super) enum Command {
     Prepared(super::prepared::Action),
+    Conditional(Vec<super::Token>),
     Begin,
     Checkpoint,
     Commit,
@@ -130,6 +131,14 @@ impl Session {
                     return Err("cannot checkpoint inside a transaction".into());
                 }
                 self.flush_checkpoint()?;
+            }
+            Command::Conditional(tokens) => {
+                let mut parser = Parser {
+                    tokens: tokens.into_iter(),
+                    ..Default::default()
+                };
+                let command = parser.command().inspect_err(|_| self.abort())?;
+                return self.run_scoped(command);
             }
             Command::Prepared(action) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {

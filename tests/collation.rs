@@ -10,6 +10,21 @@ fn rows(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn conditional_subqueries_observe_settings_in_batch_order() {
+    let mut db = Session::default();
+    let results = db
+        .execute(
+            "SET default_collation=nocase;
+         SELECT CASE 'A' WHEN 'a' THEN 1 IN (SELECT 1) ELSE false END;
+         RESET default_collation;
+         SELECT IF('A'='a', 1 IN (SELECT 1), false)",
+        )
+        .unwrap();
+    assert_eq!(results[1].rows, [[Value::Bool(true)]]);
+    assert_eq!(results[3].rows, [[Value::Bool(false)]]);
+}
+
+#[test]
 fn defaults_follow_database_and_session_scope_without_leaking() {
     let mut db = Session::default();
     let mut other = db.connect();
