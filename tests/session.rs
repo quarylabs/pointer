@@ -1,6 +1,23 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn exists_keeps_only_live_sort_keys_and_their_aliases() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select
+        exists((select 1 order by cast('bad' as int)) order by 1),
+        exists(select (select cast('bad' as int)), 1 as n order by n+1)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+    assert!(
+        db.execute_one("select exists(select cast('bad' as int) as a order by a+1)")
+            .is_err()
+    );
+}
+
+#[test]
 fn scalar_sort_keys_are_hidden_and_use_the_session_null_order() {
     let mut db = Session::default();
     db.execute(
