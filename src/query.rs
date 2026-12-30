@@ -42,7 +42,11 @@ impl GroupKey {
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
-            Value::Int(_) | Value::BigInt(_) | Value::HugeInt(_) => {
+            Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::HugeInt(_) => {
                 let n = value.integer().unwrap();
                 if ty != Type::Double && !(-(1_i128 << 53)..=(1_i128 << 53)).contains(&n) {
                     return Self::Integer(n.to_ne_bytes());
@@ -408,15 +412,17 @@ impl Aggregate {
                 AggregateKind::Sum | AggregateKind::Reduce(Reduction::Avg { .. }),
                 Expr::Slot(i),
                 false,
-            ) if matches!(columns[*i], Type::Int | Type::BigInt | Type::Null) => {
-                // Even a million i64 values fit in i128.
+            ) if columns[*i].integer() || columns[*i] == Type::Null => {
                 let mut sum = 0i128;
                 let mut count = 0;
                 for row in rows {
                     match row[*i] {
                         Value::Null => continue,
+                        Value::TinyInt(n) => sum += i128::from(n),
+                        Value::SmallInt(n) => sum += i128::from(n),
                         Value::Int(n) => sum += i128::from(n),
                         Value::BigInt(n) => sum += i128::from(n),
+                        Value::HugeInt(n) => sum = sum.checked_add(n)?,
                         _ => return None,
                     }
                     count += 1;
@@ -532,7 +538,7 @@ impl Aggregate {
                     } else {
                         Token::Mul
                     };
-                    state.clone().binary(&op, value)?
+                    state.binary(&op, &value)?
                 };
             }
             Min | Max => {
@@ -749,7 +755,7 @@ struct Source {
 }
 impl Source {
     fn bind_ordinality_aliases(&mut self, items: &[Item]) -> Result<()> {
-        if !matches!(&self.relation, Relation::Range(spec, _) if spec.ordinality) {
+        if !matches!(&self.relation, Relation::Range(spec, ..) if spec.ordinality) {
             return Ok(());
         }
         let lateral = self.lateral_range();
@@ -783,11 +789,11 @@ impl Source {
     }
 
     fn range_needs_outer(&self, local: &[super::Binding]) -> bool {
-        matches!(&self.relation, Relation::Range(_, args) if args.iter().any(|arg| !arg.depends_only_on(None, local)))
+        matches!(&self.relation, Relation::Range(_, args, _) if args.iter().any(|arg| !arg.depends_only_on(None, local)))
     }
 
     fn range_input(&self) -> Result<Input<'static>> {
-        let Relation::Range(spec, _) = &self.relation else {
+        let Relation::Range(spec, ..) = &self.relation else {
             unreachable!()
         };
         let table = Table::range(*spec, vec![]);
@@ -815,7 +821,7 @@ impl Source {
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
-            Relation::Range(spec, _) => Some(spec.kind.name()),
+            Relation::Range(spec, ..) => Some(spec.kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
         })
@@ -825,7 +831,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
-    Range(RangeSpec, Vec<Expr>),
+    Range(RangeSpec, Vec<Expr>, Option<usize>),
 }
 
 #[derive(Clone, Copy)]
@@ -849,15 +855,40 @@ struct RangeSpec {
     ordinality: bool,
 }
 
-fn range(spec: RangeSpec, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
-    let mut args = args;
+fn range(
+    spec: RangeSpec,
+    mut args: Vec<Expr>,
+    threads: &super::threads::Threads,
+    append_spare: Option<usize>,
+) -> Result<Table> {
     for arg in &mut args {
         arg.bind(&[], &[])?;
     }
     let series = range_bounds(spec, &args, &[])?;
-    let mut rows = vec![vec![]; series.len];
+    let width = if spec.ordinality { 2 } else { 1 };
+    let len = series.len;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(len)
+        .map_err(|_| "not enough memory for range")?;
+    // Only a direct append must fit both the value allocations and the
+    // destination growth. Reads and empty tables reuse the range buffer.
+    if let Some(spare) = append_spare
+        && len * size_of::<crate::Row>() > crate::threads::PARALLEL_ROW_BYTES
+    {
+        let payload = len * (width * size_of::<Value>() + align_of::<Value>());
+        let growth = len.saturating_sub(spare) * size_of::<crate::Row>();
+        Vec::<u8>::new()
+            .try_reserve_exact(payload + growth)
+            .map_err(|_| "not enough memory for range")?;
+    }
+    rows.resize_with(len, Vec::new);
     threads.for_rows(&mut rows, |offset, chunk| {
+        // Construct the diagnostic while memory is still available.
+        let error = "not enough memory for range".into();
         for (i, row) in chunk.iter_mut().enumerate() {
+            if row.try_reserve_exact(width).is_err() {
+                return Err(error);
+            }
             series.append(row, offset + i);
         }
         Ok(())
@@ -875,7 +906,6 @@ struct Series {
 
 impl Series {
     fn append(&self, row: &mut super::Row, index: usize) {
-        row.reserve_exact(if self.ordinality { 2 } else { 1 });
         row.push(Value::BigInt(
             (self.start + index as i128 * self.step) as i64,
         ));
@@ -890,6 +920,8 @@ fn range_bounds(spec: RangeSpec, args: &[Expr], row: &[Value]) -> Result<Series>
     let mut empty = false;
     for arg in args {
         match arg.eval(row)? {
+            Value::TinyInt(n) => bounds.push(i128::from(n)),
+            Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),
             Value::BigInt(n) => bounds.push(i128::from(n)),
             Value::Null => empty = true,
@@ -971,6 +1003,11 @@ impl Table {
     }
 
     fn cast_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
+        if let [ty] = types
+            && rows.iter().all(|row| row[0].ty() == *ty)
+        {
+            return Ok(());
+        }
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
                 if v.ty() != *t {
@@ -1484,7 +1521,7 @@ impl Parser {
             if ordinality && !self.keyword("ordinality") {
                 return Err("expected ORDINALITY".into());
             }
-            Relation::Range(RangeSpec { kind, ordinality }, args)
+            Relation::Range(RangeSpec { kind, ordinality }, args, None)
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -1505,7 +1542,7 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
-        if matches!(&relation, Relation::Range(spec, _) if !spec.ordinality) {
+        if matches!(&relation, Relation::Range(spec, ..) if !spec.ordinality) {
             columns.truncate(1);
         }
         Ok(Source {
@@ -1611,7 +1648,7 @@ fn top_n<T>(
 }
 
 impl Query {
-    fn direct_scan(&self) -> Option<&str> {
+    fn direct_scan(&mut self) -> Option<&mut Relation> {
         if let [
             Term::Select {
                 distinct: false,
@@ -1621,14 +1658,13 @@ impl Query {
                 group: None,
                 qualify: None,
             },
-        ] = self.terms.as_slice()
+        ] = self.terms.as_mut_slice()
             && matches!(items.as_slice(), [Item::Star])
-            && let [from] = sources.as_slice()
+            && let [from] = sources.as_mut_slice()
             && from.joins.is_empty()
             && from.first.columns.is_empty()
-            && let Relation::Table(name) = &from.first.relation
         {
-            Some(name)
+            Some(&mut from.first.relation)
         } else {
             None
         }
@@ -1642,7 +1678,7 @@ fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) 
         if membership && ty == Type::Mixed {
             return Err("incompatible IN input types".into());
         }
-        if membership || matches!(ty, Type::BigInt | Type::HugeInt) {
+        if membership || ty.integer() {
             for row in rows.iter_mut() {
                 if row[i].ty() != ty {
                     row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
@@ -1733,7 +1769,7 @@ impl Catalog {
     }
     pub(super) fn run(
         &mut self,
-        stmt: Statement,
+        mut stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
         if let Some(slot) = &mut pending
@@ -1747,8 +1783,23 @@ impl Catalog {
                     **slot = Some(batch);
                     return Ok(output);
                 }
-                _ => batch.flush(self),
+                _ => batch.flush(self)?,
             }
+        }
+        if let Statement::Insert(name, _, q, _, None, _) = &mut stmt
+            && q.limit.is_none()
+            && q.offset.is_none()
+            && let Some(Relation::Range(_, _, spare)) = q.direct_scan()
+            && let Some(table) = self.tables.get(name)
+            && !table.table.data.rows.is_empty()
+        {
+            let rows = &table.table.data.rows;
+            // Copy-on-write clones the rows, not their spare capacity.
+            *spare = Some(if Arc::strong_count(table) == 1 {
+                rows.capacity() - rows.len()
+            } else {
+                0
+            });
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
@@ -1846,19 +1897,21 @@ impl Catalog {
                     conflict,
                     returning,
                 )?;
-                if !updates.is_empty() {
-                    Arc::make_mut(table).apply_upsert_updates(updates);
-                }
-                if rows.is_empty() {
+                if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
                 }
                 if let Some(slot) = pending
+                    && updates.is_empty()
                     && table.can_buffer_append()
                     && Arc::strong_count(table) > 1
                 {
                     *slot = Some(PendingAppend::new(name, rows));
                 } else {
-                    Arc::make_mut(table).append(rows);
+                    let table = Arc::make_mut(table);
+                    table.append(rows)?;
+                    if !updates.is_empty() {
+                        table.apply_upsert_updates(updates);
+                    }
                 }
                 return Ok(output);
             }
@@ -1901,7 +1954,7 @@ impl Catalog {
         if !self.schema_only
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
-            && let Some(name) = q.direct_scan()
+            && let Some(Relation::Table(name)) = q.direct_scan()
             && let Some(stored) = self.tables.get(name)
         {
             let table = &stored.table;
@@ -1946,6 +1999,7 @@ impl Catalog {
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
+                    // VALUES starts from SQLNULL, so even the first literal resolves to a type.
                     let mut types = vec![Type::Null; width];
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
@@ -1966,7 +2020,9 @@ impl Catalog {
                             *ty = if q.membership {
                                 membership::values_type(*ty, &expr)
                             } else {
-                                ty.common(expr.ty(&[]))
+                                super::InferredType::Typed(*ty)
+                                    .combine(super::InferredType::of(&expr, &[]))
+                                    .resolve()
                             };
                         }
                     }
@@ -2083,13 +2139,15 @@ impl Catalog {
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
-            Relation::Range(spec, args) if self.schema_only => {
+            Relation::Range(spec, args, _) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
                 }
                 Cow::Owned(Table::range(spec, vec![]))
             }
-            Relation::Range(spec, args) => Cow::Owned(range(spec, args, &self.threads)?),
+            Relation::Range(spec, args, spare) => {
+                Cow::Owned(range(spec, args, &self.threads, spare)?)
+            }
         };
         let names = table.source_bindings(qualifier, &source.columns)?;
         if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
@@ -2110,22 +2168,27 @@ impl Catalog {
         let (columns, rows) = match table {
             Cow::Owned(table) => (table.types, Cow::Owned(table.data.rows)),
             Cow::Borrowed(table) => {
-                let rows = if let Some((slot, key)) =
-                    filter.as_ref().and_then(Expr::integer_equality)
-                    && table.types[slot] == Type::Int
+                let data = table.data.rows.as_slice();
+                let mut rows = Cow::Borrowed(data);
+                if let Some((slot, key)) = filter.as_ref().and_then(Expr::integer_equality)
+                    && table.types[slot].integer()
                 {
-                    *filter = None;
-                    table
-                        .data
-                        .rows
+                    // A fully matching column can still use borrowed reductions.
+                    if data
                         .iter()
-                        .filter(|row| row[slot] == Value::Int(key))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .into()
-                } else {
-                    Cow::Borrowed(table.data.rows.as_slice())
-                };
+                        .all(|row| row[slot].integer() == Some(i128::from(key)))
+                    {
+                        *filter = None;
+                    } else if table.types[slot] == Type::Int {
+                        *filter = None;
+                        rows = Cow::Owned(
+                            data.iter()
+                                .filter(|row| row[slot] == Value::Int(key))
+                                .cloned()
+                                .collect(),
+                        );
+                    }
+                }
                 (table.types.clone(), rows)
             }
         };
@@ -2150,13 +2213,16 @@ impl Catalog {
             return Err("unsupported lateral join type".into());
         }
         let right = source.range_input()?;
-        let Relation::Range(spec, mut args) = source.relation else {
+        let Relation::Range(spec, mut args, _) = source.relation else {
             unreachable!()
         };
         let names = left.join_names(outer);
         for arg in &mut args {
             arg.bind(&names, &left.columns)?;
-            if !matches!(arg.ty(&left.columns), Type::Int | Type::BigInt | Type::Null) {
+            if !matches!(
+                arg.ty(&left.columns),
+                Type::TinyInt | Type::SmallInt | Type::Int | Type::BigInt | Type::Null
+            ) {
                 return Err("expected integer range bound".into());
             }
         }

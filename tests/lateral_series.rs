@@ -231,6 +231,26 @@ fn mixed_joins_keep_product_limit_and_defer_independent_products() {
 }
 
 #[test]
+fn narrow_lateral_bounds_and_steps_generate_bigints() {
+    let out = Session::default()
+        .execute_one(
+            "select r.x, g.y from (values (1::tinyint, 5::smallint, 2::tinyint)) t(a,b,s),
+            range(a,b,s) r(x), generate_series(b,r.x,-s) g(y) order by all",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![BigInt(1), BigInt(1)],
+            vec![BigInt(1), BigInt(3)],
+            vec![BigInt(1), BigInt(5)],
+            vec![BigInt(3), BigInt(3)],
+            vec![BigInt(3), BigInt(5)],
+        ]
+    );
+}
+
+#[test]
 fn ordinality_restarts_per_input_before_sorting() {
     let out = Session::default()
         .execute_one(
