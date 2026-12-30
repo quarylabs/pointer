@@ -132,3 +132,13 @@ fn stored_integer_filter_preserves_source_vector_boundaries() {
         from t where k=0) a positional join range(1) b limit 1";
     assert_eq!(db.execute_one(sql).unwrap().rows, [vec![BigInt(0)]]);
 }
+
+#[test]
+fn limited_positional_scans_resolve_deferred_subqueries() {
+    let sql = "select coalesce(1,(select 2+3),i) from range(2) a(i)
+               positional join range(3) b(j) limit 1";
+    assert_eq!(
+        Session::default().execute_one(sql).unwrap().rows,
+        [vec![BigInt(1)]]
+    );
+}

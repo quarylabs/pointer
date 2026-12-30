@@ -2504,13 +2504,7 @@ impl Catalog {
             names,
             columns,
             rows,
-        } = if let Some(prefix) = positional_prefix {
-            self.scan_positional_prefix(
-                sources.pop().unwrap(),
-                prefix,
-                projection_demand.is_some(),
-            )?
-        } else if single {
+        } = if single {
             // A single derived source can discard values when the outer
             // EXISTS needs only its row count, not any input columns.
             let source = sources.pop().unwrap().first;
@@ -2538,7 +2532,15 @@ impl Catalog {
                 projection_demand,
             )?
         } else {
-            let input = self.scan_sources(sources)?;
+            let input = if let Some(prefix) = positional_prefix {
+                self.scan_positional_prefix(
+                    sources.pop().unwrap(),
+                    prefix,
+                    projection_demand.is_some(),
+                )?
+            } else {
+                self.scan_sources(sources)?
+            };
             self.bind_filter(&mut filter, deferred, &input.names, &input.columns)?;
             input
         };
