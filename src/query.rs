@@ -2015,7 +2015,6 @@ impl Catalog {
             if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
             {
-                let alias = items[index].alias();
                 // A preceding wildcard can shift the output ordinal.
                 let shifted = items[..index]
                     .iter()
@@ -2023,10 +2022,18 @@ impl Catalog {
                 let ordered = keys.iter().any(|key| match &key.column {
                     SortColumn::All => true,
                     SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
-                    SortColumn::Name(name) => alias.map_or_else(
-                        || shifted || *name == format!("expr{index}"),
-                        |a| a.eq_ignore_ascii_case(name),
-                    ),
+                    SortColumn::Name(name) => items
+                        .iter()
+                        .rposition(|item| {
+                            item.alias().is_some_and(|a| a.eq_ignore_ascii_case(name))
+                        })
+                        .map_or_else(
+                            || {
+                                items[index].alias().is_none()
+                                    && (shifted || *name == format!("expr{index}"))
+                            },
+                            |winner| winner == index,
+                        ),
                 });
                 input.unused |= !ordered;
             }
@@ -2483,12 +2490,7 @@ impl Catalog {
         let mut explicit = vec![];
         for item in items {
             if (sort_inputs.is_some() || matches!(projection, Projection::Exists(_)))
-                && matches!(
-                    &item,
-                    Item::Window(_, Some(_))
-                        | Item::Expression(_, Some(_))
-                        | Item::Aggregate(_, Some(_))
-                )
+                && item.alias().is_some()
             {
                 explicit.push(exprs.len());
             }

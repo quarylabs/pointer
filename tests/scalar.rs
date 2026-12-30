@@ -301,6 +301,14 @@ fn grouped_exists_keeps_required_sort_keys() {
 #[test]
 fn exists_prunes_only_unreferenced_scalar_inputs() {
     let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select exists(select (select 1 union all select 2) as k, 1 as K order by k)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true)]]
+    );
     let out = db.execute_one(
         "select exists(select 1, (select 1 union all select 2) order by 1),
                 exists(select (select 1 union all select 2) as unused from range(1) qualify row_number() over()=1),
@@ -309,6 +317,8 @@ fn exists_prunes_only_unreferenced_scalar_inputs() {
     assert_eq!(out.rows, [vec![Bool(true); 3]]);
     for sql in [
         "select exists(select 1, (select 1 union all select 2) order by 2)",
+        "select exists(select 1 as k, (select 1 union all select 2) as K order by k)",
+        "select exists(select (select 1 union all select 2) as k, 1 as K order by k, 1)",
         "select exists(select (select 1 union all select 2) as n order by n)",
         "select exists(select (select 1 union all select 2) as n from range(1) qualify row_number() over()=1 and n=1)",
     ] {
