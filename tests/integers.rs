@@ -4,6 +4,8 @@ use pointer::{Session, Value::*};
 fn constant_addition_comparisons_match_duckdb() {
     let mut db = Session::default();
     for (ty, max) in [
+        ("tinyint", i128::from(i8::MAX)),
+        ("smallint", i128::from(i16::MAX)),
         ("integer", i128::from(i32::MAX)),
         ("bigint", i128::from(i64::MAX)),
         ("hugeint", i128::MAX),
