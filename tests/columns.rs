@@ -218,3 +218,59 @@ fn create_as_suffixes_case_collisions_before_storing_columns() {
     let out = db.execute_one("select x,x_1 from t").unwrap();
     assert_eq!(out.rows, [vec![Value::Int(1), Value::Int(2)]]);
 }
+
+#[test]
+fn stored_alias_collisions_bind_filters_independently_of_projection() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select 1 a,2 b,3 b_1")
+        .unwrap();
+    for projection in ["*", "columns(*)"] {
+        let sql = format!("select {projection} from t s(b) where b_1 = ");
+        let out = db.execute_one(&format!("{sql}2")).unwrap();
+        assert_eq!(out.names, ["b", "b_1", "b_1_1"]);
+        assert_eq!(
+            out.rows,
+            [vec![Value::Int(1), Value::Int(2), Value::Int(3)]]
+        );
+        assert!(db.execute_one(&format!("{sql}3")).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn stored_aliases_are_disambiguated_before_matching() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select 1 a,2 b").unwrap();
+    let out = db
+        .execute_one("select columns(*) from t s(Jan,jan)")
+        .unwrap();
+    assert_eq!(out.names, ["Jan", "jan_1"]);
+    assert_eq!(out.rows, [vec![Value::Int(1), Value::Int(2)]]);
+    let out = db
+        .execute_one("select columns('^jan_1$') from t s(Jan,jan)")
+        .unwrap();
+    assert_eq!(out.names, ["jan_1"]);
+    assert_eq!(out.rows, [vec![Value::Int(2)]]);
+    let out = db.execute_one("select columns(*) from t s(B)").unwrap();
+    assert_eq!(out.names, ["B", "b_1"]);
+    assert_eq!(
+        db.execute_one("select columns(*) from t").unwrap().names,
+        ["a", "b"]
+    );
+}
+
+#[test]
+fn table_copy_preserves_the_suffixed_columns_spelling() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select 1 a,2 Jan")
+        .unwrap();
+    for projection in ["*", "jan,jan_1"] {
+        db.execute_one(&format!(
+            "create table u as select {projection} from t s(jan)"
+        ))
+        .unwrap();
+        let out = db.execute_one("select columns('^J') from u").unwrap();
+        assert_eq!(out.names, ["Jan_1"]);
+        assert_eq!(out.rows, [vec![Value::Int(2)]]);
+        db.execute_one("drop table u").unwrap();
+    }
+}
