@@ -1,6 +1,19 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn compound_constant_tests_skip_unused_subqueries() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select case when (not true) is true then (select 1 union all select 2) else 3 end,
+                exists(select x from (select (select 1 union all select 2) as x) t
+                       where (not true) is distinct from false)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(3), Bool(false)]]);
+}
+
+#[test]
 fn exists_preserves_narrow_overflow_in_truth_tests() {
     for sql in [
         "select exists(select 1 where (127::tinyint + 1) is false)",

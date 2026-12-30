@@ -245,6 +245,12 @@ impl Parser {
                     }
                     Expr::IsTruth(Box::new(left), expected, negated)
                 };
+                // CASE and EXISTS fold literal tests before normal binding narrows arithmetic.
+                if matches!(left, Expr::IsTruth(..) | Expr::Distinct(..))
+                    && left.literal_expression()
+                {
+                    left.bind(&[], &[])?;
+                }
             } else {
                 let prec = match self.peek() {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,

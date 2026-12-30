@@ -13,25 +13,17 @@ struct Arm {
 }
 
 impl Expr {
-    // Arithmetic may narrow during binding and overflow even if pre-bind evaluation succeeds.
-    fn literal_or_cast(&self) -> bool {
-        match self {
-            Self::Literal(_) => true,
-            Self::Cast(x, _) => x.literal_or_cast(),
-            _ => false,
-        }
-    }
-
     // Only evaluate expressions that need neither binding nor a row.
     pub(super) fn literal_expression(&self) -> bool {
         match self {
             Self::Literal(_) => true,
-            Self::Cast(x, _) | Self::Abs(x) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
-                x.literal_expression()
-            }
-            Self::IsTruth(x, ..) => x.literal_or_cast(),
-            Self::Distinct(l, r, _) => l.literal_or_cast() && r.literal_or_cast(),
-            Self::Binary(l, _, r) | Self::NullIf(l, r) => {
+            Self::Cast(x, _)
+            | Self::Abs(x)
+            | Self::Neg(x)
+            | Self::Not(x)
+            | Self::IsNull(x, _)
+            | Self::IsTruth(x, ..) => x.literal_expression(),
+            Self::Binary(l, _, r) | Self::NullIf(l, r) | Self::Distinct(l, r, _) => {
                 l.literal_expression() && r.literal_expression()
             }
             _ => false,
