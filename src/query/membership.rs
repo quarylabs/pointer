@@ -3,6 +3,7 @@ use super::{
     Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
 };
 use select::{ColumnData, Select};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type Column = Arc<OnceLock<ColumnData>>;
@@ -34,18 +35,50 @@ struct ProjectionScope<'a> {
 }
 
 impl ProjectionScope<'_> {
+    fn inferred_type(&self, expr: &Expr) -> Option<crate::InferredType> {
+        use crate::InferredType;
+        match expr {
+            Expr::Literal(Value::Int(n)) => Some(InferredType::Literal(*n)),
+            _ => self.projection_type(expr).map(InferredType::Typed),
+        }
+    }
+
     // Only infer types that are independent of source columns before binding.
     fn projection_type(&self, expr: &Expr) -> Option<Type> {
         use super::{Item, Term};
         match expr {
             Expr::Literal(v) => Some(v.ty()),
             Expr::Cast(_, ty) => Some(*ty),
-            Expr::Abs(x) | Expr::Neg(x) => self.projection_type(x),
-            Expr::Binary(l, op, r) => Some(Expr::binary_type(
-                self.projection_type(l)?,
-                op,
-                self.projection_type(r)?,
-            )),
+            Expr::Neg(x) if x.literal_expression() => {
+                // Evaluation before binding still uses INT for fitting literals.
+                let ty = self.projection_type(x)?;
+                let wider = x
+                    .eval(&[])
+                    .ok()
+                    .and_then(|value| value.cast(ty).ok())
+                    .as_ref()
+                    .and_then(Expr::widened_negation);
+                Some(wider.unwrap_or(ty))
+            }
+            Expr::Abs(x) | Expr::Neg(x) | Expr::NullIf(x, _) => self.projection_type(x),
+            Expr::Case(case) => {
+                let mut results = case.results();
+                let first = self.inferred_type(results.next()?)?;
+                results
+                    .try_fold(first, |ty, result| {
+                        Some(ty.combine(self.inferred_type(result)?))
+                    })
+                    .map(crate::InferredType::resolve)
+            }
+            Expr::Binary(l, op, r) => {
+                let (left, right) = (self.inferred_type(l)?, self.inferred_type(r)?);
+                let ty = Expr::binary_type(left.resolve(), op, right.resolve());
+                Some(if ty.integer() {
+                    left.combine(right).resolve()
+                } else {
+                    ty
+                })
+            }
             Expr::Scalar(cell) => {
                 let nested = self
                     .inputs
@@ -84,7 +117,13 @@ impl Fallback {
                         .projection_type(expr)
                         .is_some_and(|ty| self.ty.common(ty) == self.ty)
             }),
-            _ if expr.literal_expression() => self.ty.common(expr.ty(&[])) == self.ty,
+            Expr::Case(_) => scope
+                .projection_type(expr)
+                .is_some_and(|ty| self.ty.common(ty) == self.ty),
+            _ if expr.literal_expression() => {
+                let ty = scope.projection_type(expr).unwrap_or_else(|| expr.ty(&[]));
+                self.ty.common(ty) == self.ty
+            }
             Expr::Cast(_, ty) => self.ty.common(*ty) == self.ty,
             Expr::Abs(x) | Expr::Neg(x) => self.fits(x, scope),
             Expr::Binary(l, Token::Plus | Token::Minus | Token::Mul, r) if self.ty.integer() => {
@@ -124,17 +163,29 @@ impl Input {
     }
 
     fn inline_projection(&self) -> Option<&Expr> {
-        use super::{Item, Term};
+        use super::{Item, RowCount, Term};
+        let constant_count = |count: &RowCount, null_value: usize| match count {
+            RowCount::Literal(n) => Some(*n),
+            RowCount::Expression(x) if x.literal_expression() => {
+                match x.eval(&[]).ok()?.cast(Type::Int).ok()? {
+                    Value::Int(n) => usize::try_from(n).ok(),
+                    Value::Null => Some(null_value),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let q = &self.query;
         if self.is_scalar()
             && q.order.is_empty()
-            && q.offset.is_none()
             && match &q.limit {
-                None | Some(super::RowCount::Literal(1)) => true,
-                Some(super::RowCount::Expression(x)) if x.literal_expression() => {
-                    x.eval(&[]).is_ok_and(|v| v.integer() == Some(1))
+                None => q.offset.is_none(),
+                Some(limit) => {
+                    constant_count(limit, usize::MAX) == Some(1)
+                        && q.offset
+                            .as_ref()
+                            .is_none_or(|offset| constant_count(offset, 0) == Some(0))
                 }
-                _ => false,
             }
             && let [
                 Term::Select {
@@ -186,12 +237,16 @@ impl Input {
             Some(Expr::Neg(x)) if x.literal_expression() => (),
             _ => return,
         }
-        let Some(ty) = (ProjectionScope { inputs }).projection_type(arg) else {
+        let scope = ProjectionScope { inputs };
+        let Some(ty) = scope.projection_type(arg) else {
             return;
         };
         // Widening keeps the argument live. A lone leading integer literal
         // can instead adopt its width.
-        let fits = |x: &Expr| x.literal_expression() && ty.common(x.ty(&[])) == ty;
+        let fits = |x: &Expr| {
+            x.literal_expression()
+                && ty.common(scope.projection_type(x).unwrap_or_else(|| x.ty(&[]))) == ty
+        };
         let inline = match &args[..index] {
             [Expr::Literal(v)] if ty.integer() && v.integer().is_some() => {
                 v.clone().cast(ty).is_ok()
@@ -435,6 +490,14 @@ pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
     {
         return left;
     }
+    if left.integer()
+        && let Expr::Literal(Value::Int(n)) = expr
+    {
+        use crate::InferredType;
+        return InferredType::Typed(left)
+            .combine(InferredType::Literal(*n))
+            .resolve();
+    }
     typed_input(left, expr.ty(&[]))
 }
 
@@ -514,7 +577,7 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
+    pub(crate) fn slots_match(&self, allowed: Option<crate::SlotCheck<'_>>) -> bool {
         self.probe.slots_match(allowed)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
@@ -712,6 +775,7 @@ pub(crate) enum Prepared {
 #[derive(Clone)]
 pub(crate) struct Probe {
     rows: Arc<Vec<crate::Row>>,
+    remaining: Arc<AtomicUsize>,
     width: usize,
     filter: Option<Expr>,
     projection: Vec<Expr>,
@@ -764,6 +828,7 @@ impl Prepared {
                 sources.pop().unwrap().first,
                 &mut None,
                 Destination::exists(),
+                vec![],
             )?
         } else {
             catalog.scan_sources(sources)?
@@ -784,6 +849,7 @@ impl Prepared {
         let width = columns.len();
         let mut probe = Probe {
             rows: Arc::default(),
+            remaining: Arc::new(AtomicUsize::new(super::MAX_PRODUCT_ROWS)),
             width,
             filter,
             projection,
@@ -869,11 +935,23 @@ impl Probe {
         Ok(probe)
     }
 
-    pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
-        self.filter
-            .iter()
-            .chain(&self.projection)
-            .all(|x| x.slots_match(Some(&|i| i < self.width || allowed(i - self.width))))
+    pub(crate) fn slots_match(&self, check: crate::SlotCheck<'_>) -> bool {
+        use crate::SlotUsage;
+        let inner = Some(crate::SlotCheck {
+            accept: &|i| i < self.width || (check.accept)(i - self.width),
+            usage: check.usage,
+        });
+        // Validate all references, but EXISTS never reads its projection.
+        // DuckDB still supplies row-dependent correlations to an empty scan.
+        match check.usage {
+            SlotUsage::Bound if !self.projection.iter().all(|x| x.slots_match(inner)) => {
+                return false;
+            }
+            SlotUsage::LiteralPredicate if self.rows.is_empty() => return true,
+            SlotUsage::Predicate | SlotUsage::LiteralPredicate if self.limit_zero => return true,
+            _ => {}
+        }
+        self.filter.as_ref().is_none_or(|x| x.slots_match(inner))
     }
 
     fn matches(&self, row: &[Value]) -> Result<bool> {
@@ -897,6 +975,10 @@ impl Probe {
         }
         let mut row = Vec::with_capacity(self.width + outer.len());
         for inner in self.rows.iter() {
+            // Bound actual comparisons across outer rows and clones of this probe.
+            self.remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .map_err(|_| "cross product limit")?;
             row.clear();
             row.extend_from_slice(inner);
             row.extend_from_slice(outer);
@@ -919,6 +1001,7 @@ fn uncorrelated_exists_releases_scan_before_outer_binding() {
                     relation: Relation::Range(
                         super::RangeKind::Range,
                         vec![Expr::Literal(Value::Int(2))],
+                        None,
                     ),
                     alias: Some("t".into()),
                     columns: vec!["i".into()],

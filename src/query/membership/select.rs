@@ -48,7 +48,7 @@ impl Scan {
             }
             _ => Ok(Self::Fixed(Arc::new(
                 catalog
-                    .scan(source, &mut None, super::Destination::Read)?
+                    .scan(source, &mut None, super::Destination::Read, vec![])?
                     .into_owned(),
             ))),
         }
@@ -76,7 +76,7 @@ impl Scan {
         }
     }
 
-    fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
+    fn slots_match(&self, allowed: crate::SlotCheck<'_>) -> bool {
         match self {
             Self::Fixed(_) => true,
             Self::Derived(select) => select.slots_match(allowed),
@@ -232,19 +232,19 @@ impl Select {
         Ok(output)
     }
 
-    pub(super) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
-        let local = |i| i < self.width || allowed(i - self.width);
+    pub(super) fn slots_match(&self, allowed: crate::SlotCheck<'_>) -> bool {
+        let local = Some(crate::SlotCheck {
+            accept: &|i| i < self.width || (allowed.accept)(i - self.width),
+            usage: allowed.usage,
+        });
         self.sources.iter().all(|chain| {
             chain.first.slots_match(allowed)
                 && chain
                     .joins
                     .iter()
                     .all(|(_, scan, _)| scan.slots_match(allowed))
-        }) && self.filter.iter().all(|x| x.slots_match(Some(&local)))
-            && self
-                .projection
-                .iter()
-                .all(|expr| expr.slots_match(Some(&local)))
+        }) && self.filter.iter().all(|x| x.slots_match(local))
+            && self.projection.iter().all(|expr| expr.slots_match(local))
     }
 
     pub(super) fn eval(&self, outer: &[Value]) -> Result<Input<'static>> {

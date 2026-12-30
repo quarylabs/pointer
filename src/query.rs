@@ -19,6 +19,8 @@ pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
     pub(super) used: bool,
+    pub(super) window: bool,
+    pub(super) literal: bool,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -42,7 +44,11 @@ impl GroupKey {
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
-            Value::Int(_) | Value::BigInt(_) | Value::HugeInt(_) => {
+            Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::HugeInt(_) => {
                 let n = value.integer().unwrap();
                 if ty != Type::Double && !(-(1_i128 << 53)..=(1_i128 << 53)).contains(&n) {
                     return Self::Integer(n.to_ne_bytes());
@@ -455,15 +461,17 @@ impl Aggregate {
                 AggregateKind::Sum | AggregateKind::Reduce(Reduction::Avg { .. }),
                 Expr::Slot(i),
                 false,
-            ) if matches!(columns[*i], Type::Int | Type::BigInt | Type::Null) => {
-                // Even a million i64 values fit in i128.
+            ) if columns[*i].integer() || columns[*i] == Type::Null => {
                 let mut sum = 0i128;
                 let mut count = 0;
                 for row in rows {
                     match row[*i] {
                         Value::Null => continue,
+                        Value::TinyInt(n) => sum += i128::from(n),
+                        Value::SmallInt(n) => sum += i128::from(n),
                         Value::Int(n) => sum += i128::from(n),
                         Value::BigInt(n) => sum += i128::from(n),
+                        Value::HugeInt(n) => sum = sum.checked_add(n)?,
                         _ => return None,
                     }
                     count += 1;
@@ -579,7 +587,7 @@ impl Aggregate {
                     } else {
                         Token::Mul
                     };
-                    state.clone().binary(&op, value)?
+                    state.binary(&op, &value)?
                 };
             }
             Min | Max => {
@@ -774,10 +782,94 @@ fn validate_star_sources(items: &[Item], sources: &[FromItem]) -> Result<()> {
 }
 
 impl Source {
+    fn rejects_all(&self, filter: Option<&Expr>) -> bool {
+        let Relation::Derived(query) = &self.relation else {
+            return false;
+        };
+        query.guaranteed_empty()
+            || filter.is_some_and(|expr| self.constant_filter(expr) == Some(false))
+    }
+
+    fn constant_value(&self, expr: &Expr) -> Option<Value> {
+        let Expr::Column(table, name) = expr else {
+            return expr
+                .literal_expression()
+                .then(|| expr.eval(&[]).ok())
+                .flatten();
+        };
+        if table
+            .as_deref()
+            .is_some_and(|t| Some(t) != self.qualifier())
+        {
+            return None;
+        }
+        let Relation::Derived(query) = &self.relation else {
+            return None;
+        };
+        let value = match query.terms.as_slice() {
+            [Term::Select { items, .. }] => {
+                let mut found = None;
+                for (i, item) in items.iter().enumerate() {
+                    let Item::Expression(x, _) = item else {
+                        return None;
+                    };
+                    let column = self
+                        .columns
+                        .get(i)
+                        .map(String::as_str)
+                        .or_else(|| item.alias())
+                        .or(match x {
+                            Expr::Column(_, n) => Some(n.as_str()),
+                            _ => None,
+                        })?;
+                    if column.eq_ignore_ascii_case(name) && found.replace(x).is_some() {
+                        return None;
+                    }
+                }
+                found?
+            }
+            [Term::Values(rows)] if rows.len() == 1 => {
+                let slot = self
+                    .columns
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(name))?;
+                rows[0].get(slot)?
+            }
+            _ => return None,
+        };
+        value
+            .literal_expression()
+            .then(|| value.eval(&[]).ok())
+            .flatten()
+    }
+
+    // Only fold a predicate when its inputs are fixed by the derived projection.
+    // Binding still runs on the original expressions, including discarded outputs.
+    fn constant_filter(&self, filter: &Expr) -> Option<bool> {
+        match filter {
+            Expr::Binary(
+                l,
+                op @ (Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq),
+                r,
+            ) => {
+                let (l, r) = (self.constant_value(l)?, self.constant_value(r)?);
+                if l != Value::Null
+                    && r != Value::Null
+                    && (l.integer().is_none() || r.integer().is_none())
+                {
+                    return None;
+                }
+                Some(l.binary(op, &r).ok()? == Value::Bool(true))
+            }
+            Expr::IsNull(x, negated) => Some((self.constant_value(x)? == Value::Null) != *negated),
+            _ => None,
+        }
+    }
+
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
-            Relation::Range(kind, _) => Some(kind.name()),
+            Relation::Range(kind, ..) => Some(kind.name()),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
         })
@@ -787,7 +879,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
-    Range(RangeKind, Vec<Expr>),
+    Range(RangeKind, Vec<Expr>, Option<usize>),
 }
 
 #[derive(Clone, Copy)]
@@ -805,12 +897,19 @@ impl RangeKind {
     }
 }
 
-fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) -> Result<Table> {
+fn range(
+    kind: RangeKind,
+    args: Vec<Expr>,
+    threads: &super::threads::Threads,
+    append_spare: Option<usize>,
+) -> Result<Table> {
     let mut bounds = vec![];
     let mut empty = false;
     for mut arg in args {
         arg.bind(&[], &[])?;
         match arg.eval(&[])? {
+            Value::TinyInt(n) => bounds.push(i128::from(n)),
+            Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),
             Value::BigInt(n) => bounds.push(i128::from(n)),
             Value::Null => empty = true,
@@ -839,10 +938,29 @@ fn range(kind: RangeKind, args: Vec<Expr>, threads: &super::threads::Threads) ->
     if len > MAX_PRODUCT_ROWS as i128 {
         return Err("range limit".into());
     }
-    let mut rows = vec![vec![]; len as usize];
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(len as usize)
+        .map_err(|_| "not enough memory for range")?;
+    // Only a direct append must fit both the value allocations and the
+    // destination growth. Reads and empty tables reuse the range buffer.
+    if let Some(spare) = append_spare
+        && len as usize * size_of::<crate::Row>() > crate::threads::PARALLEL_ROW_BYTES
+    {
+        let payload = len as usize * (size_of::<Value>() + align_of::<Value>());
+        let growth = (len as usize).saturating_sub(spare) * size_of::<crate::Row>();
+        Vec::<u8>::new()
+            .try_reserve_exact(payload + growth)
+            .map_err(|_| "not enough memory for range")?;
+    }
+    rows.resize_with(len as usize, Vec::new);
     threads.for_rows(&mut rows, |offset, chunk| {
+        // Construct the diagnostic while memory is still available.
+        let error = "not enough memory for range".into();
         for (i, row) in chunk.iter_mut().enumerate() {
-            *row = vec![Value::BigInt((start + (offset + i) as i128 * step) as i64)];
+            if row.try_reserve_exact(1).is_err() {
+                return Err(error);
+            }
+            row.push(Value::BigInt((start + (offset + i) as i128 * step) as i64));
         }
         Ok(())
     })?;
@@ -878,6 +996,11 @@ impl Table {
     }
 
     fn cast_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
+        if let [ty] = types
+            && rows.iter().all(|row| row[0].ty() == *ty)
+        {
+            return Ok(());
+        }
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
                 if v.ty() != *t {
@@ -1229,10 +1352,11 @@ impl Parser {
                 let scalar_filter = !predicate.is_empty()
                     && predicate.iter().all(membership::Input::is_scalar)
                     && matches!(filter, Some(Expr::Scalar(_) | Expr::And(..)));
-                let empty = filter
-                    .as_ref()
-                    .and_then(|expr| membership::Input::folded_predicate(expr, predicate));
-                if empty == Some(false)
+                let rejected = filter.as_ref().is_some_and(|expr| {
+                    membership::Input::folded_predicate(expr, predicate) == Some(false)
+                }) || matches!(sources.as_slice(), [source] if source.joins.is_empty()
+                    && source.first.rejects_all(filter.as_ref()));
+                if rejected
                     && (group.is_some()
                         || !items.iter().any(|item| matches!(item, Item::Aggregate(..))))
                 {
@@ -1444,7 +1568,7 @@ impl Parser {
                 args.push(self.expr(0, 0)?);
             }
             self.expect(Token::RParen)?;
-            Relation::Range(kind, args)
+            Relation::Range(kind, args, None)
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -1579,7 +1703,7 @@ impl Query {
                 && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
     }
 
-    fn direct_scan(&self) -> Option<&str> {
+    fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
         if let [
             Term::Select {
                 distinct: false,
@@ -1589,14 +1713,13 @@ impl Query {
                 group: None,
                 qualify: None,
             },
-        ] = self.terms.as_slice()
+        ] = terms
             && matches!(items.as_slice(), [Item::Star])
-            && let [from] = sources.as_slice()
+            && let [from] = sources.as_mut_slice()
             && from.joins.is_empty()
             && from.first.columns.is_empty()
-            && let Relation::Table(name) = &from.first.relation
         {
-            Some(name)
+            Some(&mut from.first.relation)
         } else {
             None
         }
@@ -1610,7 +1733,7 @@ fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) 
         if membership && ty == Type::Mixed {
             return Err("incompatible IN input types".into());
         }
-        if membership || matches!(ty, Type::BigInt | Type::HugeInt) {
+        if membership || ty.integer() {
             for row in rows.iter_mut() {
                 if row[i].ty() != ty {
                     row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
@@ -1701,7 +1824,7 @@ impl Catalog {
     }
     pub(super) fn run(
         &mut self,
-        stmt: Statement,
+        mut stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
         if let Some(slot) = &mut pending
@@ -1715,8 +1838,23 @@ impl Catalog {
                     **slot = Some(batch);
                     return Ok(output);
                 }
-                _ => batch.flush(self),
+                _ => batch.flush(self)?,
             }
+        }
+        if let Statement::Insert(name, _, q, _, None, _) = &mut stmt
+            && q.limit.is_none()
+            && q.offset.is_none()
+            && let Some(Relation::Range(_, _, spare)) = Query::direct_scan(&mut q.terms)
+            && let Some(table) = self.tables.get(name)
+            && !table.table.data.rows.is_empty()
+        {
+            let rows = &table.table.data.rows;
+            // Copy-on-write clones the rows, not their spare capacity.
+            *spare = Some(if Arc::strong_count(table) == 1 {
+                rows.capacity() - rows.len()
+            } else {
+                0
+            });
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
@@ -1816,19 +1954,21 @@ impl Catalog {
                     conflict,
                     returning,
                 )?;
-                if !updates.is_empty() {
-                    Arc::make_mut(table).apply_upsert_updates(updates);
-                }
-                if rows.is_empty() {
+                if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
                 }
                 if let Some(slot) = pending
+                    && updates.is_empty()
                     && table.can_buffer_append()
                     && Arc::strong_count(table) > 1
                 {
                     *slot = Some(PendingAppend::new(name, rows));
                 } else {
-                    Arc::make_mut(table).append(rows);
+                    let table = Arc::make_mut(table);
+                    table.append(rows)?;
+                    if !updates.is_empty() {
+                        table.apply_upsert_updates(updates);
+                    }
                 }
                 return Ok(output);
             }
@@ -1917,7 +2057,7 @@ impl Catalog {
         if !self.schema_only
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
-            && let Some(name) = q.direct_scan()
+            && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
         {
             let table = &stored.table;
@@ -1969,6 +2109,7 @@ impl Catalog {
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
+                    // VALUES starts from SQLNULL, so even the first literal resolves to a type.
                     let mut types = vec![Type::Null; width];
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
@@ -1989,7 +2130,9 @@ impl Catalog {
                             *ty = if q.membership {
                                 membership::values_type(*ty, &expr)
                             } else {
-                                ty.common(expr.ty(&[]))
+                                super::InferredType::Typed(*ty)
+                                    .combine(super::InferredType::of(&expr, &[]))
+                                    .resolve()
                             };
                         }
                     }
@@ -2108,11 +2251,29 @@ impl Catalog {
         }
         Ok(table)
     }
+    fn bind_filter(
+        &self,
+        filter: &mut Option<Expr>,
+        deferred: Vec<membership::Input>,
+        names: &[super::Binding],
+        types: &[Type],
+    ) -> Result<()> {
+        for mut input in deferred {
+            input.resolve_fallback(names, types)?;
+            input.materialize(self)?;
+        }
+        if let Some(predicate) = filter {
+            predicate.bind(names, types)?;
+        }
+        Ok(())
+    }
+
     fn scan(
         &self,
         source: Source,
         filter: &mut Option<Expr>,
         destination: Destination<'_>,
+        deferred: Vec<membership::Input>,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
@@ -2129,7 +2290,7 @@ impl Catalog {
                 Cow::Owned(table)
             }
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
-            Relation::Range(kind, args) if self.schema_only => {
+            Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
                     let ty = arg.ty(&[]);
@@ -2139,7 +2300,9 @@ impl Catalog {
                 }
                 Cow::Owned(Table::range(kind, vec![]))
             }
-            Relation::Range(kind, args) => Cow::Owned(range(kind, args, &self.threads)?),
+            Relation::Range(kind, args, spare) => {
+                Cow::Owned(range(kind, args, &self.threads, spare)?)
+            }
         };
         if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
@@ -2160,9 +2323,7 @@ impl Catalog {
                 )
             })
             .collect();
-        if let Some(predicate) = filter {
-            predicate.bind(&names, &table.types)?;
-        }
+        self.bind_filter(filter, deferred, &names, &table.types)?;
         if self.schema_only {
             return Ok(Input {
                 names,
@@ -2175,22 +2336,27 @@ impl Catalog {
         let (columns, rows) = match table {
             Cow::Owned(table) => (table.types, Cow::Owned(table.data.rows)),
             Cow::Borrowed(table) => {
-                let rows = if let Some((slot, key)) =
-                    filter.as_ref().and_then(Expr::integer_equality)
-                    && table.types[slot] == Type::Int
+                let data = table.data.rows.as_slice();
+                let mut rows = Cow::Borrowed(data);
+                if let Some((slot, key)) = filter.as_ref().and_then(Expr::integer_equality)
+                    && table.types[slot].integer()
                 {
-                    *filter = None;
-                    table
-                        .data
-                        .rows
+                    // A fully matching column can still use borrowed reductions.
+                    if data
                         .iter()
-                        .filter(|row| row[slot] == Value::Int(key))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .into()
-                } else {
-                    Cow::Borrowed(table.data.rows.as_slice())
-                };
+                        .all(|row| row[slot].integer() == Some(i128::from(key)))
+                    {
+                        *filter = None;
+                    } else if table.types[slot] == Type::Int {
+                        *filter = None;
+                        rows = Cow::Owned(
+                            data.iter()
+                                .filter(|row| row[slot] == Value::Int(key))
+                                .cloned()
+                                .collect(),
+                        );
+                    }
+                }
                 (table.types.clone(), rows)
             }
         };
@@ -2203,11 +2369,11 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None, Destination::Read)?;
+            let mut chain = self.scan(source.first, &mut None, Destination::Read, vec![])?;
             for (kind, right, condition) in source.joins {
                 chain.join(
                     kind,
-                    self.scan(right, &mut None, Destination::Read)?,
+                    self.scan(right, &mut None, Destination::Read, vec![])?,
                     condition,
                 )?;
             }
@@ -2238,7 +2404,6 @@ impl Catalog {
         let mut types = vec![];
         validate_star_sources(&items, &sources)?;
         let single = sources.len() == 1 && sources[0].joins.is_empty();
-        let early_filter = single && deferred.is_empty();
         let Input {
             names,
             columns,
@@ -2263,21 +2428,12 @@ impl Catalog {
             } else {
                 Destination::Read
             };
-            if early_filter {
-                self.scan(source, &mut filter, destination)?
-            } else {
-                self.scan(source, &mut None, destination)?
-            }
+            self.scan(source, &mut filter, destination, deferred)?
         } else {
-            self.scan_sources(sources)?
+            let input = self.scan_sources(sources)?;
+            self.bind_filter(&mut filter, deferred, &input.names, &input.columns)?;
+            input
         };
-        for mut input in deferred {
-            input.resolve_fallback(&names, &columns)?;
-            input.materialize(self)?;
-        }
-        if !early_filter && let Some(x) = &mut filter {
-            x.bind(&names, &columns)?;
-        }
         let group = if let Some(mut key) = group {
             key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
@@ -2300,6 +2456,8 @@ impl Catalog {
                     slot: exprs.len(),
                     name: alias.clone(),
                     used: false,
+                    window: matches!(item, Item::Window(..)),
+                    literal: matches!(&item, Item::Expression(x, _) if x.literal_expression()),
                 });
             }
             match item {
@@ -2320,6 +2478,19 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     agg.arg.bind(&names, &columns)?;
+                    if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
+                        if let Some(predicate) = &mut position.filter {
+                            predicate.bind(&names, &columns)?;
+                        }
+                        for key in &mut position.keys {
+                            let (expr, ty) = &mut key.column;
+                            expr.bind(&names, &columns)?;
+                            *ty = expr.ty(&columns);
+                            if *ty == Type::Mixed {
+                                return Err("invalid aggregate order key type".into());
+                            }
+                        }
+                    }
                     if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
                     {
                         key.bind(&names, &columns)?;
@@ -2415,7 +2586,12 @@ impl Catalog {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.slots_match(Some(&|i| i == slot))) {
+            if !exprs.iter().all(|x| {
+                x.slots_match(Some(crate::SlotCheck {
+                    accept: &|i| i == slot,
+                    usage: crate::SlotUsage::Bound,
+                }))
+            }) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {
