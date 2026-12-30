@@ -247,3 +247,16 @@ fn membership_reads_local_bindings_and_each_recursive_frontier() {
         .unwrap();
     assert_eq!(out.rows, [vec![Int(1)], vec![Int(2)], vec![Int(3)]]);
 }
+
+#[test]
+fn scalar_and_exists_refresh_on_each_recursive_iteration() {
+    let out = Session::default()
+        .execute_one(
+            "with recursive r(i) as (select 1 union all
+             select (select max(i) from r)+1 from r
+             where exists(select * from r where i<3))
+             select * from r order by i",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1)], vec![Int(2)], vec![Int(3)]]);
+}
