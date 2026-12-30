@@ -28,7 +28,7 @@ impl Expr {
     }
 
     fn known_non_null(&self) -> bool {
-        self.literal_expression() && self.eval(&[]).is_ok_and(|v| v != Value::Null)
+        self.literal_value().is_some_and(|v| v != Value::Null)
     }
 
     fn literal_copy(&self) -> Option<Self> {
@@ -51,8 +51,12 @@ impl Expr {
         })
     }
 
+    // Speculative pruning must neither rewrite defaults nor fail a later statement early.
+    pub(super) fn literal_value(&self) -> Option<Value> {
+        self.literal_copy()?.eval_constant().ok()
+    }
+
     pub(super) fn constant_filter(&self) -> Option<bool> {
-        // Speculative pruning must neither rewrite defaults nor fail a later statement early.
         let mut filter = self.literal_copy()?;
         filter.bind(&[], &[]).ok()?;
         filter.matches_filter(&[], true).ok()
@@ -62,13 +66,11 @@ impl Expr {
 fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
     match operand {
         None => test.constant_filter(),
-        Some(left) if left.literal_expression() && test.literal_expression() => left
-            .eval(&[])
-            .ok()?
-            .binary(op, &test.eval(&[]).ok()?)
+        Some(left) => left
+            .literal_value()?
+            .binary(op, &test.literal_value()?)
             .ok()
             .map(|v| v == Value::Bool(true)),
-        _ => None,
     }
 }
 

@@ -3,6 +3,10 @@ use pointer::{Session, Value::*};
 #[test]
 fn constant_integer_text_filters_prune_unused_scalar_projections() {
     let mut db = Session::default();
+    for condition in ["(2 < '10') when true", "true when 2 < '10'"] {
+        let sql = format!("select case {condition} then 1 else (values (1),(2)) end");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Int(1)]]);
+    }
     for condition in ["2 <> '2'", "'10' < 2", "2 <> '02'::varchar"] {
         let sql = format!("select (select i from (values (1),(2)) t(i)) where {condition}");
         assert!(db.execute_one(&sql).unwrap().rows.is_empty());
