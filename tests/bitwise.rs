@@ -1,6 +1,17 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn null_bitwise_fallback_widens_coalesce() {
+    for fallback in ["null & null", "(select null & null)"] {
+        let sql = format!("select coalesce(1,(select 2147483647+1),{fallback})");
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap_err(),
+            "integer overflow"
+        );
+    }
+}
+
+#[test]
 fn untyped_nulls_bind_to_bigint() {
     let mut db = Session::default();
     db.execute_one(

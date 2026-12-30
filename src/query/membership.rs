@@ -70,11 +70,13 @@ impl ProjectionScope<'_> {
             Expr::Binary(l, op, r) => {
                 let (left, right) = (self.inferred_type(l)?, self.inferred_type(r)?);
                 let ty = Expr::binary_type(left.resolve(), op, right.resolve());
-                Some(if ty.integer() {
-                    left.combine(right).resolve()
-                } else {
-                    ty
-                })
+                Some(
+                    if ty.integer() && left.resolve().integer() && right.resolve().integer() {
+                        left.combine(right).resolve()
+                    } else {
+                        ty
+                    },
+                )
             }
             Expr::Scalar(cell) => {
                 let nested = self
