@@ -2579,20 +2579,20 @@ impl Catalog {
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
             return Err("ranking over grouped results requires a derived table".into());
         }
-        if let Some(slot) = group {
-            if columns[slot] == Type::Mixed {
-                return Err("unsupported mixed GROUP BY types".into());
-            }
-            if !exprs.iter().all(|x| x.depends_only_on(Some(slot))) {
-                return Err("ungrouped column in projection".into());
-            }
-        } else if !aggregates.is_empty() {
-            if !exprs.iter().all(|x| x.depends_only_on(None)) {
-                return Err("ungrouped column in projection".into());
-            }
-            if !self.schema_only {
-                out.rows.push(project(&[])?);
-            }
+        if let Some(slot) = group
+            && columns[slot] == Type::Mixed
+        {
+            return Err("unsupported mixed GROUP BY types".into());
+        }
+        if (group.is_some() || !aggregates.is_empty())
+            && !exprs
+                .iter()
+                .all(|x| x.depends_only_on(crate::Dependency::Group(group)))
+        {
+            return Err("ungrouped column in projection".into());
+        }
+        if group.is_none() && !aggregates.is_empty() && !self.schema_only {
+            out.rows.push(project(&[])?);
         }
         if self.schema_only {
             return Ok(Table { types, data: out });

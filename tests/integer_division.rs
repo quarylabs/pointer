@@ -155,3 +155,19 @@ fn invalid_capture_indexes_do_not_replace_prepared_statements_or_commit_batch_wr
         [vec![Text("a".into())]]
     );
 }
+
+#[test]
+fn scalar_subqueries_are_independent_of_aggregate_input_rows() {
+    let mut db = Session::default();
+    let result = db
+        .execute(
+            "set integer_division = true;
+        select (select 3/2)+1, count(*) from range(3)",
+        )
+        .unwrap();
+    assert_eq!(result[1].rows, [vec![Int(2), BigInt(3)]]);
+    assert!(
+        db.execute_one("select i+(select 1), count(*) from range(3) t(i)")
+            .is_err()
+    );
+}

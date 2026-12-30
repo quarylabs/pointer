@@ -250,7 +250,7 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: Option<usize>) -> bool {
+    pub(super) fn depends_only_on(&self, slot: crate::Dependency) -> bool {
         self.operand
             .as_ref()
             .is_none_or(|x| x.depends_only_on(slot))

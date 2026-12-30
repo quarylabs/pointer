@@ -400,6 +400,12 @@ impl InferredType {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Dependency {
+    Constant,
+    Group(Option<usize>),
+}
+
 impl Expr {
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
@@ -411,7 +417,7 @@ impl Expr {
         }
     }
 
-    fn depends_only_on(&self, slot: Option<usize>) -> bool {
+    fn depends_only_on(&self, slot: Dependency) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
             Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
@@ -419,9 +425,9 @@ impl Expr {
                 args.iter().all(|arg| arg.depends_only_on(slot))
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
-            Self::Slot(i) => Some(*i) == slot,
+            Self::Slot(i) => slot == Dependency::Group(Some(*i)),
             // Scalars are independent of the group key but not foldable constants.
-            Self::Scalar(_) => slot.is_some(),
+            Self::Scalar(_) => matches!(slot, Dependency::Group(_)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::Not(x)
@@ -511,7 +517,7 @@ impl Expr {
             Self::Neg(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Only a constant minimum can change the result width at bind time.
-                if x.depends_only_on(None)
+                if x.depends_only_on(Dependency::Constant)
                     && let Ok(value) = x.eval(&[])
                     && let Some(wider) = Self::widened_negation(&value)
                 {
