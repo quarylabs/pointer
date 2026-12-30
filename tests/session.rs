@@ -826,7 +826,12 @@ fn float_division_agrees_with_scalar_branch_pruning() {
         .unwrap();
     assert_eq!(
         out.rows,
-        [vec![Int(42), Float(f32::INFINITY), TinyInt(63), Float(8388608.)]]
+        [vec![
+            Int(42),
+            Float(f32::INFINITY),
+            TinyInt(63),
+            Float(8388608.)
+        ]]
     );
 }
 
