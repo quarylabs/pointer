@@ -775,15 +775,8 @@ impl Source {
             || filter.is_some_and(|expr| self.constant_filter(expr) == Some(false))
     }
 
-    // Pre-binding shortcuts require one output per item. COLUMNS and stars can
-    // shift every following slot, so leave those projections to the binder.
+    // After ruling out COLUMNS, stars can still shift subsequent aliases.
     fn static_names(&self, items: &[Item]) -> Option<Vec<String>> {
-        let Relation::Derived(query) = &self.relation else {
-            return None;
-        };
-        if query.preserve_names {
-            return None;
-        }
         let mut names = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
             if matches!(item, Item::Star | Item::QualifiedStar(_)) {
@@ -820,6 +813,10 @@ impl Source {
         let Relation::Derived(query) = &self.relation else {
             return None;
         };
+        // Expansion can shift every following derived alias.
+        if query.preserve_names {
+            return None;
+        }
         let value = match query.terms.as_slice() {
             [Term::Select { items, .. }] => {
                 if !items
@@ -2022,25 +2019,43 @@ impl Catalog {
             }
             _ => (None, false),
         };
+        // Expanded ordinals and capture aliases are not known until the source binds.
+        let mut expanding = std::collections::BTreeSet::new();
+        if required.is_some()
+            && q.preserve_names
+            && let [Term::Select { items, .. }] = q.terms.as_mut_slice()
+        {
+            for (index, item) in items.iter_mut().enumerate() {
+                item.visit_projection(|expr| {
+                    if matches!(expr, Expr::Columns(_)) {
+                        expanding.insert(index);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         let mut deferred = HashMap::<usize, Vec<_>>::new();
         for mut input in std::mem::take(&mut q.inputs) {
-            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+            if let (Some(keys), Some(index), [Term::Select { items, qualify, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
             {
                 let alias = items[index].alias();
                 // A preceding wildcard can shift the output ordinal.
-                let shifted = items[..index]
-                    .iter()
-                    .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                let dynamic = expanding.contains(&index);
+                let shifted = expanding.first().is_some_and(|&i| i <= index)
+                    || items[..index]
+                        .iter()
+                        .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
                 let ordered = keys.iter().any(|key| match &key.column {
                     SortColumn::All => true,
                     SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                    SortColumn::Name(_) if dynamic => true,
                     SortColumn::Name(name) => alias.map_or_else(
                         || shifted || *name == format!("expr{index}"),
                         |a| a.eq_ignore_ascii_case(name),
                     ),
                 });
-                input.unused |= !ordered;
+                input.unused |= !(ordered || dynamic && qualify.is_some());
             }
             // A later COALESCE column can widen an otherwise unused scalar.
             // Resolve its type against the scanned source before binding SELECT.

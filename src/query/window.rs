@@ -111,6 +111,9 @@ impl Qualify {
         let Relation::Derived(query) = &source.relation else {
             return false;
         };
+        if query.preserve_names {
+            return false;
+        }
         let [Term::Select { items, .. }] = query.terms.as_slice() else {
             return false;
         };
