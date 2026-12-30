@@ -214,8 +214,13 @@ struct SelectProjection<'a> {
 }
 
 enum Projection<'a> {
-    All { prior_rows: usize },
-    Exists(&'a [&'a SortKey]),
+    All {
+        prior_rows: usize,
+    },
+    Exists {
+        order: &'a [&'a SortKey],
+        distinct: bool,
+    },
 }
 
 #[derive(Default)]
@@ -2164,9 +2169,12 @@ impl Catalog {
                     qualify,
                 } => {
                     let projection = if let Some(keys) = &required
-                        && !distinct
+                        && (!distinct || !q.sort_exprs.is_empty())
                     {
-                        Projection::Exists(keys)
+                        Projection::Exists {
+                            order: keys,
+                            distinct,
+                        }
                     } else {
                         // DISTINCT only determines its contribution after deduplication.
                         Projection::All {
@@ -2457,10 +2465,15 @@ impl Catalog {
             let top_rank = qualify
                 .as_ref()
                 .is_some_and(|q| q.only_first_rank(&items, &source));
-            let destination = if matches!(projection, Projection::Exists([]))
-                && filter
-                    .as_ref()
-                    .is_none_or(|x| x.constant_filter().is_some())
+            let destination = if matches!(
+                projection,
+                Projection::Exists {
+                    order: [],
+                    distinct: false
+                }
+            ) && filter
+                .as_ref()
+                .is_none_or(|x| x.constant_filter().is_some())
                 && group.is_none()
                 && qualify.is_none()
                 && !items.iter().any(|item| matches!(item, Item::Window(..)))
@@ -2601,8 +2614,11 @@ impl Catalog {
         // projection can omit values, and ORDER BY must keep its keys.
         let (prior_rows, required) = match projection {
             Projection::All { prior_rows } => (prior_rows, None),
-            Projection::Exists(order) => {
+            Projection::Exists { order, distinct } => {
                 let mut keep = vec![false; types.len()];
+                if distinct {
+                    keep[..exprs.len()].fill(true);
+                }
                 for key in order {
                     for slot in key.resolve(std::slice::from_ref(&out.names))? {
                         keep[slot] = true;
