@@ -160,7 +160,9 @@ impl Session {
                     .ok_or("unknown prepared statement")?;
                 // Share named type slots with the arguments. The statement checks
                 // their identities again under the catalog used for execution.
-                let (command, mut params) = template.instantiate(refs.clone())?;
+                let (command, params) = template.instantiate(refs.clone())?;
+                let (command, params) = self.bind_deferred(command, Some(params))?;
+                let mut params = params.unwrap();
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }

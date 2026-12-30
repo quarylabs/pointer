@@ -54,6 +54,7 @@ struct Catalog {
 #[derive(Default)]
 struct Parser {
     enum_refs: enums::References,
+    has_scalar: bool,
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
@@ -476,6 +477,9 @@ impl Expr {
             }
             Self::Neg(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
+                if matches!(x.ty(columns), Type::Enum(_)) {
+                    return Err("cannot negate an enum".into());
+                }
                 // Only a constant minimum can change the result width at bind time.
                 if x.depends_only_on(None)
                     && let Ok(value) = x.eval(&[])
@@ -502,7 +506,13 @@ impl Expr {
                     *self = Self::Literal(value);
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) => {
+            Self::Abs(x) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                if matches!(x.ty(columns), Type::Enum(_)) {
+                    return Err("ABS requires a number".into());
+                }
+            }
+            Self::Not(x) | Self::IsNull(x, _) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Between(args) => {
@@ -529,6 +539,11 @@ impl Expr {
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
                 if matches!(op, Token::Lt | Token::Gt | Token::LtEq | Token::GtEq) {
                     l.ty(columns).check_ordering(&r.ty(columns))?;
+                } else if !matches!(op, Token::Eq | Token::Neq)
+                    && (matches!(l.ty(columns), Type::Enum(_))
+                        || matches!(r.ty(columns), Type::Enum(_)))
+                {
+                    return Err("enum arithmetic requires an explicit cast".into());
                 }
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(

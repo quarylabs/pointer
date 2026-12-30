@@ -1,8 +1,9 @@
 use super::variables::{Action, Lookup};
-use super::{Catalog, Output, Parser, Result, Session};
+use super::{Catalog, Output, Parser, Result, Session, Token};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    Deferred(Vec<Token>, super::enums::References),
     BindError(&'static str),
     Prepared(super::prepared::Action),
     Begin,
@@ -40,6 +41,29 @@ impl Parser {
     }
 
     pub(super) fn sql_command(&mut self) -> Result<Command> {
+        let tokens = self.tokens.as_slice();
+        let len = tokens
+            .iter()
+            .take_while(|t| **t != Token::SemiColon)
+            .count();
+        let conditional = (0..len).any(|i| {
+            ["case", "if", "ifnull", "coalesce"]
+                .iter()
+                .any(|k| self.at_keyword(i, k))
+        });
+        let replay = conditional.then(|| tokens[..len].to_vec());
+        let command = self.bound_sql()?;
+        if std::mem::take(&mut self.has_scalar)
+            && let Some(tokens) = replay
+            && let Command::Sql(_, _, _, _, refs) = &command
+            && refs.values().any(|ty| !ty.is_resolved())
+        {
+            return Ok(Command::Deferred(tokens, refs.clone()));
+        }
+        Ok(command)
+    }
+
+    fn bound_sql(&mut self) -> Result<Command> {
         Ok(Command::Sql(
             self.action()?,
             self.current_threads.take(),
@@ -129,8 +153,43 @@ impl Session {
         }
     }
 
+    // Rebuild only conditional statements with scalar inputs and unresolved names.
+    // This lets the usual pruning rules run with catalog types. Execution rechecks
+    // the same references before reading or writing the catalog.
+    pub(super) fn bind_deferred(
+        &mut self,
+        command: Command,
+        parameters: Option<super::prepared::Parameters>,
+    ) -> Result<(Command, Option<super::prepared::Parameters>)> {
+        let Command::Deferred(tokens, enum_refs) = command else {
+            return Ok((command, parameters));
+        };
+        self.resolve_arguments(enum_refs.clone(), vec![])?;
+        let mut parser = Parser {
+            enum_refs,
+            tokens: tokens.into_iter(),
+            parameters: parameters.map(|_| Default::default()),
+            ..Default::default()
+        };
+        let command = parser.bound_sql()?;
+        parser.expect(Token::EOF)?;
+        Ok((
+            parser.bind_error.map_or(command, Command::BindError),
+            parser.parameters,
+        ))
+    }
+
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::Deferred(..) => {
+                if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
+                    return Err("transaction is aborted".into());
+                }
+                let (command, _) = self
+                    .bind_deferred(command, None)
+                    .inspect_err(|_| self.abort())?;
+                return self.run(command);
+            }
             Command::Checkpoint => {
                 if self.transaction.is_some() {
                     self.abort();
