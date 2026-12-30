@@ -367,11 +367,8 @@ impl Expr {
             Self::Slot(_) => self.matches_group_key(key),
             Self::Collate(..) if self.matches_group_key(key) => true,
             Self::ComparisonKey(x, _) | Self::Collate(x, ..) => x.depends_only_on(key),
-            Self::Variable(_)
-            | Self::Parameter(_)
-            | Self::Literal(_)
-            | Self::Threads(_)
-            | Self::DefaultCollation => true,
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::DefaultCollation => true,
             Self::Column(..) => false,
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.depends_only_on(key)
