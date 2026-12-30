@@ -49,7 +49,10 @@ impl Template {
         };
         let command = parser.sql_command()?;
         parser.expect(Token::EOF)?;
-        Ok((command, parser.parameters.unwrap()))
+        Ok((
+            parser.bind_error.map_or(command, Command::BindError),
+            parser.parameters.unwrap(),
+        ))
     }
 }
 
@@ -110,7 +113,9 @@ impl Parser {
             };
             let (command, params) = template.instantiate()?;
             // Only freeze defaults for queries without dynamic bindings.
-            if params.slots.is_empty()
+            if let Command::BindError(message) = command {
+                self.bind_error = Some(message);
+            } else if params.slots.is_empty()
                 && !params.rebind_on_execute
                 && let Command::Sql(_, _, order, _) = command
             {
