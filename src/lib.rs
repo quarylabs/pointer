@@ -761,14 +761,7 @@ impl Expr {
                     Self::Slot(i) => &row[*i],
                     _ => &r.eval(row)?,
                 };
-                left.binary_with_policy(
-                    op,
-                    right,
-                    policy
-                        .as_ref()
-                        .map(|slot| *slot.get().expect("statement initialized"))
-                        .unwrap_or_default(),
-                )
+                left.binary_with_policy(op, right, policy)
             }
             Self::Between(args) => {
                 let [input, lower, upper] = args.as_ref();
