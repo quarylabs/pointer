@@ -98,6 +98,28 @@ fn nested_membership_preserves_outer_aggregate_slots() {
 }
 
 #[test]
+fn scalar_subqueries_and_exists_keep_only_required_computed_aggregates() {
+    let mut db = Session::default();
+    let result = db.execute_one(
+        "select (select count(*) + 1 from range(2)) + count(*),
+                exists(select count(*) + cast('bad' as int), count(*) + 1 as n from range(3) order by n),
+                exists(select sum(cast('bad' as int)) + 1),
+                exists(select count(*) + cast('bad' as int) from range(2) t(i) group by i)
+         from range(3)"
+    ).unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![BigInt(6), Bool(true), Bool(true), Bool(true)]]
+    );
+    assert!(
+        db.execute_one(
+            "select exists(select count(*) + cast('bad' as int) as n from range(3) order by n)"
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn invalid_count_projections_fail() {
     let mut db = Session::default();
     for sql in [

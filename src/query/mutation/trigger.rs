@@ -210,6 +210,9 @@ impl Catalog {
             ..Default::default()
         };
         let query = parser.query(0)?;
+        if let Some(error) = parser.bind_error {
+            return Err(error.into());
+        }
         if parser.peek() != &Token::EOF
             || !parser.lookups.is_empty()
             || parser.current_threads.is_some()
@@ -223,7 +226,10 @@ impl Catalog {
         if row.is_some() && !scope.referenced_new {
             return Err("row trigger must reference NEW".into());
         }
-        Ok((self.query_for_destination(query, true, None)?, scope.reads))
+        Ok((
+            self.query_for_destination(query, crate::query::Destination::Insert, None)?,
+            scope.reads,
+        ))
     }
 
     pub(in crate::query) fn install_trigger(
@@ -344,7 +350,7 @@ impl Catalog {
         }
         drop(source);
         let insert = prepare(self)?;
-        Arc::make_mut(self.tables.get_mut(name).unwrap()).append(insert.rows);
+        Arc::make_mut(self.tables.get_mut(name).unwrap()).append(insert.rows)?;
         for t in triggers.iter().filter(|t| !t.before) {
             let source = self.tables[name].clone();
             self.fire_insert(
