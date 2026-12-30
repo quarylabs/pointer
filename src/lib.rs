@@ -531,12 +531,7 @@ impl Expr {
                     return Err("bitwise operations require integers".into());
                 }
                 // A fitting integer literal takes the other operand's narrow width.
-                if bitwise
-                    || matches!(
-                        op,
-                        Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
-                    )
-                {
+                if Self::narrows_literals(op) {
                     l.bind_integer_literal(r, columns);
                     r.bind_integer_literal(l, columns);
                 }
@@ -549,13 +544,25 @@ impl Expr {
         }
         Ok(())
     }
+    fn narrows_literals(op: &Token) -> bool {
+        value::is_bitwise(op)
+            || matches!(
+                op,
+                Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
+            )
+    }
     fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
-        if let Self::Literal(Value::Int(n)) = self
-            && let ty @ (Type::TinyInt | Type::SmallInt) = other.ty(columns)
-            && let Ok(value) = Value::Int(*n).cast(ty)
-        {
+        if let Some(value) = self.narrow_literal(|| other.ty(columns)) {
             *self = Self::Literal(value);
         }
+    }
+    fn narrow_literal(&self, other: impl FnOnce() -> Type) -> Option<Value> {
+        if let Self::Literal(Value::Int(n)) = self
+            && let ty @ (Type::TinyInt | Type::SmallInt) = other()
+        {
+            return Value::Int(*n).cast(ty).ok();
+        }
+        None
     }
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
@@ -766,6 +773,16 @@ impl Expr {
                     Self::Slot(i) => &row[*i],
                     _ => &r.eval(row)?,
                 };
+                // Constant branch pruning can evaluate a shift before binding.
+                // Its count must see the same signed width as the bound expression.
+                if row.is_empty() && Self::narrows_literals(op) {
+                    if let Some(n) = l.narrow_literal(|| right.ty()) {
+                        return n.binary(op, right);
+                    }
+                    if let Some(n) = r.narrow_literal(|| left.ty()) {
+                        return left.binary(op, &n);
+                    }
+                }
                 left.binary(op, right)
             }
             Self::Between(args) => {

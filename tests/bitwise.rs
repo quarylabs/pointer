@@ -10,6 +10,24 @@ fn scalar_complement_preserves_coalesce_width() {
 }
 
 #[test]
+fn shift_width_is_known_before_scalar_branch_pruning() {
+    for test in [
+        "~((-1)::tinyint >> 8) = -1",
+        "~((-1)::tinyint >> 8::integer) = 0",
+        "~(-1 >> 8::tinyint) = -1",
+        "~(((-1)::tinyint | 0) >> 8) = -1",
+        "~(((-1)::tinyint + 0) >> 8) = -1",
+    ] {
+        let sql = format!("select if({test}, (select 42), (select 2147483647+1))");
+        assert_eq!(
+            Session::default().execute_one(&sql).unwrap().rows,
+            [vec![Int(42)]],
+            "{test}"
+        );
+    }
+}
+
+#[test]
 fn constant_complement_skips_unused_scalar_branch() {
     let sql = "select if(~0 = -1, 1, (select 2147483647+1))";
     assert_eq!(
