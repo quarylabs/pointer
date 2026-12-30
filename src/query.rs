@@ -1366,6 +1366,7 @@ impl Parser {
         }
         let mut order = vec![];
         let mut sort_exprs = vec![];
+        let sort_start = self.inputs.len();
         if self.keyword("order") {
             self.require("by")?;
             loop {
@@ -1391,6 +1392,13 @@ impl Parser {
                 if all || !self.eat(Token::Comma) {
                     break;
                 }
+            }
+        }
+        // Hidden keys follow visible items. An outer EXISTS can discard
+        // the entire inner ordering, including its scalar subqueries.
+        if let [Term::Select { items, .. }] = terms.as_slice() {
+            for input in &mut self.inputs[sort_start..] {
+                input.projected = Some(items.len());
             }
         }
         let page_start = self.inputs.len();
@@ -2001,24 +2009,30 @@ impl Catalog {
             if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
             {
-                let alias = items[index].alias();
-                // A preceding wildcard can shift the output ordinal.
-                let shifted = items[..index]
-                    .iter()
-                    .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
-                let ordered = keys.iter().any(|key| match &key.column {
-                    SortColumn::All => true,
-                    // Only explicit aliases can be referenced inside a scalar key.
-                    SortColumn::Expression(i) => {
-                        alias.is_some_and(|a| q.sort_exprs[*i].references_alias(a))
-                    }
-                    SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
-                    SortColumn::Name(name) => alias.map_or_else(
-                        || shifted || *name == format!("expr{index}"),
-                        |a| a.eq_ignore_ascii_case(name),
-                    ),
-                });
-                input.unused |= !ordered;
+                if index == items.len() {
+                    input.unused |= !keys
+                        .iter()
+                        .any(|key| matches!(key.column, SortColumn::Expression(_)));
+                } else {
+                    let alias = items[index].alias();
+                    // A preceding wildcard can shift the output ordinal.
+                    let shifted = items[..index]
+                        .iter()
+                        .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                    let ordered = keys.iter().any(|key| match &key.column {
+                        SortColumn::All => true,
+                        // Only explicit aliases can be referenced inside a scalar key.
+                        SortColumn::Expression(i) => {
+                            alias.is_some_and(|a| q.sort_exprs[*i].references_alias(a))
+                        }
+                        SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                        SortColumn::Name(name) => alias.map_or_else(
+                            || shifted || *name == format!("expr{index}"),
+                            |a| a.eq_ignore_ascii_case(name),
+                        ),
+                    });
+                    input.unused |= !ordered;
+                }
             }
             // A later COALESCE column can widen an otherwise unused scalar.
             // Resolve its type against the scanned source before binding SELECT.
