@@ -132,6 +132,17 @@ impl Fallback {
 }
 
 impl Input {
+    pub(super) fn volatile_projection(&self) -> bool {
+        use super::{Item, Term};
+        self.query.terms.iter().any(|term| match term {
+            Term::Select { items, .. } => items
+                .iter()
+                .any(|item| matches!(item, Item::Expression(expr, _) if expr.is_volatile())),
+            Term::Values(rows) => rows.iter().flatten().any(Expr::is_volatile),
+            _ => false,
+        }) || self.query.inputs.iter().any(Self::volatile_projection)
+    }
+
     pub(super) fn is_scalar(&self) -> bool {
         matches!(self.target, Target::Scalar(_))
     }

@@ -234,3 +234,20 @@ fn exists_prunes_derived_rows_only_for_source_independent_aliases() {
         );
     }
 }
+
+#[test]
+fn volatile_scalar_aliases_are_not_filter_inputs() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.42)").unwrap();
+    for sql in [
+        "select exists(select (select random()) as x where alias.x > (select random()))",
+        "select (select random()) as x where alias.x>0",
+        "select exists(select (select random()) as x where alias.x>0 order by alias.x)",
+    ] {
+        assert!(
+            db.execute_one(sql).unwrap_err().contains("side effects"),
+            "{sql}"
+        );
+    }
+    assert_eq!(db.execute_one("select exists(select (select random()) as x from (select 1 as x) alias where alias.x>0)").unwrap().rows, [vec![Bool(true)]]);
+}
