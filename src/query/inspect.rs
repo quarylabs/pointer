@@ -134,6 +134,8 @@ impl Type {
     fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Bool => "BOOLEAN",
+            Self::TinyInt => "TINYINT",
+            Self::SmallInt => "SMALLINT",
             Self::Int => "INTEGER",
             Self::BigInt => "BIGINT",
             Self::HugeInt => "HUGEINT",
@@ -223,7 +225,7 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
+            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) | Self::Scalar(_) => {
                 return Err("invalid column default".into());
             }
         })
