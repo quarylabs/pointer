@@ -134,6 +134,8 @@ impl Type {
     fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Bool => "BOOLEAN",
+            Self::TinyInt => "TINYINT",
+            Self::SmallInt => "SMALLINT",
             Self::Int => "INTEGER",
             Self::BigInt => "BIGINT",
             Self::HugeInt => "HUGEINT",
@@ -151,6 +153,7 @@ impl Expr {
     // Store the expression, not its evaluated insert value (including DEFAULT NULL).
     pub(crate) fn default_sql(&self) -> Result<String> {
         Ok(match self {
+            Self::In(p) => p.default_sql()?,
             Self::Case(case) => case.default_sql()?,
             Self::Concat(args) | Self::Coalesce(args, _) => {
                 let name = if matches!(self, Self::Concat(_)) {
@@ -222,7 +225,7 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
+            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) | Self::Scalar(_) => {
                 return Err("invalid column default".into());
             }
         })
