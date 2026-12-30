@@ -1,3 +1,4 @@
+mod autocomplete;
 mod constraint;
 mod inspect;
 pub(super) mod membership;
@@ -851,6 +852,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, ..) => Some(kind.name()),
+            Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
         })
@@ -860,6 +862,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
+    Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
 }
 
@@ -1544,6 +1547,8 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("sql_auto_complete") {
+            Relation::Autocomplete(Box::new(self.autocomplete_args()?))
         } else if self.function("pragma_database_size") {
             self.expect(Token::RParen)?;
             Relation::DatabaseSize
@@ -2262,6 +2267,7 @@ impl Catalog {
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
+            Relation::Autocomplete(arg) => Cow::Owned(self.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
             Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {
