@@ -36,10 +36,10 @@ pub(super) fn evaluate(
     ops: Vec<SetOp>,
     compare: bool,
     membership: bool,
-    mut run: impl FnMut(Term, usize, &mut Vec<Vec<String>>) -> Result<Table>,
+    mut run: impl FnMut((usize, Term), usize, &mut Vec<Vec<String>>) -> Result<Table>,
 ) -> Result<(Table, Vec<Vec<String>>)> {
     let mut names = Vec::new();
-    let mut terms = terms.into_iter();
+    let mut terms = terms.into_iter().enumerate();
     let mut next = |prior| -> Result<Table> {
         let mut nested = vec![];
         let mut table = run(

@@ -148,6 +148,31 @@ fn ordered_aggregates_and_membership_in_set_operands() {
 }
 
 #[test]
+fn scalar_inputs_and_narrow_types_across_set_branches() {
+    let mut db = Session::default();
+    for (sql, expected) in [
+        (
+            "select 1::tinyint union select 2::smallint order by 1",
+            vec![vec![SmallInt(1)], vec![SmallInt(2)]],
+        ),
+        (
+            "select (select 1::tinyint intersect select 1::smallint)",
+            vec![vec![SmallInt(1)]],
+        ),
+        (
+            "select exists(select 1 except select 1)",
+            vec![vec![Bool(false)]],
+        ),
+        (
+            "select 1 union select coalesce((select null), i) from (values(2::smallint)) t(i) order by 1",
+            vec![vec![Int(1)], vec![Int(2)]],
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, expected, "{sql}");
+    }
+}
+
+#[test]
 fn insert_distinguishes_columns_from_set_operands() {
     let mut db = Session::default();
     db.execute(
