@@ -80,6 +80,10 @@ fn distinguish_missing_json_null_and_sql_null() {
 #[test]
 fn integer_paths_are_for_extraction_only() {
     assert_eq!(
+        row("select json_extract('[1,2]',0::tinyint),json_extract_string('[1,2]',(-1)::smallint)"),
+        [Json("1".into()), Text("2".into())]
+    );
+    assert_eq!(
         row("select json_extract('[1]',(-1)::bigint)"),
         [Json("1".into())]
     );

@@ -77,7 +77,7 @@ impl Function {
     pub fn check_path(self, ty: Type) -> Result<()> {
         match ty {
             Type::Null | Type::Mixed | Type::Text => Ok(()),
-            Type::Int | Type::BigInt
+            Type::TinyInt | Type::SmallInt | Type::Int | Type::BigInt
                 if matches!(self, Self::Extract | Self::String | Self::Value) =>
             {
                 Ok(())
