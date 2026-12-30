@@ -1094,6 +1094,12 @@ fn direct_reductions_borrow_large_stored_inputs() {
             BigInt(499_999)
         ]]
     );
+    assert_eq!(
+        db.execute_one("select exists(select sum(i), count(*) from t order by 2)")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
     for sql in [
         "select * from t",
         "select sum(i), sum(i + 1) from t",

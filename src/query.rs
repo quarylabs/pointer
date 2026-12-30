@@ -2687,13 +2687,15 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
-            && aggregates.len() == exprs.len()
             && let Some(values) = aggregates
                 .iter()
                 .map(|(_, agg, _)| agg.reduce(&rows, &columns))
-                .collect::<Option<_>>()
+                .collect::<Option<Vec<_>>>()
         {
-            out.rows[0] = values;
+            // Ordered EXISTS may have pruned aggregates between live slots.
+            for ((slot, _, _), value) in aggregates.iter().zip(values) {
+                out.rows[0][*slot] = value;
+            }
             return Ok(Table { types, data: out });
         }
         if rows.len() > MAX_PRODUCT_ROWS {
