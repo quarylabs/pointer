@@ -43,7 +43,10 @@ impl Template {
         };
         let command = parser.sql_command()?;
         parser.expect(Token::EOF)?;
-        Ok((command, parser.parameters.unwrap()))
+        Ok((
+            parser.bind_error.map_or(command, Command::BindError),
+            parser.parameters.unwrap(),
+        ))
     }
 }
 
@@ -100,6 +103,9 @@ impl Parser {
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
             let (command, _) = template.instantiate()?;
+            if let Command::BindError(message) = command {
+                self.bind_error = Some(message);
+            }
             return Ok(Some(Action::Prepare(
                 name,
                 template,
