@@ -1981,7 +1981,7 @@ impl Catalog {
         };
         let mut deferred = HashMap::<usize, Vec<_>>::new();
         for mut input in std::mem::take(&mut q.inputs) {
-            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+            if let (Some(keys), Some(index), [Term::Select { items, group, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
             {
                 let alias = items[index].alias();
@@ -1989,15 +1989,21 @@ impl Catalog {
                 let shifted = items[..index]
                     .iter()
                     .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                let references = |n: usize| n == index + 1 || (shifted && n > index);
+                // EXISTS may discard outputs, but not inputs that determine group count.
+                let grouped = matches!(group, Some(GroupBy::List(keys)) if keys.iter().any(|key| {
+                    matches!(key, Expr::Literal(value) if value.integer()
+                        .and_then(|n| usize::try_from(n).ok()).is_some_and(references))
+                }));
                 let ordered = keys.iter().any(|key| match &key.column {
                     SortColumn::All => true,
-                    SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                    SortColumn::Position(n) => references(*n),
                     SortColumn::Name(name) => alias.map_or_else(
                         || shifted || *name == format!("expr{index}"),
                         |a| a.eq_ignore_ascii_case(name),
                     ),
                 });
-                input.unused |= !ordered;
+                input.unused |= !ordered && !grouped;
             }
             // A later COALESCE column can widen an otherwise unused scalar.
             // Resolve its type against the scanned source before binding SELECT.

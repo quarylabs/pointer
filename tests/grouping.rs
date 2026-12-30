@@ -175,3 +175,11 @@ fn empty_sets_keep_scalar_inputs_live_on_filtered_rows() {
         assert_eq!(out.rows, [vec![Int(7), BigInt(0)]]);
     }
 }
+
+#[test]
+fn exists_offset_keeps_scalar_inputs_of_ordinal_keys() {
+    let out = Session::default()
+        .execute_one("select exists(select i+(select 1) from range(2) t(i) group by 1 offset 1)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true)]]);
+}
