@@ -9,6 +9,16 @@ pub(crate) enum GroupBy {
     Cube(Vec<Expr>),
 }
 
+pub(super) fn emits_on_empty(group: Option<&GroupBy>, items: &[super::Item]) -> bool {
+    match group {
+        Some(GroupBy::Cube(_)) => true,
+        Some(GroupBy::Sets(sets)) => sets.iter().any(Vec::is_empty),
+        None => items
+            .iter()
+            .any(|item| matches!(item, super::Item::Aggregate(..))),
+    }
+}
+
 impl Parser {
     fn group_columns(&mut self) -> Result<Vec<Expr>> {
         let mut keys = vec![self.expr(0, 0)?];
@@ -97,6 +107,18 @@ pub(super) fn aggregate_sets(
     project: impl Fn(&[Value]) -> Result<Row>,
     mut update: impl FnMut(usize, &mut Row, &Row, bool) -> Result<()>,
 ) -> Result<Vec<Row>> {
+    // For nonempty input, every set emits at least one row. An ordered
+    // integer key can prove the output is too large before building a hash table.
+    if filter.is_none()
+        && !rows.is_empty()
+        && prior + rows.len() + sets.len() > super::MAX_PRODUCT_ROWS
+        && let Some(&slot) = sets.iter().flatten().find(|&&i| columns[i].integer())
+    {
+        let mut count = 0;
+        if super::ordered_unique(rows, slot, Value::integer, |_| count += 1) {
+            check_union_size(prior, count + sets.len() - 1)?;
+        }
+    }
     let memory_error = |_| "not enough memory for grouping sets";
     let mut selected = vec![];
     selected

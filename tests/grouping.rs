@@ -92,3 +92,16 @@ fn hashed_distinct_inputs_are_counted_again_in_each_set() {
         .unwrap();
     assert_eq!(out.rows, vec![vec![BigInt(2)]; 8]);
 }
+
+#[test]
+fn empty_sets_keep_scalar_inputs_live_on_filtered_rows() {
+    let mut db = Session::default();
+    for grouping in ["grouping sets (())", "cube(i)"] {
+        let out = db
+            .execute_one(&format!(
+                "select (select 7), count(*) from (values(1)) t(i) where false group by {grouping}"
+            ))
+            .unwrap();
+        assert_eq!(out.rows, [vec![Int(7), BigInt(0)]]);
+    }
+}
