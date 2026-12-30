@@ -572,12 +572,12 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn depends_only_on(&self, slot: Option<usize>, names: &[crate::Binding]) -> bool {
-        self.probe.depends_only_on(slot, names)
+    pub(crate) fn depends_only_on(&self, scope: crate::DependencyScope<'_>) -> bool {
+        self.probe.depends_only_on(scope)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.depends_only_on(slot, names))
+                    xs.iter().all(|x| x.depends_only_on(scope))
                 }
             }
     }

@@ -375,6 +375,13 @@ impl InferredType {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DependencyScope<'a> {
+    Constant,
+    Group(usize),
+    Local(&'a [Binding]),
+}
+
 impl Expr {
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
@@ -386,28 +393,28 @@ impl Expr {
         }
     }
 
-    fn depends_only_on(&self, slot: Option<usize>, names: &[crate::Binding]) -> bool {
+    fn depends_only_on(&self, scope: DependencyScope<'_>) -> bool {
         match self {
-            Self::Case(case) => case.depends_only_on(slot, names),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot, names)),
+            Self::Case(case) => case.depends_only_on(scope),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(scope)),
             Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().all(|arg| arg.depends_only_on(slot, names))
+                args.iter().all(|arg| arg.depends_only_on(scope))
             }
-            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot, names)),
-            Self::Slot(i) => Some(*i) == slot,
-            // Scalars are independent of the group key but not foldable constants.
-            Self::Scalar(_) => slot.is_some(),
+            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(scope)),
+            Self::Slot(i) => matches!(scope, DependencyScope::Group(slot) if *i == slot),
+            // Scalar subqueries are independent of input rows, but not foldable.
+            Self::Scalar(_) => !matches!(scope, DependencyScope::Constant),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::Column(table, name) => names
-                .iter()
-                .any(|b| b.name == *name && b.resolve(table).is_some()),
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(slot, names)
+            Self::Column(table, name) => {
+                matches!(scope, DependencyScope::Local(names) if names.iter().any(|b| b.name == *name && b.resolve(table).is_some()))
             }
-            Self::In(p) => p.depends_only_on(slot, names),
-            Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot, names)),
+            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+                x.depends_only_on(scope)
+            }
+            Self::In(p) => p.depends_only_on(scope),
+            Self::Between(args) => args.iter().all(|x| x.depends_only_on(scope)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.depends_only_on(slot, names) && r.depends_only_on(slot, names)
+                l.depends_only_on(scope) && r.depends_only_on(scope)
             }
         }
     }
@@ -472,7 +479,7 @@ impl Expr {
             Self::Neg(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Only a constant minimum can change the result width at bind time.
-                if x.depends_only_on(None, &[])
+                if x.depends_only_on(DependencyScope::Constant)
                     && let Ok(value) = x.eval(&[])
                     && let Some(wider) = Self::widened_negation(&value)
                 {

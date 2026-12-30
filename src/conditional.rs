@@ -250,14 +250,14 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: Option<usize>, names: &[crate::Binding]) -> bool {
+    pub(super) fn depends_only_on(&self, scope: crate::DependencyScope<'_>) -> bool {
         self.operand
             .as_ref()
-            .is_none_or(|x| x.depends_only_on(slot, names))
-            && self.fallback.depends_only_on(slot, names)
+            .is_none_or(|x| x.depends_only_on(scope))
+            && self.fallback.depends_only_on(scope)
             && self.arms.iter().all(|a| {
-                a.result.depends_only_on(slot, names)
-                    && a.tests.iter().all(|(_, x)| x.depends_only_on(slot, names))
+                a.result.depends_only_on(scope)
+                    && a.tests.iter().all(|(_, x)| x.depends_only_on(scope))
             })
     }
 

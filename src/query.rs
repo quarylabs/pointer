@@ -807,7 +807,7 @@ impl Source {
     }
 
     fn range_needs_outer(&self, local: &[super::Binding]) -> bool {
-        matches!(&self.relation, Relation::Range(_, args, _) if args.iter().any(|arg| !arg.depends_only_on(None, local)))
+        matches!(&self.relation, Relation::Range(_, args, _) if args.iter().any(|arg| !arg.depends_only_on(crate::DependencyScope::Local(local))))
     }
 
     fn range_binding(&self) -> super::Binding {
@@ -831,7 +831,7 @@ impl Source {
         {
             let mut names = local.to_vec();
             names.push(self.range_binding());
-            return !expr.depends_only_on(None, &names);
+            return !expr.depends_only_on(crate::DependencyScope::Local(&names));
         }
         false
     }
@@ -2745,7 +2745,10 @@ impl Catalog {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.depends_only_on(Some(slot), &[])) {
+            if !exprs
+                .iter()
+                .all(|x| x.depends_only_on(crate::DependencyScope::Group(slot)))
+            {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {
