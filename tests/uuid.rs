@@ -312,6 +312,12 @@ fn try_cast_does_not_mask_invalid_blob_comparisons() {
 #[test]
 fn folded_uuid_comparisons_still_require_grouped_columns() {
     let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select (null::uuid=s)::uuid='bad' from (values ('a'), ('b')) t(s)")
+            .unwrap()
+            .rows,
+        [vec![Null], vec![Null]]
+    );
     for predicate in ["null::uuid=s", "s=null::uuid"] {
         let sql = format!("select {predicate} from (values (1,'bad')) t(i,s) group by");
         assert!(

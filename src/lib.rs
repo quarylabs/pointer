@@ -435,7 +435,7 @@ impl Expr {
 
     fn constant_null(&self, names: &[Binding], offset: usize) -> bool {
         match self {
-            Self::Literal(Value::Null) => true,
+            Self::Literal(Value::Null) | Self::FoldedNull(_) => true,
             Self::Cast(x, _) | Self::TryCast(x, _) => x.constant_null(names, offset),
             Self::Coalesce(args, _) => args.iter().all(|x| x.constant_null(names, offset)),
             Self::Slot(i) => names
