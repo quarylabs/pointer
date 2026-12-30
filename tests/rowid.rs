@@ -405,3 +405,20 @@ fn indexed_upserts_replace_in_input_order_before_new_inserts() {
         ]
     );
 }
+
+#[test]
+fn scalar_and_membership_sources_bind_their_own_row_ids() {
+    let mut db = Session::default();
+    db.execute("create table t(k tinyint primary key,v smallint); insert into t values(1,3),(2,2)")
+        .unwrap();
+    assert_eq!(db.execute_one("select rowid,k+(select 1),v from t where rowid in (select rowid from t) order by t.rowid desc").unwrap().rows,
+        [vec![BigInt(1), Int(3), SmallInt(2)],vec![BigInt(0), Int(2), SmallInt(3)]]);
+    assert_eq!(
+        db.execute_one(
+            "select (select max(rowid) from t),exists(select k from t order by rowid limit 1)"
+        )
+        .unwrap()
+        .rows,
+        [vec![BigInt(1), Bool(true)]]
+    );
+}
