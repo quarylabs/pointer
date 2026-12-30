@@ -272,6 +272,20 @@ fn between_uses_one_domain_for_both_bounds() {
 }
 
 #[test]
+fn enum_constants_wait_for_catalog_resolution_in_scalar_queries() {
+    let mut db = Session::default();
+    db.execute_one("create type e as enum ('a','b')").unwrap();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select case 'a'::e when 'a' then (select 'b'::e) end,
+            coalesce('a'::e, (select 'b'::e)), (select 'a'::e) < 'b'::e"
+        ),
+        ["b", "a", "true"]
+    );
+}
+
+#[test]
 fn ordering_numbers_against_enums_requires_an_explicit_cast() {
     let mut db = Session::default();
     db.execute("create type e as enum ('2','1'); create table t(v e)")
