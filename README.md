@@ -45,6 +45,17 @@ rejects wider inputs, even with leading zeroes. For example, `'11111111'::BIT::I
 is 255 but `(-1)::BIT::INT` is -1. BIT functions and bitwise operators
 are not included.
 
+`sql_auto_complete('select strp')` is a table function returning ranked
+`suggestion`, byte offset `suggestion_start`, `suggestion_type`, edit score
+`suggestion_score` (BIGINT here), and nullable `extra_char`. It recognizes
+partial SQL without executing it. User tables and columns reflect the current
+transaction; built-in suggestions use [pinned DuckDB metadata](src/query/autocomplete/README.md)
+and do not imply Pointer implements those functions. The optional
+`max_suggestion_count` and `max_exact_suggestion_count` take nonnegative
+integer literals. No filesystem completion or extension loading. Very long
+or deeply nested inputs, unusual literals and malformed SQL may produce
+incomplete or different suggestions.
+
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
 
@@ -68,6 +79,13 @@ in the candidates. Otherwise a NULL makes the result unknown, except that
 bracketed lists ignore NULL elements and an empty list or subquery never matches,
 even for a NULL probe. Subqueries are materialized once per enclosing query
 or UPDATE/DELETE. Correlated and multi-column membership are unsupported.
+Parenthesized SELECT, FROM and VALUES expressions require one column. Zero rows
+produce a typed NULL, one returns its value, and more than one raises an error
+after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.
+Both are uncorrelated. EXISTS skips unused SELECT expressions but retains
+predicates, sort keys, DISTINCT and UNION ALL projections. Simple constant
+CASE and IF conditions can discard scalar results in unreachable branches
+without skipping binding or predicate checks.
 CONCAT accepts one or more arguments and skips NULLs, returning an empty string if all are NULL.
 Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
 and optional ESCAPE. Patterns match the entire value: `_` consumes one
