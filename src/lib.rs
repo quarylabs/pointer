@@ -414,23 +414,30 @@ impl Expr {
         *self = Self::Cast(Box::new(operand), ty);
     }
 
-    fn bind_comparison_operand(
-        &mut self,
-        columns: &[Type],
-        target: Type,
-        equality: bool,
-    ) -> Result<()> {
-        let source = self.ty(columns);
-        if source == Type::Text {
-            if !equality && !matches!(self, Self::Literal(Value::Text(_))) {
-                return Err("ordering requires an explicit VARCHAR cast".into());
+    fn check_ordering(&self, columns: &[Type], target: Type) -> Result<()> {
+        match self.ty(columns) {
+            Type::Text if !matches!(self, Self::Literal(Value::Text(_))) => {
+                let name = target.sql_name()?;
+                Err(format!(
+                    "{name} ordering requires an explicit VARCHAR cast to {name}"
+                ))
             }
-            self.cast_to(target);
-        } else if target == Type::Uuid && source == Type::Blob {
-            if !equality {
-                return Err("ordering UUID and BLOB requires an explicit cast".into());
+            Type::Blob if target == Type::Uuid => {
+                Err("ordering UUID and BLOB requires an explicit cast".into())
             }
-            self.cast_to(target);
+            _ => Ok(()),
+        }
+    }
+
+    fn check_comparison(&self, op: &Token, other: &Self, columns: &[Type]) -> Result<()> {
+        if matches!(op, Token::Lt | Token::LtEq | Token::Gt | Token::GtEq) {
+            match (self.ty(columns), other.ty(columns)) {
+                (Type::Uuid, _) => other.check_ordering(columns, Type::Uuid)?,
+                (_, Type::Uuid) => self.check_ordering(columns, Type::Uuid)?,
+                (Type::Blob, _) => other.check_ordering(columns, Type::Blob)?,
+                (_, Type::Blob) => self.check_ordering(columns, Type::Blob)?,
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -580,7 +587,10 @@ impl Expr {
                         return Err("incompatible BETWEEN types".into());
                     }
                     for x in args.iter_mut() {
-                        x.bind_comparison_operand(columns, target, false)?;
+                        x.check_ordering(columns, target)?;
+                        if x.ty(columns) == Type::Text {
+                            x.cast_to(target);
+                        }
                     }
                 }
             }
@@ -591,6 +601,7 @@ impl Expr {
                     op,
                     Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
                 ) {
+                    l.check_comparison(op, r, columns)?;
                     let equality = matches!(op, Token::Eq | Token::Neq);
                     let types = (l.ty(columns), r.ty(columns));
                     let null_uuid = (types.0 == Type::Uuid
@@ -611,18 +622,8 @@ impl Expr {
                         {
                             r.cast_to(Type::Blob)
                         }
-                        (Type::Uuid, _) => {
-                            r.bind_comparison_operand(columns, Type::Uuid, equality)?
-                        }
-                        (_, Type::Uuid) => {
-                            l.bind_comparison_operand(columns, Type::Uuid, equality)?
-                        }
-                        (Type::Blob, _) => {
-                            r.bind_comparison_operand(columns, Type::Blob, equality)?
-                        }
-                        (_, Type::Blob) => {
-                            l.bind_comparison_operand(columns, Type::Blob, equality)?
-                        }
+                        (Type::Uuid, Type::Text | Type::Blob) => r.cast_to(Type::Uuid),
+                        (Type::Text | Type::Blob, Type::Uuid) => l.cast_to(Type::Uuid),
                         _ => {}
                     }
                     if null_uuid {

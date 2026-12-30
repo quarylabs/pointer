@@ -242,8 +242,11 @@ impl Case {
             bind(x)?;
         }
         for arm in &mut self.arms {
-            for (_, test) in &mut arm.tests {
+            for (op, test) in &mut arm.tests {
                 bind(test)?;
+                if let Some(operand) = &self.operand {
+                    operand.check_comparison(op, test, columns)?;
+                }
             }
             bind(&mut arm.result)?;
         }
