@@ -1,3 +1,4 @@
+mod autocomplete;
 mod constraint;
 mod cte;
 mod inspect;
@@ -194,6 +195,36 @@ pub(super) enum Statement {
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
+enum Destination<'a> {
+    Read,
+    Insert,
+    Exists {
+        keys: Vec<&'a SortKey>,
+        needs_order: bool,
+    },
+}
+
+impl Destination<'_> {
+    fn exists() -> Self {
+        Self::Exists {
+            keys: vec![],
+            needs_order: true,
+        }
+    }
+}
+
+struct SelectProjection<'a> {
+    catalog: &'a Catalog,
+    mode: Projection<'a>,
+    order: &'a mut [SortKey],
+    deferred: Vec<membership::Input>,
+}
+
+enum Projection<'a> {
+    All { prior_rows: usize },
+    Exists(&'a [&'a SortKey]),
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Query {
     ctes: Box<[cte::Cte]>,
@@ -218,6 +249,14 @@ impl RowCount {
             Self::Literal(n) => Ok(n),
             Self::Expression(mut expr) if schema_only => {
                 expr.bind(&[], &[])?;
+                // Negative constants fail binding, but a skipped query need not
+                // execute a failing cast to determine the page size.
+                if expr.literal_expression()
+                    && let Ok(value) = expr.eval(&[])
+                    && value.integer().is_some_and(|n| n < 0)
+                {
+                    return Err("expected nonnegative row count".into());
+                }
                 Ok(null_value)
             }
             Self::Expression(mut expr) => match expr.eval_constant()?.cast(Type::Int)? {
@@ -394,6 +433,17 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
+impl Item {
+    fn alias(&self) -> Option<&str> {
+        match self {
+            Self::Expression(_, alias) | Self::Window(_, alias) | Self::Aggregate(_, alias) => {
+                alias.as_deref()
+            }
+            Self::Star | Self::QualifiedStar(_) => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum AggregateKind {
     Reduce(Reduction),
@@ -764,11 +814,96 @@ struct Source {
     columns: Vec<String>,
 }
 impl Source {
+    fn rejects_all(&self, filter: Option<&Expr>) -> bool {
+        let Relation::Derived(query) = &self.relation else {
+            return false;
+        };
+        query.guaranteed_empty()
+            || filter.is_some_and(|expr| self.constant_filter(expr) == Some(false))
+    }
+
+    fn constant_value(&self, expr: &Expr) -> Option<Value> {
+        let Expr::Column(table, name) = expr else {
+            return expr
+                .literal_expression()
+                .then(|| expr.eval(&[]).ok())
+                .flatten();
+        };
+        if table
+            .as_deref()
+            .is_some_and(|t| Some(t) != self.qualifier())
+        {
+            return None;
+        }
+        let Relation::Derived(query) = &self.relation else {
+            return None;
+        };
+        let value = match query.terms.as_slice() {
+            [Term::Select { items, .. }] => {
+                let mut found = None;
+                for (i, item) in items.iter().enumerate() {
+                    let Item::Expression(x, _) = item else {
+                        return None;
+                    };
+                    let column = self
+                        .columns
+                        .get(i)
+                        .map(String::as_str)
+                        .or_else(|| item.alias())
+                        .or(match x {
+                            Expr::Column(_, n) => Some(n.as_str()),
+                            _ => None,
+                        })?;
+                    if column.eq_ignore_ascii_case(name) && found.replace(x).is_some() {
+                        return None;
+                    }
+                }
+                found?
+            }
+            [Term::Values(rows)] if rows.len() == 1 => {
+                let slot = self
+                    .columns
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(name))?;
+                rows[0].get(slot)?
+            }
+            _ => return None,
+        };
+        value
+            .literal_expression()
+            .then(|| value.eval(&[]).ok())
+            .flatten()
+    }
+
+    // Only fold a predicate when its inputs are fixed by the derived projection.
+    // Binding still runs on the original expressions, including discarded outputs.
+    fn constant_filter(&self, filter: &Expr) -> Option<bool> {
+        match filter {
+            Expr::Binary(
+                l,
+                op @ (Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq),
+                r,
+            ) => {
+                let (l, r) = (self.constant_value(l)?, self.constant_value(r)?);
+                if l != Value::Null
+                    && r != Value::Null
+                    && (l.integer().is_none() || r.integer().is_none())
+                {
+                    return None;
+                }
+                Some(l.binary(op, &r).ok()? == Value::Bool(true))
+            }
+            Expr::IsNull(x, negated) => Some((self.constant_value(x)? == Value::Null) != *negated),
+            _ => None,
+        }
+    }
+
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name, _) => Some(name),
             Relation::Range(kind, ..) => Some(kind.name()),
             Relation::TableInfo(..) => Some("pragma_table_info"),
+            Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
         })
@@ -780,6 +915,7 @@ enum Relation {
     Derived(Query),
     DatabaseSize,
     TableInfo(Expr, u8),
+    Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
 }
 
@@ -1210,8 +1346,10 @@ impl Parser {
                 if distinct && self.keyword("on") {
                     return Err("DISTINCT ON is not supported".into());
                 }
+                let projection_start = self.inputs.len();
                 let mut items = vec![];
                 loop {
+                    let start = self.inputs.len();
                     if implicit_star {
                         items.push(Item::Star);
                         break;
@@ -1233,12 +1371,20 @@ impl Parser {
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
+                    if !distinct {
+                        for input in &mut self.inputs[start..] {
+                            input.projected = Some(items.len() - 1);
+                        }
+                    }
                     if !self.eat(Token::Comma) {
                         break;
                     }
                 }
+                let projection_end = self.inputs.len();
                 let sources = self.parse_from_clause(depth)?;
+                let filter_start = self.inputs.len();
                 let filter = self.filter()?;
+                let filter_end = self.inputs.len();
                 let sources = match (leading.is_empty(), sources.is_empty()) {
                     (true, _) => sources,
                     (false, true) => leading,
@@ -1250,13 +1396,62 @@ impl Parser {
                 } else {
                     None
                 };
+                // Until binding resolves aliases, conservatively retain inputs
+                // whose alias occurs in the QUALIFY predicate.
+                let mut references = vec![];
+                if self.at_keyword(0, "qualify") {
+                    for (index, input) in self.inputs.iter().enumerate().skip(projection_start) {
+                        if let Some(slot) = input.projected
+                            && let Some(alias) = items[slot].alias()
+                            && let Some(pos) = self.tokens.as_slice().iter().position(|token| {
+                                matches!(token, Token::Word(w) if w.value.eq_ignore_ascii_case(alias))
+                            })
+                        {
+                            references.push((index, self.tokens.len() - pos));
+                        }
+                    }
+                }
+                let qualify = self.qualify()?;
+                for (index, remaining) in references {
+                    if remaining > self.tokens.len() {
+                        self.inputs[index].projected = None;
+                    }
+                }
+                // Evaluate a scalar WHERE input before SELECT inputs. A folded
+                // false predicate skips this term's projections, not its siblings.
+                let predicate = &self.inputs[filter_start..filter_end];
+                let scalar_filter = !predicate.is_empty()
+                    && predicate.iter().all(membership::Input::is_scalar)
+                    && matches!(filter, Some(Expr::Scalar(_) | Expr::And(..)));
+                let rejected = filter.as_ref().is_some_and(|expr| {
+                    membership::Input::folded_predicate(expr, predicate) == Some(false)
+                }) || matches!(sources.as_slice(), [source] if source.joins.is_empty()
+                    && source.first.rejects_all(filter.as_ref()));
+                if rejected
+                    && (group.is_some()
+                        || !items.iter().any(|item| matches!(item, Item::Aggregate(..))))
+                {
+                    for input in &mut self.inputs[projection_start..projection_end] {
+                        input.unused = true;
+                    }
+                }
+                for input in &mut self.inputs[projection_start..projection_end] {
+                    input.set_fallback_scope(terms.len());
+                }
+                for input in &mut self.inputs[filter_start..filter_end] {
+                    input.set_fallback_scope(terms.len());
+                }
+                if scalar_filter {
+                    self.inputs[projection_start..filter_end]
+                        .rotate_right(filter_end - filter_start);
+                }
                 terms.push(Term::Select {
                     distinct,
                     items,
                     sources,
                     filter,
                     group,
-                    qualify: self.qualify()?,
+                    qualify,
                 });
             }
             if terms.len() == 1 {
@@ -1285,6 +1480,7 @@ impl Parser {
                 }
             }
         }
+        let page_start = self.inputs.len();
         let mut limit = None;
         let mut offset = None;
         loop {
@@ -1295,6 +1491,9 @@ impl Parser {
             } else {
                 break;
             }
+        }
+        if terms.len() > 1 && self.inputs.len() != page_start {
+            self.bind_error = Some("Subquery in LIMIT/OFFSET not supported in set operation");
         }
         self.query_depth = previous_depth;
         Ok(Query {
@@ -1437,6 +1636,8 @@ impl Parser {
             let arg = self.table_info_arg()?;
             self.expect(Token::RParen)?;
             Relation::TableInfo(arg, depth)
+        } else if self.function("sql_auto_complete") {
+            Relation::Autocomplete(Box::new(self.autocomplete_args()?))
         } else if self.function("pragma_database_size") {
             self.expect(Token::RParen)?;
             Relation::DatabaseSize
@@ -1588,7 +1789,18 @@ fn top_n<T>(
 }
 
 impl Query {
-    fn direct_source(&mut self) -> Option<&mut Source> {
+    fn guaranteed_empty(&self) -> bool {
+        if matches!(&self.limit, Some(RowCount::Expression(x)) if matches!(**x, Expr::Literal(Value::Int(0))))
+        {
+            return true;
+        }
+        // A global aggregate still produces a row over empty input.
+        matches!(self.terms.as_slice(), [Term::Select {filter: Some(filter), group, items, ..}]
+            if filter.constant_filter() == Some(false)
+                && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
+    }
+
+    fn direct_source(terms: &mut [Term]) -> Option<&mut Source> {
         if let [
             Term::Select {
                 distinct: false,
@@ -1598,7 +1810,7 @@ impl Query {
                 group: None,
                 qualify: None,
             },
-        ] = self.terms.as_mut_slice()
+        ] = terms
             && matches!(items.as_slice(), [Item::Star])
             && let [from] = sources.as_mut_slice()
             && from.joins.is_empty()
@@ -1609,8 +1821,8 @@ impl Query {
         }
     }
 
-    fn direct_scan(&mut self) -> Option<&mut Relation> {
-        let source = self.direct_source()?;
+    fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
+        let source = Self::direct_source(terms)?;
         source.columns.is_empty().then_some(&mut source.relation)
     }
 }
@@ -1734,7 +1946,7 @@ impl Catalog {
         if let Statement::Insert(name, _, q, _, None, _) = &mut stmt
             && q.limit.is_none()
             && q.offset.is_none()
-            && let Some(Relation::Range(_, _, spare)) = q.direct_scan()
+            && let Some(Relation::Range(_, _, spare)) = Query::direct_scan(&mut q.terms)
             && let Some(table) = self.tables.get(name)
             && !table.table.data.rows.is_empty()
         {
@@ -1834,7 +2046,7 @@ impl Catalog {
                 if self.views.contains_key(&name) {
                     return Err("Catalog Error: cannot insert into a view".into());
                 }
-                let data = self.scoped_query(q, self, true, None)?.data;
+                let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -1872,26 +2084,74 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.scoped_query(q, self, false, None)
+        self.scoped_query(q, self, Destination::Read, None)
     }
 
     fn scoped_query(
         &self,
         mut q: Query,
         catalog: &Catalog,
-        inserting: bool,
+        destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
+        if !self.schema_only && q.membership && q.guaranteed_empty() {
+            let mut scope = self.clone();
+            scope.schema_only = true;
+            return scope.scoped_query(q, catalog, destination, outer_aliases);
+        }
         if !q.ctes.is_empty() {
             return self.with_scope(&mut q, catalog)?.scoped_query(
                 q,
                 catalog,
-                inserting,
+                destination,
                 outer_aliases,
             );
         }
-        for input in std::mem::take(&mut q.inputs) {
-            input.materialize(self, catalog)?;
+        let inserting = matches!(destination, Destination::Insert);
+        let exists_order;
+        let (required, needs_order) = match destination {
+            Destination::Exists {
+                mut keys,
+                needs_order,
+            } if q.terms.len() == 1 => {
+                // Outer ordering supersedes an inner sort unless it selects a page.
+                // The inner ORDER BY still binds even if its keys are not evaluated.
+                let needs_order = needs_order || q.limit.is_some() || q.offset.is_some();
+                if needs_order {
+                    exists_order = q.order.clone();
+                    keys.extend(&exists_order);
+                }
+                (Some(keys), needs_order && q.order.is_empty())
+            }
+            _ => (None, false),
+        };
+        let mut deferred = HashMap::<usize, Vec<_>>::new();
+        for mut input in std::mem::take(&mut q.inputs) {
+            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+                (&required, input.projected, q.terms.as_slice())
+            {
+                let alias = items[index].alias();
+                // A preceding wildcard can shift the output ordinal.
+                let shifted = items[..index]
+                    .iter()
+                    .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                let ordered = keys.iter().any(|key| match &key.column {
+                    SortColumn::All => true,
+                    SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                    SortColumn::Name(name) => alias.map_or_else(
+                        || shifted || *name == format!("expr{index}"),
+                        |a| a.eq_ignore_ascii_case(name),
+                    ),
+                });
+                input.unused |= !ordered;
+            }
+            // A later COALESCE column can widen an otherwise unused scalar.
+            // Resolve its type against the scanned source before binding SELECT.
+            if let Some(term) = input.fallback_scope() {
+                deferred.entry(term).or_default().push(input);
+            } else {
+                input.materialize(self, catalog)?;
+            }
         }
         let limit = q
             .limit
@@ -1905,7 +2165,7 @@ impl Catalog {
         if !self.schema_only
             && q.order.is_empty()
             && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
-            && let Some(source) = q.direct_source()
+            && let Some(source) = Query::direct_source(&mut q.terms)
             && let Some(page) = self.range_view_page(source, offset, n)?
         {
             return Ok(page);
@@ -1924,7 +2184,7 @@ impl Catalog {
         if !self.schema_only
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
-            && let Some(Relation::Table(name, _)) = q.direct_scan()
+            && let Some(Relation::Table(name, _)) = Query::direct_scan(&mut q.terms)
             && !self.ctes.contains_key(name)
             && let Some(stored) = self.tables.get(name)
             && !stored.table.types.contains(&Type::Mixed)
@@ -1959,13 +2219,20 @@ impl Catalog {
         let union = q.terms.len() > 1;
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
-        for term in q.terms {
+        for (index, term) in q.terms.into_iter().enumerate() {
             let Table {
                 types: branch_types,
                 data,
             } = match term {
                 Term::Grouped(query) => {
-                    self.scoped_query(*query, catalog, false, Some(&mut grouped_aliases))?
+                    let inner = match &required {
+                        Some(keys) => Destination::Exists {
+                            keys: keys.clone(),
+                            needs_order,
+                        },
+                        None => Destination::Read,
+                    };
+                    self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables => catalog.show_tables(),
                 Term::Describe(name, depth) => {
@@ -2011,19 +2278,33 @@ impl Catalog {
                     distinct,
                     items,
                     sources,
-                    mut filter,
+                    filter,
                     group,
                     qualify,
                 } => {
-                    let input = self.select_input(&items, sources, catalog, &mut filter)?;
-                    if !union {
-                        for key in &mut q.order {
-                            key.bind_alias(&items, &input);
+                    let projection = if let Some(keys) = &required
+                        && !distinct
+                    {
+                        Projection::Exists(keys)
+                    } else {
+                        // DISTINCT only determines its contribution after deduplication.
+                        Projection::All {
+                            prior_rows: if distinct { 0 } else { result.rows.len() },
                         }
-                    }
-                    // For DISTINCT the UNION size is only known after deduplication.
-                    let prior = if distinct { 0 } else { result.rows.len() };
-                    let mut table = self.select(items, input, filter, group, qualify, prior)?;
+                    };
+                    let mut table = self.select(
+                        items,
+                        sources,
+                        filter,
+                        group,
+                        qualify,
+                        SelectProjection {
+                            catalog,
+                            mode: projection,
+                            order: if union { &mut [] } else { &mut q.order },
+                            deferred: deferred.remove(&index).unwrap_or_default(),
+                        },
+                    )?;
                     if distinct {
                         has_distinct = true;
                         let mut seen = HashSet::new();
@@ -2104,11 +2385,31 @@ impl Catalog {
         }
         Ok(table)
     }
-    fn scan(
+    fn bind_filter(
         &self,
-        source: Source,
         catalog: &Catalog,
         filter: &mut Option<Expr>,
+        deferred: Vec<membership::Input>,
+        names: &[super::Binding],
+        types: &[Type],
+    ) -> Result<()> {
+        for mut input in deferred {
+            input.resolve_fallback(names, types)?;
+            input.materialize(self, catalog)?;
+        }
+        if let Some(predicate) = filter {
+            predicate.bind(names, types)?;
+        }
+        Ok(())
+    }
+
+    fn scan(
+        &self,
+        catalog: &Catalog,
+        source: Source,
+        filter: &mut Option<Expr>,
+        destination: Destination<'_>,
+        deferred: Vec<membership::Input>,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
@@ -2124,15 +2425,20 @@ impl Catalog {
                 }
             }
             Relation::Derived(q) => {
-                let mut table = self.scoped_query(q, catalog, false, None)?;
+                let mut table = self.scoped_query(q, catalog, destination, None)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
             Relation::TableInfo(arg, depth) => Cow::Owned(catalog.table_info(arg, depth)?),
+            Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
             Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
+                    let ty = arg.ty(&[]);
+                    if ty.common(Type::BigInt) != Type::BigInt {
+                        return Err("expected integer range bound".into());
+                    }
                 }
                 Cow::Owned(Table::range(kind, vec![]))
             }
@@ -2159,9 +2465,7 @@ impl Catalog {
                 )
             })
             .collect();
-        if let Some(predicate) = filter {
-            predicate.bind(&names, &table.types)?;
-        }
+        self.bind_filter(catalog, filter, deferred, &names, &table.types)?;
         if self.schema_only {
             return Ok(Input {
                 names,
@@ -2207,9 +2511,14 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, catalog, &mut None)?;
+            let mut chain =
+                self.scan(catalog, source.first, &mut None, Destination::Read, vec![])?;
             for (kind, right, condition) in source.joins {
-                chain.join(kind, self.scan(right, catalog, &mut None)?, condition)?;
+                chain.join(
+                    kind,
+                    self.scan(catalog, right, &mut None, Destination::Read, vec![])?,
+                    condition,
+                )?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, Condition::Cross)?;
@@ -2223,14 +2532,22 @@ impl Catalog {
             rows: Cow::Owned(vec![vec![]]),
         }))
     }
-    fn select_input(
+    fn select(
         &self,
-        items: &[Item],
+        items: Vec<Item>,
         mut sources: Vec<FromItem>,
-        catalog: &Catalog,
-        filter: &mut Option<Expr>,
-    ) -> Result<Input<'_>> {
-        for item in items {
+        mut filter: Option<Expr>,
+        group: Option<Expr>,
+        mut qualify: Option<Box<Qualify>>,
+        SelectProjection {
+            catalog,
+            mode: projection,
+            order,
+            deferred,
+        }: SelectProjection,
+    ) -> Result<Table> {
+        let mut types = vec![];
+        for item in &items {
             if let Item::QualifiedStar(table) = item {
                 let mut matches = sources
                     .iter()
@@ -2249,25 +2566,36 @@ impl Catalog {
                 }
             }
         }
-        if sources.len() == 1 && sources[0].joins.is_empty() {
-            return self.scan(sources.pop().unwrap().first, catalog, filter);
+        let single = sources.len() == 1 && sources[0].joins.is_empty();
+        let input = if single {
+            // A single derived source can discard values when the outer
+            // EXISTS needs only its row count, not any input columns.
+            let source = sources.pop().unwrap().first;
+            let top_rank = qualify
+                .as_ref()
+                .is_some_and(|q| q.only_first_rank(&items, &source));
+            let destination = if matches!(projection, Projection::Exists([]))
+                && filter
+                    .as_ref()
+                    .is_none_or(|x| x.constant_filter().is_some())
+                && group.is_none()
+                && qualify.is_none()
+                && !items.iter().any(|item| matches!(item, Item::Window(..)))
+                || (top_rank && filter.is_none() && group.is_none())
+            {
+                Destination::exists()
+            } else {
+                Destination::Read
+            };
+            self.scan(catalog, source, &mut filter, destination, deferred)?
+        } else {
+            let input = self.scan_sources(sources, catalog)?;
+            self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
+            input
+        };
+        for key in order {
+            key.bind_alias(&items, &input);
         }
-        let input = self.scan_sources(sources, catalog)?;
-        if let Some(x) = filter {
-            x.bind(&input.names, &input.columns)?;
-        }
-        Ok(input)
-    }
-    fn select(
-        &self,
-        items: Vec<Item>,
-        input: Input<'_>,
-        filter: Option<Expr>,
-        group: Option<Expr>,
-        mut qualify: Option<Box<Qualify>>,
-        prior_rows: usize,
-    ) -> Result<Table> {
-        let mut types = vec![];
         let Input {
             names,
             columns,
@@ -2378,13 +2706,31 @@ impl Catalog {
                 }
             }
         }
+        // QUALIFY still evaluates referenced aliases itself. Only the final
+        // projection can omit values, and ORDER BY must keep its keys.
+        let (prior_rows, required) = match projection {
+            Projection::All { prior_rows } => (prior_rows, None),
+            Projection::Exists(order) => {
+                let mut keep = vec![false; exprs.len()];
+                for key in order {
+                    for slot in key.resolve(std::slice::from_ref(&out.names))? {
+                        keep[slot] = true;
+                    }
+                }
+                (0, Some(keep))
+            }
+        };
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
                 .try_reserve_exact(exprs.len())
                 .map_err(|_| "not enough memory for projection")?;
-            for expr in &exprs {
-                values.push(expr.eval(row)?);
+            for (i, expr) in exprs.iter().enumerate() {
+                values.push(if required.as_ref().is_some_and(|keep| !keep[i]) {
+                    Value::Null
+                } else {
+                    expr.eval(row)?
+                });
             }
             Ok(values)
         };
@@ -2418,6 +2764,19 @@ impl Catalog {
         }
         if self.schema_only {
             return Ok(Table { types, data: out });
+        }
+        if let Some(keep) = &required {
+            // Preserve the global aggregate row even with no live arguments.
+            let global = group.is_none() && !aggregates.is_empty();
+            aggregates.retain(|(slot, _, _)| keep[*slot]);
+            if global && aggregates.is_empty() {
+                for row in rows.iter() {
+                    if let Some(x) = &filter {
+                        x.matches_filter(row, true)?;
+                    }
+                }
+                return Ok(Table { types, data: out });
+            }
         }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
@@ -2491,6 +2850,7 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
+            && aggregates.len() == exprs.len()
             && let Some(values) = aggregates
                 .iter()
                 .map(|(_, agg, _)| agg.reduce(&rows, &columns))

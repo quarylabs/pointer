@@ -558,6 +558,17 @@ fn range_view_pages_follow_snapshot_aliases_and_reader_bindings() {
 }
 
 #[test]
+fn scalar_inputs_use_the_views_with_scope() {
+    let mut db = Session::default();
+    db.execute_one("create view v as with t(i) as (values (5)) select (select i from t) as x")
+        .unwrap();
+    let result = db
+        .execute_one("with t(i) as (values (9)) select x from v")
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(5)]]);
+}
+
+#[test]
 fn range_view_pages_accept_narrow_integer_bounds() {
     use pointer::Value::BigInt;
     let mut db = Session::default();

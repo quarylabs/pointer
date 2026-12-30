@@ -203,7 +203,7 @@ impl Catalog {
         {
             return Ok(None);
         }
-        let Some(inner) = query.direct_source() else {
+        let Some(inner) = super::Query::direct_source(&mut query.terms) else {
             return Ok(None);
         };
         let super::Relation::Range(kind, args, _) = &mut inner.relation else {

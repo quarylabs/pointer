@@ -79,7 +79,9 @@ impl Query {
                                     inspected.insert(name);
                                 }
                             }
-                            Relation::Range(..) | Relation::DatabaseSize => {}
+                            Relation::Range(..)
+                            | Relation::Autocomplete(_)
+                            | Relation::DatabaseSize => {}
                         }
                     }
                 }
@@ -179,7 +181,10 @@ impl Cte {
             }
             let member = self.query.terms.pop().unwrap();
             let mut inputs = std::mem::take(&mut self.query.inputs).into_vec();
-            let step_inputs = inputs.split_off(self.query.anchor_inputs);
+            let mut step_inputs = inputs.split_off(self.query.anchor_inputs);
+            for input in &mut step_inputs {
+                input.set_fallback_scope(0);
+            }
             self.query.inputs = inputs.into();
             Some(Query {
                 terms: vec![member],
@@ -190,7 +195,7 @@ impl Cte {
         } else {
             None
         };
-        let mut result = scope.scoped_query(self.query, catalog, false, None)?;
+        let mut result = scope.scoped_query(self.query, catalog, super::Destination::Read, None)?;
         let names = &mut result.data.names;
         if self.columns.len() > names.len() {
             return Err("too many column aliases".into());
@@ -213,7 +218,8 @@ impl Cte {
             // Each reference reads only the preceding iteration, never the
             // accumulated output. An anti join can emit rows even on an empty anchor.
             local.bind_cte(self.name.clone(), frontier);
-            let mut next = local.scoped_query(step.clone(), catalog, true, None)?;
+            let mut next =
+                local.scoped_query(step.clone(), catalog, super::Destination::Insert, None)?;
             if next.types.len() != result.types.len() {
                 return Err("UNION width mismatch".into());
             }
