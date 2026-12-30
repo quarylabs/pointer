@@ -443,6 +443,8 @@ fn empty_subqueries_still_validate_pagination() {
     for sql in [
         "select (select 1 limit 0 offset -1)",
         "select exists(select 1 where false limit -1)",
+        "select 1 where false limit -1.0",
+        "select 1 where false offset -1.0",
         "select (select 1 where false offset 1-2)",
     ] {
         assert_eq!(
