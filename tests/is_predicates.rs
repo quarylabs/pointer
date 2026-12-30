@@ -18,6 +18,7 @@ fn exists_preserves_narrow_overflow_in_truth_tests() {
     for sql in [
         "select exists(select 1 where (127::tinyint + 1) is false)",
         "select exists(select 1 where (127::tinyint + 1) is distinct from 128)",
+        "select exists(select 1 where ((not false) is true) = (127::tinyint + 1 > 128))",
     ] {
         assert_eq!(
             Session::default().execute_one(sql).unwrap_err(),
@@ -81,6 +82,19 @@ fn describe_preserves_truth_and_distinct_defaults() {
         .execute_one("select not null is true, not 1 between 1 and 2 is false")
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(true), Bool(true)]]);
+}
+
+#[test]
+fn describe_keeps_widening_cast_in_replayable_default() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i bool default ((2147483647::bigint + 1) is true))")
+        .unwrap();
+    let rows = db.execute_one("describe t").unwrap().rows;
+    let Text(sql) = &rows[0][4] else {
+        panic!("missing default")
+    };
+    db.execute_one(&format!("create table copy_t(i bool default {sql})"))
+        .unwrap();
 }
 
 #[test]

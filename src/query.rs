@@ -765,10 +765,7 @@ impl Source {
 
     fn constant_value(&self, expr: &Expr) -> Option<Value> {
         let Expr::Column(table, name) = expr else {
-            return expr
-                .literal_expression()
-                .then(|| expr.eval(&[]).ok())
-                .flatten();
+            return expr.literal_value();
         };
         if table
             .as_deref()
@@ -810,10 +807,7 @@ impl Source {
             }
             _ => return None,
         };
-        value
-            .literal_expression()
-            .then(|| value.eval(&[]).ok())
-            .flatten()
+        value.literal_value()
     }
 
     // Only fold a predicate when its inputs are fixed by the derived projection.
