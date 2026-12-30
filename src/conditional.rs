@@ -252,7 +252,7 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
+    pub(super) fn slots_match(&self, allowed: Option<crate::SlotCheck<'_>>) -> bool {
         self.operand.as_ref().is_none_or(|x| x.slots_match(allowed))
             && self.fallback.slots_match(allowed)
             && self.arms.iter().all(|a| {

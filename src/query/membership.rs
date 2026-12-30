@@ -1,6 +1,7 @@
 use super::{
     Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
@@ -565,7 +566,7 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
+    pub(crate) fn slots_match(&self, allowed: Option<crate::SlotCheck<'_>>) -> bool {
         self.probe.slots_match(allowed)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
@@ -729,6 +730,7 @@ pub(crate) enum Prepared {
 #[derive(Clone)]
 pub(crate) struct Probe {
     rows: Arc<Vec<crate::Row>>,
+    remaining: Arc<AtomicUsize>,
     width: usize,
     filter: Option<Expr>,
     projection: Vec<Expr>,
@@ -869,6 +871,7 @@ impl Prepared {
         let width = columns.len();
         let mut probe = Probe {
             rows: Arc::default(),
+            remaining: Arc::new(AtomicUsize::new(super::MAX_PRODUCT_ROWS)),
             width,
             filter,
             projection,
@@ -1006,11 +1009,23 @@ impl Probe {
         self.scalar_type.unwrap_or(Type::Bool)
     }
 
-    pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
-        self.filter
-            .iter()
-            .chain(&self.projection)
-            .all(|x| x.slots_match(Some(&|i| i < self.width || allowed(i - self.width))))
+    pub(crate) fn slots_match(&self, check: crate::SlotCheck<'_>) -> bool {
+        use crate::SlotUsage;
+        let inner = Some(crate::SlotCheck {
+            accept: &|i| i < self.width || (check.accept)(i - self.width),
+            usage: check.usage,
+        });
+        // Validate all references, but EXISTS never reads its projection.
+        // DuckDB still supplies row-dependent correlations to an empty scan.
+        match check.usage {
+            SlotUsage::LiteralPredicate if self.rows.is_empty() => return true,
+            SlotUsage::Predicate | SlotUsage::LiteralPredicate if self.limit == 0 => return true,
+            _ => {}
+        }
+        let projection_required =
+            self.scalar_type.is_some() || matches!(check.usage, SlotUsage::Bound);
+        (!projection_required || self.projection.iter().all(|x| x.slots_match(inner)))
+            && self.filter.as_ref().is_none_or(|x| x.slots_match(inner))
     }
 
     fn matches(&self, row: &[Value]) -> Result<bool> {
@@ -1057,6 +1072,10 @@ impl Probe {
         let mut result = None;
         let mut joined = Vec::new();
         for inner in self.rows.iter() {
+            // Bound actual comparisons across outer rows and clones of this probe.
+            self.remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .map_err(|_| "cross product limit")?;
             let row = if self.width == 0 {
                 outer
             } else {
