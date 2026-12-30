@@ -87,6 +87,14 @@ fn union_preserves_state_signatures_when_widening_to_the_accumulator() {
     let mut db = Session::default();
     for (input, expected) in [
         (
+            "select 2::tinyint as s union all select product(3) export_state",
+            Real(6.0),
+        ),
+        (
+            "select product(3) export_state as s union all select 2::smallint",
+            Real(6.0),
+        ),
+        (
             "select product(3) export_state as s union all select 2",
             Real(6.0),
         ),

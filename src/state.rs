@@ -1,6 +1,8 @@
 use crate::{Result, Type, Value};
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) enum StateKind {
     Product,
     BoolAnd,
@@ -79,8 +81,12 @@ pub(crate) fn union_type(left: Type, right: Type) -> Result<Type> {
         Null => State(kind),
         t if t == kind.result() => left,
         Text => Text,
-        Bool | Int | BigInt | HugeInt | Float | Double if kind == StateKind::Product => State(kind),
-        Int | BigInt | HugeInt | Float | Double => scalar,
+        Bool | TinyInt | SmallInt | Int | BigInt | HugeInt | Float | Double
+            if kind == StateKind::Product =>
+        {
+            State(kind)
+        }
+        TinyInt | SmallInt | Int | BigInt | HugeInt | Float | Double => scalar,
         _ => return Err("incompatible aggregate state in UNION".into()),
     })
 }
