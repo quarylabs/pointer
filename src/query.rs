@@ -2753,17 +2753,31 @@ impl Catalog {
             }
             return Ok(Table { types, data: out });
         }
+        let finish = |mut out: Output, mut types: Vec<Type>| -> Result<Table> {
+            if !projections.is_empty() {
+                for row in &mut out.rows {
+                    for (output, start, x) in &projections {
+                        if required.as_ref().is_none_or(|keep| keep[*output]) {
+                            row[*output] = x.eval(&row[*start..])?;
+                        }
+                    }
+                    row.truncate(width);
+                }
+                types.truncate(width);
+            }
+            Ok(Table { types, data: out })
+        };
         if group.is_none()
             && filter.is_none()
-            && projections.is_empty()
-            && aggregates.len() == width
             && let Some(values) = aggregates
                 .iter()
                 .map(|(_, agg, _)| agg.reduce(&rows, &columns))
-                .collect::<Option<_>>()
+                .collect::<Option<Vec<_>>>()
         {
-            out.rows[0] = values;
-            return Ok(Table { types, data: out });
+            for ((slot, _, _), value) in aggregates.iter().zip(values) {
+                out.rows[0][*slot] = value;
+            }
+            return finish(out, types);
         }
         let mut groups = HashMap::new();
         let mut visit = |row: &super::Row| -> Result<()> {
@@ -2838,18 +2852,7 @@ impl Catalog {
                 }
             }
         }
-        if !projections.is_empty() {
-            for row in &mut out.rows {
-                for (output, start, x) in &projections {
-                    if required.as_ref().is_none_or(|keep| keep[*output]) {
-                        row[*output] = x.eval(&row[*start..])?;
-                    }
-                }
-                row.truncate(width);
-            }
-            types.truncate(width);
-        }
-        Ok(Table { types, data: out })
+        finish(out, types)
     }
 }
 
