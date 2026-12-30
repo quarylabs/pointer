@@ -38,17 +38,31 @@ impl Expr {
     }
 }
 
-fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
-    match operand {
-        None => test.constant_filter(),
-        Some(left) if left.literal_expression() && test.literal_expression() => left
-            .eval(&[])
-            .ok()?
-            .binary(op, &test.eval(&[]).ok()?)
-            .ok()
-            .map(|v| v == Value::Bool(true)),
-        _ => None,
+fn constant_operand(mut expr: &Expr) -> Option<Value> {
+    while let Expr::Collate(inner, ..) = expr {
+        expr = inner;
     }
+    expr.literal_expression()
+        .then(|| expr.eval(&[]).ok())
+        .flatten()
+}
+
+fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
+    let (left, op, right) = match (operand, test) {
+        (Some(left), _) => (left, op, test),
+        (
+            None,
+            Expr::Binary(
+                left,
+                op @ (Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq),
+                right,
+            ),
+        ) => (left.as_ref(), op, right.as_ref()),
+        _ => return test.constant_filter(),
+    };
+    let (a, b) = (constant_operand(left)?, constant_operand(right)?);
+    let c = Collation::resolve([left.ty(&[]), right.ty(&[])]).ok()?;
+    Some(c.key(a).binary(op, &c.key(b)).ok()? == Value::Bool(true))
 }
 
 impl Parser {

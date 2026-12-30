@@ -295,3 +295,22 @@ fn grouping_checks_both_sides_of_membership_and_subquery_scopes() {
             .is_err()
     );
 }
+
+#[test]
+fn collated_constant_case_skips_unreachable_scalar_results() {
+    let mut db = Session::default();
+    for condition in [
+        "'A' COLLATE nocase WHEN 'a'",
+        "'é' WHEN 'e' COLLATE noaccent",
+        "WHEN 'É' COLLATE nocase.noaccent = 'e'",
+    ] {
+        let sql = format!("SELECT CASE {condition} THEN 42 ELSE (SELECT i FROM range(2) t(i)) END");
+        assert_eq!(rows(&mut db, &sql), [["42"]]);
+    }
+    assert!(
+        db.execute_one(
+            "SELECT CASE 'A' COLLATE nocase WHEN 'b' THEN 42 ELSE (SELECT i FROM range(2) t(i)) END"
+        )
+        .is_err()
+    );
+}
