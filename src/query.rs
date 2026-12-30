@@ -312,7 +312,11 @@ enum SortColumn {
 impl SortKey {
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
-            SortColumn::RowId(_, slot) => *slot.get().ok_or("unbound rowid order key")?,
+            SortColumn::RowId(table, slot) => match slot.get() {
+                Some(slot) => *slot,
+                None if table.is_none() => Self::named_slot("rowid", branches)?,
+                None => return Err("unbound rowid order key".into()),
+            },
             SortColumn::QualifiedRowId(_) => return Err("expected output ORDER BY column".into()),
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
@@ -1449,12 +1453,14 @@ impl Parser {
             });
             for (index, key) in order.iter_mut().enumerate() {
                 let qualifier = match &key.column {
-                    SortColumn::Name(n) if n == "rowid" && !rowid_alias => None,
+                    SortColumn::Name(n) if n == "rowid" => None,
                     SortColumn::QualifiedRowId(t) => Some(t.clone()),
                     _ => continue,
                 };
+                if qualifier.is_some() || !rowid_alias {
+                    items.push(Item::SortRowId(index));
+                }
                 key.column = SortColumn::RowId(qualifier, Default::default());
-                items.push(Item::SortRowId(index));
             }
         }
         if terms.len() > 1 && self.inputs.len() != page_start {
@@ -2626,11 +2632,6 @@ impl Catalog {
                             .iter()
                             .any(|alias| alias.eq_ignore_ascii_case("rowid"))
                     {
-                        slot.set(SortKey::named_slot(
-                            "rowid",
-                            std::slice::from_ref(&out.names),
-                        )?)
-                        .unwrap();
                         continue;
                     }
                     let mut expr = Expr::Column(qualifier.clone(), "rowid".into());

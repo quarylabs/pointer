@@ -454,3 +454,10 @@ fn rowid_sort_does_not_force_unused_derived_scalars() {
         .is_empty()
     );
 }
+
+#[test]
+fn exists_rowid_alias_does_not_require_unrelated_scalar_after_star() {
+    let mut db = Session::default();
+    assert_eq!(db.execute_one("select exists(select *, 1 as rowid,(select 1 union all select 2) from range(1) order by rowid limit 1)").unwrap().rows,[vec![Bool(true)]]);
+    assert!(db.execute_one("select exists(select *, (select 1 union all select 2) as rowid from range(1) order by rowid limit 1)").is_err());
+}
