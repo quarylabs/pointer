@@ -1,6 +1,7 @@
 use super::{
     Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
@@ -744,6 +745,7 @@ pub(crate) enum Prepared {
 #[derive(Clone)]
 pub(crate) struct Probe {
     rows: Arc<Vec<crate::Row>>,
+    remaining: Arc<AtomicUsize>,
     width: usize,
     filter: Option<Expr>,
     projection: Vec<Expr>,
@@ -843,6 +845,7 @@ impl Prepared {
         let width = columns.len();
         let mut probe = Probe {
             rows: Arc::default(),
+            remaining: Arc::new(AtomicUsize::new(super::MAX_PRODUCT_ROWS)),
             width,
             filter,
             projection,
@@ -973,6 +976,10 @@ impl Probe {
         }
         let mut row = Vec::with_capacity(self.width + outer.len());
         for inner in self.rows.iter() {
+            // Bound actual comparisons across outer rows and clones of this probe.
+            self.remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .map_err(|_| "cross product limit")?;
             row.clear();
             row.extend_from_slice(inner);
             row.extend_from_slice(outer);

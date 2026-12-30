@@ -384,6 +384,28 @@ fn exists_preserves_outer_duplicates_but_not_inner_multiplicity() {
 }
 
 #[test]
+fn correlated_exists_charges_only_visited_pairs_per_execution() {
+    let mut db = Session::default();
+    let sql = "select count(*) from range(1001) t(i) where exists(
+        select 1 from range(1000) u(j) where j=0 and i>=0)";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(1001)]]);
+    let late = sql.replace("i>=0", "i=1000");
+    let exact = late.replace("range(1001)", "range(1000)");
+    db.execute_one(&format!("prepare p as {exact}")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [[BigInt(0)]]);
+    }
+    assert_eq!(db.execute_one(&late).unwrap_err(), "cross product limit");
+    let disjoint = sql
+        .replace("where exists", "where not exists")
+        .replace("j=0 and i>=0", "j=i+1000");
+    assert_eq!(
+        db.execute_one(&disjoint).unwrap_err(),
+        "cross product limit"
+    );
+}
+
+#[test]
 fn qualify_exists_resolves_expression_aliases_after_source_columns() {
     let mut db = Session::default();
     let sql = "select i+1 j,row_number() over(order by i) r from range(3) t(i)
