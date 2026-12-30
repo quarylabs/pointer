@@ -204,3 +204,22 @@ fn negating_minimum_new_field_aborts_the_batch() {
     assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
     assert!(db.execute_one("select * from l").unwrap().rows.is_empty());
 }
+
+#[test]
+fn new_field_does_not_require_unused_first_rank_sort_key() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int); create table l(y int, z bigint);
+         create trigger a after insert on t for each row insert into l
+         select new.x, row_number() over(order by i) r
+         from (select 'bad'::int i) q qualify r=1;
+         insert into t values(1),(2)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select y from l where z=1 order by y")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)]]
+    );
+}
