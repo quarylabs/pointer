@@ -85,6 +85,15 @@ impl Parser {
     }
 }
 
+fn independent_output(expr: &Expr) -> bool {
+    match expr {
+        Expr::Scalar(_) => true,
+        Expr::Cast(x, _) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
+        Expr::Binary(l, _, r) => independent_output(l) && independent_output(r),
+        _ => expr.depends_only_on(crate::DependencyScope::Constant),
+    }
+}
+
 impl Qualify {
     pub(super) fn depends_only_on(
         &self,
@@ -95,7 +104,9 @@ impl Qualify {
         fn local(predicate: &Predicate, names: &[crate::Binding]) -> bool {
             match predicate {
                 Predicate::And(l, r) | Predicate::Or(l, r) => local(l, names) && local(r, names),
-                Predicate::Leaf(expr, _) => expr.depends_only_on(None, names),
+                Predicate::Leaf(expr, _) => {
+                    expr.depends_only_on(crate::DependencyScope::Local(names))
+                }
             }
         }
         // Source columns take precedence over SELECT aliases in QUALIFY.
@@ -118,10 +129,72 @@ impl Qualify {
             }
         }
         local(&self.predicate, &scope)
-            && self
-                .windows
+            && self.windows.iter().all(|w| {
+                w.keys.iter().all(|k| {
+                    k.column
+                        .depends_only_on(crate::DependencyScope::Local(names))
+                })
+            })
+    }
+
+    // The first unpartitioned row number is always 1 on nonempty input.
+    // Its order keys must bind but need not be evaluated when no row data escapes.
+    pub(super) fn only_first_rank(&self, items: &[super::Item], source: &super::Source) -> bool {
+        use super::{Item, Relation, Term};
+        let mut outputs = items
+            .iter()
+            .filter(|item| !matches!(item, Item::Expression(x, _) if independent_output(x)));
+        let Some(Item::Window(window, Some(alias))) = outputs.next() else {
+            return false;
+        };
+        if outputs.next().is_some() {
+            return false;
+        };
+        let Relation::Derived(query) = &source.relation else {
+            return false;
+        };
+        let [Term::Select { items, .. }] = query.terms.as_slice() else {
+            return false;
+        };
+        if query
+            .inputs
+            .iter()
+            .any(|input| input.projected.is_some() && input.is_membership())
+            || !matches!(window.function, Function::RowNumber)
+            || window.partition_len != 0
+            || !window
+                .keys
                 .iter()
-                .all(|w| w.keys.iter().all(|k| k.column.depends_only_on(None, names)))
+                .all(|key| matches!(key.column, Expr::Column(..)))
+        {
+            return false;
+        }
+        let Predicate::Leaf(expr @ Expr::Binary(l, op, r), _) = &self.predicate else {
+            return false;
+        };
+        for (i, item) in items.iter().enumerate() {
+            if matches!(item, Item::Star | Item::QualifiedStar(_)) {
+                return false;
+            }
+            let Some(name) = source
+                .columns
+                .get(i)
+                .map(String::as_str)
+                .or_else(|| item.alias())
+            else {
+                return false;
+            };
+            if name.eq_ignore_ascii_case(alias) {
+                // A source column shadows the window alias. Skip its order keys
+                // only when that column proves no row can survive QUALIFY.
+                return source.constant_filter(expr) == Some(false);
+            }
+        }
+        let rank =
+            |x: &Expr| matches!(x, Expr::Column(None, name) if name.eq_ignore_ascii_case(alias));
+        let one = |x: &Expr| matches!(x, Expr::Literal(Value::Int(1)));
+        (rank(l) && one(r) && matches!(op, Token::Eq | Token::LtEq))
+            || (rank(r) && one(l) && matches!(op, Token::Eq | Token::GtEq))
     }
 
     pub(super) fn bind(

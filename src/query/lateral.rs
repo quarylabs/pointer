@@ -57,7 +57,7 @@ impl Source {
         local: &[crate::Binding],
         condition: &super::Condition,
     ) -> bool {
-        let external = |expr: &Expr| !expr.depends_only_on(None, local);
+        let external = |expr: &Expr| !expr.depends_only_on(crate::DependencyScope::Local(local));
         let names: Vec<_> = match query.terms.as_slice() {
             [Term::Values(rows)] => {
                 if rows.iter().flatten().any(external) {
@@ -82,7 +82,7 @@ impl Source {
                     for (kind, right, on) in &chain.joins {
                         let width = scope.len();
                         if !right.add_local_names(catalog, &mut scope)
-                            || matches!(on, super::Condition::On(expr) if !expr.depends_only_on(None, &scope))
+                            || matches!(on, super::Condition::On(expr) if !expr.depends_only_on(crate::DependencyScope::Local(&scope)))
                         {
                             return true;
                         }
@@ -91,7 +91,8 @@ impl Source {
                         }
                     }
                 }
-                let external = |expr: &Expr| !expr.depends_only_on(None, &scope);
+                let external =
+                    |expr: &Expr| !expr.depends_only_on(crate::DependencyScope::Local(&scope));
                 if filter.as_ref().is_some_and(external)
                     || qualify
                         .as_ref()
@@ -123,7 +124,7 @@ impl Source {
             let name = self.columns.get(i).cloned().unwrap_or(name);
             crate::Binding::new(self.alias.clone(), name, i)
         }));
-        !on.depends_only_on(None, &scope)
+        !on.depends_only_on(crate::DependencyScope::Local(&scope))
     }
 }
 
