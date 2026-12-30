@@ -824,6 +824,9 @@ impl Source {
             [Term::Select { items, .. }] => {
                 let mut found = None;
                 for (i, item) in items.iter().enumerate() {
+                    if matches!(item, Item::SortRowId(_)) {
+                        continue;
+                    }
                     let Item::Expression(x, _) = item else {
                         return None;
                     };
@@ -1440,9 +1443,13 @@ impl Parser {
         }
         // A rowid sort may need an extra projection even for SELECT *.
         if let [Term::Select { items, .. }] = terms.as_mut_slice() {
+            let rowid_alias = items.iter().any(|item| {
+                item.alias()
+                    .is_some_and(|a| a.eq_ignore_ascii_case("rowid"))
+            });
             for (index, key) in order.iter_mut().enumerate() {
                 let qualifier = match &key.column {
-                    SortColumn::Name(n) if n == "rowid" => None,
+                    SortColumn::Name(n) if n == "rowid" && !rowid_alias => None,
                     SortColumn::QualifiedRowId(t) => Some(t.clone()),
                     _ => continue,
                 };

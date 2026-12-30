@@ -422,3 +422,35 @@ fn scalar_and_membership_sources_bind_their_own_row_ids() {
         [vec![BigInt(1), Bool(true)]]
     );
 }
+
+#[test]
+fn rowid_sort_does_not_force_unused_derived_scalars() {
+    let mut db = Session::default();
+    let source = "(select (select 'bad'::int) i,1 as rowid order by rowid) t";
+    assert!(
+        db.execute_one(
+            "select (select 'bad'::int) from (select 1 as rowid order by rowid) t where rowid=2"
+        )
+        .unwrap()
+        .rows
+        .is_empty()
+    );
+    assert_eq!(
+        db.execute_one(&format!(
+            "select row_number() over(order by i) r from {source} qualify r=1"
+        ))
+        .unwrap()
+        .rows,
+        [vec![Int(1)]]
+    );
+    db.execute("create table t(k int);insert into t values(1)")
+        .unwrap();
+    assert!(
+        db.execute_one(
+            "select (select 'bad'::int) from (select 1 as x from t order by rowid) u where x=2"
+        )
+        .unwrap()
+        .rows
+        .is_empty()
+    );
+}
