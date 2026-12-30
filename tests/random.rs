@@ -184,3 +184,20 @@ fn negation_skips_volatile_folding_but_widens_constant_minima() {
         [vec![Real(0.18256470778688086)]]
     );
 }
+
+#[test]
+fn scalar_subqueries_reserve_only_live_projection_streams() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "prepare r as select -(select random());
+         select setseed(0.42);
+         select exists(select random());
+         execute r;
+         select random()",
+        )
+        .unwrap();
+    assert_eq!(batch[2].rows, [vec![Bool(true)]]);
+    assert_eq!(batch[3].rows, [vec![Real(-0.747204143391125)]]);
+    assert_eq!(batch[4].rows, [vec![Real(0.44176862017860546)]]);
+}
