@@ -234,7 +234,7 @@ impl Expr {
     fn resolves_for_insert(&self, contextual: bool) -> bool {
         match self {
             Self::Parameter(_) => contextual,
-            Self::Scalar(cell) => cell.get().is_some() && self.ty(&[]) != Type::Null,
+            Self::Scalar(_) => true,
             Self::Literal(_) | Self::Column(..) | Self::Threads(_) => true,
             Self::Cast(arg, _) | Self::Not(arg) => arg.resolves_for_insert(true),
             Self::Neg(arg) | Self::Abs(arg) | Self::IsNull(arg, _) => {
@@ -293,7 +293,12 @@ impl Query {
             ] => {
                 // A boolean context can resolve a scalar projection even
                 // when the source has no concrete parameter signature.
-                let scalar = sources.is_empty()
+                let scalar = !known_signature
+                    && sources.is_empty()
+                    && self
+                        .inputs
+                        .iter()
+                        .all(membership::Input::resolves_for_insert)
                     && filter
                         .as_ref()
                         .is_none_or(|expr| expr.resolves_for_insert(true));
@@ -349,11 +354,17 @@ impl Query {
     ) -> Result<(Option<SourceSignature>, Option<usize>)> {
         let mut scope = catalog.clone();
         scope.schema_only = true;
+        // A scalar result type alone cannot resolve its parameters (e.g. ? IS NULL).
+        let fallback_width = self.insert_width(false)?;
         for input in std::mem::take(&mut self.inputs) {
             input.bind_schema(&scope)?;
         }
         let signature = self.insert_parameter_types(slots);
-        let width = self.insert_width(signature.is_some())?;
+        let width = if signature.is_some() {
+            self.insert_width(true)?
+        } else {
+            fallback_width
+        };
         scope.query(self)?;
         Ok((signature, width))
     }

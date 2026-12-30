@@ -303,7 +303,13 @@ fn unresolved_select_width_and_returning_conversion_wait_for_execute() {
         "wrong insert width"
     );
     assert!(db.execute_one("execute q(3)").is_err());
-    for expr in ["? + 1", "nullif(?, 2)", "? is null", "(select ?)"] {
+    for expr in [
+        "? + 1",
+        "nullif(?, 2)",
+        "? is null",
+        "(select ?)",
+        "(select ? is null)",
+    ] {
         db.execute_one(&format!("prepare p as insert into t select {expr}"))
             .unwrap();
         assert_eq!(

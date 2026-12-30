@@ -137,6 +137,10 @@ impl Input {
         self.query.reads_table()
     }
 
+    pub(super) fn resolves_for_insert(&self) -> bool {
+        !self.is_scalar() || matches!(self.query.insert_width(false), Ok(Some(1)))
+    }
+
     pub(super) fn is_scalar(&self) -> bool {
         matches!(self.target, Target::Scalar(_))
     }
