@@ -196,7 +196,7 @@ impl Query {
         }
         let qualifier = source.first.qualifier().map(str::to_owned);
         let mut input = match source.first.relation {
-            Relation::Range(kind, args) if args.iter().all(Expr::plan_constant) => {
+            Relation::Range(kind, args, _) if args.iter().all(Expr::plan_constant) => {
                 let scan = RangeScan::bind(kind, args)?;
                 ops.push(Op::Scan(scan.kind, scan.cardinality()));
                 PlanColumn {

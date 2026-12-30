@@ -133,6 +133,14 @@ pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
     {
         return left;
     }
+    if left.integer()
+        && let Expr::Literal(Value::Int(n)) = expr
+    {
+        use crate::InferredType;
+        return InferredType::Typed(left)
+            .combine(InferredType::Literal(*n))
+            .resolve();
+    }
     typed_input(left, expr.ty(&[]))
 }
 
@@ -223,7 +231,7 @@ impl Predicate {
             }
     }
 
-    pub(crate) fn depends_only_on(&self, slot: usize) -> bool {
+    pub(crate) fn depends_only_on(&self, slot: Option<usize>) -> bool {
         self.probe.depends_only_on(slot)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,

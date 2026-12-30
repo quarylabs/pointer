@@ -118,7 +118,11 @@ pub(super) fn result_type<'a>(
     args: impl Iterator<Item = &'a Expr>,
     columns: &[Type],
 ) -> Result<Type> {
-    let ty = args.fold(Type::Null, |ty, x| ty.common(x.ty(columns)));
+    let ty = args
+        .map(|x| super::InferredType::of(x, columns))
+        .reduce(super::InferredType::combine)
+        .unwrap_or(super::InferredType::Typed(Type::Null))
+        .resolve();
     if ty == Type::Mixed {
         return Err("incompatible conditional result types".into());
     }
@@ -165,13 +169,13 @@ impl Case {
         }
         bind(&mut self.fallback)?;
         self.ty = result_type(
-            self.arms.iter().map(|a| &a.result).chain([&self.fallback]),
+            std::iter::once(&self.fallback).chain(self.arms.iter().map(|a| &a.result)),
             columns,
         )?;
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: usize) -> bool {
+    pub(super) fn depends_only_on(&self, slot: Option<usize>) -> bool {
         self.all_expressions(|x| x.depends_only_on(slot))
     }
 
@@ -189,7 +193,7 @@ impl Case {
         for arm in &self.arms {
             for (op, test) in &arm.tests {
                 let matches = if let Some(value) = &operand {
-                    value.clone().binary(op, test.eval(row)?)? == Value::Bool(true)
+                    value.binary(op, &test.eval(row)?)? == Value::Bool(true)
                 } else {
                     test.matches_filter(row, true)?
                 };
