@@ -387,25 +387,39 @@ impl Expr {
     }
 
     fn depends_only_on(&self, slot: Option<usize>) -> bool {
-        match self {
-            Self::Case(case) => case.depends_only_on(slot),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().all(|arg| arg.depends_only_on(slot))
-            }
-            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
+        self.dependencies_match(&|expr| match expr {
             Self::Slot(i) => Some(*i) == slot,
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => slot.is_some(),
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::Column(..) => false,
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(slot)
+            _ => false,
+        })
+    }
+
+    fn references_alias(&self, alias: &str) -> bool {
+        !self.dependencies_match(&|expr| {
+            !matches!(expr, Self::Column(table, name)
+                if table.as_deref().is_none_or(|t| t == "alias")
+                    && name.eq_ignore_ascii_case(alias))
+        })
+    }
+
+    fn dependencies_match(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        match self {
+            Self::Case(case) => case.dependencies_match(check),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.dependencies_match(check)),
+            Self::Concat(args) | Self::Like(_, args) => {
+                args.iter().all(|arg| arg.dependencies_match(check))
             }
-            Self::In(p) => p.depends_only_on(slot),
-            Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
+            Self::Regex(call) => call.args.iter().all(|arg| arg.dependencies_match(check)),
+            Self::Slot(_) | Self::Scalar(_) | Self::Column(..) => check(self),
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+                x.dependencies_match(check)
+            }
+            Self::In(p) => p.dependencies_match(check),
+            Self::Between(args) => args.iter().all(|x| x.dependencies_match(check)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
+                l.dependencies_match(check) && r.dependencies_match(check)
             }
         }
     }

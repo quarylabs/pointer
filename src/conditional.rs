@@ -250,14 +250,14 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: Option<usize>) -> bool {
+    pub(super) fn dependencies_match(&self, check: &impl Fn(&Expr) -> bool) -> bool {
         self.operand
             .as_ref()
-            .is_none_or(|x| x.depends_only_on(slot))
-            && self.fallback.depends_only_on(slot)
+            .is_none_or(|x| x.dependencies_match(check))
+            && self.fallback.dependencies_match(check)
             && self.arms.iter().all(|a| {
-                a.result.depends_only_on(slot)
-                    && a.tests.iter().all(|(_, x)| x.depends_only_on(slot))
+                a.result.dependencies_match(check)
+                    && a.tests.iter().all(|(_, x)| x.dependencies_match(check))
             })
     }
 

@@ -2009,7 +2009,9 @@ impl Catalog {
                 let ordered = keys.iter().any(|key| match &key.column {
                     SortColumn::All => true,
                     // Only explicit aliases can be referenced inside a scalar key.
-                    SortColumn::Expression(_) => alias.is_some(),
+                    SortColumn::Expression(i) => {
+                        alias.is_some_and(|a| q.sort_exprs[*i].references_alias(a))
+                    }
                     SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
                     SortColumn::Name(name) => alias.map_or_else(
                         || shifted || *name == format!("expr{index}"),
