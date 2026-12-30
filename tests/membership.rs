@@ -377,6 +377,28 @@ fn correlated_row_inputs_fail_before_prepared_statement_registration() {
 }
 
 #[test]
+fn nested_row_correlation_cannot_replace_a_prepared_statement() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 42").unwrap();
+    for sql in [
+        "select (select (1,2) = any(select t.i,2) from (values(1)) t(i))",
+        "select exists(select (1,2) in (select t.i,2) from (values(1)) t(i))",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("prepare p as {sql}")).unwrap_err(),
+            "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+        );
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    }
+    db.execute_one("prepare p as select (select (1,2) = any(select 1,2))")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![Bool(true)]]
+    );
+}
+
+#[test]
 fn unsupported_tuple_cannot_replace_a_prepared_statement() {
     let mut db = Session::default();
     db.execute_one("prepare p as select 42").unwrap();

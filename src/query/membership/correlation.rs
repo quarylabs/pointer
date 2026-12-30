@@ -5,11 +5,14 @@ use crate::{Binding, Expr, Result};
 // names, with the inner FROM taking precedence over the containing SELECT.
 impl Query {
     pub(crate) fn has_row_inputs(&self) -> bool {
-        self.inputs.iter().any(|input| input.multi_column)
+        self.inputs
+            .iter()
+            .any(|input| input.multi_column || input.query.has_row_inputs())
     }
 
     pub(crate) fn check_row_inputs(&self, catalog: &Catalog) -> Result<()> {
         for input in &self.inputs {
+            input.query.check_row_inputs(catalog)?;
             if input.multi_column
                 && let Some(outer) = self.terms.get(input.term).and_then(|t| t.scope(catalog))
                 && input.query.references_outer(catalog, &outer)
