@@ -166,3 +166,23 @@ fn try_keeps_in_probes_and_candidates_inside_its_scope() {
         .rows;
     assert_eq!(rows, [vec![Null, Null], vec![Bool(true), Bool(false)]]);
 }
+
+#[test]
+fn try_preserves_narrow_arithmetic_and_scalar_input_types() {
+    let rows = Session::default()
+        .execute_one(
+            "select try(x::tinyint + 1), try(x::smallint + 1),
+                try((select 'bad')::int), try(1e100::tinyint)
+         from (values (126), (127), (32767)) t(x)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![TinyInt(127), SmallInt(127), Null, Null],
+            vec![Null, SmallInt(128), Null, Null],
+            vec![Null, Null, Null, Null],
+        ]
+    );
+}
