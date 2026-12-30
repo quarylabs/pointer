@@ -95,7 +95,7 @@ impl Catalog {
         if self.schema_only || !q.order.is_empty() || q.limit.is_some() || q.offset.is_some() {
             return Ok(None);
         }
-        if let Some((binding, [range], predicate)) = self.filtered_source(q)
+        if let Some((binding, [range], predicate)) = self.filtered_source(&mut q.terms)
             && let Some(parts) = range.segments(predicate)
             && parts.iter().map(|part| part.len).sum::<usize>() > MAX_PRODUCT_ROWS
         {
@@ -132,8 +132,21 @@ impl Catalog {
             return Ok(None);
         }
         let qualifier = from.first.qualifier().map(str::to_owned);
+        // Scalar fallback types depend on the source column. Bind those inputs
+        // after scanning, just as the ordinary query path does.
+        let mut materialize = || -> Result<()> {
+            for input in std::mem::take(&mut q.inputs) {
+                if input.fallback_scope().is_some() {
+                    q.inputs.push(input);
+                } else {
+                    input.materialize(self)?;
+                }
+            }
+            Ok(())
+        };
         let (column, batch) = match &mut from.first.relation {
-            Relation::Range(kind, args) => {
+            Relation::Range(kind, args, _) => {
+                materialize()?;
                 let (start, step, len) = range_bounds(*kind, args)?;
                 if len <= MAX_PRODUCT_ROWS as i128 {
                     return Ok(None);
@@ -161,6 +174,7 @@ impl Catalog {
                 else {
                     return Ok(None);
                 };
+                materialize()?;
                 (
                     stored.column_names[0].clone(),
                     stored.batch.clone().unwrap(),
@@ -174,6 +188,12 @@ impl Catalog {
             [Item::QualifiedStar(q)] if Some(&*q) == qualifier.as_ref() => (column, batch),
             [Item::Expression(expr, alias)] => {
                 let bindings = [Binding::new(qualifier, column.to_ascii_lowercase(), 0)];
+                self.bind_filter(
+                    &mut None,
+                    std::mem::take(&mut q.inputs),
+                    &bindings,
+                    &[Type::BigInt],
+                )?;
                 expr.bind(&bindings, &[Type::BigInt])?;
                 match expr {
                     Expr::Slot(0) => (alias.clone().unwrap_or(column), batch),
@@ -196,7 +216,7 @@ impl Catalog {
 
     fn filtered_source<'a, 'q>(
         &'a self,
-        q: &'q mut Query,
+        terms: &'q mut [Term],
     ) -> Option<(Binding, &'a [RangeColumn], &'q mut Expr)> {
         let [
             Term::Select {
@@ -207,7 +227,7 @@ impl Catalog {
                 group: None,
                 qualify: None,
             },
-        ] = q.terms.as_mut_slice()
+        ] = terms
         else {
             return None;
         };
@@ -237,11 +257,11 @@ impl Catalog {
 
     pub(super) fn filtered_range(
         &self,
-        q: &mut Query,
+        terms: &mut [Term],
         mut offset: usize,
         limit: Option<usize>,
     ) -> Result<Option<Table>> {
-        let Some((binding, parts, predicate)) = self.filtered_source(q) else {
+        let Some((binding, parts, predicate)) = self.filtered_source(terms) else {
             return Ok(None);
         };
         predicate.bind(std::slice::from_ref(&binding), &[Type::BigInt])?;
