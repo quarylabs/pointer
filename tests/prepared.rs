@@ -654,6 +654,9 @@ fn membership_binds_before_replacing_an_insert() {
         "select 1 in (select i from missing)",
         "values (true) returning b in (missing, false)",
         "values (true) returning b in (select true)",
+        "values (true) returning (select true)",
+        "values ((select true, false)) returning b",
+        "select (select missing) returning b",
         "values (true) returning b in (?, false)",
     ] {
         assert!(
@@ -663,6 +666,23 @@ fn membership_binds_before_replacing_an_insert() {
         );
         assert_eq!(db.execute_one("execute p").unwrap().rows, [[Bool(true)]]);
     }
+}
+
+#[test]
+fn scalar_insert_inputs_bind_without_executing_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); create table u(i int);
+         set variable x=1;
+         prepare p as insert into t select (select 1) returning getvariable('x');
+         prepare q as insert into t select (select i from u) returning getvariable('x');
+         prepare r as insert into t select (select 1 union all select 2) returning i;
+         set variable x=7",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(1)]]);
+    assert_eq!(db.execute_one("execute q").unwrap().rows, [[Int(7)]]);
+    assert!(db.execute_one("execute r").is_err());
 }
 
 #[test]
