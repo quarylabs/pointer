@@ -20,6 +20,7 @@ pub(super) struct SelectAlias {
     pub(super) slot: usize,
     pub(super) used: bool,
     pub(super) window: bool,
+    pub(super) literal: bool,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -2450,6 +2451,7 @@ impl Catalog {
                     name: alias.clone(),
                     used: false,
                     window: matches!(item, Item::Window(..)),
+                    literal: matches!(&item, Item::Expression(x, _) if x.literal_expression()),
                 });
             }
             match item {
@@ -2578,7 +2580,12 @@ impl Catalog {
             if columns[slot] == Type::Mixed {
                 return Err("unsupported mixed GROUP BY types".into());
             }
-            if !exprs.iter().all(|x| x.slots_match(Some(&|i| i == slot))) {
+            if !exprs.iter().all(|x| {
+                x.slots_match(Some(crate::SlotCheck {
+                    accept: &|i| i == slot,
+                    usage: crate::SlotUsage::Bound,
+                }))
+            }) {
                 return Err("ungrouped column in projection".into());
             }
         } else if !aggregates.is_empty() {

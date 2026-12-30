@@ -384,6 +384,38 @@ fn exists_preserves_outer_duplicates_but_not_inner_multiplicity() {
 }
 
 #[test]
+fn qualify_exists_only_evaluates_required_aliases() {
+    let mut db = Session::default();
+    let query = |inner: &str| {
+        format!(
+            "select cast(s as int) j,row_number() over(order by i) r
+        from (values(1,'1'),(2,'bad')) t(i,s) qualify exists({inner})"
+        )
+    };
+    for inner in [
+        "select j where i=1",
+        "select 1 where exists(select j where i=1)",
+    ] {
+        assert_eq!(
+            db.execute_one(&query(inner)).unwrap().rows,
+            [[Int(1), Int(1)]]
+        );
+    }
+    for inner in ["select j where false", "select 1 where j=1 limit 0"] {
+        assert!(db.execute_one(&query(inner)).unwrap().rows.is_empty());
+    }
+    let empty = query("select 1 from range(0) where j=2");
+    assert!(db.execute_one(&empty).is_err());
+    assert!(
+        db.execute_one(&empty.replace("cast(s", "cast('bad'"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert!(db.execute_one(&query("select r where false")).is_err());
+}
+
+#[test]
 fn correlated_exists_charges_only_visited_pairs_per_execution() {
     let mut db = Session::default();
     let sql = "select count(*) from range(1001) t(i) where exists(

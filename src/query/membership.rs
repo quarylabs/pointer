@@ -583,7 +583,7 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
+    pub(crate) fn slots_match(&self, allowed: Option<crate::SlotCheck<'_>>) -> bool {
         self.probe.slots_match(allowed)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
@@ -948,11 +948,23 @@ impl Probe {
         Ok(probe)
     }
 
-    pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
-        self.filter
-            .iter()
-            .chain(&self.projection)
-            .all(|x| x.slots_match(Some(&|i| i < self.width || allowed(i - self.width))))
+    pub(crate) fn slots_match(&self, check: crate::SlotCheck<'_>) -> bool {
+        use crate::SlotUsage;
+        let inner = Some(crate::SlotCheck {
+            accept: &|i| i < self.width || (check.accept)(i - self.width),
+            usage: check.usage,
+        });
+        // Validate all references, but EXISTS never reads its projection.
+        // DuckDB still supplies row-dependent correlations to an empty scan.
+        match check.usage {
+            SlotUsage::Bound if !self.projection.iter().all(|x| x.slots_match(inner)) => {
+                return false;
+            }
+            SlotUsage::LiteralPredicate if self.rows.is_empty() => return true,
+            SlotUsage::Predicate | SlotUsage::LiteralPredicate if self.limit_zero => return true,
+            _ => {}
+        }
+        self.filter.as_ref().is_none_or(|x| x.slots_match(inner))
     }
 
     fn matches(&self, row: &[Value]) -> Result<bool> {

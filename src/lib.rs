@@ -378,6 +378,19 @@ impl InferredType {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SlotCheck<'a> {
+    accept: &'a dyn Fn(usize) -> bool,
+    usage: SlotUsage,
+}
+
+#[derive(Clone, Copy)]
+enum SlotUsage {
+    Bound,
+    Predicate,
+    LiteralPredicate,
+}
+
 impl Expr {
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
@@ -389,7 +402,7 @@ impl Expr {
         }
     }
 
-    fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
+    fn slots_match(&self, allowed: Option<crate::SlotCheck<'_>>) -> bool {
         match self {
             Self::Case(case) => case.slots_match(allowed),
             Self::Coalesce(args, _) => args.iter().all(|x| x.slots_match(allowed)),
@@ -397,12 +410,12 @@ impl Expr {
                 args.iter().all(|arg| arg.slots_match(allowed))
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.slots_match(allowed)),
-            Self::Slot(i) => allowed.is_some_and(|accept| accept(*i)),
+            Self::Slot(i) => allowed.is_some_and(|check| (check.accept)(*i)),
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => allowed.is_some(),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) | Self::Exists(_) => false,
-            Self::Probe(p) => allowed.is_some_and(|accept| p.slots_match(accept)),
+            Self::Probe(p) => allowed.is_some_and(|check| p.slots_match(check)),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.slots_match(allowed)
             }
@@ -449,7 +462,17 @@ impl Expr {
                 *self = prepared.bind(&scope, columns, offset)?;
                 for alias in aliases {
                     let slot = offset + input_width + alias.slot;
-                    if !self.slots_match(Some(&|i| i != slot)) {
+                    let usage = if alias.window {
+                        SlotUsage::Bound
+                    } else if alias.literal {
+                        SlotUsage::LiteralPredicate
+                    } else {
+                        SlotUsage::Predicate
+                    };
+                    if !self.slots_match(Some(SlotCheck {
+                        accept: &|i| i != slot,
+                        usage,
+                    })) {
                         if alias.window {
                             return Err(
                                 "correlated columns in window functions not supported".into()
