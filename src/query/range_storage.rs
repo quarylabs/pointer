@@ -164,7 +164,13 @@ impl StoredTable {
 }
 
 impl Query {
-    fn range_projection(&mut self) -> Option<(&mut Item, &mut super::Source)> {
+    fn range_projection(
+        &mut self,
+    ) -> Option<(
+        &mut Item,
+        &mut super::Source,
+        &mut Vec<super::membership::Input>,
+    )> {
         if !self.order.is_empty() || self.limit.is_some() || self.offset.is_some() {
             return None;
         }
@@ -193,7 +199,7 @@ impl Query {
         {
             return None;
         }
-        Some((&mut items[0], &mut from.first))
+        Some((&mut items[0], &mut from.first, &mut self.inputs))
     }
 }
 
@@ -215,15 +221,18 @@ impl Catalog {
         {
             return Ok(None);
         }
-        for input in std::mem::take(&mut q.inputs) {
-            input.materialize(self)?;
-        }
-        let Some((Item::Star, source)) = q.range_projection() else {
+        let Some((Item::Star, source, inputs)) = q.range_projection() else {
             return Ok(None);
         };
         let Relation::Range(kind, args, _) = &mut source.relation else {
             return Ok(None);
         };
+        if inputs.iter().any(|input| input.fallback_scope().is_some()) {
+            return Ok(None);
+        }
+        for input in std::mem::take(inputs) {
+            input.materialize(self)?;
+        }
         let (start, step, len) = range_bounds(*kind, args)?;
         if len != 0
             && let Some(range) = table.range_batch()
@@ -247,12 +256,25 @@ impl Catalog {
         if self.schema_only {
             return Ok(None);
         }
-        let Some((item, source)) = q.range_projection() else {
+        let Some((item, source, inputs)) = q.range_projection() else {
             return Ok(None);
         };
         let qualifier = source.qualifier().map(str::to_owned);
+        // Scalar fallback types depend on the source column. Bind those inputs
+        // after scanning, just as the ordinary query path does.
+        let mut materialize = || -> Result<()> {
+            for input in std::mem::take(inputs) {
+                if input.fallback_scope().is_some() {
+                    inputs.push(input);
+                } else {
+                    input.materialize(self)?;
+                }
+            }
+            Ok(())
+        };
         let (column, batch) = match &mut source.relation {
             Relation::Range(kind, args, _) => {
+                materialize()?;
                 let (start, step, len) = range_bounds(*kind, args)?;
                 if len <= MAX_PRODUCT_ROWS as i128 {
                     return Ok(None);
@@ -267,6 +289,7 @@ impl Catalog {
                 else {
                     return Ok(None);
                 };
+                materialize()?;
                 (
                     stored.column_names[0].clone(),
                     stored.batch.clone().unwrap(),
@@ -280,6 +303,12 @@ impl Catalog {
             Item::QualifiedStar(q) if Some(&*q) == qualifier.as_ref() => (column, batch),
             Item::Expression(expr, alias) => {
                 let bindings = [Binding::new(qualifier, column.to_ascii_lowercase(), 0)];
+                self.bind_filter(
+                    &mut None,
+                    std::mem::take(inputs),
+                    &bindings,
+                    &[Type::BigInt],
+                )?;
                 expr.bind(&bindings, &[Type::BigInt])?;
                 match expr {
                     Expr::Slot(0) => (alias.clone().unwrap_or(column), batch),

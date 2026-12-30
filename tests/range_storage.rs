@@ -160,3 +160,18 @@ fn range_aggregates_bind_the_visible_column_name() {
     assert!(db.execute_one("select sum(i) from t a(x)").is_err());
     assert!(db.execute_one("select count(*) from t a(x,y)").is_err());
 }
+
+#[test]
+fn scalar_projection_pruning_and_range_counts_coexist() {
+    let mut db = Session::default();
+    db.execute("create table t as select * from range(1000001) r(i);
+                create table small as select coalesce(1,(select 2147483647+1),i) as x from (values (2)) v(i)").unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select (select count(i) from t), exists(select max(i) from t), (select x from small)"
+        )
+        .unwrap()
+        .rows,
+        [vec![BigInt(1_000_001), Bool(true), Int(1)]]
+    );
+}
