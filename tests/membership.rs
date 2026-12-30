@@ -360,6 +360,8 @@ fn correlated_row_inputs_fail_before_prepared_statement_registration() {
         "select (1,2) in (select x,y from rhs where x=i) from outer_t",
         "select (1,2) not in (select x,o.i from rhs) from outer_t o",
         "select (1,2) < all(select x,y from rhs where x=o.i) from outer_t o",
+        "select (1,2) = any(select a.suggestion_start,2) from sql_auto_complete('sel') a",
+        "select (1,2) in (select suggestion_start,o.i from sql_auto_complete('sel')) from outer_t o",
     ] {
         for statement in [sql.to_owned(), format!("prepare p as {sql}")] {
             assert_eq!(

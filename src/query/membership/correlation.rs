@@ -91,7 +91,8 @@ impl Source {
             Relation::Table(name) => catalog.tables.get(name)?.table.data.names.clone(),
             Relation::Derived(q) => q.terms.first()?.output_names(catalog)?,
             Relation::Range(kind, ..) => vec![kind.name().to_owned()],
-            Relation::DatabaseSize | Relation::Autocomplete(_) => return None,
+            Relation::Autocomplete(_) => crate::query::autocomplete::column_names(),
+            Relation::DatabaseSize => return None,
         };
         for (index, name) in names.into_iter().enumerate() {
             scope.push(Binding::new(

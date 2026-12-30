@@ -6,6 +6,18 @@ use grammar::Expected;
 use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
 
+pub(super) fn column_names() -> Vec<String> {
+    [
+        "suggestion",
+        "suggestion_start",
+        "suggestion_type",
+        "suggestion_score",
+        "extra_char",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
 pub(super) struct Arguments {
     sql: Expr,
     fuzzy: usize,
@@ -276,15 +288,7 @@ impl Catalog {
         Ok(Table {
             types: vec![Type::Text, Type::Int, Type::Text, Type::BigInt, Type::Text],
             data: Output {
-                names: [
-                    "suggestion",
-                    "suggestion_start",
-                    "suggestion_type",
-                    "suggestion_score",
-                    "extra_char",
-                ]
-                .map(String::from)
-                .to_vec(),
+                names: column_names(),
                 rows,
             },
         })
