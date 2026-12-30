@@ -60,6 +60,8 @@ impl Node {
 
     pub fn lookup(&self, path: &Value) -> Result<Option<&Node>> {
         let path = match path {
+            Value::TinyInt(i) => return Ok(self.index(i64::from(*i))),
+            Value::SmallInt(i) => return Ok(self.index(i64::from(*i))),
             Value::Int(i) => return Ok(self.index(i64::from(*i))),
             Value::BigInt(i) => return Ok(self.index(*i)),
             Value::Text(s) => s.as_str(),
