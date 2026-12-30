@@ -791,6 +791,9 @@ impl Source {
         let Relation::Derived(query) = &self.relation else {
             return None;
         };
+        if query.preserve_names && columns::may_be_suffixed(name) {
+            return None;
+        }
         let value = match query.terms.as_slice() {
             [Term::Select { items, .. }] => {
                 let mut found = None;

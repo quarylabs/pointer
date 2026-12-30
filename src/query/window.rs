@@ -111,7 +111,9 @@ impl Qualify {
         let Relation::Derived(query) = &source.relation else {
             return false;
         };
-        if query.preserve_names {
+        if query.preserve_names
+            && (!source.columns.is_empty() || super::columns::may_be_suffixed(alias))
+        {
             return false;
         }
         let [Term::Select { items, .. }] = query.terms.as_slice() else {
@@ -145,6 +147,10 @@ impl Qualify {
             else {
                 return false;
             };
+            // A capture alias can generate a source name that shadows the rank.
+            if query.preserve_names && name.contains('\\') {
+                return false;
+            }
             if name.eq_ignore_ascii_case(alias) {
                 // A source column shadows the window alias. Skip its order keys
                 // only when that column proves no row can survive QUALIFY.
