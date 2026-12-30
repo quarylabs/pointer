@@ -775,6 +775,35 @@ impl Source {
             || filter.is_some_and(|expr| self.constant_filter(expr) == Some(false))
     }
 
+    // Pre-binding shortcuts require one output per item. COLUMNS and stars can
+    // shift every following slot, so leave those projections to the binder.
+    fn static_names(&self, items: &[Item]) -> Option<Vec<String>> {
+        let Relation::Derived(query) = &self.relation else {
+            return None;
+        };
+        if query.preserve_names {
+            return None;
+        }
+        let mut names = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            if matches!(item, Item::Star | Item::QualifiedStar(_)) {
+                return None;
+            }
+            let name = self
+                .columns
+                .get(i)
+                .map(String::as_str)
+                .or_else(|| item.alias())
+                .or(match item {
+                    Item::Expression(Expr::Column(_, n), _) => Some(n.as_str()),
+                    _ => None,
+                })?;
+            names.push(name.to_owned());
+        }
+        columns::unique_names(&mut names);
+        Some(names)
+    }
+
     fn constant_value(&self, expr: &Expr) -> Option<Value> {
         let Expr::Column(table, name) = expr else {
             return expr
@@ -793,23 +822,13 @@ impl Source {
         };
         let value = match query.terms.as_slice() {
             [Term::Select { items, .. }] => {
-                let mut names = Vec::with_capacity(items.len());
-                for (i, item) in items.iter().enumerate() {
-                    let Item::Expression(x, _) = item else {
-                        return None;
-                    };
-                    let column = self
-                        .columns
-                        .get(i)
-                        .map(String::as_str)
-                        .or_else(|| item.alias())
-                        .or(match x {
-                            Expr::Column(_, n) => Some(n.as_str()),
-                            _ => None,
-                        })?;
-                    names.push(column.to_owned());
+                if !items
+                    .iter()
+                    .all(|item| matches!(item, Item::Expression(..)))
+                {
+                    return None;
                 }
-                columns::unique_names(&mut names);
+                let names = self.static_names(items)?;
                 let slot = names.iter().position(|n| n.eq_ignore_ascii_case(name))?;
                 let Item::Expression(x, _) = &items[slot] else {
                     return None;

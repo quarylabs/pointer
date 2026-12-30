@@ -182,3 +182,19 @@ fn generated_names_are_bound_before_discarding_derived_values() {
         assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Int(42)]]);
     }
 }
+
+#[test]
+fn pruning_distinguishes_expansions_from_unaliased_columns() {
+    let mut db = Session::default();
+    let out = db.execute_one(
+        "select (select 42) from (select columns(*) as x, 0 x from (select 0 a, 1 b)) t where x_1=1"
+    ).unwrap();
+    assert_eq!(out.rows, [vec![Int(42)]]);
+    let out = db
+        .execute_one(
+            "select row_number() over (order by bad) as rn
+         from (select 0 rn, cast('a' as integer) bad, v from (select 1 v)) t qualify rn=1",
+        )
+        .unwrap();
+    assert!(out.rows.is_empty());
+}
