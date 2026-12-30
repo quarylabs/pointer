@@ -220,3 +220,13 @@ fn exists_skips_scalar_only_projections_under_all() {
     ).unwrap();
     assert_eq!(result.rows, [vec![Bool(true)]]);
 }
+
+#[test]
+fn rejected_rows_skip_implicit_keys_and_aggregate_arguments() {
+    let results = Session::default().execute(
+        "select a+(select x from range(2) t(x)), count(*) from range(2) t(a) where false group by all;
+         select sum((select x from range(2) t(x))) as s from range(2) where false group by all having s is null;"
+    ).unwrap();
+    assert!(results[0].rows.is_empty());
+    assert_eq!(results[1].rows, [vec![Null]]);
+}

@@ -443,6 +443,10 @@ fn group_alias(key: &Expr, names: &[super::Binding], items: &[Item]) -> Result<O
 }
 
 impl Item {
+    fn implicit_key(&self) -> bool {
+        matches!(self, Self::Expression(expr, _) if !expr.depends_only_on(Some(usize::MAX)))
+    }
+
     fn alias(&self) -> Option<&str> {
         match self {
             Self::Expression(_, alias) | Self::Window(_, alias) | Self::Aggregate(_, alias) => {
@@ -1350,10 +1354,8 @@ impl Parser {
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
-                    if !distinct {
-                        for input in &mut self.inputs[start..] {
-                            input.projected = Some(items.len() - 1);
-                        }
+                    for input in &mut self.inputs[start..] {
+                        input.projected = Some(items.len() - 1);
                     }
                     if !self.eat(Token::Comma) {
                         break;
@@ -1410,11 +1412,6 @@ impl Parser {
                     items.extend(aggregates.into_iter().map(|agg| Item::Aggregate(agg, None)));
                 }
                 let qualify = self.qualify()?;
-                for (index, remaining) in references {
-                    if remaining > self.tokens.len() {
-                        self.inputs[index].projected = None;
-                    }
-                }
                 // Evaluate a scalar WHERE input before SELECT inputs. A folded
                 // false predicate skips this term's projections, not its siblings.
                 let predicate = &self.inputs[filter_start..filter_end];
@@ -1429,13 +1426,25 @@ impl Parser {
                 let global = group.as_ref().is_none_or(|g| g.key.is_none())
                     && (group.as_ref().is_some_and(|g| g.having.is_some())
                         || items.iter().any(|item| matches!(item, Item::Aggregate(..))));
-                if rejected && !global {
-                    for input in &mut self.inputs[projection_start..projection_end] {
-                        input.unused = true;
-                    }
-                }
                 for input in &mut self.inputs[projection_start..projection_end] {
+                    if rejected {
+                        // Aggregate arguments and implicit keys never see an input row.
+                        input.unused |= !global
+                            || (group.is_some()
+                                && input.projected.is_some_and(|i| {
+                                    matches!(items[i], Item::Aggregate(..))
+                                        || items[i].implicit_key()
+                                }));
+                    }
+                    if distinct {
+                        input.projected = None;
+                    }
                     input.set_fallback_scope(terms.len());
+                }
+                for (index, remaining) in references {
+                    if remaining > self.tokens.len() {
+                        self.inputs[index].projected = None;
+                    }
                 }
                 for input in &mut self.inputs[filter_start..filter_end] {
                     input.set_fallback_scope(terms.len());
@@ -2106,8 +2115,8 @@ impl Catalog {
                     group_inputs.push(input);
                     continue;
                 }
-                let implicit_key = group.as_ref().is_some_and(|g| g.key.is_none())
-                    && matches!(&items[index], Item::Expression(expr, _) if !expr.depends_only_on(Some(usize::MAX)));
+                let implicit_key =
+                    group.as_ref().is_some_and(|g| g.key.is_none()) && items[index].implicit_key();
                 input.unused |= !ordered && !implicit_key;
             }
             // A later COALESCE column can widen an otherwise unused scalar.
