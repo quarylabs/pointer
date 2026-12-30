@@ -184,7 +184,7 @@ impl Catalog {
         }
         let source = &mut from.first;
         let qualifier = source.qualifier().map(str::to_owned);
-        if let Relation::Range(kind, args) = &mut source.relation {
+        if let Relation::Range(kind, args, ..) = &mut source.relation {
             if !q.inputs.is_empty()
                 || source.columns.len() > 1
                 || !dest.table.data.rows.is_empty()
