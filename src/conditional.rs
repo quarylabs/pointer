@@ -118,7 +118,11 @@ pub(super) fn result_type<'a>(
     args: impl Iterator<Item = &'a Expr>,
     columns: &[Type],
 ) -> Result<Type> {
-    let ty = args.fold(Type::Null, |ty, x| ty.common(x.ty(columns)));
+    let ty = args
+        .map(|x| super::InferredType::of(x, columns))
+        .reduce(super::InferredType::combine)
+        .unwrap_or(super::InferredType::Typed(Type::Null))
+        .resolve();
     if ty == Type::Mixed {
         return Err("incompatible conditional result types".into());
     }
@@ -168,13 +172,13 @@ impl Case {
         }
         bind(&mut self.fallback)?;
         self.ty = result_type(
-            self.arms.iter().map(|a| &a.result).chain([&self.fallback]),
+            std::iter::once(&self.fallback).chain(self.arms.iter().map(|a| &a.result)),
             columns,
         )?;
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, key: &Expr) -> bool {
+    pub(super) fn depends_only_on(&self, key: Option<&Expr>) -> bool {
         self.operand.as_ref().is_none_or(|x| x.depends_only_on(key))
             && self.fallback.depends_only_on(key)
             && self.arms.iter().all(|a| {
@@ -188,7 +192,13 @@ impl Case {
         for arm in &self.arms {
             for (op, test, c) in &arm.tests {
                 let matches = if let Some(value) = &operand {
-                    c.key(value.clone()).binary(op, c.key(test.eval(row)?))? == Value::Bool(true)
+                    let other = test.eval(row)?;
+                    let result = if *c == Collation::Binary {
+                        value.binary(op, &other)?
+                    } else {
+                        c.key(value.clone()).binary(op, &c.key(other))?
+                    };
+                    result == Value::Bool(true)
                 } else {
                     test.matches_filter(row, true)?
                 };

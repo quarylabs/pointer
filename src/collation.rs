@@ -1,7 +1,9 @@
 use crate::{Expr, Parser, Result, Token, Type, Value};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord,
+)]
 pub(crate) enum Collation {
     Binary,
     NoCase,
