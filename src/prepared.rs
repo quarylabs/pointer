@@ -101,6 +101,8 @@ impl InputType {
     fn decimal_parts(self) -> Option<(usize, usize)> {
         match self {
             Self::Decimal(w, s) => Some((w, s)),
+            Self::Native(Type::TinyInt) => Some((3, 0)),
+            Self::Native(Type::SmallInt) => Some((5, 0)),
             Self::Native(Type::Int) => Some((10, 0)),
             Self::Native(Type::BigInt) => Some((19, 0)),
             Self::Native(Type::HugeInt) => Some((38, 0)),
