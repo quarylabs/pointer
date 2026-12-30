@@ -286,3 +286,12 @@ fn expanded_source_shadows_rank_alias() {
     let out = Session::default().execute_one(r#"select row_number() over () as rn from (select columns(*) as "\0" from (select 1 rn)) qualify rn=1"#).unwrap();
     assert_eq!(out.rows, [vec![Value::Int(1)]]);
 }
+
+#[test]
+fn exists_tracks_expanded_sort_keys_and_qualify_aliases() {
+    let mut db = Session::default();
+    let err = db.execute_one("select exists(select columns(*),(select a from (values(1),(2)) s(a)) from (select 1 x,2 y) order by 3 limit 1)").unwrap_err();
+    assert!(err.contains("More than one row"), "{err}");
+    let out = db.execute_one(r#"select exists(select columns(*)+(select 1) as "v_\0",row_number() over () as rn from (select 1 a) qualify v_a=2)"#).unwrap();
+    assert_eq!(out.rows, [vec![Value::Bool(true)]]);
+}

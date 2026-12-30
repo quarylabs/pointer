@@ -2005,25 +2005,43 @@ impl Catalog {
             }
             _ => (None, false),
         };
+        // Expanded ordinals and capture aliases are not known until the source binds.
+        let mut expanding = std::collections::BTreeSet::new();
+        if required.is_some()
+            && q.preserve_names
+            && let [Term::Select { items, .. }] = q.terms.as_mut_slice()
+        {
+            for (index, item) in items.iter_mut().enumerate() {
+                item.visit_projection(|expr| {
+                    if matches!(expr, Expr::Columns(_)) {
+                        expanding.insert(index);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         let mut deferred = HashMap::<usize, Vec<_>>::new();
         for mut input in std::mem::take(&mut q.inputs) {
-            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+            if let (Some(keys), Some(index), [Term::Select { items, qualify, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
             {
                 let alias = items[index].alias();
                 // A preceding wildcard can shift the output ordinal.
-                let shifted = items[..index]
-                    .iter()
-                    .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                let dynamic = expanding.contains(&index);
+                let shifted = expanding.first().is_some_and(|&i| i <= index)
+                    || items[..index]
+                        .iter()
+                        .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
                 let ordered = keys.iter().any(|key| match &key.column {
                     SortColumn::All => true,
                     SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                    SortColumn::Name(_) if dynamic => true,
                     SortColumn::Name(name) => alias.map_or_else(
                         || shifted || *name == format!("expr{index}"),
                         |a| a.eq_ignore_ascii_case(name),
                     ),
                 });
-                input.unused |= !ordered;
+                input.unused |= !(ordered || dynamic && qualify.is_some());
             }
             // A later COALESCE column can widen an otherwise unused scalar.
             // Resolve its type against the scanned source before binding SELECT.
