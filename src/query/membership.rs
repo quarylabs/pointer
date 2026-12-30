@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
 
-pub(crate) type Scalar = Arc<OnceLock<(Type, Value)>>;
+pub(crate) type Scalar = Arc<OnceLock<(InputType, Value)>>;
 
 enum Target {
     Membership(Column),
@@ -317,6 +317,10 @@ impl Input {
     }
 
     fn resolve(self, catalog: &Catalog, unresolved: bool) -> Result<()> {
+        let signature = match self.target {
+            Target::Scalar(_) => self.query.scalar_input(),
+            _ => None,
+        };
         let table = if self.unused || matches!(self.target, Target::Exists(_)) {
             catalog.query_for_destination(self.query, Destination::exists(), None)?
         } else {
@@ -325,7 +329,10 @@ impl Input {
         let column = match self.target {
             Target::Exists(cell) => {
                 return cell
-                    .set((Type::Bool, Value::Bool(!table.data.rows.is_empty())))
+                    .set((
+                        InputType::Native(Type::Bool),
+                        Value::Bool(!table.data.rows.is_empty()),
+                    ))
                     .map_err(|_| "repeated EXISTS input".into());
             }
             Target::Scalar(cell) => {
@@ -347,9 +354,11 @@ impl Input {
                     .flatten()
                     .next()
                     .unwrap_or(Value::Null);
-                let ty = *ty;
+                let input = signature
+                    .filter(|s| s.runtime() == *ty)
+                    .unwrap_or(InputType::Native(*ty));
                 return cell
-                    .set((ty, coerce(value, ty)?))
+                    .set((input, coerce(value, *ty)?))
                     .map_err(|_| "repeated scalar input".into());
             }
             Target::Membership(column) => column,
@@ -446,6 +455,7 @@ impl Parser {
     }
 
     pub(crate) fn scalar_input(&mut self, depth: u8, exists: bool) -> Result<Expr> {
+        self.has_query_input = true;
         let query = self.nested_input(depth)?;
         let cell = Scalar::default();
         let target = if exists {
@@ -464,7 +474,7 @@ impl Parser {
     }
 
     pub(crate) fn membership(&mut self, probe: Expr, depth: u8) -> Result<Expr> {
-        self.has_membership = true;
+        self.has_query_input = true;
         let negated = self.keyword("not");
         self.require("in")?;
         let list = self.eat(Token::LBracket);

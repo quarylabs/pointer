@@ -564,6 +564,9 @@ fn nullif_reuses_returning_only_for_matching_literal_types() {
         ("1.0", "3.0", "3::double"),
         ("-1.0", "3.0", "30.0"),
         ("1.00", "3.00", "3.0"),
+        ("(select 1.0)", "3.0", "3::double"),
+        ("(select 1.00)", "3.00", "3.0"),
+        ("(select 1::double)", "3::double", "3.0"),
         ("1.0::double", "3::double", "3.0"),
         ("1.0::double", "3e0", "3.0 + 2"),
         ("1.0", "3.0", "3.0 + NULL"),
@@ -868,6 +871,9 @@ fn membership_binds_before_replacing_an_insert() {
         "values (true) returning (select true)",
         "values ((select true, false)) returning b",
         "select (select missing) returning b",
+        "select * from (select (select missing)) s returning b",
+        "(select (select missing)) returning b",
+        "select * from (select (select true, false)) s",
         "values (true) returning b in (?, false)",
     ] {
         assert!(

@@ -52,7 +52,7 @@ struct Catalog {
 struct Parser {
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
-    has_membership: bool,
+    has_query_input: bool,
     query_depth: u8,
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
@@ -556,7 +556,7 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
+            Self::Scalar(cell) => cell.get().expect("materialized subquery").0.runtime(),
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Decimal(..) => Type::Double,

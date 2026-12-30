@@ -504,7 +504,7 @@ impl SourceParameters {
     fn infer(&mut self, expr: &Expr) -> Option<Type> {
         Some(match expr {
             Expr::Parameter(_) => return None,
-            Expr::Scalar(cell) => cell.get()?.0,
+            Expr::Scalar(cell) => cell.get()?.0.runtime(),
             Expr::In(predicate) => predicate.infer_parameters(self)?,
             Expr::Cast(inner, ty) => {
                 if let Expr::Parameter(slot) = inner.as_ref() {
@@ -1497,7 +1497,7 @@ impl Parser {
             };
             let query = self.query(0)?;
             if let Some(params) = &mut self.parameters {
-                params.source_membership = self.has_membership || !query.inputs.is_empty();
+                params.source_membership = self.has_query_input;
                 params.source_reads_threads = self.current_threads.is_some();
             }
             let conflict = self.conflict_clause()?;
