@@ -106,7 +106,7 @@ fn add_average(state: &mut Value, value: Value) -> Result<()> {
     *state = if *state == Value::Null {
         value
     } else {
-        state.clone().binary(&Token::Plus, value)?
+        state.binary(&Token::Plus, &value)?
     };
     Ok(())
 }
