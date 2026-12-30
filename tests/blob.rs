@@ -2,6 +2,18 @@ use Value::{BigInt, Blob, Int, Null, Text};
 use pointer::{Session, Value};
 
 #[test]
+fn constant_binary_conditions_skip_dead_scalar_results() {
+    let rows = Session::default()
+        .execute_one(
+            r"select case when blob 'a'='\x61' then 1 else (select 1 from range(2)) end,
+                     case '\x61' when blob 'a' then 2 else (select 1 from range(2)) end",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1), Int(2)]]);
+}
+
+#[test]
 fn binary_session_variables_preserve_bytes_and_bind_lengths() {
     let mut db = Session::default();
     db.execute(r"set variable payload = bytea '\x80\xff'; set variable n = octet_length(getvariable('payload'))").unwrap();
