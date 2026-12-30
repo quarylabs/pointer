@@ -10,6 +10,7 @@ fn explain_binds_integer_scans_without_generating_rows() {
     let mut db = Session::default();
     db.execute_one("set variable stop = 1000000").unwrap();
     for (query, estimate) in [
+        ("from range(1::tinyint, 8::smallint, 2::tinyint)", "~4 rows"),
         ("from range(-1)", "~0 rows"),
         ("from generate_series(0)", "~1 row"),
         ("from range(1, 5, 2)", "~2 rows"),
@@ -79,6 +80,17 @@ fn explain_does_not_drop_unsupported_operators_or_invalid_bindings() {
             "{query}"
         );
     }
+}
+
+#[test]
+fn described_defaults_preserve_integer_casts_before_folding() {
+    let mut db = Session::default();
+    db.execute_one("create table a(i bigint default 2147483647::bigint + 1)")
+        .unwrap();
+    let default = &db.execute_one("describe a").unwrap().rows[0][4];
+    assert_eq!(*default, text("(CAST(2147483647 AS BIGINT) + 1)"));
+    db.execute_one(&format!("create table b(i bigint default {default})"))
+        .unwrap();
 }
 
 #[test]

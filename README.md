@@ -19,7 +19,8 @@ Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The librar
 
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
-casts and row executor are Rust. Tables support INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
+casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
+INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
@@ -115,6 +116,14 @@ additional functions accept DISTINCT.
 
 Range and generate_series values and counts use BIGINT. Integer and boolean
 sums use checked HUGEINT. Floating sums and all products use DOUBLE.
+
+Integer literals start at INT and widen as needed. In integer arithmetic a
+literal that fits a TINYINT or SMALLINT operand adopts its width, unlike
+an explicit INT cast. CASE, COALESCE and VALUES also distinguish fitting
+literals from typed integers during type inference. In VALUES a leading
+integer literal resolves to INT before later rows are considered. BOOLEAN-to-integer
+and integer-to-BOOLEAN casts are not supported. Integer arithmetic checks overflow
+at the wider operand width; integer comparisons and grouping stay exact.
 
 Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking

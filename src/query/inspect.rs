@@ -63,7 +63,7 @@ impl Query {
             [Item::QualifiedStar(name)] if source.first.qualifier() == Some(name) => (),
             _ => return Err(unsupported.into()),
         }
-        let Relation::Range(kind, args) = source.first.relation else {
+        let Relation::Range(kind, args, _) = source.first.relation else {
             return Err(unsupported.into());
         };
         let scan = RangeScan::bind(kind, args)?;
@@ -209,6 +209,8 @@ impl Type {
     fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Bool => "BOOLEAN",
+            Self::TinyInt => "TINYINT",
+            Self::SmallInt => "SMALLINT",
             Self::Int => "INTEGER",
             Self::BigInt => "BIGINT",
             Self::HugeInt => "HUGEINT",
