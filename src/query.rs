@@ -791,6 +791,10 @@ impl Source {
         let Relation::Derived(query) = &self.relation else {
             return None;
         };
+        // Expansion can shift every following derived alias.
+        if query.preserve_names {
+            return None;
+        }
         let value = match query.terms.as_slice() {
             [Term::Select { items, .. }] => {
                 let mut found = None;

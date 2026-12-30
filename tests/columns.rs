@@ -274,3 +274,9 @@ fn table_copy_preserves_the_suffixed_columns_spelling() {
         db.execute_one("drop table u").unwrap();
     }
 }
+
+#[test]
+fn expanded_positions_do_not_fold_away_matching_scalar_inputs() {
+    let out = Session::default().execute_one("select (select 42) from (select columns(*),0 from (select 1 a,2 b)) t(x,y,z) where y=2").unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(42)]]);
+}
