@@ -234,6 +234,7 @@ impl Expr {
     fn resolves_for_insert(&self, contextual: bool) -> bool {
         match self {
             Self::Parameter(_) => contextual,
+            Self::Scalar(cell) => cell.get().is_some() && self.ty(&[]) != Type::Null,
             Self::Literal(_) | Self::Column(..) | Self::Threads(_) => true,
             Self::Cast(arg, _) | Self::Not(arg) => arg.resolves_for_insert(true),
             Self::Neg(arg) | Self::Abs(arg) | Self::IsNull(arg, _) => {

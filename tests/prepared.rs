@@ -194,6 +194,8 @@ fn invalid_insert_targets_preserve_the_original_returning_binding() {
         "t(i,j) select $1::int + $1::int",
         "t(i,j) select nullif(2,?)",
         "t(i,j) select ? in (select 1)",
+        "t(i,j) select (select 1) where ?::boolean",
+        "t(i,j) select (select ?::int)",
         "t(i,j) select ?=1",
         "t(i) values (?) on conflict do nothing",
         "t(i) values (?) on conflict (i) do nothing",
@@ -301,7 +303,7 @@ fn unresolved_select_width_and_returning_conversion_wait_for_execute() {
         "wrong insert width"
     );
     assert!(db.execute_one("execute q(3)").is_err());
-    for expr in ["? + 1", "nullif(?, 2)", "? is null"] {
+    for expr in ["? + 1", "nullif(?, 2)", "? is null", "(select ?)"] {
         db.execute_one(&format!("prepare p as insert into t select {expr}"))
             .unwrap();
         assert_eq!(
