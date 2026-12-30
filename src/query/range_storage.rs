@@ -111,7 +111,7 @@ impl Catalog {
         }
         let qualifier = from.first.qualifier().map(str::to_owned);
         let (column, batch) = match &mut from.first.relation {
-            Relation::Range(kind, args) => {
+            Relation::Range(kind, args, _) => {
                 let (start, step, len) = range_bounds(*kind, args)?;
                 if len <= MAX_PRODUCT_ROWS as i128 {
                     return Ok(None);
