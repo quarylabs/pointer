@@ -152,3 +152,18 @@ fn alias_preserves_literal_coercion() {
             .is_err()
     );
 }
+
+#[test]
+fn aliased_integer_literals_adopt_the_operand_width() {
+    let mut db = Session::default();
+    assert!(
+        db.execute_one("select 1 as x, 127::tinyint+alias.x as y")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select 1::int as x, 127::tinyint+alias.x as y")
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(128)]]
+    );
+}

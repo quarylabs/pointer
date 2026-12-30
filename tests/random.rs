@@ -155,3 +155,32 @@ fn case_streams_follow_when_then_else_order() {
         ]
     );
 }
+
+#[test]
+fn negation_skips_volatile_folding_but_widens_constant_minima() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.42)").unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select -random(), -abs(random()), -((-64)::tinyint + (-64)::tinyint) from range(2)"
+        )
+        .unwrap()
+        .rows,
+        [
+            vec![
+                Real(-0.747204143391125),
+                Real(-0.44176862017860546),
+                SmallInt(128)
+            ],
+            vec![
+                Real(-0.6736244023239688),
+                Real(-0.329703331670152),
+                SmallInt(128)
+            ],
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.18256470778688086)]]
+    );
+}
