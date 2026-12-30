@@ -233,6 +233,9 @@ impl Select {
     }
 
     pub(super) fn slots_match(&self, allowed: crate::SlotCheck<'_>) -> bool {
+        if self.limit == 0 && !matches!(allowed.usage, crate::SlotUsage::Bound) {
+            return true;
+        }
         let local = Some(crate::SlotCheck {
             accept: &|i| i < self.width || (allowed.accept)(i - self.width),
             usage: allowed.usage,

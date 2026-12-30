@@ -576,3 +576,26 @@ fn empty_correlated_membership_binds_without_running_dead_inputs() {
         assert_eq!(db.execute_one(&sql).unwrap_err(), message, "{sql}");
     }
 }
+
+#[test]
+fn empty_membership_binds_but_does_not_evaluate_qualify_aliases() {
+    let mut db = Session::default();
+    let sql = |rhs: &str| {
+        format!(
+            "select cast(s as int) j, row_number() over(order by i) r
+         from (values (1,'1'), (2,'bad')) t(i,s)
+         qualify exists(select 1 where 1 in ({rhs}))"
+        )
+    };
+    for rhs in ["select j limit 0", "select 1 where j=1 limit 0"] {
+        assert!(db.execute_one(&sql(rhs)).unwrap().rows.is_empty());
+    }
+    assert_eq!(
+        db.execute_one(&sql("select j")).unwrap_err(),
+        "invalid numeric cast"
+    );
+    assert_eq!(
+        db.execute_one(&sql("select r limit 0")).unwrap_err(),
+        "correlated columns in window functions not supported"
+    );
+}
