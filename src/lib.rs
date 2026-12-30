@@ -426,10 +426,38 @@ impl Expr {
     ) -> Result<()> {
         match self {
             Self::Exists(cell) => {
-                *self = cell
-                    .get()
-                    .ok_or("unresolved EXISTS")?
-                    .bind(names, columns, offset)?;
+                let prepared = cell.get().ok_or("unresolved EXISTS")?;
+                if aliases.is_empty() {
+                    *self = prepared.bind(names, columns, offset)?;
+                    return Ok(());
+                }
+                let mut scope = names.to_vec();
+                for alias in aliases.iter() {
+                    let mut binding = Binding::new(
+                        Some("alias".into()),
+                        alias.name.clone(),
+                        input_width + alias.slot,
+                    );
+                    if names
+                        .iter()
+                        .any(|n| n.visible.is_some() && n.name == alias.name)
+                    {
+                        binding.visible = None;
+                    }
+                    scope.push(binding);
+                }
+                *self = prepared.bind(&scope, columns, offset)?;
+                for alias in aliases {
+                    let slot = offset + input_width + alias.slot;
+                    if !self.slots_match(Some(&|i| i != slot)) {
+                        if alias.window {
+                            return Err(
+                                "correlated columns in window functions not supported".into()
+                            );
+                        }
+                        alias.used = true;
+                    }
+                }
             }
             Self::Scalar(cell) if cell.get().is_none() => {
                 return Err("unresolved scalar subquery".into());

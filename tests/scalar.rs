@@ -384,6 +384,26 @@ fn exists_preserves_outer_duplicates_but_not_inner_multiplicity() {
 }
 
 #[test]
+fn qualify_exists_resolves_expression_aliases_after_source_columns() {
+    let mut db = Session::default();
+    let sql = "select i+1 j,row_number() over(order by i) r from range(3) t(i)
+               qualify exists(select 1 where j=2)";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(2), Int(2)]]);
+    assert!(db.execute_one(&sql.replace("j=2", "r=2")).is_err());
+    let shadow = sql.replace("select 1 where", "select 1 from (values(2)) v(j) where");
+    assert_eq!(db.execute_one(&shadow).unwrap().rows.len(), 3);
+    assert_eq!(
+        db.execute_one(&shadow.replace("j=2", "alias.j=2"))
+            .unwrap()
+            .rows,
+        [[BigInt(2), Int(2)]]
+    );
+    let nested = "select i+1 j from range(3) t(i) qualify row_number() over(order by i)>0
+                  and exists(select 1 where exists(select 1 where j=2))";
+    assert_eq!(db.execute_one(nested).unwrap().rows, [[BigInt(2)]]);
+}
+
+#[test]
 fn exists_keeps_window_and_source_slots_separate() {
     let mut db = Session::default();
     let rows = db

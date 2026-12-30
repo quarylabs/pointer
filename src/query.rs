@@ -19,6 +19,7 @@ pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
     pub(super) used: bool,
+    pub(super) window: bool,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -2448,6 +2449,7 @@ impl Catalog {
                     slot: exprs.len(),
                     name: alias.clone(),
                     used: false,
+                    window: matches!(item, Item::Window(..)),
                 });
             }
             match item {
