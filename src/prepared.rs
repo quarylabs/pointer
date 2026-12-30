@@ -58,8 +58,16 @@ pub(super) enum InputType {
 }
 
 impl InputType {
+    pub(super) fn runtime(self) -> Type {
+        match self {
+            Self::Native(ty) => ty,
+            Self::Decimal(..) => Type::Double,
+        }
+    }
+
     pub(super) fn of(expr: &Expr, runtime: Type) -> Self {
         match expr {
+            Expr::Scalar(cell) => cell.get().map_or(Self::Native(runtime), |v| v.0),
             Expr::Decimal(_, width, scale) => Self::Decimal(*width, *scale),
             Expr::Literal(value) => Self::Native(value.ty()),
             Expr::Cast(_, ty) => Self::Native(*ty),
@@ -172,7 +180,13 @@ impl Template {
         };
         let command = parser.sql_command()?;
         parser.expect(Token::EOF)?;
-        Ok((command, parser.parameters.unwrap()))
+        if !parser.inputs.is_empty() {
+            parser.bind_error = Some("subqueries require a query or mutation");
+        }
+        Ok((
+            parser.bind_error.map_or(command, Command::BindError),
+            parser.parameters.unwrap(),
+        ))
     }
 }
 
@@ -270,6 +284,10 @@ impl Parser {
             let (command, params) = template.instantiate()?;
             let mut result_types = None;
             let returning = match command {
+                Command::BindError(message) => {
+                    self.bind_error = Some(message);
+                    None
+                }
                 Command::Sql(
                     SqlAction::Statement(Statement::Insert(
                         table,

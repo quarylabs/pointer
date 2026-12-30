@@ -50,8 +50,9 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
-    has_membership: bool,
+    has_query_input: bool,
     query_depth: u8,
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
@@ -107,6 +108,11 @@ impl Parser {
             Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
+        } else if self.function("exists") {
+            self.scalar_input(depth, true)?
+        } else if self.peek() == &Token::LParen && self.starts_query(1) {
+            self.tokens.next();
+            self.scalar_input(depth, false)?
         } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.display_parenthesized(start - 1);
@@ -336,6 +342,7 @@ enum Expr {
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
+    Scalar(membership::Scalar),
     Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
@@ -392,6 +399,16 @@ impl Expr {
         Ok(Self::Literal(value))
     }
 
+    fn widened_negation(value: &Value) -> Option<Type> {
+        match value {
+            Value::TinyInt(i8::MIN) => Some(Type::SmallInt),
+            Value::SmallInt(i16::MIN) => Some(Type::Int),
+            Value::Int(i32::MIN) => Some(Type::BigInt),
+            Value::BigInt(i64::MIN) => Some(Type::HugeInt),
+            _ => None,
+        }
+    }
+
     fn depends_only_on(&self, slot: Option<usize>) -> bool {
         match self {
             Self::Case(case) => case.depends_only_on(slot),
@@ -401,6 +418,8 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => Some(*i) == slot,
+            // Scalars are independent of the group key but not foldable constants.
+            Self::Scalar(_) => slot.is_some(),
             Self::Variable(_)
             | Self::Parameter(_)
             | Self::Literal(_)
@@ -429,6 +448,9 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::Scalar(cell) if cell.get().is_none() => {
+                return Err("unresolved scalar subquery".into());
+            }
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -477,14 +499,8 @@ impl Expr {
                 // Only a constant minimum can change the result width at bind time.
                 if x.depends_only_on(None)
                     && let Ok(value) = x.eval(&[])
+                    && let Some(wider) = Self::widened_negation(&value)
                 {
-                    let wider = match value {
-                        Value::TinyInt(i8::MIN) => Type::SmallInt,
-                        Value::SmallInt(i16::MIN) => Type::Int,
-                        Value::Int(i32::MIN) => Type::BigInt,
-                        Value::BigInt(i64::MIN) => Type::HugeInt,
-                        _ => return Ok(()),
-                    };
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }
@@ -557,6 +573,7 @@ impl Expr {
             Self::Literal(v) => v.ty(),
             Self::Threads(_) if metadata => Type::BigInt,
             Self::Threads(_) => Type::Int,
+            Self::Scalar(cell) => cell.get().expect("materialized subquery").0.runtime(),
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Decimal(..) => Type::Double,
@@ -739,6 +756,7 @@ impl Expr {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
+            Self::Scalar(cell) => Ok(cell.get().ok_or("unresolved scalar subquery")?.1.clone()),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Variable(slot) | Self::Parameter(slot) => {
@@ -833,12 +851,12 @@ impl Session {
             }
             let stmt = parser.command()?;
             if !parser.inputs.is_empty() {
-                return Err("IN subqueries require a query or mutation".into());
+                return Err("subqueries require a query or mutation".into());
             }
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }
-            results.push(stmt);
+            results.push(parser.bind_error.take().map_or(stmt, Command::BindError));
         }
         Ok(results)
     }
