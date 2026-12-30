@@ -1688,10 +1688,10 @@ impl Parser {
         let mut sources = vec![];
         if self.keyword("from") {
             loop {
-                let first = self.source(depth)?;
+                let first = self.source(depth, !sources.is_empty())?;
                 let mut joins = vec![];
                 while let Some(kind) = self.join_kind()? {
-                    let right = self.source(depth)?;
+                    let right = self.source(depth, true)?;
                     let condition = self.join_condition(kind)?;
                     joins.push((kind, right, condition));
                 }
@@ -1703,7 +1703,7 @@ impl Parser {
         }
         Ok(sources)
     }
-    fn source(&mut self, depth: u8) -> Result<Source> {
+    fn source(&mut self, depth: u8, has_left: bool) -> Result<Source> {
         if (self.at_keyword(1, "range") || self.at_keyword(1, "generate_series"))
             && matches!(self.tokens.as_slice().get(2), Some(Token::LParen))
         {
@@ -1713,7 +1713,7 @@ impl Parser {
         let relation = if lateral || self.eat(Token::LParen) {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
-            if lateral {
+            if lateral && has_left {
                 Relation::Lateral(q)
             } else {
                 Relation::Derived(q)
