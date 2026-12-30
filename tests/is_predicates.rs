@@ -1,6 +1,18 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn constant_truth_tests_skip_unused_scalars() {
+    let out = Session::default()
+        .execute_one(
+            "select case when 0::tinyint is true then (select 1 union all select 2) else 3 end,
+                    case when 1::smallint is distinct from 1 then (select 1 union all select 2) else 4 end,
+                    (select -1::tinyint) is true",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(3), Int(4), Bool(true)]]);
+}
+
+#[test]
 fn qualify_binds_alias_and_window_inside_is_predicates() {
     let out = Session::default()
         .execute_one(
