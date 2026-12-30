@@ -730,7 +730,7 @@ pub(crate) enum Prepared {
 #[derive(Clone)]
 pub(crate) struct Probe {
     rows: Arc<Vec<crate::Row>>,
-    remaining: Arc<AtomicUsize>,
+    remaining: Option<Arc<AtomicUsize>>,
     width: usize,
     filter: Option<Expr>,
     projection: Vec<Expr>,
@@ -835,6 +835,9 @@ impl Prepared {
             unreachable!()
         };
         super::validate_star_sources(&items, &sources)?;
+        // A scalar SELECT without FROM evaluates directly on the target row.
+        let remaining = (kind == Kind::Exists || !sources.is_empty())
+            .then(|| Arc::new(AtomicUsize::new(super::MAX_PRODUCT_ROWS)));
         let super::Input {
             names,
             columns,
@@ -871,7 +874,7 @@ impl Prepared {
         let width = columns.len();
         let mut probe = Probe {
             rows: Arc::default(),
-            remaining: Arc::new(AtomicUsize::new(super::MAX_PRODUCT_ROWS)),
+            remaining,
             width,
             filter,
             projection,
@@ -1073,9 +1076,11 @@ impl Probe {
         let mut joined = Vec::new();
         for inner in self.rows.iter() {
             // Bound actual comparisons across outer rows and clones of this probe.
-            self.remaining
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .map_err(|_| "cross product limit")?;
+            if let Some(remaining) = &self.remaining {
+                remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .map_err(|_| "cross product limit")?;
+            }
             let row = if self.width == 0 {
                 outer
             } else {
