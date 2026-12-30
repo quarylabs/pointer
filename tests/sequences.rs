@@ -521,3 +521,22 @@ fn invalid_set_pagination_does_not_cancel_earlier_commit() {
         scalar(&mut peer, "select count(*) from t", 1);
     }
 }
+
+#[test]
+fn narrow_negation_does_not_consume_sequences_while_binding() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let result = s
+        .execute_one("select -nextval('s')::tinyint, currval('s')")
+        .unwrap();
+    assert_eq!(result.rows, [vec![pointer::Value::TinyInt(-1), BigInt(1)]]);
+    s.execute(
+        "select -nextval('s')::smallint limit 0;
+               create table t(i tinyint default -nextval('s')::tinyint)",
+    )
+    .unwrap();
+    scalar(&mut s, "select currval('s')", 1);
+    s.execute("insert into t values (default)").unwrap();
+    let result = s.execute_one("select i, currval('s') from t").unwrap();
+    assert_eq!(result.rows, [vec![pointer::Value::TinyInt(-2), BigInt(2)]]);
+}
