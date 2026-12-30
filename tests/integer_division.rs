@@ -171,3 +171,24 @@ fn scalar_subqueries_are_independent_of_aggregate_input_rows() {
             .is_err()
     );
 }
+
+#[test]
+fn constant_branches_use_the_statement_division_mode() {
+    let mut db = Session::default();
+    let result = db
+        .execute(
+            "select case when 4/2=2 then 7 else (select i from range(2) t(i)) end;
+        set integer_division=true;
+        select if(3/2=1, 7, (select i from range(2) t(i)));
+        reset integer_division;
+        select case 3/2 when 1 then (select i from range(2) t(i)) else 7 end",
+        )
+        .unwrap();
+    for i in [0, 2, 4] {
+        assert_eq!(result[i].rows, [vec![BigInt(7)]]);
+    }
+    assert!(
+        db.execute_one("select if(3/2=1, 7, (select i from range(2) t(i)))")
+            .is_err()
+    );
+}

@@ -3,6 +3,7 @@ use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    BindDivision(Vec<super::Token>),
     BindError(&'static str),
     Prepared(super::prepared::Action),
     Begin,
@@ -32,7 +33,18 @@ impl Parser {
         } else if self.keyword("rollback") {
             Command::Rollback
         } else {
-            return self.sql_command();
+            // Validate the batch up front, but fold constant branches only with
+            // the division mode in effect when this statement runs.
+            let tokens = self.tokens.as_slice();
+            let len = tokens
+                .iter()
+                .take_while(|t| **t != super::Token::SemiColon)
+                .count();
+            let deferred = tokens[..len]
+                .contains(&super::Token::Div)
+                .then(|| tokens[..len].to_vec());
+            let command = self.sql_command()?;
+            return Ok(deferred.map_or(command, Command::BindDivision));
         };
         self.keyword("transaction");
         Ok(command)
@@ -117,6 +129,18 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::BindDivision(tokens) => {
+                let mut parser = Parser {
+                    tokens: tokens.into_iter(),
+                    prepared_division: Some(matches!(
+                        self.division_mode(),
+                        super::variables::DivisionMode::Integer
+                    )),
+                    ..Default::default()
+                };
+                let command = parser.sql_command().inspect_err(|_| self.abort())?;
+                return self.run(parser.bind_error.map_or(command, Command::BindError));
+            }
             Command::Checkpoint => {
                 if self.transaction.is_some() {
                     self.abort();
