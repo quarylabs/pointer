@@ -282,22 +282,34 @@ impl StoredTable {
         Ok(projection.result)
     }
 
+    // Compact appends need version capacity but no materialized row capacity.
+    pub(super) fn extend_run_ids(&mut self, len: usize) -> Result<()> {
+        let end = self
+            .next_id
+            .checked_add(len as u64)
+            .ok_or("row ID overflow")?;
+        if let Some(versions) = self.versions.get_mut() {
+            versions
+                .try_reserve(len)
+                .map_err(|_| "not enough memory for row versions")?;
+            versions.extend((self.next_id..end).map(|id| (id, 0)));
+        }
+        self.next_id = end;
+        Ok(())
+    }
+
     // Until the first edit, row IDs are dense and all revisions are zero.
     fn versions(&self) -> &[(u64, u64)] {
         self.versions
             .get_or_init(|| (0..self.next_id).map(|id| (id, 0)).collect())
     }
 
-    pub(super) fn extend_ids(&mut self, len: usize) {
-        let end = self.next_id + len as u64;
+    pub(super) fn append(&mut self, rows: Vec<crate::Row>) {
+        let end = self.next_id + rows.len() as u64;
         if let Some(versions) = self.versions.get_mut() {
             versions.extend((self.next_id..end).map(|id| (id, 0)));
         }
         self.next_id = end;
-    }
-
-    pub(super) fn append(&mut self, rows: Vec<crate::Row>) {
-        self.extend_ids(rows.len());
         if self.table.data.rows.is_empty() {
             self.table.data.rows = rows;
         } else {
@@ -323,8 +335,7 @@ impl StoredTable {
             && self.int_pages().is_some()
             && (local.dense() || local.versions().starts_with(base.versions()))
         {
-            self.merge_runs(base, local);
-            return Ok(());
+            return self.merge_runs(base, local);
         }
         self.expand(0)?;
         let mut deleted = vec![];

@@ -111,6 +111,7 @@ impl StoredTable {
         }
         let size = super::storage::page_rows(offsets.len());
         let base = self.len();
+        self.extend_run_ids(len as usize)?;
         let pages = self.pages_mut();
         for i in (0..len as usize).step_by(size) {
             let x = start + i as i128 * step;
@@ -121,14 +122,14 @@ impl StoredTable {
                 end: base + (i + size).min(len as usize),
             });
         }
-        self.extend_ids(len as usize);
         Ok(())
     }
 
     // With the snapshot IDs and revisions intact, the remaining pages are pure appends.
-    pub(super) fn merge_runs(&mut self, base: &Self, local: &Self) {
+    pub(super) fn merge_runs(&mut self, base: &Self, local: &Self) -> Result<()> {
         let pages = local.int_pages().unwrap();
         let mut start = self.len();
+        self.extend_run_ids(local.len() - base.len())?;
         let tail = &pages[pages.partition_point(|p| p.end <= base.len())..];
         for page in tail {
             let end = start + (page.end - page.start);
@@ -139,7 +140,7 @@ impl StoredTable {
             });
             start = end;
         }
-        self.extend_ids(local.len() - base.len());
+        Ok(())
     }
 
     pub(super) fn drop_int_column(&mut self, slot: usize) {
