@@ -2,11 +2,40 @@ use Value::{BigInt, Blob, Int, Null, Text};
 use pointer::{Session, Value};
 
 #[test]
+fn constant_binary_conditions_skip_dead_scalar_results() {
+    let rows = Session::default()
+        .execute_one(
+            r"select case when blob 'a'='\x61' then 1 else (select 1 from range(2)) end,
+                     case '\x61' when blob 'a' then 2 else (select 1 from range(2)) end",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1), Int(2)]]);
+}
+
+#[test]
 fn binary_session_variables_preserve_bytes_and_bind_lengths() {
     let mut db = Session::default();
     db.execute(r"set variable payload = bytea '\x80\xff'; set variable n = octet_length(getvariable('payload'))").unwrap();
     let out = db.execute_one("select distinct getvariable('payload'), getvariable('n') from range(octet_length(getvariable('payload')))").unwrap();
     assert_eq!(out.rows, [vec![Blob(vec![128, 255].into()), BigInt(2)]]);
+}
+
+#[test]
+fn typeof_binds_scalar_inputs_without_requiring_one_row() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one("select typeof((select blob 'a' from range(2)))")
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Text("BLOB".into())]]);
+    for sql in [
+        "select typeof((select missing from range(2)))",
+        "select typeof((select 1,2))",
+        "select octet_length((select blob 'a' from range(2)))",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
 }
 
 #[test]
@@ -272,14 +301,20 @@ fn self_insert_uses_maximum_byte_length_before_append() {
     let mut db = Session::default();
     db.execute(r"create table t(b bytea); insert into t values (''), ('\x80')")
         .unwrap();
-    for _ in 0..3 {
-        db.execute_one("insert into t select b||b from t cross join (select max(octet_length(b)) as n from t) m where octet_length(b)=m.n").unwrap();
+    for source in [
+        "t cross join (select max(octet_length(b)) as n from t) m where octet_length(b)=m.n",
+        "t where octet_length(b)=(select max(octet_length(b)) from t)",
+    ] {
+        for _ in 0..3 {
+            db.execute_one(&format!("insert into t select b||b from {source}"))
+                .unwrap();
+        }
     }
     let rows = db
         .execute_one("select octet_length(b) from t order by 1")
         .unwrap()
         .rows;
-    assert_eq!(rows, [0, 1, 2, 4, 8].map(|n| vec![BigInt(n)]));
+    assert_eq!(rows, [0, 1, 2, 4, 8, 16, 32, 64].map(|n| vec![BigInt(n)]));
 }
 
 #[test]

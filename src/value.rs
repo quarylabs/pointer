@@ -340,7 +340,12 @@ impl Value {
             });
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = self.compare_sql(r)?;
+            // Constant CASE tests can run before binding inserts BLOB casts.
+            let ord = match (self, r) {
+                (Self::Blob(bytes), Self::Text(s)) => bytes.cmp(&super::blob::parse(s)?),
+                (Self::Text(s), Self::Blob(bytes)) => super::blob::parse(s)?.cmp(bytes),
+                _ => self.compare_sql(r)?,
+            };
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),

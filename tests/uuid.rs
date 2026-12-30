@@ -272,3 +272,17 @@ fn uuid_equality_accepts_bytes_but_ordering_requires_explicit_casts() {
             .is_err()
     );
 }
+
+#[test]
+fn constant_uuid_try_cast_skips_unused_scalar_results() {
+    assert_eq!(
+        Session::default()
+            .execute_one(
+                "select case when try_cast('bad' as uuid) is null then 1
+             else (select 1 union all select 2) end"
+            )
+            .unwrap()
+            .rows,
+        [vec![Int(1)]]
+    );
+}
