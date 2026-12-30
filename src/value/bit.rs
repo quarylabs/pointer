@@ -56,6 +56,8 @@ impl BitString {
         let digits = match value {
             Value::Text(s) => return Self::parse(s),
             Value::Bool(b) => format!("{:08b}", u8::from(b)),
+            Value::TinyInt(n) => format!("{n:08b}"),
+            Value::SmallInt(n) => format!("{n:016b}"),
             Value::Int(n) => format!("{n:032b}"),
             Value::BigInt(n) => format!("{n:064b}"),
             Value::HugeInt(n) => format!("{n:0128b}"),
@@ -77,6 +79,8 @@ impl BitString {
         // Zero-extend first, then reinterpret the destination width's sign bit.
         Ok(match ty {
             Type::Bool => Value::Bool(self.word(8, "UINT8")? != 0),
+            Type::TinyInt => Value::TinyInt(self.word(8, "INT8")? as i8),
+            Type::SmallInt => Value::SmallInt(self.word(16, "INT16")? as i16),
             Type::Int => Value::Int(self.word(32, "INT32")? as i32),
             Type::BigInt => Value::BigInt(self.word(64, "INT64")? as i64),
             Type::HugeInt => Value::HugeInt(self.word(128, "INT128")? as i128),
@@ -99,9 +103,12 @@ mod tests {
         }
         // The final pre-BIT variants retain their names and numeric tags.
         assert_eq!(rmp_serde::to_vec(&Type::TextList).unwrap(), b"\xa8TextList");
-        assert_eq!(rmp_serde::from_slice::<Type>(&[9]).unwrap(), Type::TextList);
         assert_eq!(
-            rmp_serde::from_slice::<Value>(&[0x81, 8, 0x90]).unwrap(),
+            rmp_serde::from_slice::<Type>(&[11]).unwrap(),
+            Type::TextList
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<Value>(&[0x81, 10, 0x90]).unwrap(),
             Value::TextList(vec![])
         );
     }

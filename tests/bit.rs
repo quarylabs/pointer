@@ -27,8 +27,26 @@ fn numeric_bits_reinterpret_at_the_destination_width() {
             Null
         ]]
     );
+    let row = db
+        .execute_one(
+            "select (-1)::tinyint::bit::varchar, (-2)::smallint::bit::varchar,
+        '11111111'::bit::tinyint, '11111111'::bit::smallint, 'x8000'::bit::smallint",
+        )
+        .unwrap();
+    assert_eq!(
+        row.rows,
+        [vec![
+            Text("11111111".into()),
+            Text("1111111111111110".into()),
+            TinyInt(-1),
+            SmallInt(255),
+            SmallInt(-32768)
+        ]]
+    );
     for (ty, width) in [
         ("bool", 8),
+        ("tinyint", 8),
+        ("smallint", 16),
         ("int", 32),
         ("bigint", 64),
         ("hugeint", 128),
