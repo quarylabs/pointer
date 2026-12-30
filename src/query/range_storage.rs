@@ -221,7 +221,7 @@ impl Catalog {
         let Some((Item::Star, source)) = q.range_projection() else {
             return Ok(None);
         };
-        let Relation::Range(kind, args) = &mut source.relation else {
+        let Relation::Range(kind, args, _) = &mut source.relation else {
             return Ok(None);
         };
         let (start, step, len) = range_bounds(*kind, args)?;
@@ -252,7 +252,7 @@ impl Catalog {
         };
         let qualifier = source.qualifier().map(str::to_owned);
         let (column, batch) = match &mut source.relation {
-            Relation::Range(kind, args) => {
+            Relation::Range(kind, args, _) => {
                 let (start, step, len) = range_bounds(*kind, args)?;
                 if len <= MAX_PRODUCT_ROWS as i128 {
                     return Ok(None);
