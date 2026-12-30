@@ -2,6 +2,94 @@ use Value::{BigInt, Blob, Int, Null, Text};
 use pointer::{Session, Value};
 
 #[test]
+fn null_blob_comparisons_distinguish_constants_from_scanned_rows() {
+    let mut db = Session::default();
+    db.execute("create table t(b blob); insert into t values (null)")
+        .unwrap();
+    for source in [
+        "t",
+        "(select b from t limit 1) u",
+        "(values (null::blob), (null::blob)) v(b)",
+    ] {
+        for predicate in [
+            r"b = '\xGG'",
+            r"b < '\xGG'",
+            r"'\xGG' = b",
+            r"case b when '\xGG' then 1 end",
+            r"case '\xGG' when b then 1 end",
+            r"b between '\xGG' and 'z'",
+        ] {
+            let sql = format!("select {predicate} from {source}");
+            assert!(
+                db.execute_one(&sql)
+                    .unwrap_err()
+                    .contains("Invalid hex escape"),
+                "{sql}"
+            );
+        }
+        let sql = format!(r"select b = '\x61', b < '\x62' from {source}");
+        assert!(
+            db.execute_one(&sql)
+                .unwrap()
+                .rows
+                .iter()
+                .all(|row| row == &[Null, Null])
+        );
+    }
+    for sql in [
+        r"select null::blob = '\xGG'",
+        r"select null::blob = '\xGG'::blob",
+        r"select null::blob = '\z'::varchar",
+        r"select b = '\xGG' from (values (null::blob)) v(b)",
+        r"select b < '\xGG' from (select null::blob as b) v",
+        r"select case b when '\xGG' then 1 end from (values(null::blob)) v(b)",
+        r"select null::blob between '\xGG' and 'z'",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Null]], "{sql}");
+    }
+    assert_eq!(
+        db.execute_one(
+            r"select b = '\xGG' from (select null::blob union all select null::blob) v(b)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Null], vec![Null]]
+    );
+    for sql in [
+        r"select '\xGG' = null::blob",
+        r"select '\z'::varchar = null::blob",
+        r"select b=s from (values(null::blob,'\xGG'), (blob 'a','a')) t(b,s)",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .contains("Invalid hex escape"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn binary_comparison_casts_only_run_for_evaluated_results() {
+    let mut db = Session::default();
+    db.execute("create table t(b blob); insert into t values (null)")
+        .unwrap();
+    let rows = db
+        .execute_one(
+            r"select typeof(b = '\xGG'), case when false then b = '\xGG' else true end from t",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Text("BOOLEAN".into()), Value::Bool(true)]]);
+    assert!(
+        db.execute_one(r"select b = '\xGG' from t where false")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
 fn simple_case_checks_binary_ordering_per_arm() {
     let mut db = Session::default();
     for sql in [

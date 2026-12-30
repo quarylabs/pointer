@@ -8,7 +8,7 @@ pub(super) struct Case {
 }
 
 struct Arm {
-    tests: Vec<(Token, Expr)>,
+    tests: Vec<(Token, Expr, bool)>,
     result: Expr,
 }
 
@@ -96,7 +96,7 @@ impl Parser {
                 } else {
                     Token::Eq
                 };
-                tests.push((op, self.expr(0, depth)?));
+                tests.push((op, self.expr(0, depth)?, false));
                 if operand.is_none() || !self.eat(Token::Comma) {
                     break;
                 }
@@ -104,7 +104,7 @@ impl Parser {
             self.require("then")?;
             let mut conditions = tests
                 .iter()
-                .map(|(op, test)| constant_condition(operand.as_ref(), op, test));
+                .map(|(op, test, _)| constant_condition(operand.as_ref(), op, test));
             let unused = done || conditions.clone().all(|x| x == Some(false));
             done |= conditions.any(|x| x == Some(true));
             arms.push(Arm {
@@ -168,7 +168,7 @@ impl Parser {
                 Expr::Case(Box::new(Case {
                     operand: None,
                     arms: vec![Arm {
-                        tests: vec![(Token::Eq, first)],
+                        tests: vec![(Token::Eq, first, false)],
                         result,
                     }],
                     fallback,
@@ -215,7 +215,7 @@ impl Case {
         }
         for arm in &self.arms {
             sql.push_str(" WHEN ");
-            for (i, (op, test)) in arm.tests.iter().enumerate() {
+            for (i, (op, test, _)) in arm.tests.iter().enumerate() {
                 if i != 0 {
                     sql.push_str(", ");
                 }
@@ -234,15 +234,17 @@ impl Case {
         &mut self,
         mut bind: impl FnMut(&mut Expr) -> Result<()>,
         columns: &[Type],
+        names: &[super::Binding],
+        offset: usize,
     ) -> Result<()> {
         if let Some(x) = &mut self.operand {
             bind(x)?;
         }
         for arm in &mut self.arms {
-            for (op, test) in &mut arm.tests {
+            for (op, test, cast_left) in &mut arm.tests {
                 bind(test)?;
                 if let Some(operand) = &self.operand {
-                    operand.check_comparison(op, test, columns)?;
+                    *cast_left = operand.bind_comparison(op, test, columns, names, offset)?;
                 }
             }
             bind(&mut arm.result)?;
@@ -260,15 +262,22 @@ impl Case {
             && self.fallback.depends_only_on(slot)
             && self.arms.iter().all(|a| {
                 a.result.depends_only_on(slot)
-                    && a.tests.iter().all(|(_, x)| x.depends_only_on(slot))
+                    && a.tests.iter().all(|(_, x, _)| x.depends_only_on(slot))
             })
     }
 
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
         let operand = self.operand.as_ref().map(|x| x.eval(row)).transpose()?;
         for arm in &self.arms {
-            for (op, test) in &arm.tests {
+            for (op, test, cast_left) in &arm.tests {
                 let matches = if let Some(value) = &operand {
+                    let bytes;
+                    let value = if *cast_left {
+                        bytes = value.clone().cast(Type::Blob)?;
+                        &bytes
+                    } else {
+                        value
+                    };
                     value.binary(op, &test.eval(row)?)? == Value::Bool(true)
                 } else {
                     test.matches_filter(row, true)?

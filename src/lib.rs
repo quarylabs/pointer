@@ -281,6 +281,7 @@ struct Binding {
     table: Option<String>,
     name: String,
     slot: usize,
+    constant_null: bool,
     // USING keeps the qualified slot, but redirects or hides the bare name and *.
     visible: Option<usize>,
 }
@@ -292,6 +293,7 @@ impl Binding {
             name,
             slot,
             visible: Some(slot),
+            constant_null: false,
         }
     }
 
@@ -404,15 +406,57 @@ impl Expr {
         Ok(())
     }
 
-    fn check_comparison(&self, op: &Token, other: &Self, columns: &[Type]) -> Result<()> {
-        if matches!(op, Token::Lt | Token::LtEq | Token::Gt | Token::GtEq) {
-            if self.ty(columns) == Type::Blob {
-                other.check_blob_ordering(columns)?;
-            } else if other.ty(columns) == Type::Blob {
-                self.check_blob_ordering(columns)?;
-            }
+    fn constant_null(&self, names: &[Binding], offset: usize) -> bool {
+        match self {
+            Self::Literal(Value::Null) => true,
+            Self::Cast(x, _) => x.constant_null(names, offset),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.constant_null(names, offset)),
+            Self::Slot(i) => names
+                .iter()
+                .any(|b| b.slot + offset == *i && b.constant_null),
+            _ => false,
         }
-        Ok(())
+    }
+
+    fn cast_to_blob(&mut self) {
+        let text = std::mem::replace(self, Self::Literal(Value::Null));
+        *self = Self::Cast(Box::new(text), Type::Blob);
+    }
+
+    // A simple CASE shares its left operand, so request its cast per test.
+    fn bind_comparison(
+        &self,
+        op: &Token,
+        other: &mut Self,
+        columns: &[Type],
+        names: &[Binding],
+        offset: usize,
+    ) -> Result<bool> {
+        let ordering = matches!(op, Token::Lt | Token::LtEq | Token::Gt | Token::GtEq);
+        if !ordering && !matches!(op, Token::Eq | Token::Neq) {
+            return Ok(false);
+        }
+        match (self.ty(columns), other.ty(columns)) {
+            (Type::Blob, ty @ (Type::Text | Type::Blob)) => {
+                if ordering {
+                    other.check_blob_ordering(columns)?;
+                }
+                if self.constant_null(names, offset) {
+                    *other = Self::Literal(Value::Null);
+                } else if ty == Type::Text {
+                    other.cast_to_blob();
+                }
+            }
+            (Type::Text, Type::Blob) => {
+                if ordering {
+                    self.check_blob_ordering(columns)?;
+                }
+                // DuckDB folds a literal on the left before a NULL on the right.
+                return Ok(self.literal_expression() || !other.constant_null(names, offset));
+            }
+            _ => {}
+        }
+        Ok(false)
     }
 
     fn widened_negation(value: &Value) -> Option<Type> {
@@ -485,6 +529,8 @@ impl Expr {
             Self::Case(case) => case.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
+                names,
+                offset,
             )?,
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
@@ -555,11 +601,11 @@ impl Expr {
                     if args[0].ty(columns).common(args[1].ty(columns)) == Type::Text {
                         return Err("incompatible BETWEEN types".into());
                     }
+                    let null_input = args[0].constant_null(names, offset);
                     for x in args.iter_mut() {
                         x.check_blob_ordering(columns)?;
-                        if x.ty(columns) == Type::Text {
-                            let text = std::mem::replace(x, Self::Literal(Value::Null));
-                            *x = Self::Cast(Box::new(text), Type::Blob);
+                        if !null_input && x.ty(columns) == Type::Text {
+                            x.cast_to_blob();
                         }
                     }
                 }
@@ -567,7 +613,9 @@ impl Expr {
             Self::Binary(l, op, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
-                l.check_comparison(op, r, columns)?;
+                if l.bind_comparison(op, r, columns, names, offset)? {
+                    l.cast_to_blob();
+                }
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
