@@ -246,14 +246,15 @@ impl Parser {
                     break;
                 }
                 let op = self.tokens.next().unwrap();
-                let right = self.expr(prec + 1, depth + 1)?;
-                left = Expr::Binary(Box::new(left), op, Box::new(right));
+                let mut right = self.expr(prec + 1, depth + 1)?;
                 // Scalar pruning can evaluate constant conditions before binding.
-                if matches!(left, Expr::Binary(_, Token::Div | Token::DuckIntDiv, _))
+                if matches!(op, Token::Div | Token::DuckIntDiv)
                     && left.literal_expression()
+                    && right.literal_expression()
                 {
-                    left.bind(&[], &[])?;
+                    Expr::bind_float_division(&mut left, &op, &mut right, &[]);
                 }
+                left = Expr::Binary(Box::new(left), op, Box::new(right));
             }
             chain += 1;
             if chain > 64 {
@@ -404,6 +405,16 @@ impl Expr {
             && (ty.integer() || self.is_decimal_literal())
     }
 
+    fn bind_float_division(l: &mut Self, op: &Token, r: &mut Self, columns: &[Type]) {
+        let (lt, rt) = (l.ty(columns), r.ty(columns));
+        for (operand, ty, other) in [(l, lt, rt), (r, rt, lt)] {
+            if operand.binds_as_float(ty, op, other) {
+                let inner = std::mem::replace(operand, Self::Literal(Value::Null));
+                *operand = Self::Cast(Box::new(inner), Type::Float);
+            }
+        }
+    }
+
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
             Value::TinyInt(i8::MIN) => Some(Type::SmallInt),
@@ -541,14 +552,7 @@ impl Expr {
                     r.bind_integer_literal(l, columns);
                 }
                 if matches!(op, Token::Div | Token::DuckIntDiv) {
-                    let (lt, rt) = (l.ty(columns), r.ty(columns));
-                    for (operand, ty, other) in [(l, lt, rt), (r, rt, lt)] {
-                        if operand.binds_as_float(ty, op, other) {
-                            let inner =
-                                std::mem::replace(operand.as_mut(), Self::Literal(Value::Null));
-                            **operand = Self::Cast(Box::new(inner), Type::Float);
-                        }
-                    }
+                    Self::bind_float_division(l, op, r, columns);
                 }
             }
             Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {

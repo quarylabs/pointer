@@ -816,6 +816,19 @@ fn mixed_float_division_rounds_before_both_operators() {
 }
 
 #[test]
+fn division_defaults_preserve_integer_casts_for_replay() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i double default (2147483647::bigint + 1)/2)")
+        .unwrap();
+    let description = db.execute_one("describe t").unwrap();
+    let Text(sql) = &description.rows[0][4] else {
+        panic!("missing default")
+    };
+    let replay = db.execute_one(&format!("select {sql}")).unwrap();
+    assert_eq!(replay.rows, [vec![Real(1073741824.)]]);
+}
+
+#[test]
 fn float_division_agrees_with_scalar_branch_pruning() {
     let out = Session::default()
         .execute_one(
