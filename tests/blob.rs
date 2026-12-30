@@ -2,6 +2,26 @@ use Value::{BigInt, Blob, Int, Null, Text};
 use pointer::{Session, Value};
 
 #[test]
+fn simple_case_checks_binary_ordering_per_arm() {
+    let mut db = Session::default();
+    for sql in [
+        "select case blob 'a' when < 'z'::varchar then 1 else 2 end",
+        "select case 'a'::varchar when < blob 'z' then 1 else 2 end",
+    ] {
+        assert!(db.execute_one(sql).unwrap_err().contains("BLOB ordering"));
+    }
+    let rows = db
+        .execute_one(
+            "select case blob 'a' when < 'z' then 1 else 2 end,
+                case 'a' when < blob 'z' then 1 else 2 end,
+                case blob 'a' when 'a'::varchar then 1 else 2 end",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1); 3]]);
+}
+
+#[test]
 fn constant_binary_conditions_skip_dead_scalar_results() {
     let rows = Session::default()
         .execute_one(

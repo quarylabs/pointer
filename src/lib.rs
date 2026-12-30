@@ -397,13 +397,20 @@ impl InferredType {
 }
 
 impl Expr {
-    fn bind_blob_operand(&mut self, columns: &[Type], equality: bool) -> Result<()> {
-        if self.ty(columns) == Type::Text {
-            if !equality && !matches!(self, Self::Literal(Value::Text(_))) {
-                return Err("BLOB ordering requires an explicit VARCHAR cast to BLOB".into());
+    fn check_blob_ordering(&self, columns: &[Type]) -> Result<()> {
+        if self.ty(columns) == Type::Text && !matches!(self, Self::Literal(Value::Text(_))) {
+            return Err("BLOB ordering requires an explicit VARCHAR cast to BLOB".into());
+        }
+        Ok(())
+    }
+
+    fn check_comparison(&self, op: &Token, other: &Self, columns: &[Type]) -> Result<()> {
+        if matches!(op, Token::Lt | Token::LtEq | Token::Gt | Token::GtEq) {
+            if self.ty(columns) == Type::Blob {
+                other.check_blob_ordering(columns)?;
+            } else if other.ty(columns) == Type::Blob {
+                self.check_blob_ordering(columns)?;
             }
-            let text = std::mem::replace(self, Self::Literal(Value::Null));
-            *self = Self::Cast(Box::new(text), Type::Blob);
         }
         Ok(())
     }
@@ -549,24 +556,18 @@ impl Expr {
                         return Err("incompatible BETWEEN types".into());
                     }
                     for x in args.iter_mut() {
-                        x.bind_blob_operand(columns, false)?;
+                        x.check_blob_ordering(columns)?;
+                        if x.ty(columns) == Type::Text {
+                            let text = std::mem::replace(x, Self::Literal(Value::Null));
+                            *x = Self::Cast(Box::new(text), Type::Blob);
+                        }
                     }
                 }
             }
             Self::Binary(l, op, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
-                if matches!(
-                    op,
-                    Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
-                ) {
-                    let equality = matches!(op, Token::Eq | Token::Neq);
-                    if l.ty(columns) == Type::Blob {
-                        r.bind_blob_operand(columns, equality)?;
-                    } else if r.ty(columns) == Type::Blob {
-                        l.bind_blob_operand(columns, equality)?;
-                    }
-                }
+                l.check_comparison(op, r, columns)?;
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,

@@ -285,7 +285,7 @@ impl Value {
             });
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            // Constant CASE tests can run before binding inserts BLOB casts.
+            // Decode here for both bound comparisons and pre-binding CASE pruning.
             let ord = match (self, r) {
                 (Self::Blob(bytes), Self::Text(s)) => bytes.cmp(&super::blob::parse(s)?),
                 (Self::Text(s), Self::Blob(bytes)) => super::blob::parse(s)?.cmp(bytes),
