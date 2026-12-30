@@ -147,9 +147,11 @@ impl Call {
         }
         let group = match self.args[2].eval(&[])? {
             Value::Null => None,
-            Value::Int(n @ 0..=9) => Some(n as usize),
-            Value::Int(_) => return Err("Group index must be between 0 and 9!".into()),
-            _ => return Err("Group index must be a constant integer".into()),
+            value => match value.implicit_int() {
+                Some(n @ 0..=9) => Some(n as usize),
+                Some(_) => return Err("Group index must be between 0 and 9!".into()),
+                None => return Err("Group index must be a constant integer".into()),
+            },
         };
         Ok(*self.group.get_or_init(|| group))
     }
@@ -245,8 +247,7 @@ impl Call {
             Kind::All => {
                 let group = match third {
                     None => 0,
-                    Some(Value::Int(n)) => n,
-                    _ => return Err("expected integer group".into()),
+                    Some(value) => value.implicit_int().ok_or("expected integer group")?,
                 };
                 extract_all(re, &input, group)
             }

@@ -1,10 +1,15 @@
 use super::{Result, Token};
 use std::fmt;
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) enum Type {
     Null,
     Mixed,
     Bool,
+    // Signed types are ordered by width for common type inference.
+    TinyInt,
+    SmallInt,
     Int,
     BigInt,
     HugeInt,
@@ -15,19 +20,16 @@ pub(crate) enum Type {
 }
 impl Type {
     pub fn integer(self) -> bool {
-        matches!(self, Self::Int | Self::BigInt | Self::HugeInt)
+        matches!(
+            self,
+            Self::TinyInt | Self::SmallInt | Self::Int | Self::BigInt | Self::HugeInt
+        )
     }
     pub fn common(self, other: Self) -> Self {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
-            (a, b) if a.integer() && b.integer() => {
-                if a == Self::HugeInt || b == Self::HugeInt {
-                    Self::HugeInt
-                } else {
-                    Self::BigInt
-                }
-            }
+            (a, b) if a.integer() && b.integer() => a.max(b),
             (a, b)
                 if (a.integer() || matches!(a, Self::Float | Self::Double))
                     && (b.integer() || matches!(b, Self::Float | Self::Double)) =>
@@ -39,6 +41,8 @@ impl Type {
     }
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
+            "tinyint" | "int1" => Ok(Self::TinyInt),
+            "smallint" | "int2" | "int16" | "short" => Ok(Self::SmallInt),
             "integer" | "int" | "int4" | "int32" => Ok(Self::Int),
             "bigint" | "int8" | "int64" | "long" => Ok(Self::BigInt),
             "hugeint" | "int128" => Ok(Self::HugeInt),
@@ -54,6 +58,8 @@ impl Type {
 pub enum Value {
     Bool(bool),
     Null,
+    TinyInt(i8),
+    SmallInt(i16),
     Int(i32),
     BigInt(i64),
     HugeInt(i128),
@@ -67,6 +73,8 @@ impl fmt::Display for Value {
         match self {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Null => write!(f, "NULL"),
+            Self::TinyInt(n) => write!(f, "{n}"),
+            Self::SmallInt(n) => write!(f, "{n}"),
             Self::Int(n) => write!(f, "{n}"),
             Self::BigInt(n) => write!(f, "{n}"),
             Self::HugeInt(n) => write!(f, "{n}"),
@@ -102,6 +110,8 @@ impl Value {
         match self {
             Self::Null => Type::Null,
             Self::Bool(_) => Type::Bool,
+            Self::TinyInt(_) => Type::TinyInt,
+            Self::SmallInt(_) => Type::SmallInt,
             Self::Int(_) => Type::Int,
             Self::BigInt(_) => Type::BigInt,
             Self::HugeInt(_) => Type::HugeInt,
@@ -122,8 +132,18 @@ impl Value {
                 .map_err(|_| "invalid or out of range integer".into())
         }
     }
+    pub(crate) fn implicit_int(&self) -> Option<i32> {
+        match self {
+            Self::TinyInt(n) => Some((*n).into()),
+            Self::SmallInt(n) => Some((*n).into()),
+            Self::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
     pub(crate) fn integer(&self) -> Option<i128> {
         match self {
+            Self::TinyInt(n) => Some((*n).into()),
+            Self::SmallInt(n) => Some((*n).into()),
             Self::Int(n) => Some((*n).into()),
             Self::BigInt(n) => Some((*n).into()),
             Self::HugeInt(n) => Some(*n),
@@ -132,6 +152,8 @@ impl Value {
     }
     fn from_integer(n: i128, t: Type) -> Option<Self> {
         match t {
+            Type::TinyInt => i8::try_from(n).ok().map(Self::TinyInt),
+            Type::SmallInt => i16::try_from(n).ok().map(Self::SmallInt),
             Type::Int => i32::try_from(n).ok().map(Self::Int),
             Type::BigInt => i64::try_from(n).ok().map(Self::BigInt),
             Type::HugeInt => Some(Self::HugeInt(n)),
@@ -140,6 +162,8 @@ impl Value {
     }
     pub(crate) fn real(&self) -> Result<f64> {
         match self {
+            Self::TinyInt(n) => Ok((*n).into()),
+            Self::SmallInt(n) => Ok((*n).into()),
             Self::Int(n) => Ok((*n).into()),
             Self::BigInt(n) => Ok(*n as f64),
             Self::HugeInt(n) => Ok(*n as f64),
@@ -218,7 +242,7 @@ impl Value {
             }
         }
     }
-    pub(crate) fn binary(self, op: &Token, r: Self) -> Result<Self> {
+    pub(crate) fn binary(&self, op: &Token, r: &Self) -> Result<Self> {
         self.binary_with_policy(op, r, Default::default())
     }
     pub(super) fn fmod(self, right: Self, ty: Type, policy: super::policy::Policy) -> Result<Self> {
@@ -231,7 +255,7 @@ impl Value {
             v.cast(ty)
         };
         let divisor = promote(right)?;
-        let remainder = promote(self)?.binary_with_policy(&Token::Mod, divisor.clone(), policy)?;
+        let remainder = promote(self)?.binary_with_policy(&Token::Mod, &divisor, policy)?;
         if remainder == Self::Null {
             return Ok(Self::Null);
         }
@@ -240,26 +264,26 @@ impl Value {
         if n == 0. {
             Self::Real(0.).cast(ty)
         } else if (n < 0.) != (divisor.real()? < 0.) {
-            remainder.binary(&Token::Plus, divisor)
+            remainder.binary(&Token::Plus, &divisor)
         } else {
             Ok(remainder)
         }
     }
     pub(super) fn binary_with_policy(
-        self,
+        &self,
         op: &Token,
-        r: Self,
+        r: &Self,
         policy: super::policy::Policy,
     ) -> Result<Self> {
         use Token::*;
-        if self == Self::Null || r == Self::Null {
+        if matches!(self, Self::Null) || matches!(r, Self::Null) {
             return Ok(Self::Null);
         }
         if *op == Caret {
             return policy.power(self.real()?, r.real()?).map_err(Into::into);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = self.compare(&r)?;
+            let ord = self.compare(r)?;
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),
@@ -282,7 +306,7 @@ impl Value {
                 DuckIntDiv => a.checked_div(b),
                 _ => unreachable!(),
             }
-            .and_then(|n| Self::from_integer(n, self.ty().common(r.ty())))
+            .and_then(|n| Self::from_integer(n, self.ty().max(r.ty())))
             .ok_or_else(|| "integer overflow".into());
         }
         if (*op == DuckIntDiv || matches!(op, Div | Mod) && !policy.ieee()) && r.real()? == 0. {
@@ -291,7 +315,7 @@ impl Value {
         }
         // Convert integers directly to f32: rounding through f64 can change the remainder.
         if *op == Mod {
-            match (&self, &r) {
+            match (self, r) {
                 (Self::Float(a), b) if let Some(n) = b.integer() => {
                     return Ok(Self::Float(a % n as f32));
                 }
@@ -301,7 +325,7 @@ impl Value {
                 _ => {}
             }
         }
-        if let (Self::Float(a), Self::Float(b)) = (&self, &r) {
+        if let (Self::Float(a), Self::Float(b)) = (self, r) {
             return Ok(Self::Float(match op {
                 Plus => a + b,
                 Minus => a - b,
