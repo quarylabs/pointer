@@ -125,16 +125,16 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
-            Command::BindError(message) => {
-                self.abort();
-                return Err(message.into());
-            }
             Command::Checkpoint => {
                 if self.transaction.is_some() {
                     self.abort();
                     return Err("cannot checkpoint inside a transaction".into());
                 }
                 self.flush_checkpoint()?;
+            }
+            Command::BindError(message) => {
+                self.abort();
+                return Err(message.into());
             }
             Command::Prepared(action) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
@@ -160,7 +160,7 @@ impl Session {
                 let mut tx = self.transaction.take().ok_or("no active transaction")?;
                 if matches!(command, Command::Commit) && !tx.aborted {
                     if let Some(batch) = tx.pending.take() {
-                        batch.flush(&mut tx.working);
+                        batch.flush(&mut tx.working)?;
                     }
                     self.temporary_sequences = tx.publish(&mut self.committed.lock().unwrap())?;
                 }
@@ -206,7 +206,7 @@ impl Session {
             );
         };
         if read_only && let Some(batch) = tx.pending.take() {
-            batch.flush(&mut tx.working);
+            batch.flush(&mut tx.working)?;
         }
         run(
             &mut tx.working,
