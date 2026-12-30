@@ -1415,7 +1415,7 @@ impl Parser {
             };
             let query = self.query(0)?;
             if let Some(params) = &mut self.parameters {
-                params.source_membership = self.has_membership || !query.inputs.is_empty();
+                params.source_membership = self.has_query_input;
             }
             let conflict = self.conflict_clause()?;
             // Only ON CONFLICT introduces the target alias into DuckDB's binder.

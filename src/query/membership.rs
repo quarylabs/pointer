@@ -446,6 +446,7 @@ impl Parser {
     }
 
     pub(crate) fn scalar_input(&mut self, depth: u8, exists: bool) -> Result<Expr> {
+        self.has_query_input = true;
         let query = self.nested_input(depth)?;
         let cell = Scalar::default();
         let target = if exists {
@@ -464,7 +465,7 @@ impl Parser {
     }
 
     pub(crate) fn membership(&mut self, probe: Expr, depth: u8) -> Result<Expr> {
-        self.has_membership = true;
+        self.has_query_input = true;
         let negated = self.keyword("not");
         self.require("in")?;
         let list = self.eat(Token::LBracket);

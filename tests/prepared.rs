@@ -657,6 +657,9 @@ fn membership_binds_before_replacing_an_insert() {
         "values (true) returning (select true)",
         "values ((select true, false)) returning b",
         "select (select missing) returning b",
+        "select * from (select (select missing)) s returning b",
+        "(select (select missing)) returning b",
+        "select * from (select (select true, false)) s",
         "values (true) returning b in (?, false)",
     ] {
         assert!(

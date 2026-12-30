@@ -52,7 +52,7 @@ struct Catalog {
 struct Parser {
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
-    has_membership: bool,
+    has_query_input: bool,
     query_depth: u8,
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
