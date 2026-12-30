@@ -248,14 +248,6 @@ impl Parser {
                 let op = self.tokens.next().unwrap();
                 let right = self.expr(prec + 1, depth + 1)?;
                 left = Expr::Binary(Box::new(left), op, Box::new(right));
-                // Scalar input pruning evaluates constant comparisons before query binding.
-                if prec == 3
-                    && left.literal_expression()
-                    && let Expr::Binary(l, _, r) = &left
-                    && (l.ty(&[]) == Type::Text || r.ty(&[]) == Type::Text)
-                {
-                    left.bind(&[], &[])?;
-                }
             }
             chain += 1;
             if chain > 64 {

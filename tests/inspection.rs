@@ -14,6 +14,11 @@ fn described_defaults_preserve_integer_casts_before_folding() {
     assert_eq!(*default, text("(CAST(2147483647 AS BIGINT) + 1)"));
     db.execute_one(&format!("create table b(i bigint default {default})"))
         .unwrap();
+    db.execute_one("create table c(i boolean default (2147483647::bigint + 1 = '2147483648'))")
+        .unwrap();
+    let default = &db.execute_one("describe c").unwrap().rows[0][4];
+    db.execute_one(&format!("create table d(i boolean default {default})"))
+        .unwrap();
 }
 
 #[test]

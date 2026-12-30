@@ -31,10 +31,31 @@ impl Expr {
         self.literal_expression() && self.eval(&[]).is_ok_and(|v| v != Value::Null)
     }
 
+    fn literal_copy(&self) -> Option<Self> {
+        Some(match self {
+            Self::Literal(v) => Self::Literal(v.clone()),
+            Self::Cast(x, ty) => Self::Cast(Box::new(x.literal_copy()?), *ty),
+            Self::Abs(x) => Self::Abs(Box::new(x.literal_copy()?)),
+            Self::Neg(x) => Self::Neg(Box::new(x.literal_copy()?)),
+            Self::Not(x) => Self::Not(Box::new(x.literal_copy()?)),
+            Self::IsNull(x, negated) => Self::IsNull(Box::new(x.literal_copy()?), *negated),
+            Self::Binary(l, op, r) => Self::Binary(
+                Box::new(l.literal_copy()?),
+                op.clone(),
+                Box::new(r.literal_copy()?),
+            ),
+            Self::NullIf(l, r) => {
+                Self::NullIf(Box::new(l.literal_copy()?), Box::new(r.literal_copy()?))
+            }
+            _ => return None,
+        })
+    }
+
     pub(super) fn constant_filter(&self) -> Option<bool> {
-        self.literal_expression()
-            .then(|| self.matches_filter(&[], true).ok())
-            .flatten()
+        // Speculative pruning must neither rewrite defaults nor fail a later statement early.
+        let mut filter = self.literal_copy()?;
+        filter.bind(&[], &[]).ok()?;
+        filter.matches_filter(&[], true).ok()
     }
 }
 
