@@ -209,6 +209,7 @@ impl Destination<'_> {
 
 struct SelectProjection<'a> {
     mode: Projection<'a>,
+    projected: HashMap<usize, Vec<membership::Input>>,
     deferred: Vec<membership::Input>,
 }
 
@@ -1981,24 +1982,15 @@ impl Catalog {
             _ => (None, false),
         };
         let mut deferred = HashMap::<usize, Vec<_>>::new();
-        for mut input in std::mem::take(&mut q.inputs) {
-            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
-                (&required, input.projected, q.terms.as_slice())
+        let mut projected = HashMap::<usize, Vec<_>>::new();
+        for input in std::mem::take(&mut q.inputs) {
+            // A single SELECT under EXISTS can discard projected inputs, but
+            // their output positions are only known after expanding stars.
+            if required.is_some()
+                && let Some(index) = input.projected
             {
-                let alias = items[index].alias();
-                // A preceding wildcard can shift the output ordinal.
-                let shifted = items[..index]
-                    .iter()
-                    .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
-                let ordered = keys.iter().any(|key| match &key.column {
-                    SortColumn::All => true,
-                    SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
-                    SortColumn::Name(name) => alias.map_or_else(
-                        || shifted || *name == format!("expr{index}"),
-                        |a| a.eq_ignore_ascii_case(name),
-                    ),
-                });
-                input.unused |= !ordered;
+                projected.entry(index).or_default().push(input);
+                continue;
             }
             // A later COALESCE column can widen an otherwise unused scalar.
             // Resolve its type against the scanned source before binding SELECT.
@@ -2142,6 +2134,7 @@ impl Catalog {
                         qualify,
                         SelectProjection {
                             mode: projection,
+                            projected: std::mem::take(&mut projected),
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
                     )?;
@@ -2373,6 +2366,7 @@ impl Catalog {
         mut qualify: Option<Box<Qualify>>,
         SelectProjection {
             mode: projection,
+            mut projected,
             deferred,
         }: SelectProjection,
     ) -> Result<Table> {
@@ -2441,7 +2435,25 @@ impl Catalog {
         let mut aggregates = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
-        for item in items {
+        for (index, item) in items.into_iter().enumerate() {
+            if let Projection::Exists(keys) = projection
+                && let Some(inputs) = projected.remove(&index)
+            {
+                let slot = exprs.len();
+                let ordered = keys.iter().any(|key| match &key.column {
+                    SortColumn::All => true,
+                    SortColumn::Position(n) => *n == slot + 1,
+                    SortColumn::Name(name) => item.alias().map_or_else(
+                        || *name == format!("expr{slot}"),
+                        |a| a.eq_ignore_ascii_case(name),
+                    ),
+                });
+                for mut input in inputs {
+                    input.unused |= !ordered;
+                    input.resolve_fallback(&names, &columns)?;
+                    input.materialize(self)?;
+                }
+            }
             if qualify.is_some()
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
             {
