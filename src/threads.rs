@@ -10,6 +10,7 @@ pub(super) fn check_name(name: &str) -> Result<()> {
 }
 
 const MAX_THREADS: i32 = 64;
+pub(super) const PARALLEL_ROW_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct Threads {
     default: i32,
@@ -45,10 +46,12 @@ impl Threads {
     ) -> Result<()> {
         const GRAIN: usize = 16_384;
         let partitions = rows.len() / GRAIN;
-        // Both range and projection allocate a buffer per row. On large scans,
-        // allocator contention across helpers can dominate the query's CPU time.
-        const PARALLEL_ROW_BYTES: usize = 8 * 1024 * 1024;
-        if partitions < 2 || std::mem::size_of_val(rows) > PARALLEL_ROW_BYTES {
+        // Count at least one value per row, not just the Vec headers. Large
+        // scans spread across helpers can fragment the allocator's arenas.
+        let bytes = rows
+            .len()
+            .saturating_mul(size_of::<Row>() + size_of::<Value>());
+        if partitions < 2 || bytes > PARALLEL_ROW_BYTES {
             return work(0, rows);
         }
         let reservation = {
@@ -99,7 +102,6 @@ impl Threads {
     pub(super) fn set(&self, value: Option<Expr>) -> Result<()> {
         let n = match value.map(|mut x| x.eval_constant()).transpose()? {
             None => self.default,
-            Some(Value::Int(n)) => n,
             Some(Value::Text(s)) => s
                 .trim()
                 .parse()
@@ -107,7 +109,9 @@ impl Threads {
             Some(Value::Null) => {
                 return Err("Invalid Input Error: threads must be a positive integer".into());
             }
-            _ => return Err("expected integer thread count".into()),
+            Some(value) => value
+                .implicit_int()
+                .ok_or("expected integer thread count")?,
         };
         if n < 1 {
             return Err("Syntax Error: Must have at least 1 thread!".into());
@@ -142,14 +146,16 @@ mod tests {
         let threads = Threads::default();
         threads.set(Some(Expr::Literal(Value::Int(16)))).unwrap();
         let caller = thread::current().id();
-        let mut rows = vec![vec![]; 1_000_000];
-        threads
-            .for_rows(&mut rows, |offset, chunk| {
-                assert_eq!(thread::current().id(), caller);
-                assert_eq!((offset, chunk.len()), (0, 1_000_000));
-                Ok(())
-            })
-            .unwrap();
+        for rows_len in [200_000, 1_000_000] {
+            let mut rows = vec![vec![]; rows_len];
+            threads
+                .for_rows(&mut rows, |offset, chunk| {
+                    assert_eq!(thread::current().id(), caller);
+                    assert_eq!((offset, chunk.len()), (0, rows_len));
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 
     #[test]

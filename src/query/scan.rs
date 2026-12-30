@@ -38,13 +38,18 @@ pub(super) fn projection_error() -> String {
 
 pub(super) fn project_row(
     exprs: &[Expr],
+    required: Option<&[bool]>,
     row: &[crate::Value],
     oom: &mut dyn FnMut() -> String,
 ) -> Result<Row> {
     let mut values = Vec::new();
     values.try_reserve_exact(exprs.len()).map_err(|_| oom())?;
-    for expr in exprs {
-        values.push(expr.eval_with_oom(row, oom)?);
+    for (i, expr) in exprs.iter().enumerate() {
+        values.push(if required.is_some_and(|keep| !keep[i]) {
+            crate::Value::Null
+        } else {
+            expr.eval_with_oom(row, oom)?
+        });
     }
     Ok(values)
 }
@@ -56,11 +61,14 @@ pub(super) fn project_batch(
     slots: Option<&[usize]>,
     output: &mut [Row],
     exprs: &[Expr],
+    required: Option<&[bool]>,
     error: &mut String,
 ) -> Result<()> {
     // The caller reserves the diagnostic before any rows are materialized.
     let mut oom = || std::mem::take(error);
-    if let Some(slots) = slots {
+    if let Some(slots) = slots
+        && required.is_none()
+    {
         for row in output.iter_mut() {
             row.try_reserve_exact(slots.len()).map_err(|_| oom())?;
         }
@@ -71,7 +79,7 @@ pub(super) fn project_batch(
         }
     } else {
         for (row, source) in output.iter_mut().zip(selected) {
-            *row = project_row(exprs, source, &mut oom)?;
+            *row = project_row(exprs, required, source, &mut oom)?;
         }
     }
     Ok(())
@@ -149,6 +157,10 @@ mod tests {
             vec![vec![Value::BigInt(3)]]
         );
         assert!(query("select i from t where i < 0").is_empty());
+        assert_eq!(
+            query("select exists(select i, cast('bad' as int) from t where i > 2047 order by 1)"),
+            vec![vec![Value::Bool(true)]]
+        );
     }
 
     #[test]
