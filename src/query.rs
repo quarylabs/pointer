@@ -791,10 +791,6 @@ impl Source {
         let Relation::Derived(query) = &self.relation else {
             return None;
         };
-        // Expansion can shift every following derived alias.
-        if query.preserve_names {
-            return None;
-        }
         let value = match query.terms.as_slice() {
             [Term::Select { items, .. }] => {
                 let mut found = None;
@@ -811,7 +807,16 @@ impl Source {
                             Expr::Column(_, n) => Some(n.as_str()),
                             _ => None,
                         })?;
-                    if column.eq_ignore_ascii_case(name) && found.replace(x).is_some() {
+                    if query.preserve_names {
+                        // Derived names are suffixed left to right. Only a fixed
+                        // prefix can be addressed safely before expansion.
+                        if !x.literal_expression() && !matches!(x, Expr::Column(..)) {
+                            return None;
+                        }
+                        if column.eq_ignore_ascii_case(name) {
+                            return x.literal_expression().then(|| x.eval(&[]).ok()).flatten();
+                        }
+                    } else if column.eq_ignore_ascii_case(name) && found.replace(x).is_some() {
                         return None;
                     }
                 }
