@@ -21,6 +21,12 @@ fn grouped_order_keeps_the_key_out_of_the_result() {
         .unwrap();
     assert_eq!(page.names, ["n"]);
     assert_eq!(page.rows, [vec![BigInt(2)]]);
+    let exists = db
+        .execute_one(&format!(
+            "select exists(select count(*) {source} order by k limit 1 offset 2)"
+        ))
+        .unwrap();
+    assert_eq!(exists.rows, [vec![Bool(true)]]);
 }
 
 #[test]
