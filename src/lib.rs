@@ -51,6 +51,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -105,6 +106,11 @@ impl Parser {
             Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
+        } else if self.function("exists") {
+            self.scalar_input(depth, true)?
+        } else if self.peek() == &Token::LParen && self.starts_query(1) {
+            self.tokens.next();
+            self.scalar_input(depth, false)?
         } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -349,6 +355,7 @@ enum Expr {
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
+    Scalar(membership::Scalar),
     Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
@@ -401,6 +408,16 @@ impl Expr {
         Ok(())
     }
 
+    fn widened_negation(value: &Value) -> Option<Type> {
+        match value {
+            Value::TinyInt(i8::MIN) => Some(Type::SmallInt),
+            Value::SmallInt(i16::MIN) => Some(Type::Int),
+            Value::Int(i32::MIN) => Some(Type::BigInt),
+            Value::BigInt(i64::MIN) => Some(Type::HugeInt),
+            _ => None,
+        }
+    }
+
     fn depends_only_on(&self, slot: Option<usize>) -> bool {
         match self {
             Self::TypeOf(_) => true,
@@ -411,6 +428,8 @@ impl Expr {
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
             Self::Slot(i) => Some(*i) == slot,
+            // Scalars are independent of the group key but not foldable constants.
+            Self::Scalar(_) => slot.is_some(),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
             Self::OctetLength(x)
@@ -448,6 +467,9 @@ impl Expr {
                 if x.ty(columns) != Type::Blob {
                     return Err("octet_length expects a BLOB".into());
                 }
+            }
+            Self::Scalar(cell) if cell.get().is_none() => {
+                return Err("unresolved scalar subquery".into());
             }
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
@@ -497,14 +519,8 @@ impl Expr {
                 // Only a constant minimum can change the result width at bind time.
                 if x.depends_only_on(None)
                     && let Ok(value) = x.eval(&[])
+                    && let Some(wider) = Self::widened_negation(&value)
                 {
-                    let wider = match value {
-                        Value::TinyInt(i8::MIN) => Type::SmallInt,
-                        Value::SmallInt(i16::MIN) => Type::Int,
-                        Value::Int(i32::MIN) => Type::BigInt,
-                        Value::BigInt(i64::MIN) => Type::HugeInt,
-                        _ => return Ok(()),
-                    };
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }
@@ -537,24 +553,20 @@ impl Expr {
                     }
                 }
             }
-            Self::Binary(l, op, r)
-                if matches!(
-                    op,
-                    Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
-                ) =>
-            {
-                l.bind_scope(names, aliases, offset, input_width, columns)?;
-                r.bind_scope(names, aliases, offset, input_width, columns)?;
-                let equality = matches!(op, Token::Eq | Token::Neq);
-                if l.ty(columns) == Type::Blob {
-                    r.bind_blob_operand(columns, equality)?;
-                } else if r.ty(columns) == Type::Blob {
-                    l.bind_blob_operand(columns, equality)?;
-                }
-            }
             Self::Binary(l, op, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
+                if matches!(
+                    op,
+                    Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
+                ) {
+                    let equality = matches!(op, Token::Eq | Token::Neq);
+                    if l.ty(columns) == Type::Blob {
+                        r.bind_blob_operand(columns, equality)?;
+                    } else if r.ty(columns) == Type::Blob {
+                        l.bind_blob_operand(columns, equality)?;
+                    }
+                }
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
@@ -592,6 +604,7 @@ impl Expr {
             Self::Threads(_) => Type::Int,
             Self::OctetLength(_) => Type::BigInt,
             Self::Concat(_) | Self::TypeOf(_) => Type::Text,
+            Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
@@ -599,25 +612,28 @@ impl Expr {
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
-            Self::Binary(l, op, r) => match op {
-                Token::StringConcat => match (l.ty(columns), r.ty(columns)) {
-                    (Type::Blob, Type::Blob) => Type::Blob,
-                    (Type::Null, _) | (_, Type::Null) => Type::Null,
-                    (Type::MixedWithBlob, Type::MixedWithBlob | Type::Blob)
-                    | (Type::Blob, Type::MixedWithBlob) => Type::MixedWithBlob,
-                    _ => Type::Text,
-                },
-                Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
-                    Type::Bool
-                }
-                _ => match (l.ty(columns), r.ty(columns)) {
-                    (Type::Float, Type::Float) => Type::Float,
-                    _ if *op == Token::Div => Type::Double,
-                    (a, b) if a.integer() && b.integer() => a.common(b),
-                    (Type::Null, t) | (t, Type::Null) => t,
-                    (a, b) if a.is_mixed() || b.is_mixed() => Type::Mixed,
-                    _ => Type::Double,
-                },
+            Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
+        }
+    }
+    fn binary_type(left: Type, op: &Token, right: Type) -> Type {
+        match op {
+            Token::StringConcat => match (left, right) {
+                (Type::Blob, Type::Blob) => Type::Blob,
+                (Type::Null, _) | (_, Type::Null) => Type::Null,
+                (Type::MixedWithBlob, Type::MixedWithBlob | Type::Blob)
+                | (Type::Blob, Type::MixedWithBlob) => Type::MixedWithBlob,
+                _ => Type::Text,
+            },
+            Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                Type::Bool
+            }
+            _ => match (left, right) {
+                (Type::Float, Type::Float) => Type::Float,
+                _ if *op == Token::Div => Type::Double,
+                (a, b) if a.integer() && b.integer() => a.common(b),
+                (Type::Null, t) | (t, Type::Null) => t,
+                (a, b) if a.is_mixed() || b.is_mixed() => Type::Mixed,
+                _ => Type::Double,
             },
         }
     }
@@ -769,6 +785,7 @@ impl Expr {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
+            Self::Scalar(cell) => Ok(cell.get().ok_or("unresolved scalar subquery")?.1.clone()),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Variable(slot) | Self::Parameter(slot) => {
@@ -863,12 +880,12 @@ impl Session {
             }
             let stmt = parser.command()?;
             if !parser.inputs.is_empty() {
-                return Err("IN subqueries require a query or mutation".into());
+                return Err("subqueries require a query or mutation".into());
             }
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }
-            results.push(stmt);
+            results.push(parser.bind_error.take().map_or(stmt, Command::BindError));
         }
         Ok(results)
     }
