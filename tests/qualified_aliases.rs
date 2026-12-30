@@ -242,6 +242,9 @@ fn volatile_scalar_aliases_are_not_filter_inputs() {
     for sql in [
         "select exists(select (select random()) as x where alias.x > (select random()))",
         "select (select random()) as x where alias.x>0",
+        "select exists(select random()) as x where alias.x",
+        "select exists(select 1 where random()>0) as x where alias.x",
+        "select (select 1 where random()>0) as x where alias.x=1",
         "select exists(select (select random()) as x where alias.x>0 order by alias.x)",
     ] {
         assert!(
