@@ -11,6 +11,17 @@ pub(crate) enum GroupBy {
     Cube(Vec<Expr>),
 }
 
+pub(super) fn emits_on_empty(group: Option<&GroupBy>, items: &[super::Item]) -> bool {
+    match group {
+        Some(GroupBy::Cube(_)) => true,
+        Some(GroupBy::List(_)) => false,
+        Some(GroupBy::Sets(sets)) => sets.iter().any(Vec::is_empty),
+        None => items
+            .iter()
+            .any(|item| matches!(item, super::Item::Aggregate(..))),
+    }
+}
+
 impl Parser {
     fn group_columns(&mut self) -> Result<Vec<Expr>> {
         let mut keys = vec![self.expr(0, 0)?];
@@ -141,6 +152,22 @@ pub(super) fn aggregate_sets(
     project: impl Fn(&[Value]) -> Result<Row>,
     mut update: impl FnMut(usize, &mut Row, &Row, bool) -> Result<()>,
 ) -> Result<Vec<Row>> {
+    let sets = &grouping.sets;
+    // For nonempty input, every set emits at least one row. An ordered
+    // integer key can prove the output is too large before building a hash table.
+    if filter.is_none()
+        && !rows.is_empty()
+        && prior + rows.len() + sets.len() > super::MAX_PRODUCT_ROWS
+        && let Some(&slot) = sets
+            .iter()
+            .flatten()
+            .find(|&&i| i < columns.len() && columns[i].integer())
+    {
+        let mut count = 0;
+        if super::ordered_unique(rows, slot, Value::integer, |_| count += 1) {
+            check_union_size(prior, count + sets.len() - 1)?;
+        }
+    }
     let memory_error = |_| "not enough memory for grouping sets";
     let mut selected = vec![];
     selected
@@ -158,7 +185,7 @@ pub(super) fn aggregate_sets(
     let mut projected = vec![Value::Null; columns.len() + grouping.computed.len()];
     // Each occurrence gets its own groups, even for identical sets. Global
     // output indices keep DISTINCT and reduction state separate across sets.
-    for set in &grouping.sets {
+    for set in sets {
         if set.is_empty() {
             let index = out.len();
             check_union_size(prior, index + 1)?;

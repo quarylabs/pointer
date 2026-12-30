@@ -162,3 +162,16 @@ fn computed_positions_use_bound_double_inputs_before_division() {
         .unwrap();
     assert_eq!(out.rows, [vec![Real(3.0), Real(1.5), BigInt(2)]]);
 }
+
+#[test]
+fn empty_sets_keep_scalar_inputs_live_on_filtered_rows() {
+    let mut db = Session::default();
+    for grouping in ["grouping sets (())", "cube(i)"] {
+        let out = db
+            .execute_one(&format!(
+                "select (select 7), count(*) from (values(1)) t(i) where false group by {grouping}"
+            ))
+            .unwrap();
+        assert_eq!(out.rows, [vec![Int(7), BigInt(0)]]);
+    }
+}
