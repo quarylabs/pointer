@@ -793,7 +793,7 @@ impl Source {
         };
         let value = match query.terms.as_slice() {
             [Term::Select { items, .. }] => {
-                let mut found = None;
+                let mut names = Vec::with_capacity(items.len());
                 for (i, item) in items.iter().enumerate() {
                     let Item::Expression(x, _) = item else {
                         return None;
@@ -807,17 +807,19 @@ impl Source {
                             Expr::Column(_, n) => Some(n.as_str()),
                             _ => None,
                         })?;
-                    if column.eq_ignore_ascii_case(name) && found.replace(x).is_some() {
-                        return None;
-                    }
+                    names.push(column.to_owned());
                 }
-                found?
+                columns::unique_names(&mut names);
+                let slot = names.iter().position(|n| n.eq_ignore_ascii_case(name))?;
+                let Item::Expression(x, _) = &items[slot] else {
+                    return None;
+                };
+                x
             }
             [Term::Values(rows)] if rows.len() == 1 => {
-                let slot = self
-                    .columns
-                    .iter()
-                    .position(|n| n.eq_ignore_ascii_case(name))?;
+                let mut names = self.columns.clone();
+                columns::unique_names(&mut names);
+                let slot = names.iter().position(|n| n.eq_ignore_ascii_case(name))?;
                 rows[0].get(slot)?
             }
             _ => return None,

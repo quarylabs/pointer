@@ -169,3 +169,16 @@ fn qualify_alias_follows_the_full_join_coalesced_slot() {
         .unwrap();
     assert_eq!(out.rows, [vec![Int(2), Int(2)]]);
 }
+
+#[test]
+fn generated_names_are_bound_before_discarding_derived_values() {
+    let mut db = Session::default();
+    let rank = db
+        .execute_one("select row_number() over () as x_1 from (select 0 x, 1 X) t qualify x_1 = 1")
+        .unwrap();
+    assert_eq!(rank.rows, [vec![Int(1)]]);
+    for source in ["(select 0 x, 1 X, 0 x_1) t", "(values (0,1,0)) t(x,X,x_1)"] {
+        let sql = format!("select (select 42) from {source} where x_1=1");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Int(42)]]);
+    }
+}

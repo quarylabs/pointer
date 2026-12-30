@@ -130,6 +130,7 @@ impl Qualify {
         let Predicate::Leaf(expr @ Expr::Binary(l, op, r), _) = &self.predicate else {
             return false;
         };
+        let mut names = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
             if matches!(item, Item::Star | Item::QualifiedStar(_)) {
                 return false;
@@ -142,11 +143,13 @@ impl Qualify {
             else {
                 return false;
             };
-            if name.eq_ignore_ascii_case(alias) {
-                // A source column shadows the window alias. Skip its order keys
-                // only when that column proves no row can survive QUALIFY.
-                return source.constant_filter(expr) == Some(false);
-            }
+            names.push(name.to_owned());
+        }
+        super::columns::unique_names(&mut names);
+        if names.iter().any(|name| name.eq_ignore_ascii_case(alias)) {
+            // A source column shadows the window alias. Skip its order keys
+            // only when that column proves no row can survive QUALIFY.
+            return source.constant_filter(expr) == Some(false);
         }
         let rank =
             |x: &Expr| matches!(x, Expr::Column(None, name) if name.eq_ignore_ascii_case(alias));
