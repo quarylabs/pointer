@@ -229,6 +229,7 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
+            Self::FoldedNull(x) => x.default_sql()?,
             Self::TypeOf(_)
             | Self::Column(..)
             | Self::Slot(_)

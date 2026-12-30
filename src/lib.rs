@@ -337,6 +337,8 @@ impl Binding {
 
 enum Expr {
     TypeOf(Box<Expr>),
+    // Skip evaluation but retain the bound operand for GROUP BY validation.
+    FoldedNull(Box<Expr>),
     OctetLength(Box<Expr>),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
@@ -442,7 +444,8 @@ impl Expr {
                     other.check_blob_ordering(columns)?;
                 }
                 if self.constant_null(names, offset) {
-                    *other = Self::Literal(Value::Null);
+                    let bound = std::mem::replace(other, Self::Literal(Value::Null));
+                    *other = Self::FoldedNull(Box::new(bound));
                 } else if ty == Type::Text {
                     other.cast_to_blob();
                 }
@@ -483,7 +486,8 @@ impl Expr {
             Self::Scalar(_) => slot.is_some(),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::OctetLength(x)
+            Self::FoldedNull(x)
+            | Self::OctetLength(x)
             | Self::Not(x)
             | Self::IsNull(x, _)
             | Self::Neg(x)
@@ -645,6 +649,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
+            Self::FoldedNull(x) => x.ty(columns),
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
@@ -782,6 +787,7 @@ impl Expr {
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
             Self::TypeOf(_) => Err("expression requires binding".into()),
+            Self::FoldedNull(_) => Ok(Value::Null),
             Self::OctetLength(x) => match x.eval(row)? {
                 Value::Null => Ok(Value::Null),
                 Value::Blob(bytes) => Ok(Value::BigInt(
