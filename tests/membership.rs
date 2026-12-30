@@ -181,6 +181,19 @@ fn row_subqueries_only_propagate_null_for_compatible_rows() {
 }
 
 #[test]
+fn row_membership_can_nest_with_scalar_and_exists_inputs() {
+    let result = Session::default()
+        .execute_one(
+            "select ((select 1), (select 2)) in (select 1, (select 2)),
+                    row((select 1 where false), 2) not in (values (1, 2)),
+                    exists(select 1 where (1, 2) in (select 1, 2)),
+                    (select (1, 2) in (select 1, null))",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Null, Bool(true), Null]]);
+}
+
+#[test]
 fn nullable_probes_require_the_same_candidate_for_every_known_field() {
     let mut db = Session::default();
     let result = db
