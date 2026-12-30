@@ -1075,6 +1075,19 @@ fn nullif_reuses_returning_only_for_matching_literal_types() {
         ("1.0::double", "3::double", "3.0"),
         ("1.0::double", "3e0", "3.0 + 2"),
         ("1.0", "3.0", "3.0 + NULL"),
+        ("1::double", "3::double + NULL", "3.0 + NULL"),
+        ("1::double", "NULL + 3::double", "NULL + 3.0"),
+        ("1::double", "3e0 * NULL", "3.0 * NULL"),
+        ("1::double", "(4 / 2) + 1.0", "((4 // 2) + NULL) + 1.0"),
+        (
+            "1::double",
+            "(3::double + NULL) + 2",
+            "(3::float + NULL) + 2",
+        ),
+        ("1::float", "(3::float + NULL) + 2", "3::float + 2::double"),
+        ("1.0 + 2", "((4 // 2) + NULL) + 1.0", "(4 / 2) + 1.0"),
+        ("1.0 + 2::tinyint", "1234.0", "123456.0"),
+        ("1.0 + 2::smallint", "123456.0", "1234.0"),
         ("1e0", "3::double", "3.0"),
     ] {
         let mut db = Session::default();

@@ -133,9 +133,11 @@ pub(super) fn result_type<'a>(
     columns: &[Type],
     metadata: bool,
 ) -> Result<Type> {
-    let ty = args.fold(Type::Null, |ty, x| {
-        ty.common(x.infer_type(columns, metadata))
-    });
+    let ty = args
+        .map(|x| super::InferredType::of(x, columns, metadata))
+        .reduce(super::InferredType::combine)
+        .unwrap_or(super::InferredType::Typed(Type::Null))
+        .resolve();
     if ty == Type::Mixed {
         return Err("incompatible conditional result types".into());
     }
@@ -212,13 +214,13 @@ impl Case {
 
     pub(super) fn result_type(&self, columns: &[Type], metadata: bool) -> Result<Type> {
         result_type(
-            self.arms.iter().map(|a| &a.result).chain([&self.fallback]),
+            std::iter::once(&self.fallback).chain(self.arms.iter().map(|a| &a.result)),
             columns,
             metadata,
         )
     }
 
-    pub(super) fn depends_only_on(&self, slot: usize) -> bool {
+    pub(super) fn depends_only_on(&self, slot: Option<usize>) -> bool {
         self.operand
             .as_ref()
             .is_none_or(|x| x.depends_only_on(slot))
@@ -234,7 +236,7 @@ impl Case {
         for arm in &self.arms {
             for (op, test) in &arm.tests {
                 let matches = if let Some(value) = &operand {
-                    value.clone().binary(op, test.eval(row)?)? == Value::Bool(true)
+                    value.binary(op, &test.eval(row)?)? == Value::Bool(true)
                 } else {
                     test.matches_filter(row, true)?
                 };

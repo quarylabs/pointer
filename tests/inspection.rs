@@ -22,6 +22,17 @@ fn describe_preserves_prepared_metadata_list_types() {
 }
 
 #[test]
+fn described_defaults_preserve_integer_casts_before_folding() {
+    let mut db = Session::default();
+    db.execute_one("create table a(i bigint default 2147483647::bigint + 1)")
+        .unwrap();
+    let default = &db.execute_one("describe a").unwrap().rows[0][4];
+    assert_eq!(*default, text("(CAST(2147483647 AS BIGINT) + 1)"));
+    db.execute_one(&format!("create table b(i bigint default {default})"))
+        .unwrap();
+}
+
+#[test]
 fn restart_preserves_committed_spelling_and_default_expressions() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
