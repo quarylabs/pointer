@@ -558,6 +558,22 @@ fn range_view_pages_follow_snapshot_aliases_and_reader_bindings() {
 }
 
 #[test]
+fn range_view_pages_accept_narrow_integer_bounds() {
+    use pointer::Value::BigInt;
+    let mut db = Session::default();
+    db.execute_one(
+        "create view v as select * from range(1::tinyint, 100::smallint, 2::tinyint) t(i)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from v limit 2 offset 3")
+            .unwrap()
+            .rows,
+        [vec![BigInt(7)], vec![BigInt(9)]]
+    );
+}
+
+#[test]
 fn only_plain_bounded_reads_skip_range_materialization() {
     use pointer::Value::BigInt;
     let mut db = Session::default();

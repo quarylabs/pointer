@@ -166,6 +166,8 @@ impl Type {
         Ok(match self {
             Self::Bool => "BOOLEAN",
             Self::Null => "\"NULL\"",
+            Self::TinyInt => "TINYINT",
+            Self::SmallInt => "SMALLINT",
             Self::Int => "INTEGER",
             Self::BigInt => "BIGINT",
             Self::HugeInt => "HUGEINT",
