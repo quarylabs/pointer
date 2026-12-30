@@ -149,3 +149,16 @@ fn returning_exposes_scalars_without_changing_stored_signatures() {
     assert_eq!(out[0].rows, [vec![Real(6.0)]]);
     assert_eq!(out[1].rows, [vec![Real(3.0)], vec![Real(2.0)]]);
 }
+
+#[test]
+fn scalar_states_bind_alongside_computed_aggregate_slots() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select count(*), finalize(combine((select product(2) export_state),
+                                          product(v) export_state))
+         from (values (2),(3)) t(v)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![BigInt(2), Real(12.0)]]);
+}
