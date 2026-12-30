@@ -201,3 +201,16 @@ fn qualify_prefers_an_outer_table_named_alias() {
         &[],
     );
 }
+
+#[test]
+fn standalone_lateral_keeps_derived_projection_pruning() {
+    check(
+        "select row_number() over(order by i) r
+         from lateral (select (select 'bad'::int) i) t qualify r=1",
+        &["1"],
+    );
+    check(
+        "select (select 'bad'::int) from lateral (select 1 as n) t where n=2",
+        &[],
+    );
+}
