@@ -799,6 +799,14 @@ fn order_by_repeated_columns_uses_bound_input_slots() {
         assert_eq!(page.names, ["jan", "id", "jan"]);
         assert_eq!(page.rows, [vec![Int(2), Int(20), Int(2)]]);
     }
+    assert_eq!(
+        db.execute_one("select jan, jan from t order by jan limit 1 offset 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2); 2]]
+    );
+    db.execute_one("select exists(select jan, jan from t where id > 0 order by jan)")
+        .unwrap();
     let full = db
         .execute_one("select jan as x, jan as x, jan as x from t order by x desc nulls first")
         .unwrap();
