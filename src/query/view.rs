@@ -194,7 +194,7 @@ impl Catalog {
         else {
             return Ok(None);
         };
-        let query = self.view_query(view, depth + 1)?;
+        let mut query = self.view_query(view, depth + 1)?;
         if !query.ctes.is_empty()
             || !query.inputs.is_empty()
             || !query.order.is_empty()
@@ -206,20 +206,24 @@ impl Catalog {
         let Some(inner) = query.direct_source() else {
             return Ok(None);
         };
-        let super::Relation::Range(kind, args) = &inner.relation else {
+        let super::Relation::Range(kind, args, _) = &mut inner.relation else {
             return Ok(None);
         };
         self.check_expansion(name)?;
         if source.columns.len() > 1 || view.aliases.len() > 1 || inner.columns.len() > 1 {
             return Err("too many column aliases".into());
         }
-        let (start, step, len) = super::range_bounds(*kind, &mut args.clone())?;
+        let (start, step, len) = super::range_bounds(*kind, args)?;
         let offset = (offset as i128).min(len);
         let count = (len - offset).min(limit as i128);
-        let rows = (offset..offset + count)
-            .map(|i| vec![crate::Value::BigInt((start + i * step) as i64)])
-            .collect();
-        let mut table = Table::range(*kind, rows);
+        let mut table = super::range_rows(
+            *kind,
+            start + offset * step,
+            step,
+            count,
+            &self.threads,
+            None,
+        )?;
         if let Some(alias) = source
             .columns
             .first()

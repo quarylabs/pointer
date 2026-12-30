@@ -73,7 +73,7 @@ impl Query {
                                 // Reparsed views have no row slots and may still have
                                 // unresolved session variables. Only fold bound constants.
                                 if (matches!(arg, super::Expr::Column(..))
-                                    || arg.depends_only_on(usize::MAX))
+                                    || arg.depends_only_on(None))
                                     && let Ok(name) = super::inspect::table_info_name(arg.clone())
                                 {
                                     inspected.insert(name);
