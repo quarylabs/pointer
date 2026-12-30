@@ -205,3 +205,32 @@ fn exists_skips_shadowed_subqueries() {
         );
     }
 }
+
+#[test]
+fn exists_prunes_derived_rows_only_for_source_independent_aliases() {
+    let mut db = Session::default();
+    for (sql, expected) in [
+        (
+            "select exists(select 1 as x from (select cast('bad' as int)) t where alias.x=1)",
+            true,
+        ),
+        (
+            "select exists(select 1 as x, alias.x+1 as y from (select cast('bad' as int)) t where alias.y=1)",
+            false,
+        ),
+        (
+            "select exists(select 1 as x from (select 2 as x) alias where alias.x=2)",
+            true,
+        ),
+        (
+            "select exists(select a as x, alias.x+1 as y from (select 2 as a) t where alias.y=3)",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            [vec![Bool(expected)]],
+            "{sql}"
+        );
+    }
+}

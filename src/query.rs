@@ -399,6 +399,28 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
+fn source_independent_filter(filter: &Expr, items: &[Item]) -> bool {
+    let independent = |expr: &Expr, aliases: &HashSet<String>| {
+        expr.all_nodes(&|node| match node {
+            Expr::Column(Some(q), name) if q == "alias" => aliases.contains(name),
+            Expr::Column(..) | Expr::Slot(_) => false,
+            _ => true,
+        })
+    };
+    let mut aliases = HashSet::new();
+    for item in items {
+        if let Some(name) = item.alias() {
+            let name = name.to_ascii_lowercase();
+            if matches!(item, Item::Expression(expr, _) if independent(expr, &aliases)) {
+                aliases.insert(name);
+            } else {
+                aliases.remove(&name);
+            }
+        }
+    }
+    independent(filter, &aliases)
+}
+
 impl Item {
     fn alias(&self) -> Option<&str> {
         match self {
@@ -2465,15 +2487,17 @@ impl Catalog {
             let top_rank = qualify
                 .as_ref()
                 .is_some_and(|q| q.only_first_rank(&items, &source));
-            let destination = if alias_filter.is_none()
-                && (matches!(projection, Projection::Exists([]))
-                    && filter
-                        .as_ref()
-                        .is_none_or(|x| x.constant_filter().is_some())
-                    && group.is_none()
-                    && qualify.is_none()
-                    && !items.iter().any(|item| matches!(item, Item::Window(..)))
-                    || (top_rank && filter.is_none() && group.is_none()))
+            let destination = if matches!(projection, Projection::Exists([]))
+                && group.is_none()
+                && qualify.is_none()
+                && !items.iter().any(|item| matches!(item, Item::Window(..)))
+                && filter
+                    .as_ref()
+                    .is_none_or(|x| x.constant_filter().is_some())
+                && alias_filter.as_ref().is_none_or(|x| {
+                    source.qualifier() != Some("alias") && source_independent_filter(x, &items)
+                })
+                || (top_rank && filter.is_none() && alias_filter.is_none() && group.is_none())
             {
                 Destination::exists()
             } else {
