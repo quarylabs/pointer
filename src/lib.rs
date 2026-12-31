@@ -33,6 +33,8 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    global_integer_division: Arc<Mutex<variables::DivisionMode>>,
+    integer_division: Option<variables::DivisionMode>,
     random: random::Connection,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
@@ -42,8 +44,27 @@ pub struct Session {
     transaction: Option<Transaction>,
 }
 
+type CsvReader = dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync;
+
+impl Session {
+    /// Install a host-supplied data source. SQL itself has no filesystem access.
+    pub fn with_csv_reader(
+        reader: impl Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        let catalog = Catalog {
+            csv: Some(Arc::new(reader)),
+            ..Catalog::default()
+        };
+        Self {
+            committed: Arc::new(Mutex::new(catalog)),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Catalog {
+    csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -56,9 +77,11 @@ struct Parser {
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
+    expanded_tokens: usize,
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
-    lookups: Vec<variables::Lookup>,
+    lookups: variables::Lookups,
+    prepared_division: Option<bool>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
@@ -164,9 +187,19 @@ impl Parser {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
             };
-            threads::check_name(&name)?;
             self.expect(Token::RParen)?;
-            Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            if name.eq_ignore_ascii_case("integer_division") {
+                Expr::Variable(self.lookups.division_slot())
+            } else {
+                threads::check_name(&name)?;
+                Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            }
+        } else if self.function("fdiv") {
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let y = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Floor(Box::new(Expr::Binary(Box::new(x), Token::Div, Box::new(y))))
         } else if self.function("random") {
             self.expect(Token::RParen)?;
             Expr::Random(Arc::new(random::Stream::new(self.random.clone())))
@@ -260,7 +293,17 @@ impl Parser {
                 }
                 let op = self.tokens.next().unwrap();
                 let right = self.expr(prec + 1, depth + 1)?;
-                left = Expr::Binary(Box::new(left), op, Box::new(right));
+                left = match (op, self.prepared_division) {
+                    (Token::Div, None) => Expr::Slash(
+                        Box::new(left),
+                        self.lookups.division_slot(),
+                        Box::new(right),
+                    ),
+                    (Token::Div, Some(true)) => {
+                        Expr::Binary(Box::new(left), Token::DuckIntDiv, Box::new(right))
+                    }
+                    (op, _) => Expr::Binary(Box::new(left), op, Box::new(right)),
+                };
             }
             chain += 1;
             if chain > 64 {
@@ -346,8 +389,10 @@ enum Expr {
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
+    Floor(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
+    Slash(Box<Expr>, prepared::Slot, Box<Expr>),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
     Scalar(Arc<(Type, Value)>),
@@ -406,6 +451,12 @@ enum SlotUsage {
     LiteralPredicate,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Dependency {
+    Constant,
+    Group(Option<usize>),
+}
+
 impl Expr {
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
@@ -414,6 +465,16 @@ impl Expr {
             Value::Int(i32::MIN) => Some(Type::BigInt),
             Value::BigInt(i64::MIN) => Some(Type::HugeInt),
             _ => None,
+        }
+    }
+
+    fn depends_only_on(&self, slot: Dependency) -> bool {
+        match slot {
+            Dependency::Constant => self.slots_match(None),
+            Dependency::Group(group) => self.slots_match(Some(SlotCheck {
+                accept: &|i| Some(i) == group,
+                usage: SlotUsage::Bound,
+            })),
         }
     }
 
@@ -429,8 +490,21 @@ impl Expr {
         })
     }
 
+    fn references_alias(&self, alias: &str) -> bool {
+        !self.all_nodes(&|expr| {
+            !matches!(expr, Self::Column(table, name)
+                if table.as_deref().is_none_or(|t| t == "alias")
+                    && name.eq_ignore_ascii_case(alias))
+        })
+    }
+
     fn is_volatile(&self) -> bool {
-        !self.all_nodes(&|node| !matches!(node, Self::Random(_) | Self::SetSeed(..)))
+        !self.all_nodes(&|node| match node {
+            Self::Random(_) | Self::SetSeed(..) => false,
+            Self::Subquery(cell) => !matches!(cell.lock().unwrap().as_ref(), Some(membership::Prepared::Select { probe, .. }) if probe.is_volatile()),
+            Self::Probe(probe) => !probe.is_volatile(),
+            _ => true,
+        })
     }
 
     fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
@@ -450,14 +524,19 @@ impl Expr {
             | Self::Probe(_)
             | Self::Subquery(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.all_nodes(check)
-            }
+            Self::Floor(x)
+            | Self::Not(x)
+            | Self::IsNull(x, _)
+            | Self::Neg(x)
+            | Self::Abs(x)
+            | Self::Cast(x, _) => x.all_nodes(check),
             Self::In(p) => p.all_nodes(check),
             Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.all_nodes(check) && r.all_nodes(check)
-            }
+            Self::Slash(l, _, r)
+            | Self::Binary(l, _, r)
+            | Self::And(l, r)
+            | Self::Or(l, r)
+            | Self::NullIf(l, r) => l.all_nodes(check) && r.all_nodes(check),
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
@@ -468,8 +547,10 @@ impl Expr {
 
     fn initialize_random(&self) {
         self.all_nodes(&|node| {
-            if let Self::Random(stream) = node {
-                stream.initialize();
+            match node {
+                Self::Random(stream) => stream.initialize(),
+                Self::Probe(probe) => probe.initialize_random(),
+                _ => {}
             }
             true
         });
@@ -482,11 +563,28 @@ impl Expr {
         input_width: usize,
         columns: &[Type],
     ) -> Result<()> {
+        if let Self::Slash(_, mode, _) = self {
+            let op = match mode.get() {
+                Some((_, Value::Bool(true))) => Token::DuckIntDiv,
+                Some((_, Value::Bool(false) | Value::Null)) => Token::Div,
+                _ => return Err("unresolved division mode".into()),
+            };
+            let Self::Slash(l, _, r) = std::mem::replace(self, Self::Literal(Value::Null)) else {
+                unreachable!()
+            };
+            *self = Self::Binary(l, op, r);
+        }
         match self {
             Self::Subquery(cell) => {
-                let prepared = cell.get().ok_or("unresolved subquery")?;
+                let bind = |scope: &[Binding]| {
+                    cell.lock()
+                        .unwrap()
+                        .as_mut()
+                        .ok_or("unresolved subquery")?
+                        .bind(scope, columns, offset)
+                };
                 if aliases.is_empty() {
-                    *self = prepared.bind(names, columns, offset)?;
+                    *self = bind(names)?;
                     return Ok(());
                 }
                 let mut scope = names.to_vec();
@@ -504,7 +602,7 @@ impl Expr {
                     }
                     scope.push(binding);
                 }
-                *self = prepared.bind(&scope, columns, offset)?;
+                *self = bind(&scope)?;
                 for alias in aliases {
                     let slot = offset + input_width + alias.slot;
                     let usage = if alias.window || alias.volatile {
@@ -555,10 +653,10 @@ impl Expr {
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
             Self::Regex(call) => {
-                call.bind_pattern()?;
                 for arg in &mut call.args {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
+                call.bind_pattern()?;
             }
             Self::Column(qualifier, name) => {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
@@ -589,7 +687,7 @@ impl Expr {
             Self::Neg(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Only a constant minimum can change the result width at bind time.
-                if x.slots_match(None)
+                if x.depends_only_on(Dependency::Constant)
                     && !x.is_volatile()
                     && let Ok(value) = x.eval(&[])
                     && let Some(wider) = Self::widened_negation(&value)
@@ -609,7 +707,7 @@ impl Expr {
                     *self = Self::Literal(value);
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) => {
+            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Floor(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Between(args) => {
@@ -647,7 +745,7 @@ impl Expr {
     }
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
-            Self::Column(..) => unreachable!("unbound expression"),
+            Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
@@ -666,6 +764,7 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
+            Self::Floor(x) => x.ty(columns),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
         }
@@ -837,10 +936,16 @@ impl Expr {
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
+            Self::Floor(x) => match x.eval(row)? {
+                Value::Float(n) => Ok(Value::Float(n.floor())),
+                Value::Null => Ok(Value::Null),
+                n => Ok(Value::Real(n.real()?.floor())),
+            },
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Random(stream) => Ok(stream.draw()),
             Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Slash(..) => Err("unbound division".into()),
             Self::Binary(l, op, r) => {
                 let left = match l.as_ref() {
                     Self::Literal(v) => v,
@@ -923,6 +1028,7 @@ impl Session {
             if parser.eat(Token::SemiColon) {
                 continue;
             }
+            parser.expanded_tokens = 0;
             let stmt = parser.command()?;
             if !parser.inputs.is_empty() {
                 return Err("subqueries require a query or mutation".into());

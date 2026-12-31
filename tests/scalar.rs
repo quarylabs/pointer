@@ -1918,3 +1918,26 @@ fn correlated_average_resets_per_row_and_limits_the_result() {
         ]
     );
 }
+
+#[test]
+fn correlated_aggregate_reserves_random_stream_only_after_alias_validation() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.42)").unwrap();
+    let scalar = "(select min(random()) from (values (1)) v(k) where v.k=i)";
+    let rejected = format!(
+        "select {scalar} e, row_number() over(order by i) r from range(2) t(i) qualify e>0"
+    );
+    assert_eq!(
+        db.execute_one(&rejected).unwrap_err(),
+        "alias e has side effects"
+    );
+    let live = format!("select {scalar} from range(2) t(i) order by 1");
+    assert_eq!(
+        db.execute_one(&live).unwrap().rows,
+        [[Real(0.747204143391125)], [Null]]
+    );
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [[Real(0.44176862017860546)]]
+    );
+}

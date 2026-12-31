@@ -11,7 +11,7 @@ enum Kind {
     Escape,
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone, Default)]
 struct Options {
     insensitive: bool,
     literal: bool,
@@ -86,22 +86,15 @@ impl Parser {
                 }
             }
         }
-        let group = if kind == Kind::Extract && args.len() - usize::from(has_flags) == 3 {
-            let arg = &args[2];
-            if !constant_group(arg) {
-                return Err("Group index must be a constant integer".into());
+        let mut group = Some(0);
+        if kind == Kind::Extract && args.len() - usize::from(has_flags) == 3 {
+            // Keep parse-time validation unless a slash still needs the statement mode.
+            if needs_division_mode(&args[2])? {
+                group = None;
+            } else {
+                group = capture_index(&args[2])?;
             }
-            match arg.eval(&[])? {
-                Value::Null => None,
-                value => match value.implicit_int() {
-                    Some(n @ 0..=9) => Some(n as usize),
-                    Some(_) => return Err("Group index must be between 0 and 9!".into()),
-                    None => return Err("Group index must be a constant integer".into()),
-                },
-            }
-        } else {
-            Some(0)
-        };
+        }
         let call = Call {
             kind,
             args,
@@ -113,12 +106,27 @@ impl Parser {
     }
 }
 
-fn constant_group(expr: &Expr) -> bool {
+fn needs_division_mode(expr: &Expr) -> Result<bool> {
     match expr {
-        Expr::Literal(_) => true,
-        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => constant_group(x),
-        Expr::Binary(l, _, r) => constant_group(l) && constant_group(r),
-        _ => false,
+        Expr::Literal(_) => Ok(false),
+        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => needs_division_mode(x),
+        Expr::Slash(l, _, r) | Expr::Binary(l, _, r) => {
+            let left = needs_division_mode(l)?;
+            let right = needs_division_mode(r)?;
+            Ok(left || right || matches!(expr, Expr::Slash(..)))
+        }
+        _ => Err("Group index must be a constant integer".into()),
+    }
+}
+
+fn capture_index(arg: &Expr) -> Result<Option<usize>> {
+    match arg.eval(&[])? {
+        Value::Null => Ok(None),
+        value => match value.implicit_int() {
+            Some(n @ 0..=9) => Ok(Some(n as usize)),
+            Some(_) => Err("Group index must be between 0 and 9!".into()),
+            None => Err("Group index must be a constant integer".into()),
+        },
     }
 }
 
@@ -135,6 +143,9 @@ impl Call {
     }
 
     pub(super) fn bind_pattern(&mut self) -> Result<()> {
+        if self.group.is_none() {
+            self.group = capture_index(&self.args[2])?;
+        }
         self.compiled = self.literal_pattern()?;
         Ok(())
     }

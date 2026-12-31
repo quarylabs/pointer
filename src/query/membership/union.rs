@@ -15,6 +15,7 @@ pub(crate) struct Plan {
     arms: Vec<Arm>,
     limit: usize,
     unused: bool,
+    remaining: Arc<AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -69,6 +70,7 @@ pub(super) fn supported(query: &Query) -> bool {
         )
         && source.joins.is_empty()
         && source.first.columns.len() <= 1
+        && input.ctes.is_empty()
         && input.inputs.is_empty()
         && input.order.is_empty()
         && input.limit.is_none()
@@ -83,10 +85,12 @@ pub(super) fn supported(query: &Query) -> bool {
 
 impl Plan {
     pub(super) fn prepare(
+        scope: &Catalog,
         catalog: &Catalog,
         mut query: Query,
         limit: usize,
         unused: bool,
+        remaining: Arc<AtomicUsize>,
     ) -> Result<Prepared> {
         let Some(Term::Select {
             mut items,
@@ -126,7 +130,7 @@ impl Plan {
                         _ => "expr0".into(),
                     })
             });
-            let scan = catalog.scan_sources(sources)?;
+            let scan = scope.scan_sources(sources, catalog)?;
             arms.push(Arm {
                 names: scan.names,
                 columns: scan.columns,
@@ -141,6 +145,7 @@ impl Plan {
             arms,
             limit,
             unused,
+            remaining,
         };
         if let Ok(local) = plan.bind(&[], &[], 0) {
             return Prepared::scalar(
@@ -183,8 +188,7 @@ impl Plan {
                 }
             }
         }
-        let remaining =
-            (!outer.is_empty()).then(|| Arc::new(AtomicUsize::new(crate::query::MAX_PRODUCT_ROWS)));
+        let remaining = (!outer.is_empty()).then(|| self.remaining.clone());
         Probe {
             rows: Arc::default(),
             remaining: None,
