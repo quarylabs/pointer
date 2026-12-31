@@ -11,6 +11,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 #[derive(Default)]
 pub(super) struct Parameters {
     pub(super) returning_lookup_start: usize,
+    pub(super) source_division_lookup: bool,
     pub(super) returning_parameter: bool,
     pub(super) source_membership: bool,
     pub(super) highest_position: usize,
@@ -67,7 +68,11 @@ impl InputType {
 
     pub(super) fn of(expr: &Expr, runtime: Type) -> Self {
         match expr {
-            Expr::Scalar(cell) => cell.get().map_or(Self::Native(runtime), |v| v.0),
+            Expr::Scalar(cell) => cell
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(Self::Native(runtime), |v| v.0),
             Expr::Decimal(_, width, scale) => Self::Decimal(*width, *scale),
             Expr::Literal(value) => Self::Native(value.ty()),
             Expr::SetSeed(..) => Self::Native(Type::Null),
@@ -200,22 +205,25 @@ impl Template {
     ) -> Result<Option<Box<InsertReturning>>> {
         Ok(match command {
             Command::BindError(message) => return Err(message.into()),
-            Command::Sql(
-                SqlAction::Statement(Statement::Insert(
+            Command::Sql(action, threads, _, mut lookups) => {
+                let SqlAction::Statement(Statement::Insert(
                     table,
                     columns,
                     source,
                     alias,
                     conflict,
                     items,
-                )),
-                threads,
-                _,
-                mut lookups,
-            ) if !items.is_empty() || params.source_membership => {
+                )) = *action
+                else {
+                    return Ok(None);
+                };
+                if items.is_empty() && !params.source_membership {
+                    return Ok(None);
+                }
                 let can_reuse = conflict.is_none()
                     && !source.reads_table()
-                    && params.returning_lookup_start == 0;
+                    && params.returning_lookup_start == 0
+                    && !params.source_division_lookup;
                 let returning = if items.is_empty() {
                     vec![]
                 } else {

@@ -1,6 +1,39 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn prepared_insert_binds_subqueries_in_the_source_cte_scope() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int);
+         prepare p as insert into t with a as (select 42 as i)
+             select (select i from a) returning i",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(42)]]);
+}
+
+#[test]
+fn prepared_insert_rebinds_settings_read_by_the_source() {
+    let mut db = Session::default();
+    db.execute(
+        "create table flags(b bool); set integer_division=true; set variable x=1;
+         prepare p as insert into flags values(current_setting('integer_division')) returning 1;
+         prepare q as insert into flags select current_setting('integer_division')
+            returning b,current_setting('integer_division'),getvariable('x');
+         reset integer_division; set variable x=7; execute p",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select b from flags").unwrap().rows,
+        [[Bool(false)]]
+    );
+    assert_eq!(
+        db.execute_one("execute q").unwrap().rows,
+        [[Bool(false), Bool(false), Int(7)]]
+    );
+}
+
+#[test]
 fn prepared_insert_keeps_operators_but_rebinds_settings_on_type_changes() {
     let mut db = Session::default();
     db.execute(
