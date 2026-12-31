@@ -2815,11 +2815,12 @@ impl Catalog {
         let mut branches: Vec<Vec<String>> = vec![];
         let mut grouped_aliases = vec![];
         let union = q.terms.len() > 1;
-        let unordered = q.settings.as_ref().is_some_and(|s| {
-            !s.get()
-                .expect("statement initialized")
-                .preserve_insertion_order
-        });
+        let unordered = self.mode == QueryMode::Execute
+            && q.settings.as_ref().is_some_and(|s| {
+                !s.get()
+                    .expect("statement initialized")
+                    .preserve_insertion_order
+            });
         let mut has_distinct = false;
         let standalone = !inserting && !union && !q.membership;
         for (index, term) in q.terms.into_iter().enumerate() {

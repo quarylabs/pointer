@@ -211,6 +211,9 @@ impl Parser {
                 Expr::Variable(self.lookups.division_slot())
             } else {
                 let setting = threads::Setting::parse(&name)?;
+                if let Some(params) = &mut self.parameters {
+                    params.reads_setting = true;
+                }
                 Expr::Setting(setting, self.settings.get_or_insert_default().clone())
             }
         } else if self.function("fdiv") {

@@ -55,6 +55,7 @@ pub(super) struct Parameters {
     pub(super) insert_source: Option<(usize, usize)>,
     pub(super) returning_lookup_start: usize,
     pub(super) source_division_lookup: bool,
+    pub(super) reads_setting: bool,
     pub(super) returning_parameter: bool,
     pub(super) source_membership: bool,
     pub(super) highest_position: usize,
@@ -278,7 +279,7 @@ impl Template {
                         stmt,
                         params,
                         &self.tokens,
-                        settings.is_some()
+                        params.reads_setting
                             || !lookups.variables.is_empty()
                             || lookups.division.is_some(),
                     )

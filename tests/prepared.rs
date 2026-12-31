@@ -2001,3 +2001,29 @@ fn prepared_tokenize_binds_variable_only_at_execution() {
         [[Int(0), Text("IDENTIFIER".into()), Text("hello".into())]]
     );
 }
+
+#[test]
+fn union_order_settings_do_not_hide_prepared_types() {
+    let mut db = Session::default();
+    db.execute(
+        "prepare p as select 1 union all select 2;
+        prepare q as select 1 union all select current_setting('threads')",
+    )
+    .unwrap();
+    for view in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!(
+                "select name,result_types from {view} order by name"
+            ))
+            .unwrap()
+            .rows,
+            [
+                [Text("p".into()), types(&["INTEGER"])],
+                [Text("q".into()), Null]
+            ]
+        );
+    }
+}
