@@ -241,3 +241,16 @@ fn boolean_values_sort_after_numeric_conversion() {
         [vec![Bool(false)], vec![Bool(true)], vec![Bool(true)]]
     );
 }
+
+#[test]
+fn with_values_orders_the_source_before_the_insert_cast() {
+    let mut db = Session::default();
+    db.execute("create table t(i varchar)").unwrap();
+    let out = db
+        .execute_one(
+            "insert into t with x(n) as (values (10))
+         values (2),((select n from x)) order by col0 limit 1 returning *",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Text("2".into())]]);
+}
