@@ -40,6 +40,8 @@ input columns take precedence over SELECT aliases. Bare names still refer to
 output columns. Computed keys are not output columns or ordinal targets.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
+Instead of LIMIT, use `FETCH FIRST [count] ROWS ONLY` (NEXT and ROW also
+work). The count defaults to one. OFFSET accepts an optional ROW or ROWS.
 
 BIT keeps leading zeroes and sorts by binary digits, not numeric value.
 Text casts accept binary digits or an `x` prefix followed by hex digits;
@@ -193,6 +195,10 @@ with the number of rows stored (zero for an empty result). With CREATE TABLE
 IF NOT EXISTS ... AS, an existing table skips execution after binding and
 returns the Count column with no rows. Plain column definitions emit no rows.
 
+CREATE OR REPLACE TABLE accepts either a typed definition or AS SELECT.
+The query can read the old table. Only a fully validated replacement
+overwrites its schema, defaults and rows, subject to transaction rollback.
+
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,
 default and extra in declaration order. Use a parenthesized inspection as a
@@ -204,7 +210,9 @@ column type (optionally USING an expression), and set or drop constant
 defaults. Added columns backfill existing rows. INSERT with a column list
 uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
-do not leave partial changes. DROP TABLE accepts IF EXISTS.
+do not leave partial changes. DROP TABLE [IF EXISTS] name [CASCADE] removes
+the table and its constraints. CASCADE has the same effect as plain DROP
+for these tables; foreign keys and other cross-table dependencies are unsupported.
 UPDATE ... FROM uses the same sources and joins as SELECT. Alias the source
 for a self join. SET and WHERE see the original target and source rows.
 The target/source product is limited to one million pairs. For duplicate
