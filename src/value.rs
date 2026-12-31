@@ -323,21 +323,31 @@ impl Value {
                 Plus => a.checked_add(b),
                 Minus => a.checked_sub(b),
                 Mul => a.checked_mul(b),
-                Mod if b == 0 => return Ok(Self::Null),
+                Mod | DuckIntDiv if b == 0 => return Err("Division by zero".into()),
                 Mod => Some(a.wrapping_rem(b)),
-                DuckIntDiv if b == 0 => return Err("Division by zero".into()),
                 DuckIntDiv => a.checked_div(b),
                 _ => unreachable!(),
             }
             .and_then(|n| Self::from_integer(n, self.ty().max(r.ty())))
             .ok_or_else(|| "integer overflow".into());
         }
+        // Convert integers directly to f32: rounding through f64 can change the remainder.
+        if *op == Mod {
+            match (self, r) {
+                (Self::Float(a), b) if let Some(n) = b.integer() => {
+                    return Ok(Self::Float(a % n as f32));
+                }
+                (a, Self::Float(b)) if let Some(n) = a.integer() => {
+                    return Ok(Self::Float(n as f32 % b));
+                }
+                _ => {}
+            }
+        }
         if let (Self::Float(a), Self::Float(b)) = (self, r) {
             return Ok(Self::Float(match op {
                 Plus => a + b,
                 Minus => a - b,
                 Mul => a * b,
-                Mod if *b == 0. => return Ok(Self::Null),
                 Mod => a % b,
                 DuckIntDiv if *b == 0. => return Err("Division by zero".into()),
                 Div | DuckIntDiv => a / b,
@@ -349,7 +359,6 @@ impl Value {
             Plus => a + b,
             Minus => a - b,
             Mul => a * b,
-            Mod if b == 0. => return Ok(Self::Null),
             Mod => a % b,
             Div => a / b,
             DuckIntDiv if b == 0. => return Err("Division by zero".into()),
