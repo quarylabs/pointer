@@ -411,6 +411,14 @@ impl Expr {
         })
     }
 
+    fn references_alias(&self, alias: &str) -> bool {
+        !self.all_nodes(&|expr| {
+            !matches!(expr, Self::Column(table, name)
+                if table.as_deref().is_none_or(|t| t == "alias")
+                    && name.eq_ignore_ascii_case(alias))
+        })
+    }
+
     fn is_volatile(&self) -> bool {
         !self.all_nodes(&|node| !matches!(node, Self::Random(_) | Self::SetSeed(..)))
     }

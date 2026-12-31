@@ -34,6 +34,10 @@ override the setting per key. This also applies to window ORDER BY.
 Pointer has only a session default, so unlike DuckDB, unqualified assignments
 and resets affect the same setting as SET SESSION and RESET SESSION.
 Quote "all" to sort by a column of that name.
+Single, ungrouped SELECTs without aggregates or windows also accept scalar
+sort expressions such as `ORDER BY CAST(a AS INTEGER)`. Inside expressions,
+input columns take precedence over SELECT aliases. Bare names still refer to
+output columns. Computed keys are not output columns or ordinal targets.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
