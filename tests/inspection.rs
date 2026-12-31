@@ -67,6 +67,7 @@ fn explain_does_not_drop_unsupported_operators_or_invalid_bindings() {
     let mut db = Session::default();
     for query in [
         "from range(missing)",
+        "with x as (from missing) from range(1)",
         "from range(3) r(x,y)",
         "select x.* from range(3) r",
         "select count(*) from range(3)",
@@ -321,6 +322,18 @@ fn defaults_remain_valid_expressions() {
     assert_eq!(
         db.execute_one("select n,b from dst").unwrap().rows,
         [vec![Value::Int(1), Value::Bool(true)]]
+    );
+}
+
+#[test]
+fn describes_setting_defaults_without_folding_them() {
+    let mut db = Session::default();
+    db.execute_one("create table t(a int default current_setting('threads'), b bool default current_setting('preserve_insertion_order'))").unwrap();
+    let rows = db.execute_one("describe t").unwrap().rows;
+    assert_eq!(rows[0][4], text("current_setting('threads')"));
+    assert_eq!(
+        rows[1][4],
+        text("current_setting('preserve_insertion_order')")
     );
 }
 
