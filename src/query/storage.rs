@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 struct Snapshot {
     file: File,
     threads: i32,
+    csv: Option<Arc<crate::CsvReader>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -220,6 +221,9 @@ impl Catalog {
             };
             rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
             write_rows(&mut writer, rows, schema.types.len())?;
+            // Preserve compact tails without allocating or serializing repeated prefixes.
+            rmp_serde::encode::write(&mut writer, &stored.batch.as_deref())
+                .map_err(storage_error)?;
         }
         writer.flush().map_err(storage_error)
     }
@@ -245,9 +249,11 @@ impl Session {
 
     /// Discard the current database and create a fresh disposable one.
     pub fn load_temporary(self) -> Result<Self, String> {
+        let csv = self.committed.lock().map_err(storage_error)?.csv.clone();
         drop(self);
         let file = tempfile::tempfile().map_err(storage_error)?;
         let fresh = Catalog {
+            csv,
             checkpoint: Some(Arc::new(Mutex::new(file))),
             ..Catalog::default()
         };
@@ -292,7 +298,11 @@ impl Session {
         file.rewind().map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
         catalog.write_snapshot(&mut file)?;
-        Ok(Snapshot { file, threads })
+        Ok(Snapshot {
+            file,
+            threads,
+            csv: catalog.csv,
+        })
     }
 }
 
@@ -321,17 +331,26 @@ impl Snapshot {
                 data: Output { names, rows },
             };
             let mut stored = StoredTable::new(display_name, table, defaults);
+            let batch: Option<super::compact::Batch> =
+                rmp_serde::from_read(&mut reader).map_err(storage_error)?;
+            if let Some(batch) = batch {
+                stored.install_batch(Arc::new(batch));
+            }
             for constraint in constraints {
                 stored.add_constraint(constraint).map_err(storage_error)?;
             }
             catalog.tables.insert(name, Arc::new(stored));
         }
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
+        catalog.csv = self.csv;
         Ok(Session {
             temporary_owner: true,
+            global_integer_division: Default::default(),
+            integer_division: None,
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
+            random: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,
         })
