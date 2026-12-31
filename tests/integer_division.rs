@@ -251,3 +251,24 @@ fn volatile_weighted_average_arguments_have_independent_macro_streams() {
     assert_eq!(result[6].rows, [vec![Real(0.6920731721463186)]]);
     assert_eq!(result[7].rows, [vec![Real(0.5688225259302077)]]);
 }
+
+#[test]
+fn weighted_average_expands_independent_scalar_inputs() {
+    let result = Session::default()
+        .execute(
+            "set threads=1; set integer_division=true; select setseed(0.42);
+         select weighted_avg(i,(select random())) from range(2) t(i);
+         select random(); select setseed(0.42);
+         select wavg((select random()),(select random())) from range(2);
+         select random(); select setseed(0.42);
+         prepare wr as select weighted_avg(i+?,(select random())+?) from range(2) t(i);
+         execute wr(1,2); select random()",
+        )
+        .unwrap();
+    assert_eq!(result[3].rows, [vec![Real(0.2956144074453835)]]);
+    assert_eq!(result[4].rows, [vec![Real(0.18256470778688086)]]);
+    assert_eq!(result[6].rows, [vec![Real(0.4691924309666938)]]);
+    assert_eq!(result[7].rows, [vec![Real(0.5688225259302077)]]);
+    assert_eq!(result[10].rows, [vec![Real(1.3332292538503387)]]);
+    assert_eq!(result[11].rows, [vec![Real(0.18256470778688086)]]);
+}

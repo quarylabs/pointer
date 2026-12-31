@@ -58,6 +58,7 @@ struct Parser {
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
+    expanded_tokens: usize,
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: variables::Lookups,
@@ -350,7 +351,6 @@ impl Binding {
     }
 }
 
-#[derive(Clone)]
 enum Expr {
     Random(Box<random::Stream>),
     SetSeed(random::Connection, Box<Expr>),
@@ -908,6 +908,7 @@ impl Session {
             if parser.eat(Token::SemiColon) {
                 continue;
             }
+            parser.expanded_tokens = 0;
             let stmt = parser.command()?;
             if !parser.inputs.is_empty() {
                 return Err("subqueries require a query or mutation".into());

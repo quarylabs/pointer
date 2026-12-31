@@ -50,13 +50,6 @@ pub(super) struct Stream {
     engine: OnceLock<Mutex<Pcg>>,
 }
 
-// Each occurrence in a macro expansion gets a fresh expression stream.
-impl Clone for Stream {
-    fn clone(&self) -> Self {
-        Self::new(self.connection.clone())
-    }
-}
-
 impl Stream {
     pub(super) fn new(connection: Connection) -> Self {
         Self {

@@ -142,20 +142,77 @@ impl Parser {
             })),
         )))
     }
+    fn weighted_args(&mut self) -> Result<(Expr, Expr)> {
+        let value = self.expr(0, 0)?;
+        self.expect(Token::Comma)?;
+        let weight = self.expr(0, 0)?;
+        self.expect(Token::RParen)?;
+        Ok((value, weight))
+    }
+
+    // The macro references each argument twice. Reparse volatile arguments so
+    // even nested scalar queries have independent result cells and streams.
+    fn weighted_average(&mut self) -> Result<Aggregate> {
+        let mut depth = 0;
+        let mut volatile = false;
+        let mut expansion = None;
+        for (i, token) in self.tokens.as_slice().iter().enumerate() {
+            match token {
+                Token::LParen => depth += 1,
+                Token::RParen if depth == 0 => {
+                    if volatile {
+                        // Bound the total expansion of nested macro calls.
+                        self.expanded_tokens += i + 1;
+                        if self.expanded_tokens > 65536 {
+                            return Err("macro expansion limit".into());
+                        }
+                        expansion = Some(self.tokens.as_slice()[..=i].to_vec());
+                    }
+                    break;
+                }
+                Token::RParen => depth -= 1,
+                Token::Word(_)
+                    if matches!(self.tokens.as_slice().get(i + 1), Some(Token::LParen))
+                        && (self.at_keyword(i, "random") || self.at_keyword(i, "setseed")) =>
+                {
+                    volatile = true;
+                }
+                _ => {}
+            }
+        }
+        let start = self.inputs.len();
+        let position = self.parameters.as_ref().map(|p| p.highest_position);
+        let (arg, weight) = self.weighted_args()?;
+        let denominator = if let Some(tokens) = expansion {
+            // Reuse positional parameter slots, including anonymous placeholders.
+            if let (Some(params), Some(position)) = (&mut self.parameters, position) {
+                params.highest_position = position;
+            }
+            let rest = std::mem::replace(&mut self.tokens, tokens.into_iter());
+            let args = self.weighted_args()?;
+            self.tokens = rest;
+            // DuckDB executes the outermost scalar input before the innermost.
+            let inputs = &mut self.inputs[start..];
+            if inputs.len() > 1 {
+                inputs.swap(0, inputs.len() - 1);
+            }
+            Some(Box::new(args))
+        } else {
+            None
+        };
+        Ok(Aggregate::reduction(
+            arg,
+            Reduction::WeightedAvg {
+                weight: Box::new(weight),
+                denominator,
+                totals: vec![],
+            },
+        ))
+    }
+
     pub(super) fn reduction(&mut self) -> Result<Option<Aggregate>> {
         if self.function("weighted_avg") || self.function("wavg") {
-            let arg = self.expr(0, 0)?;
-            self.expect(Token::Comma)?;
-            let weight = Box::new(self.expr(0, 0)?);
-            self.expect(Token::RParen)?;
-            return Ok(Some(Aggregate::reduction(
-                arg,
-                Reduction::WeightedAvg {
-                    weight,
-                    denominator: None,
-                    totals: vec![],
-                },
-            )));
+            return self.weighted_average().map(Some);
         }
         let kind = if self.function("avg") || self.function("mean") {
             Reduction::Avg {

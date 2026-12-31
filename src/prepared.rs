@@ -9,7 +9,8 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
-    highest_position: usize,
+    pub(super) highest_position: usize,
+    positional: bool,
     slots: HashMap<String, Slot>,
 }
 
@@ -31,7 +32,7 @@ pub(super) struct Template {
 
 impl Parameters {
     fn named(&self) -> bool {
-        self.highest_position == 0
+        !self.positional
     }
 }
 
@@ -83,6 +84,7 @@ impl Parser {
                     .map_err(|_| "invalid parameter index")?
                     .get()
             };
+            params.positional = true;
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };

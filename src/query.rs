@@ -24,7 +24,7 @@ pub(super) struct SelectAlias {
     pub(super) volatile: bool,
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Hash, PartialEq, Eq)]
 enum GroupKey {
     Null,
     Bool(bool),
@@ -2523,9 +2523,9 @@ impl Catalog {
                     {
                         bind_input(weight)?;
                         reduction::check_numeric(weight.ty(&columns))?;
-                        // DuckDB expands both arguments again in the denominator.
-                        if agg.arg.is_volatile() || weight.is_volatile() {
-                            *denominator = Some(Box::new((agg.arg.clone(), (**weight).clone())));
+                        if let Some(args) = denominator {
+                            bind_input(&mut args.0)?;
+                            bind_input(&mut args.1)?;
                         }
                     }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
