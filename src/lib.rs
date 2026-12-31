@@ -68,18 +68,6 @@ enum ScalarFn {
     Text(TextFn),
 }
 
-impl ScalarFn {
-    fn parse(name: &str) -> Option<Self> {
-        if name.eq_ignore_ascii_case("abs") {
-            Some(Self::Abs)
-        } else if name.eq_ignore_ascii_case("concat") {
-            Some(Self::Concat)
-        } else {
-            TextFn::parse(name).map(Self::Text)
-        }
-    }
-}
-
 impl Parser {
     fn peek(&self) -> &Token {
         self.tokens.as_slice().first().unwrap_or(&Token::EOF)
@@ -129,8 +117,6 @@ impl Parser {
         receiver: Option<Expr>,
         depth: u8,
     ) -> Result<Expr> {
-        self.tokens.next();
-        self.expect(Token::LParen)?;
         let method = receiver.is_some();
         let first = match receiver {
             Some(expr) => expr,
@@ -214,9 +200,13 @@ impl Parser {
             Expr::TextCall(TextFn::Instr, vec![haystack, needle])
         } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
             && w.quote_style.is_none()
-            && let Some(function) = ScalarFn::parse(&w.value)
+            && let Some(function) = TextFn::parse(&w.value)
         {
-            self.scalar_call(function, None, depth)?
+            self.tokens.next();
+            self.tokens.next();
+            self.scalar_call(ScalarFn::Text(function), None, depth)?
+        } else if self.function("concat") {
+            self.scalar_call(ScalarFn::Concat, None, depth)?
         } else if self.function("getvariable") {
             // Resolve names before rows exist, never against QUALIFY window slots.
             let windows = self.qualify_windows.take();
@@ -235,6 +225,8 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
+        } else if self.function("abs") {
+            self.scalar_call(ScalarFn::Abs, None, depth)?
         } else if self.keyword("cast") {
             self.expect(Token::LParen)?;
             let x = self.expr(0, depth + 1)?;
@@ -268,14 +260,17 @@ impl Parser {
         };
         let mut chain = 0;
         loop {
-            if let [Token::Period, Token::Word(w), Token::LParen, ..] = self.tokens.as_slice() {
-                let function = ScalarFn::parse(&w.value).ok_or_else(|| {
-                    format!(
-                        "Catalog Error: Scalar Function with name {} does not exist!",
-                        w.value
-                    )
-                })?;
+            if self.at_method() {
                 self.tokens.next();
+                let name = self.ident()?;
+                self.expect(Token::LParen)?;
+                let function = match name.as_str() {
+                    "abs" => ScalarFn::Abs,
+                    "concat" => ScalarFn::Concat,
+                    _ => ScalarFn::Text(TextFn::parse(&name).ok_or_else(|| {
+                        format!("Catalog Error: Scalar Function with name {name} does not exist!")
+                    })?),
+                };
                 left = self.scalar_call(function, Some(left), depth)?;
             } else if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
