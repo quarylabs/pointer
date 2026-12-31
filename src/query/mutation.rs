@@ -17,6 +17,7 @@ pub(crate) struct StoredTable {
     schema: Arc<()>,
     pub(super) identity: u64,
     pub(super) foreign_keys: Vec<super::foreign::ForeignKey>,
+    pub(super) batch: Option<Arc<super::compact::Batch>>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
@@ -212,12 +213,12 @@ pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Opti
     match expr {
         Some(mut x) => {
             // Binding can fold away casts needed to replay the default.
-            let sql = x.default_sql();
+            let sql = x.default_sql()?;
             x.bind(&[], &[])?;
             let value = x.eval(&[])?;
             // Validate now, but preserve the constant if the column later changes type.
             value.clone().cast(ty)?;
-            Ok((value, Some(sql?)))
+            Ok((value, Some(sql)))
         }
         None => Ok((Value::Null, None)),
     }
@@ -246,9 +247,19 @@ impl StoredTable {
             identity: next_identity(),
             foreign_keys: vec![],
             schema: Arc::new(()),
+            batch: None,
             versions: OnceLock::new(),
             next_id,
         }
+    }
+
+    pub(super) fn dense(&self) -> bool {
+        self.versions.get().is_none()
+    }
+
+    pub(super) fn install_batch(&mut self, batch: Arc<super::compact::Batch>) {
+        self.next_id += batch.len as u64;
+        self.batch = Some(batch);
     }
 
     // Until the first edit, row IDs are dense and all revisions are zero.
@@ -313,6 +324,7 @@ impl StoredTable {
         if !self.same_schema(base) || !local.same_schema(base) {
             return Err("transaction conflict: schema changed".into());
         }
+        self.expand(0)?;
         let mut deleted = vec![];
         for &(id, revision) in base.versions() {
             let edit = local.versions().binary_search_by_key(&id, |v| v.0).ok();
@@ -335,7 +347,12 @@ impl StoredTable {
         self.delete(deleted);
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
-        self.append(local.table.data.rows[first..].to_vec())?;
+        let rows = if local.batch.is_some() {
+            local.page(first, local.len())?.data.rows
+        } else {
+            local.table.data.rows[first..].to_vec()
+        };
+        self.append(rows)?;
         // This is still the staged catalog: disjoint edits can collide on a key.
         for key in &self.constraints {
             key.check(self.table.data.rows.iter())?;
@@ -448,7 +465,7 @@ impl StoredTable {
         })
     }
 
-    fn bindings(&self, name: &str) -> Vec<crate::Binding> {
+    pub(super) fn bindings(&self, name: &str) -> Vec<crate::Binding> {
         self.table
             .data
             .names
@@ -698,6 +715,24 @@ impl Catalog {
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
+        let batch = stored.batch.clone();
+        let base_len = stored.table.data.rows.len();
+        stored.expand(0)?;
+        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
+            // Edit validation rolls back row changes. Restore the storage layout too.
+            if batch.is_some() {
+                stored.table.data.rows.truncate(base_len);
+                stored.batch = batch;
+            }
+        })
+    }
+
+    fn mutate_rows(
+        stored: &mut StoredTable,
+        name: String,
+        change: Mutation,
+        source: Option<super::Input<'_>>,
+    ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {

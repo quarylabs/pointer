@@ -189,3 +189,23 @@ fn concurrent_column_name_reuse_cannot_retarget_a_reference() {
         assert!(second.execute_one("commit").is_err());
     }
 }
+
+#[test]
+fn computed_inserts_validate_the_entire_batch_before_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table s as select i from range(3) r(i);
+         create table p(id bigint primary key);
+         create table c(id bigint references p, v varchar);
+         insert into p values (0),(1)",
+    )
+    .unwrap();
+    let insert = "insert into c select i, concat('n', i) from s";
+    rejected(&mut db, insert);
+    assert!(db.execute_one("select * from c").unwrap().rows.is_empty());
+    db.execute_one("insert into p values (2)").unwrap();
+    db.execute_one(insert).unwrap();
+    let mut db = db.restart().unwrap();
+    assert_eq!(db.execute_one("select * from c").unwrap().rows.len(), 3);
+    rejected(&mut db, "delete from p where id=2");
+}
