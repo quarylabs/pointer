@@ -1,6 +1,6 @@
-use super::{Expr, Parser, Result, StoredTable, Table, Token, Type, Value};
-use crate::{DuckDbDialect, Tokenizer};
-use std::{borrow::Cow, sync::Arc};
+use super::{Expr, Parser, Result, StoredTable, Table, Token, Type};
+use crate::{Binding, DuckDbDialect, Tokenizer, random};
+use std::sync::Arc;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Definition {
@@ -11,10 +11,9 @@ pub(crate) struct Definition {
 struct Column {
     definition: Definition,
     dependencies: Vec<usize>,
-    expr: Expr,
 }
 
-// Evaluation order is independent of the declaration slots used by every row.
+// Bind dependencies before their dependents, independently of declaration order.
 #[derive(Clone, Default)]
 pub(super) struct Plan(Arc<[Column]>);
 
@@ -63,6 +62,10 @@ fn quote(name: &str) -> String {
 
 impl Definition {
     fn parse(&self) -> Result<(Expr, Vec<Token>, Vec<usize>)> {
+        self.parse_with(Default::default())
+    }
+
+    fn parse_with(&self, random: random::Connection) -> Result<(Expr, Vec<Token>, Vec<usize>)> {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, &self.sql)
             .tokenize()
             .map_err(|e| e.to_string())?;
@@ -70,6 +73,7 @@ impl Definition {
         let mut parser = Parser {
             tokens: tokens.clone().into_iter(),
             generated_refs: Some(vec![]),
+            random,
             ..Default::default()
         };
         let expr = parser.expr(0, 0)?;
@@ -98,18 +102,58 @@ impl StoredTable {
         Ok(())
     }
 
-    pub(super) fn scan_table(&self, schema_only: bool) -> Result<Cow<'_, Table>> {
-        if self.generated.is_empty() || schema_only {
-            return Ok(Cow::Borrowed(&self.table));
+    pub(super) fn attach_generated(&self, bindings: &mut [Binding], random: &random::Connection) {
+        // Use the original names inside definitions, even after a table or column alias.
+        for column in self.generated.0.iter() {
+            let slot = column.definition.slot;
+            let mut dependencies = Vec::<Binding>::new();
+            for &i in &column.dependencies {
+                if !dependencies.iter().any(|b| b.slot == i) {
+                    let mut binding = Binding::new(None, self.table.data.names[i].clone(), i);
+                    binding.generated = bindings[i].generated.clone();
+                    dependencies.push(binding);
+                }
+            }
+            bindings[slot].generated = Some(Arc::new(Reference {
+                definition: column.definition.clone(),
+                dependencies,
+                random: random.clone(),
+            }));
         }
-        if self.table.data.rows.len() > super::MAX_PRODUCT_ROWS {
-            return Err("cross product limit".into());
-        }
-        let mut table = self.table.clone();
-        for row in &mut table.data.rows {
-            self.generated.fill(row, &table.types)?;
-        }
-        Ok(Cow::Owned(table))
+    }
+}
+
+// Each use, including a nested reference, gets a fresh expression and random stream.
+pub(crate) struct Reference {
+    definition: Definition,
+    dependencies: Vec<Binding>,
+    random: random::Connection,
+}
+
+impl Binding {
+    pub(crate) fn expression(
+        names: &[Binding],
+        slot: usize,
+        offset: usize,
+        columns: &[Type],
+    ) -> Result<Expr> {
+        let binding = names
+            .get(slot)
+            .filter(|b| b.slot == slot)
+            .or_else(|| names.iter().find(|b| b.slot == slot));
+        let Some(reference) = binding.and_then(|b| b.generated.as_ref()) else {
+            return Ok(Expr::Slot(offset + slot));
+        };
+        let (mut expr, _, _) = reference.definition.parse_with(reference.random.clone())?;
+        let start = offset + slot - reference.definition.slot;
+        expr.bind_scope(
+            &reference.dependencies,
+            &mut [],
+            start,
+            columns.len(),
+            columns,
+        )?;
+        Ok(Expr::Cast(Box::new(expr), columns[offset + slot]))
     }
 }
 
@@ -146,25 +190,45 @@ impl Plan {
                         .ok_or_else(|| format!("unknown column {}", word.value))?,
                 );
             }
-            pending.push(Column {
-                definition,
-                dependencies,
+            pending.push((
+                Column {
+                    definition,
+                    dependencies,
+                },
                 expr,
-            });
+            ));
         }
         let mut ordered = vec![];
+        let mut depth = vec![0usize; names.len()];
+        let mut size = vec![0usize; names.len()];
         while !pending.is_empty() {
             let Some(i) = pending
                 .iter()
-                .position(|c| c.dependencies.iter().all(|&d| ready[d]))
+                .position(|(c, _)| c.dependencies.iter().all(|&d| ready[d]))
             else {
                 return Err("circular dependency between generated columns".into());
             };
-            let mut column = pending.swap_remove(i);
+            let (column, mut expr) = pending.swap_remove(i);
             let slot = column.definition.slot;
-            column.expr.bind(&bindings, types)?;
+            // Bound both recursion and repeated references before expanding a DAG.
+            depth[slot] = 1 + column
+                .dependencies
+                .iter()
+                .map(|&i| depth[i])
+                .max()
+                .unwrap_or(0);
+            size[slot] = column
+                .dependencies
+                .iter()
+                .fold(column.definition.sql.len(), |n, &i| {
+                    n.saturating_add(size[i])
+                });
+            if depth[slot] > 64 || size[slot] > 1_048_576 {
+                return Err("generated expression expansion limit".into());
+            }
+            expr.bind_scope(&bindings, &mut [], 0, types.len(), types)?;
             if types[slot] == Type::Null {
-                types[slot] = match column.expr.ty(types) {
+                types[slot] = match expr.ty(types) {
                     Type::Null => Type::Int,
                     Type::Mixed => return Err("ambiguous generated column type".into()),
                     ty => ty,
@@ -195,26 +259,37 @@ impl Plan {
         self.0.iter().map(|c| c.definition.clone()).collect()
     }
 
-    pub(super) fn fill(&self, row: &mut [Value], types: &[Type]) -> Result<()> {
-        for column in self.0.iter() {
-            let slot = column.definition.slot;
-            row[slot] = column
-                .expr
-                .eval(row)
-                .and_then(|v| v.cast(types[slot]))
-                .map_err(|e| {
-                    format!("Constraint Error: Incorrect value for generated column: {e}")
-                })?;
+    pub(super) fn validate<'a>(
+        &self,
+        bindings: &[Binding],
+        types: &[Type],
+        rows: impl Iterator<Item = &'a crate::Row> + Clone,
+        updates: Option<&[(usize, Expr)]>,
+    ) -> Result<()> {
+        if self.is_empty() || rows.clone().next().is_none() {
+            return Ok(());
+        }
+        let mut changed = vec![updates.is_none(); types.len()];
+        if let Some(updates) = updates {
+            for (slot, _) in updates {
+                changed[*slot] = true;
+            }
+            for column in self.0.iter() {
+                changed[column.definition.slot] = column.dependencies.iter().any(|&d| changed[d]);
+            }
+        }
+        for (slot, needed) in changed.into_iter().enumerate() {
+            if needed && bindings[slot].generated.is_some() {
+                let expr = Binding::expression(bindings, slot, 0, types)?;
+                expr.initialize_random();
+                for row in rows.clone() {
+                    expr.eval(row).map_err(|e| {
+                        format!("Constraint Error: Incorrect value for generated column: {e}")
+                    })?;
+                }
+            }
         }
         Ok(())
-    }
-
-    pub(super) fn read<'a>(&self, row: &'a [Value], types: &[Type]) -> Result<Cow<'a, [Value]>> {
-        let mut result = Cow::Borrowed(row);
-        if !self.is_empty() {
-            self.fill(result.to_mut(), types)?;
-        }
-        Ok(result)
     }
 }
 

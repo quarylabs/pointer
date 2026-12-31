@@ -90,7 +90,7 @@ impl Parser {
 impl StoredTable {
     pub(super) fn upsert(
         &self,
-        name: &str,
+        mut bindings: Vec<crate::Binding>,
         clause: ConflictClause,
         destinations: Option<&[usize]>,
         rows: Vec<Row>,
@@ -117,7 +117,6 @@ impl StoredTable {
             filter: predicate,
         }) = clause.update
         {
-            let mut bindings = self.bindings(name);
             let width = bindings.len();
             bindings.extend(
                 self.bindings("excluded")
@@ -189,7 +188,6 @@ impl StoredTable {
                     continue;
                 }
                 let mut input = stored[i].clone();
-                self.generated.fill(&mut input, &self.table.types)?;
                 input.extend(row);
                 if let Some(expr) = &filter
                     && !expr.matches_filter(&input, true)?
@@ -200,13 +198,19 @@ impl StoredTable {
                 for (slot, expr) in &assignments {
                     updated[*slot] = expr.eval(&input)?.cast(self.table.types[*slot])?;
                 }
-                self.generated.read(&updated, &self.table.types)?;
                 updates.insert(i, updated);
             }
         }
         if replace {
-            self.check_generated(&inserts)?;
+            self.generated
+                .validate(&bindings, &self.table.types, inserts.iter(), None)?;
         }
+        self.generated.validate(
+            &bindings,
+            &self.table.types,
+            updates.values(),
+            Some(&assignments),
+        )?;
         // Validate all keys (including non-target keys) before publishing any writes.
         let result = stored
             .iter()
@@ -218,7 +222,7 @@ impl StoredTable {
         }
         if !projection.exprs.is_empty() {
             for row in updates.values().chain(&inserts) {
-                projection.push(&self.generated.read(row, &self.table.types)?)?;
+                projection.push(row)?;
             }
         }
         projection.set_count(updates.len() + inserts.len())?;

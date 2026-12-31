@@ -186,9 +186,10 @@ impl Session {
         match action {
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
+                let random = self.random.clone();
                 return self
                     .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
+                        catalog.run(stmt, pending, &random)
                     });
             }
             Action::Reset(name) => {
