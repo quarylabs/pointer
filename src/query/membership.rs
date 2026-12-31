@@ -1,5 +1,6 @@
 use super::{
-    Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
+    Aggregate, AggregateKind, Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query,
+    Reduction, Result, Token, Type, Value,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -593,7 +594,10 @@ impl Predicate {
         let mut ty = self.probe.ty(columns);
         match &mut self.candidates {
             Candidates::Query(column) => {
-                let (other, values) = column.lock().unwrap().take().ok_or("unresolved IN query")?;
+                // A local bind can fail later and retry with the outer scope.
+                let snapshot = column.lock().unwrap();
+                let (other, values) = snapshot.as_ref().ok_or("unresolved IN query")?;
+                let other = *other;
                 if ty != Type::Null
                     && other != Type::Null
                     && (ty == Type::Text) != (other == Type::Text)
@@ -604,8 +608,9 @@ impl Predicate {
                 ty = comparison_type(ty, other)?;
                 let mut keys = HashSet::new();
                 for value in values {
-                    keys.insert(GroupKey::new(&coerce(value, ty)?));
+                    keys.insert(GroupKey::new(&coerce(value.clone(), ty)?));
                 }
+                drop(snapshot);
                 self.candidates = Candidates::Bound(keys);
             }
             Candidates::Bound(_) => {
@@ -747,6 +752,12 @@ pub(crate) struct Probe {
     limit: usize,
     scalar_type: Option<Type>,
     skip_projection: bool,
+    aggregate: Option<Box<Aggregate>>,
+}
+
+fn supports_scalar_reduction(agg: &Aggregate) -> bool {
+    matches!(agg.kind, AggregateKind::Min | AggregateKind::Max)
+        || (!agg.distinct && matches!(agg.kind, AggregateKind::Reduce(Reduction::Avg { .. })))
 }
 
 impl Prepared {
@@ -760,6 +771,15 @@ impl Prepared {
         remaining: Arc<AtomicUsize>,
     ) -> Result<Self> {
         use super::{Item, Term};
+        // A LIMIT outside parentheses still limits the single aggregate row.
+        let mut inner = &query;
+        while let [Term::Grouped(group)] = inner.terms.as_slice() {
+            inner = group;
+        }
+        let filtered_aggregate = matches!(inner.terms.as_slice(),
+            [Term::Select { items, filter: Some(_), group: None, qualify: None, distinct: false, .. }]
+            if matches!(items.as_slice(), [Item::Aggregate(agg, _)]
+                if supports_scalar_reduction(agg)));
         let mut outer_limit = usize::MAX;
         let mut scope = std::borrow::Cow::Borrowed(source);
         loop {
@@ -770,7 +790,8 @@ impl Prepared {
                 scope = std::borrow::Cow::Owned(scope.with_scope(&mut query, catalog)?);
             }
             if query.order.is_empty()
-                && (query.limit.is_none() || (update && kind == Kind::Scalar))
+                && (query.limit.is_none()
+                    || ((update || filtered_aggregate) && kind == Kind::Scalar))
                 && query.offset.is_none()
                 && let [Term::Grouped(inner)] = query.terms.as_mut_slice()
             {
@@ -798,7 +819,10 @@ impl Prepared {
                     ..
                 },
             ] => match kind {
-                Kind::Scalar => update && matches!(items.as_slice(), [Item::Expression(..)]),
+                Kind::Scalar => {
+                    filtered_aggregate
+                        || (update && matches!(items.as_slice(), [Item::Expression(..)]))
+                }
                 Kind::Exists => items.iter().all(|item| {
                     matches!(
                         item,
@@ -879,9 +903,13 @@ impl Prepared {
             source.scan_sources(sources, catalog)?
         };
         let mut projection = vec![];
+        let mut aggregate = None;
         for item in items {
             match item {
                 Item::Expression(expr, _) => projection.push(expr),
+                Item::Aggregate(agg, _) => {
+                    aggregate = Some(Box::new(agg));
+                }
                 Item::Star if names.iter().any(|b| b.visible.is_some()) => (),
                 Item::QualifiedStar(table)
                     if names.iter().any(|b| b.table.as_ref() == Some(&table)) =>
@@ -898,6 +926,7 @@ impl Prepared {
             width,
             filter,
             projection,
+            aggregate,
             skip_projection,
             scalar_type: (kind == Kind::Scalar).then_some(Type::Null),
             limit: query
@@ -1021,7 +1050,21 @@ impl Probe {
             expr.bind_scope(names, &mut [], 0, columns.len(), columns)?;
         }
         if probe.scalar_type.is_some() {
-            let ty = probe.projection[0].ty(columns);
+            let ty = if let Some(agg) = &mut probe.aggregate {
+                // Only the predicate may correlate. FULL JOIN USING adds
+                // coalesced slots without adding names.
+                let local = names.partition_point(|b| b.slot < self.width);
+                agg.arg.bind_scope(
+                    &names[..local],
+                    &mut [],
+                    0,
+                    self.width,
+                    &columns[..self.width],
+                )?;
+                agg.bind_type(agg.arg.ty(columns))?
+            } else {
+                probe.projection[0].ty(columns)
+            };
             if ty == Type::Mixed {
                 return Err("scalar subquery requires a common type".into());
             }
@@ -1030,10 +1073,16 @@ impl Probe {
         Ok(probe)
     }
 
+    fn projected_expressions(&self) -> impl Iterator<Item = &Expr> {
+        self.projection
+            .iter()
+            .chain(self.aggregate.iter().map(|agg| &agg.arg))
+    }
+
     pub(crate) fn is_volatile(&self) -> bool {
         self.filter
             .iter()
-            .chain(&self.projection)
+            .chain(self.projected_expressions())
             .any(Expr::is_volatile)
     }
 
@@ -1045,7 +1094,8 @@ impl Probe {
                 filter.initialize_random();
             }
             if !self.skip_projection {
-                self.projection[0].initialize_random();
+                self.projected_expressions()
+                    .for_each(Expr::initialize_random);
             }
         }
     }
@@ -1069,7 +1119,7 @@ impl Probe {
         }
         let projection_required =
             self.scalar_type.is_some() || matches!(check.usage, SlotUsage::Bound);
-        (!projection_required || self.projection.iter().all(|x| x.slots_match(inner)))
+        (!projection_required || self.projected_expressions().all(|x| x.slots_match(inner)))
             && self.filter.as_ref().is_none_or(|x| x.slots_match(inner))
     }
 
@@ -1080,16 +1130,38 @@ impl Probe {
         }
     }
 
+    fn finish(aggregate: &AggregateKind, value: Value) -> Value {
+        match aggregate {
+            AggregateKind::Reduce(Reduction::Avg { counts, .. }) => {
+                super::reduction::finish_average(&value, counts, 0)
+            }
+            _ => value,
+        }
+    }
+
+    // Reset the accumulator per outer row, but share the bound argument
+    // (which may contain a materialized IN lookup).
+    fn reduction(&self) -> Option<(AggregateKind, &Expr)> {
+        self.aggregate
+            .as_ref()
+            .map(|agg| (agg.kind.clone(), &agg.arg))
+    }
+
     fn materialize(&self, rows: &[crate::Row]) -> Result<Prepared> {
         self.initialize_random();
+        let mut aggregate = self.reduction();
         let mut count: usize = 0;
         let mut value = Value::Null;
         for row in rows {
             if self.matches(row)? {
                 if !self.skip_projection {
-                    let projected = self.projection[0].eval(row)?;
-                    if count == 0 {
-                        value = projected;
+                    if let Some((agg, arg)) = &mut aggregate {
+                        agg.update(&mut value, arg.eval(row)?, self.ty(), row, 0)?;
+                    } else {
+                        let projected = self.projection[0].eval(row)?;
+                        if count == 0 {
+                            value = projected;
+                        }
                     }
                 }
                 count += 1;
@@ -1097,6 +1169,14 @@ impl Probe {
         }
         let count = count.min(self.limit);
         if let Some(ty) = self.scalar_type {
+            if let Some((agg, _)) = aggregate {
+                let value = if self.skip_projection || self.limit == 0 {
+                    Value::Null
+                } else {
+                    Self::finish(&agg, value)
+                };
+                return Prepared::scalar(ty, value);
+            }
             if !self.skip_projection && count > 1 {
                 return Err(TOO_MANY.into());
             }
@@ -1115,6 +1195,7 @@ impl Probe {
         if self.limit == 0 {
             return Ok(empty);
         }
+        let mut aggregate = self.reduction();
         let mut result = None;
         let mut joined = Vec::new();
         for inner in self.rows.iter() {
@@ -1135,18 +1216,35 @@ impl Probe {
             if !self.matches(row)? {
                 continue;
             }
-            let Some(ty) = self.scalar_type else {
+            if self.scalar_type.is_none() {
                 return Ok(Value::Bool(true));
-            };
+            }
+            if let Some((agg, arg)) = &mut aggregate {
+                agg.update(
+                    result.get_or_insert(Value::Null),
+                    arg.eval(row)?,
+                    self.ty(),
+                    row,
+                    0,
+                )?;
+                // LIMIT applies to the aggregate row, not its inputs.
+                continue;
+            }
             if result.is_some() {
                 return Err(TOO_MANY.into());
             }
-            result = Some(coerce(self.projection[0].eval(row)?, ty)?);
+            result = Some(self.projection[0].eval(row)?);
             if self.limit == 1 {
                 break;
             }
         }
-        Ok(result.unwrap_or(empty))
+        if let Some((agg, _)) = aggregate {
+            result = Some(Self::finish(&agg, result.unwrap_or(Value::Null)));
+        }
+        match (result, self.scalar_type) {
+            (Some(value), Some(ty)) => coerce(value, ty),
+            _ => Ok(empty),
+        }
     }
 }
 

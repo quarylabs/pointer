@@ -1701,3 +1701,161 @@ fn leading_arithmetic_uses_bound_width_before_scalar_pruning() {
         );
     }
 }
+
+#[test]
+fn correlated_extrema_filter_each_outer_row_and_keep_ties() {
+    let mut db = Session::default();
+    db.execute_one("create table grades as from (values (1,2),(1,3),(1,3),(2,4),(2,null)) g(k,v)")
+        .unwrap();
+    for (function, expected) in [
+        ("min", vec![vec![Int(1), Int(2)], vec![Int(2), Int(4)]]),
+        (
+            "max",
+            vec![
+                vec![Int(1), Int(3)],
+                vec![Int(1), Int(3)],
+                vec![Int(2), Int(4)],
+            ],
+        ),
+    ] {
+        let sql = format!(
+            "select * from grades o where v = (
+            select {function}(v) from grades i where k=o.k and k<o.v limit 1
+        ) order by 1"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, expected);
+    }
+}
+
+#[test]
+fn correlated_min_over_join_binds_local_columns_first() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as from (values (1,22),(1,21),(2,22)) v(id,x);
+                create table u as from (values (1,44),(2,42)) v(id,y);",
+    )
+    .unwrap();
+    let rows = db
+        .execute_one(
+            "select * from t,u where t.id=u.id and x*y=(
+        select min(x*y) from t a,u where a.id=t.id and a.id=u.id
+    ) order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![Int(1), Int(21), Int(1), Int(44)],
+            vec![Int(2), Int(22), Int(2), Int(42)]
+        ]
+    );
+}
+
+#[test]
+fn correlated_extrema_handle_empty_null_and_coalesced_join_keys() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select k from (values (1),(2),(3),(null)) o(k)
+        where (select max(v) from (values (1,5),(2,null),(null,8)) i(k,v)
+               where i.k=o.k) is null order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(2)], vec![Int(3)], vec![Null]]);
+    let rows = db
+        .execute_one(
+            "select k from (values (1),(2)) o(k)
+        where k=(select min(k) from (values (1)) a(k) full join (values (2)) b(k)
+                 using(k) where k=o.k) order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1)], vec![Int(2)]]);
+}
+
+#[test]
+fn parenthesized_limit_applies_after_correlated_reduction() {
+    let rows = Session::default()
+        .execute_one(
+            "select o.k from (values (1),(2)) o(k)
+         where o.k=((select min(i.k) from (values (2),(1)) i(k) where i.k>=o.k) limit 1)
+           and ((select max(i.k) from (values (1),(2)) i(k) where i.k=o.k) limit 0) is null
+         order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1)], vec![Int(2)]]);
+}
+
+#[test]
+fn correlated_reduction_keeps_in_query_across_binding_retry() {
+    let rows = Session::default()
+        .execute_one(
+            "select ((select min(k) from (values (1),(2)) v(k)
+                      where k in (select 2) and k>i) limit 1)
+             from range(3) t(i) order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [[Int(2)], [Int(2)], [Null]]);
+}
+
+#[test]
+fn correlated_average_resets_per_row_and_limits_the_result() {
+    let mut db = Session::default();
+    db.execute_one(
+        "create table samples as from (values (1,1),(1,null),(1,6),(2,8),(3,null)) i(k,v)",
+    )
+    .unwrap();
+    let rows = db
+        .execute_one(
+            "select o.k, o.v from (values (1,3),(1,4),(2,7),(3,4)) o(k,v)
+         where o.v <= ((select avg(i.v) from samples i where i.k=o.k) limit 1)
+         order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1), Int(3)], vec![Int(2), Int(7)]]);
+    let rows = db
+        .execute_one(
+            "select o.k, (select avg(v) from samples i where i.k=o.k limit 1),
+            (select avg(v) from samples i where i.k=o.k limit 0)
+            from (values (1),(2),(3),(4)) o(k) order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![Int(1), Real(3.5), Null],
+            vec![Int(2), Real(8.0), Null],
+            vec![Int(3), Null, Null],
+            vec![Int(4), Null, Null],
+        ]
+    );
+}
+
+#[test]
+fn correlated_aggregate_reserves_random_stream_only_after_alias_validation() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.42)").unwrap();
+    let scalar = "(select min(random()) from (values (1)) v(k) where v.k=i)";
+    let rejected = format!(
+        "select {scalar} e, row_number() over(order by i) r from range(2) t(i) qualify e>0"
+    );
+    assert_eq!(
+        db.execute_one(&rejected).unwrap_err(),
+        "alias e has side effects"
+    );
+    let live = format!("select {scalar} from range(2) t(i) order by 1");
+    assert_eq!(
+        db.execute_one(&live).unwrap().rows,
+        [[Real(0.747204143391125)], [Null]]
+    );
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [[Real(0.44176862017860546)]]
+    );
+}
