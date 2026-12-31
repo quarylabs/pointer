@@ -199,6 +199,13 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Extremum(kind, args, _) => {
+                let args = args
+                    .iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?;
+                format!("{}({})", kind.name(), args.join(", "))
+            }
             Self::Floor(x) => format!("floor({})", x.default_sql()?),
             Self::Random(_) | Self::SetSeed(..) => {
                 return Err("volatile defaults unsupported".into());
@@ -236,7 +243,12 @@ impl Expr {
                 x.default_sql()?,
                 if *not { "NOT " } else { "" }
             ),
-            Self::Threads(_) => "current_setting('threads')".into(),
+            Self::Setting(crate::threads::Setting::Threads, _) => {
+                "current_setting('threads')".into()
+            }
+            Self::Setting(crate::threads::Setting::PreserveInsertionOrder, _) => {
+                "current_setting('preserve_insertion_order')".into()
+            }
             Self::Variable(slot) => {
                 let (_, value) = slot.get().ok_or("invalid column default")?;
                 match value {
