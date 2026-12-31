@@ -27,7 +27,7 @@ pub(crate) struct Input {
 
 struct Fallback {
     ty: Type,
-    columns: Vec<(Option<String>, String)>,
+    columns: Vec<(Option<crate::Qualifier>, String)>,
 }
 
 struct ProjectionScope<'a> {

@@ -63,8 +63,9 @@ impl Query {
                         std::iter::once(&chain.first).chain(chain.joins.iter().map(|j| &j.1))
                     {
                         match &source.relation {
-                            Relation::Table(name) => {
-                                names.insert(name.clone());
+                            Relation::Table(_, true) => {}
+                            Relation::Table(name, false) => {
+                                names.insert(name.table.to_string());
                             }
                             Relation::Derived(q) => names.extend(q.dependencies().0),
                             Relation::Range(..)
@@ -131,7 +132,7 @@ impl Catalog {
 
     fn bind_cte(&mut self, name: String, table: Table) {
         let defaults = vec![(Value::Null, None); table.types.len()];
-        self.tables.insert(
+        self.cte_tables.insert(
             name.clone(),
             Arc::new(StoredTable::new(name, table, defaults)),
         );

@@ -49,7 +49,11 @@ fn shifted_column(expr: &Expr, names: &[Binding], types: &[Type]) -> Option<(usi
 }
 
 impl Catalog {
-    pub(super) fn compact_insert(&mut self, target: &str, q: &Query) -> Result<Option<Output>> {
+    pub(super) fn compact_insert(
+        &mut self,
+        target: &super::TableName,
+        q: &Query,
+    ) -> Result<Option<Output>> {
         let [
             Term::Select {
                 distinct: false,
@@ -66,10 +70,12 @@ impl Catalog {
         let [from] = sources.as_slice() else {
             return Ok(None);
         };
-        let Relation::Table(name) = &from.first.relation else {
+        let Relation::Table(name, qualified) = &from.first.relation else {
             return Ok(None);
         };
-        let (Some(source), Some(dest)) = (self.tables.get(name), self.tables.get(target)) else {
+        let (Some(source), Some(dest)) =
+            (self.source_table(name, *qualified), self.tables.get(target))
+        else {
             return Ok(None);
         };
         let rows = &source.table.data.rows;
@@ -92,7 +98,7 @@ impl Catalog {
             return Ok(None);
         }
 
-        let names = source.bindings(from.first.qualifier().unwrap());
+        let names = source.target_bindings(name, from.first.alias.as_deref());
         let mut columns = Vec::new();
         let mut computed = HashMap::new();
         let mut vectors = Vec::new();
@@ -249,7 +255,14 @@ fn rejected_writes_preserve_compact_storage() {
         "alter table t drop column missing",
     ] {
         assert!(db.execute_one(sql).is_err());
-        assert!(db.committed.lock().unwrap().tables["t"].batch.is_some());
+        assert!(
+            db.committed.lock().unwrap().tables[&super::TableName {
+                schema: "main".into(),
+                table: "t".into()
+            }]
+                .batch
+                .is_some()
+        );
         assert_eq!(
             db.execute_one("select * from t limit 1 offset 2")
                 .unwrap()

@@ -70,7 +70,9 @@ struct Catalog {
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
-    tables: HashMap<String, Arc<StoredTable>>,
+    schemas: std::collections::HashSet<String>,
+    cte_tables: HashMap<String, Arc<StoredTable>>,
+    tables: HashMap<query::TableName, Arc<StoredTable>>,
 }
 
 #[derive(Default)]
@@ -254,7 +256,18 @@ impl Parser {
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
-                        Expr::Column(Some(name), self.ident()?)
+                        let second = self.ident()?;
+                        if self.eat(Token::Period) {
+                            Expr::Column(
+                                Some(Qualifier {
+                                    schema: Some(name.into()),
+                                    table: second.into(),
+                                }),
+                                self.ident()?,
+                            )
+                        } else {
+                            Expr::Column(Some(Qualifier::local(name)), second)
+                        }
                     } else {
                         Expr::Column(None, name)
                     }
@@ -359,8 +372,23 @@ impl Parser {
     }
 }
 #[derive(Clone)]
+struct Qualifier {
+    schema: Option<Box<str>>,
+    table: Box<str>,
+}
+
+impl Qualifier {
+    fn local(table: impl Into<Box<str>>) -> Self {
+        Self {
+            schema: None,
+            table: table.into(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Binding {
-    table: Option<String>,
+    table: Option<Qualifier>,
     name: String,
     slot: usize,
     // USING keeps the qualified slot, but redirects or hides the bare name and *.
@@ -368,7 +396,7 @@ struct Binding {
 }
 
 impl Binding {
-    fn new(table: Option<String>, name: String, slot: usize) -> Self {
+    fn new(table: Option<Qualifier>, name: String, slot: usize) -> Self {
         Self {
             table,
             name,
@@ -385,7 +413,7 @@ impl Binding {
 
     fn lookup(
         names: &[Self],
-        qualifier: &Option<String>,
+        qualifier: &Option<Qualifier>,
         name: &str,
     ) -> Result<Option<(usize, usize)>> {
         let mut matches = names
@@ -404,14 +432,13 @@ impl Binding {
         Self::lookup(names, &None, name)?.ok_or_else(|| format!("unknown column {name}"))
     }
 
-    fn resolve(&self, qualifier: &Option<String>) -> Option<usize> {
-        if qualifier.is_none() {
-            self.visible
-        } else if qualifier == &self.table {
-            Some(self.slot)
-        } else {
-            None
-        }
+    fn resolve(&self, qualifier: &Option<Qualifier>) -> Option<usize> {
+        let Some(q) = qualifier else {
+            return self.visible;
+        };
+        let source = self.table.as_ref()?;
+        (q.table == source.table && (q.schema.is_none() || q.schema == source.schema))
+            .then_some(self.slot)
     }
 }
 
@@ -426,7 +453,7 @@ enum Expr {
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
-    Column(Option<String>, String),
+    Column(Option<Qualifier>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
     IsTruth(Box<Expr>, bool, bool),
@@ -513,7 +540,7 @@ impl Expr {
     fn references_alias(&self, alias: &str) -> bool {
         !self.all_nodes(&|expr| {
             !matches!(expr, Self::Column(table, name)
-                if table.as_deref().is_none_or(|t| t == "alias")
+                if table.as_ref().is_none_or(|t| t.schema.is_none() && t.table.as_ref() == "alias")
                     && name.eq_ignore_ascii_case(alias))
         })
     }
@@ -621,7 +648,10 @@ impl Expr {
             Self::Column(qualifier, name) => {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
-                } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
+                } else if qualifier
+                    .as_ref()
+                    .is_none_or(|q| q.schema.is_none() && q.table.as_ref() == "alias")
+                {
                     let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
                     let alias = matches
                         .next()
