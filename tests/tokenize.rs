@@ -248,6 +248,21 @@ fn carriage_return_ends_line_comment_before_nested_comment() {
 }
 
 #[test]
+fn tokenizer_rejects_subqueries_even_in_skipped_ctas() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    for prefix in ["", "create table if not exists t as "] {
+        let sql = format!("{prefix}select * from sql_tokenize((select 'select 1'))");
+        assert_eq!(
+            db.execute_one(&sql).err().as_deref(),
+            Some("Table function cannot contain subqueries")
+        );
+    }
+    db.execute_one("select (select 1) from sql_tokenize('select')")
+        .unwrap();
+}
+
+#[test]
 fn skipped_ctas_checks_tokenizer_arguments_without_replacing_target() {
     let mut db = Session::default();
     db.execute("create table t(i int); insert into t values (9)")
