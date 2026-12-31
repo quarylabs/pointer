@@ -416,6 +416,21 @@ fn qualify_exists_only_evaluates_required_aliases() {
 }
 
 #[test]
+fn qualify_reuses_correlated_alias_across_predicates_and_projection() {
+    let mut db = Session::default();
+    let sql = "select exists(select 1 from range(1000) b(j) where j=999 and i>=0) e,
+               row_number() over(order by i) r from range(1000) a(i) qualify e and e";
+    let result = db.execute_one(sql).unwrap();
+    assert_eq!(result.rows.len(), 1000);
+    assert!(result.rows.iter().all(|row| row[0] == Bool(true)));
+    assert_eq!(
+        db.execute_one(&sql.replace("range(1000) a", "range(1001) a"))
+            .unwrap_err(),
+        "cross product limit"
+    );
+}
+
+#[test]
 fn correlated_exists_charges_only_visited_pairs_per_execution() {
     let mut db = Session::default();
     let sql = "select count(*) from range(1001) t(i) where exists(

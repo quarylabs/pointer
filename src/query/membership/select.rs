@@ -34,21 +34,21 @@ pub(super) struct Select {
 }
 
 impl Scan {
-    fn prepare(catalog: &Catalog, mut source: Source) -> Result<Self> {
+    fn prepare(scope: &Catalog, catalog: &Catalog, mut source: Source) -> Result<Self> {
         if let Relation::Derived(q) = &mut source.relation {
             *q = super::ungroup(std::mem::take(q));
         }
         match source.relation {
             Relation::Derived(q) if Select::supported(&q) => {
-                let mut select = Select::prepare(catalog, q, false)?;
+                let mut select = Select::prepare(scope, catalog, q, false)?;
                 select.derived = true;
                 select.alias = source.alias;
                 select.aliases = source.columns;
-                select.fold(catalog.schema_only)
+                select.fold(scope.schema_only)
             }
             _ => Ok(Self::Fixed(Arc::new(
-                catalog
-                    .scan(source, &mut None, super::Destination::Read, vec![])?
+                scope
+                    .scan(catalog, source, &mut None, super::Destination::Read, vec![])?
                     .into_owned(),
             ))),
         }
@@ -93,15 +93,19 @@ impl Select {
             if items.iter().all(|i| matches!(i, Item::Expression(..) | Item::Star | Item::QualifiedStar(_))))
     }
 
-    fn prepare(catalog: &Catalog, mut q: Query, unused: bool) -> Result<Self> {
-        if !catalog.schema_only && q.guaranteed_empty() {
-            let mut scope = catalog.clone();
+    fn prepare(scope: &Catalog, catalog: &Catalog, mut q: Query, unused: bool) -> Result<Self> {
+        if !scope.schema_only && q.guaranteed_empty() {
+            let mut scope = scope.clone();
             scope.schema_only = true;
-            return Self::prepare(&scope, q, unused);
+            return Self::prepare(&scope, catalog, q, unused);
         }
-        for mut input in q.inputs {
+        if !q.ctes.is_empty() {
+            let inner = scope.with_scope(&mut q, catalog)?;
+            return Self::prepare(&inner, catalog, q, unused);
+        }
+        for mut input in q.inputs.into_vec() {
             input.unused |= unused && input.projected.is_some();
-            input.materialize(catalog)?;
+            input.materialize(scope, catalog)?;
         }
         let Some(Term::Select {
             items,
@@ -115,18 +119,18 @@ impl Select {
         validate_star_sources(&items, &sources)?;
         let mut chains = vec![];
         for FromItem { first, joins } in sources {
-            let first = Scan::prepare(catalog, first)?;
+            let first = Scan::prepare(scope, catalog, first)?;
             let joins = joins
                 .into_iter()
                 .map(|(kind, source, condition)| {
-                    Ok((kind, Scan::prepare(catalog, source)?, condition))
+                    Ok((kind, Scan::prepare(scope, catalog, source)?, condition))
                 })
                 .collect::<Result<_>>()?;
             chains.push(Chain { first, joins });
         }
         let limit = q
             .limit
-            .map(|n| n.count(usize::MAX, catalog.schema_only))
+            .map(|n| n.count(usize::MAX, scope.schema_only))
             .transpose()?
             .unwrap_or(usize::MAX);
         Ok(Self {
@@ -135,7 +139,7 @@ impl Select {
             items: Arc::new(items),
             projection: vec![],
             schema: Input::default(),
-            limit: if catalog.schema_only { 0 } else { limit },
+            limit: if scope.schema_only { 0 } else { limit },
             alias: None,
             aliases: vec![],
             width: 0,
@@ -307,10 +311,10 @@ pub(super) enum ColumnData {
     Deferred(Box<Select>),
 }
 impl ColumnData {
-    pub(super) fn new(catalog: &Catalog, q: Query, unused: bool) -> Result<Self> {
+    pub(super) fn new(scope: &Catalog, catalog: &Catalog, q: Query, unused: bool) -> Result<Self> {
         let q = super::ungroup(q);
         let (columns, rows) = if Select::supported(&q) {
-            match Select::prepare(catalog, q, unused)?.fold(catalog.schema_only)? {
+            match Select::prepare(scope, catalog, q, unused)?.fold(scope.schema_only)? {
                 Scan::Derived(select) => return Ok(Self::Deferred(select)),
                 Scan::Fixed(input) => {
                     let input = Arc::unwrap_or_clone(input);
@@ -319,9 +323,9 @@ impl ColumnData {
             }
         } else {
             let table = if unused {
-                catalog.query_for_destination(q, super::Destination::exists(), None)?
+                scope.scoped_query(q, catalog, super::Destination::exists(), None)?
             } else {
-                catalog.query(q)?
+                scope.scoped_query(q, catalog, super::Destination::Read, None)?
             };
             (table.types, table.data.rows)
         };
