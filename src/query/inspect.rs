@@ -239,7 +239,12 @@ impl Expr {
                 x.default_sql()?,
                 if *not { "NOT " } else { "" }
             ),
-            Self::Threads(_) => "current_setting('threads')".into(),
+            Self::Setting(crate::threads::Setting::Threads, _) => {
+                "current_setting('threads')".into()
+            }
+            Self::Setting(crate::threads::Setting::PreserveInsertionOrder, _) => {
+                "current_setting('preserve_insertion_order')".into()
+            }
             Self::Variable(_, Some(sql)) => sql.to_string(),
             Self::Variable(_, None)
             | Self::Column(..)

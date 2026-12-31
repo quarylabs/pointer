@@ -545,3 +545,30 @@ fn division_and_implicit_defaults_share_the_statement_snapshot() {
         }
     });
 }
+
+#[test]
+fn implicit_defaults_use_the_writing_connections_settings() {
+    let mut db = Session::default();
+    db.execute(
+        "set threads=1; set session preserve_insertion_order=false;
+        create table t(i int default current_setting('threads'),
+                       p boolean default current_setting('preserve_insertion_order'))",
+    )
+    .unwrap();
+    let mut other = db.connect();
+    other
+        .execute(
+            "set threads=2; set session preserve_insertion_order=true;
+        insert into t values(default,default)",
+        )
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [[Int(2), Bool(true)]]
+    );
+    db.execute_one("update t set p=default").unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [[Int(2), Bool(false)]]
+    );
+}

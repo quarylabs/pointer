@@ -1,6 +1,7 @@
 use super::{
     Expr, Output, Parser, Result, Session, Token, Type, Value,
     query::{NullOrder, Query, Statement},
+    threads::Setting,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -8,6 +9,7 @@ pub(super) type Variables = std::collections::HashMap<String, (Type, Value)>;
 
 pub(super) enum Action {
     Statement(Statement),
+    PreserveInsertionOrder(bool, Option<Expr>),
     NullOrder(NullOrder),
     IntegerDivision(Scope, Option<Expr>),
     Reset(String),
@@ -146,15 +148,8 @@ impl Parser {
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
-        if null_order {
-            if global {
-                return Err("global null order is not supported".into());
-            }
-        } else if name != "integer_division" {
-            super::threads::check_name(&name)?;
-            if session {
-                return Err("threads is a global setting".into());
-            }
+        if null_order && global {
+            return Err("global null order is not supported".into());
         }
         if !reset && (pragma || !self.keyword("to")) {
             self.expect(Token::Eq)?;
@@ -187,12 +182,17 @@ impl Parser {
             };
             return Ok(Action::NullOrder(order));
         }
+        let setting = Setting::parse(&name)?;
         let value = if default {
             None
         } else {
             Some(self.expr(0, 0)?)
         };
-        Ok(Action::Statement(Statement::Threads(value)))
+        match setting {
+            Setting::Threads if session => Err("threads is a global setting".into()),
+            Setting::Threads => Ok(Action::Statement(Statement::Threads(value))),
+            Setting::PreserveInsertionOrder => Ok(Action::PreserveInsertionOrder(session, value)),
+        }
     }
 
     pub(super) fn action(&mut self) -> Result<Action> {
@@ -243,6 +243,7 @@ impl Parser {
 pub(super) struct Writer<'a> {
     pub(super) variables: &'a Variables,
     division: &'a super::prepared::Slot,
+    settings: &'a super::Settings,
 }
 
 impl Writer<'_> {
@@ -251,6 +252,7 @@ impl Writer<'_> {
         // CREATE already rendered integer division as //. Only current_setting
         // reads the writing statement's division snapshot.
         parser.prepared_division = Some(false);
+        parser.settings = Some(self.settings.clone());
         parser.lookups.division = Some(self.division.clone());
         Ok(parser)
     }
@@ -291,10 +293,19 @@ impl Session {
         &mut self,
         action: Action,
         mut lookups: Lookups,
+        settings: Option<super::Settings>,
     ) -> Result<Output> {
         let division = lookups.division_slot();
         self.resolve_variables(lookups)?;
         match action {
+            Action::PreserveInsertionOrder(session, value) => {
+                let order = value.map(super::threads::boolean).transpose()?;
+                if session {
+                    self.session_order = order;
+                } else {
+                    self.committed.lock().unwrap().threads.set_order(order);
+                }
+            }
             Action::IntegerDivision(scope, mut value) => {
                 let mode = value
                     .as_mut()
@@ -309,16 +320,20 @@ impl Session {
             }
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self.with_catalog(
-                    matches!(stmt, Statement::Read(_)),
-                    |catalog, pending, variables| {
-                        let writer = Writer {
-                            variables,
-                            division: &division,
-                        };
-                        catalog.run(stmt, pending, writer)
-                    },
-                );
+                let read_only = matches!(stmt, Statement::Read(_));
+                let settings = settings.unwrap_or_default();
+                if !read_only {
+                    // Omitted columns can read settings absent from the statement text.
+                    self.init_settings(&settings);
+                }
+                return self.with_catalog(read_only, |catalog, pending, variables| {
+                    let writer = Writer {
+                        variables,
+                        division: &division,
+                        settings: &settings,
+                    };
+                    catalog.run(stmt, pending, writer)
+                });
             }
             Action::Reset(name) => {
                 self.variables.remove(&name);

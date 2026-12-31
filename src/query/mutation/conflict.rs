@@ -66,7 +66,7 @@ impl Parser {
 impl StoredTable {
     pub(super) fn upsert(
         &self,
-        context: super::DefaultContext,
+        context: crate::variables::Writer,
         name: &str,
         clause: ConflictClause,
         rows: Vec<Row>,

@@ -1,6 +1,7 @@
 mod conflict;
 use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Query, Result, Table, Term, Token, Type, Value};
+use crate::variables::Writer;
 pub(crate) use conflict::ConflictClause;
 
 use std::sync::{Arc, OnceLock};
@@ -149,7 +150,7 @@ impl Parser {
         let expr = self.expr(0, 0)?;
         self.in_column_default = false;
         Ok(Some(DefaultExpr {
-            dynamic: !expr.all_nodes(&|e| !matches!(e, Expr::Variable(..))),
+            dynamic: !expr.all_nodes(&|e| !matches!(e, Expr::Variable(..) | Expr::Setting(..))),
             expr,
         }))
     }
@@ -220,12 +221,6 @@ pub(super) enum ColumnDefault {
     Variable(String),
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct DefaultContext<'a> {
-    pub(super) writer: crate::variables::Writer<'a>,
-    pub(super) threads: &'a crate::threads::Threads,
-}
-
 impl ColumnDefault {
     pub(super) fn sql(&self) -> Option<String> {
         match self {
@@ -234,24 +229,21 @@ impl ColumnDefault {
         }
     }
 
-    fn resolve(&self, context: DefaultContext<'_>) -> Result<Value> {
+    fn resolve(&self, context: Writer<'_>) -> Result<Value> {
         self.expression(context)?.eval_constant()
     }
 
-    fn expression(&self, context: DefaultContext<'_>) -> Result<Expr> {
+    fn expression(&self, context: Writer<'_>) -> Result<Expr> {
         match self {
             Self::Absent => Ok(Expr::Literal(Value::Null)),
             Self::Constant(value, _) => Ok(Expr::Literal(value.clone())),
             Self::Variable(sql) => {
                 // Binding consumes the AST and fills one-shot variable slots.
                 // Rebuild only the stored expression, never a statement or a value as SQL.
-                let mut parser = context.writer.default_parser(sql)?;
+                let mut parser = context.default_parser(sql)?;
                 let expr = parser.expr(0, 0)?;
                 parser.expect(Token::EOF)?;
-                if let Some(slot) = parser.current_threads {
-                    slot.get_or_init(|| context.threads.count());
-                }
-                parser.lookups.resolve(context.writer.variables)?;
+                parser.lookups.resolve(context.variables)?;
                 Ok(expr)
             }
         }
@@ -464,7 +456,7 @@ impl StoredTable {
         &self,
         query: &mut Query,
         slots: Option<&[usize]>,
-        context: DefaultContext,
+        context: Writer,
     ) -> Result<()> {
         if !query.ctes.is_empty() {
             return Ok(());
@@ -503,7 +495,7 @@ impl StoredTable {
 
     pub(super) fn prepare_insert(
         &self,
-        context: DefaultContext,
+        context: Writer,
         name: &str,
         slots: Option<Vec<usize>>,
         mut data: Output,
@@ -661,7 +653,7 @@ impl StoredTable {
 
     fn prepare_edit(
         &self,
-        context: DefaultContext,
+        context: Writer,
         name: &str,
         change: Mutation,
         tail: &[crate::Row],
@@ -787,12 +779,8 @@ impl PendingAppend {
         &mut self,
         catalog: &Catalog,
         change: Mutation,
-        writer: crate::variables::Writer<'_>,
+        context: Writer<'_>,
     ) -> Result<Output> {
-        let context = DefaultContext {
-            writer,
-            threads: &catalog.threads,
-        };
         let table = &catalog.tables[&self.name];
         let edit = table.prepare_edit(context, &self.name, change, &self.rows)?;
         let mut projection = Projection::bind(table, &self.name, vec![])?;
@@ -821,7 +809,7 @@ impl Catalog {
         &mut self,
         name: String,
         mut change: Mutation,
-        writer: crate::variables::Writer<'_>,
+        context: Writer<'_>,
     ) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
@@ -850,10 +838,6 @@ impl Catalog {
             ),
             _ => None,
         };
-        let context = DefaultContext {
-            writer,
-            threads: &self.threads,
-        };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
@@ -872,7 +856,7 @@ impl Catalog {
         name: String,
         change: Mutation,
         source: Option<super::Input<'_>>,
-        context: DefaultContext<'_>,
+        context: Writer<'_>,
     ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
