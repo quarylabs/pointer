@@ -66,7 +66,9 @@ impl Query {
                             Relation::Table(name) => {
                                 names.insert(name.clone());
                             }
-                            Relation::Derived(q) => names.extend(q.dependencies().0),
+                            Relation::Derived(q) | Relation::Lateral(q) => {
+                                names.extend(q.dependencies().0)
+                            }
                             Relation::Range(..)
                             | Relation::Autocomplete(_)
                             | Relation::Csv(_)

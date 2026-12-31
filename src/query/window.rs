@@ -98,6 +98,45 @@ fn independent_output(expr: &Expr) -> bool {
 }
 
 impl Qualify {
+    pub(super) fn depends_only_on(
+        &self,
+        names: &[crate::Binding],
+        prefix: &[crate::Binding],
+        items: &[super::Item],
+    ) -> bool {
+        fn local(predicate: &Predicate, names: &[crate::Binding]) -> bool {
+            match predicate {
+                Predicate::And(l, r) | Predicate::Or(l, r) => local(l, names) && local(r, names),
+                Predicate::Leaf(expr, _) => expr.uses_local_scope(names, true),
+            }
+        }
+        // Source columns take precedence over SELECT aliases in QUALIFY.
+        let mut scope = names.to_vec();
+        for item in items {
+            if let super::Item::Expression(_, Some(alias)) | super::Item::Window(_, Some(alias)) =
+                item
+            {
+                let mut binding =
+                    crate::Binding::new(Some("alias".into()), alias.to_ascii_lowercase(), 0);
+                for outer in prefix.iter().filter(|b| b.name == binding.name) {
+                    if outer.visible.is_some() {
+                        binding.visible = None;
+                    }
+                    if outer.table.as_deref() == Some("alias") {
+                        binding.table = None;
+                    }
+                }
+                scope.push(binding);
+            }
+        }
+        local(&self.predicate, &scope)
+            && self.windows.iter().all(|w| {
+                w.keys
+                    .iter()
+                    .all(|k| k.column.uses_only_local_columns(names))
+            })
+    }
+
     // The first unpartitioned row number is always 1 on nonempty input.
     // Its order keys must bind but need not be evaluated when no row data escapes.
     pub(super) fn only_first_rank(&self, items: &[super::Item], source: &super::Source) -> bool {
@@ -178,7 +217,7 @@ impl Qualify {
     }
 
     pub(super) fn filter(
-        self,
+        &self,
         input: &[&Row],
         output: &mut Vec<Row>,
         exprs: &[Expr],
@@ -294,7 +333,7 @@ impl WindowKey {
 
 impl Window {
     pub(super) fn apply(
-        self,
+        &self,
         rows: &[&Row],
         output: &mut [Row],
         slot: usize,
@@ -302,7 +341,7 @@ impl Window {
     ) -> Result<()> {
         // Evaluate keys once, after WHERE. Validate before infallible sorting.
         let mut keys = Vec::new();
-        for key in self.keys {
+        for key in &self.keys {
             let ty = key.column.ty(columns);
             let values = if let Expr::Slot(i) = &key.column {
                 // The scan already owns these values for the lifetime of the window.
