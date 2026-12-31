@@ -101,7 +101,7 @@ impl GroupBy {
 pub(super) fn materialize_inputs(
     rows: &[Row],
     filter: Option<Expr>,
-    inputs: &[Expr],
+    inputs: &[(Expr, bool)],
 ) -> Result<Vec<Row>> {
     let mut selected = Vec::new();
     for row in rows {
@@ -115,8 +115,12 @@ pub(super) fn materialize_inputs(
             .try_reserve_exact(row.len() + inputs.len())
             .map_err(|_| "not enough memory for grouping inputs")?;
         extended.extend_from_slice(row);
-        for expr in inputs {
-            extended.push(expr.eval(row)?);
+        for (expr, predicate) in inputs {
+            extended.push(if *predicate {
+                Value::Bool(expr.matches_filter(row, true)?)
+            } else {
+                expr.eval(row)?
+            });
         }
         selected
             .try_reserve(1)

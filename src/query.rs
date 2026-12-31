@@ -2630,26 +2630,26 @@ impl Catalog {
         }
         // Pruned aggregate inputs must not consume seeded streams.
         let mut volatile_inputs = vec![];
-        let mut initialize = |expr: &mut Expr| {
+        let mut initialize = |expr: &mut Expr, predicate: bool| {
             expr.initialize_random();
             // Every set must consume the same value for a given input row.
             if group.as_ref().is_some_and(|sets| sets.len() > 1) && expr.is_volatile() {
                 let slot = Expr::Slot(columns.len() + volatile_inputs.len());
-                volatile_inputs.push(std::mem::replace(expr, slot));
+                volatile_inputs.push((std::mem::replace(expr, slot), predicate));
             }
         };
         for (_, agg, _) in &mut aggregates {
-            initialize(&mut agg.arg);
+            initialize(&mut agg.arg, false);
             match &mut agg.kind {
                 AggregateKind::Reduce(Reduction::Positional(position)) => {
                     if let Some(predicate) = &mut position.filter {
-                        initialize(predicate);
+                        initialize(predicate, true);
                     }
                     for key in &mut position.keys {
-                        initialize(&mut key.column.0);
+                        initialize(&mut key.column.0, false);
                     }
                 }
-                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => initialize(key),
+                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => initialize(key, false),
                 _ => {}
             }
         }

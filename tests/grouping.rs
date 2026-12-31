@@ -121,3 +121,14 @@ fn cube_reuses_volatile_aggregate_inputs_after_filtering() {
         ]
     );
 }
+
+#[test]
+fn volatile_aggregate_filters_short_circuit_before_materialization() {
+    let out = Session::default()
+        .execute_one(
+            "select i,first(i) filter(where true or (random()>0 and cast(v as int)>1))
+         from (values(1,'bad')) t(i,v) group by cube(i) order by all",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1), Int(1)], vec![Null, Int(1)]]);
+}
