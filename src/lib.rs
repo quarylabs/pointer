@@ -85,6 +85,7 @@ struct Parser {
     qualify_windows: Option<Vec<query::Window>>,
     // None outside a projection; otherwise tracks whether the projection expands.
     projection_columns: Option<bool>,
+    replacement_depth: Option<u8>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
@@ -166,7 +167,7 @@ impl Parser {
             self.conditional_call(depth + 1)?
         } else if self.projection_columns.is_some() && self.function("columns") {
             self.projection_columns = Some(true);
-            Expr::Columns(Arc::new(self.columns_selector()?))
+            Expr::Columns(Arc::new(self.columns_selector(depth + 1)?))
         } else if self.function("concat") {
             let mut args = vec![self.expr(0, depth + 1)?];
             while self.eat(Token::Comma) {
@@ -237,12 +238,15 @@ impl Parser {
                 Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
-                    let name = w.value.to_ascii_lowercase();
-                    if self.eat(Token::Period) {
-                        Expr::Column(Some(name), self.ident()?)
+                    let (table, mut name) = if self.eat(Token::Period) {
+                        (Some(w.value.to_ascii_lowercase()), self.declared_name()?)
                     } else {
-                        Expr::Column(None, name)
+                        (None, w.value)
+                    };
+                    if self.replacement_depth != Some(self.query_depth) {
+                        name.make_ascii_lowercase();
                     }
+                    Expr::Column(table, name)
                 }
                 t => return Err(format!("unsupported expression {t:?}")),
             }

@@ -81,7 +81,10 @@ For example, `SELECT CAST(COLUMNS(*) AS VARCHAR) FROM (SELECT 42 AS a, 'x' AS b)
 returns two text columns named a and b. Identical selectors in one expression
 pair by slot. Quoted aliases can use `\0` for the name and `\1`–`\9` for
 regex captures. Expansion is limited to 16,384 outputs and a 16 MiB
-expression budget per SELECT. No REPLACE, lambdas or unpacking.
+expression budget per SELECT. Star selectors accept `REPLACE (expr AS name, ...)`
+after optional EXCLUDE. Replacements bind against the original inputs and
+keep their target positions. For example, `MIN(COLUMNS(* REPLACE (i+j AS i)))`
+takes the minimum of i+j instead of i. No lambdas or unpacking.
 
 Searched and simple CASE support nested results, optional ELSE (default NULL)
 and first-match evaluation. Simple CASE accepts lists and comparisons such as
