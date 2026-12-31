@@ -1584,13 +1584,33 @@ impl Parser {
         }
         Ok(sources)
     }
+    pub(super) fn has_query_source(tokens: &[Token]) -> bool {
+        tokens.windows(2).any(|pair| {
+            matches!(pair, [Token::Word(w), Token::LParen] if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("query"))
+        })
+    }
+
+    // A nested query can generate different SQL (even different identifiers)
+    // under each division mode. Check syntax now and bind the actual mode later.
+    pub(super) fn validate_query_sources(tokens: &[Token], prepared: bool) -> Result<()> {
+        let validate = |mode| {
+            let mut parser = Parser {
+                tokens: Vec::from(tokens).into_iter(),
+                prepared_division: Some(mode),
+                parameters: prepared.then(Default::default),
+                ..Default::default()
+            };
+            parser.sql_command()?;
+            parser.expect(Token::EOF)
+        };
+        validate(false).or_else(|_| validate(true))
+    }
+
     // Parse the constant argument separately so it cannot read an unbound
     // outer parameter or window slot. Only a single read query can become a source.
     fn query_source(&mut self, depth: u8) -> Result<Query> {
         let mut argument = Parser {
-            // Validate with floating division first. Statements containing / are
-            // parsed again with the execution or preparation mode.
-            prepared_division: Some(self.prepared_division.unwrap_or_default()),
+            prepared_division: self.prepared_division,
             random: self.random.clone(),
             tokens: std::mem::take(&mut self.tokens),
             query_depth: depth,

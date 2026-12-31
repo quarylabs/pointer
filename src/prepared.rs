@@ -135,7 +135,11 @@ impl Parser {
                 tokens: self.tokens.by_ref().take(len).collect(),
                 integer_division: None,
             };
-            if let (Command::BindError(message), _) = template.instantiate(self.random.clone())? {
+            if Self::has_query_source(&template.tokens) {
+                Self::validate_query_sources(&template.tokens, true)?;
+            } else if let (Command::BindError(message), _) =
+                template.instantiate(self.random.clone())?
+            {
                 self.bind_error = Some(message);
             }
             return Ok(Some(Action::Prepare(name, template)));
@@ -183,8 +187,12 @@ impl Session {
                     self.division_mode(),
                     super::variables::DivisionMode::Integer
                 ));
-                if template.tokens.contains(&Token::Div) {
-                    template.instantiate(self.random.clone())?;
+                if (template.tokens.contains(&Token::Div)
+                    || Parser::has_query_source(&template.tokens))
+                    && let (Command::BindError(message), _) =
+                        template.instantiate(self.random.clone())?
+                {
+                    return Err(message.into());
                 }
                 self.prepared.insert(name, template);
             }

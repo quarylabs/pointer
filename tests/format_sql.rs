@@ -155,3 +155,30 @@ fn query_source_uses_statement_division_mode() {
         [vec![Value::Int(1), Value::Real(1.5)]]
     );
 }
+
+#[test]
+fn nested_query_sources_bind_division_at_execution_or_prepare() {
+    let mut session = Session::default();
+    let nested = "from query('from query(concat(''select '', 3 / 2))')";
+    session.execute_one("set integer_division=true").unwrap();
+    assert_eq!(
+        session.execute_one(nested).unwrap().rows,
+        [vec![Value::Int(1)]]
+    );
+    assert_eq!(
+        session
+            .execute_one("from query(concat('select 10 as x',3/2))")
+            .unwrap()
+            .names,
+        ["x1"]
+    );
+    session
+        .execute_one("prepare p as select * from query(concat('select 10 as x',3/2))")
+        .unwrap();
+    session.execute_one("reset integer_division").unwrap();
+    assert_eq!(session.execute_one("execute p").unwrap().names, ["x1"]);
+    assert_eq!(
+        session.execute_one(nested).unwrap().rows,
+        [vec![Value::Real(1.5)]]
+    );
+}
