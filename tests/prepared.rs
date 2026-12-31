@@ -1,6 +1,29 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn distinct_inference_preserves_operand_order() {
+    for (expr, integer, small) in [
+        ("$1 is distinct from $1::int", 1, 7),
+        ("$1::int is distinct from $1", 7, 7),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table flags(b bool); set variable x=1;
+             prepare p as insert into flags values ({expr}) returning getvariable('x');
+             set variable x=7"
+        ))
+        .unwrap();
+        for (arg, expected) in [("2", integer), ("2::smallint", small)] {
+            assert_eq!(
+                db.execute_one(&format!("execute p({arg})")).unwrap().rows,
+                [[Int(expected)]],
+                "{expr}: {arg}"
+            );
+        }
+    }
+}
+
+#[test]
 fn prepared_insert_infers_is_predicate_arguments() {
     let mut db = Session::default();
     db.execute(

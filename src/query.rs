@@ -509,7 +509,12 @@ impl SourceParameters {
             }
             Expr::Distinct(l, r, _) => {
                 match (l.as_ref(), r.as_ref()) {
-                    (Expr::Parameter(slot), other) | (other, Expr::Parameter(slot)) => {
+                    (Expr::Parameter(slot), other) => {
+                        self.defer(slot);
+                        let ty = self.infer(other)?;
+                        self.coerce(slot, InputType::of(other, ty))?;
+                    }
+                    (other, Expr::Parameter(slot)) => {
                         let ty = self.infer(other)?;
                         self.defer(slot);
                         self.coerce(slot, InputType::of(other, ty))?;
