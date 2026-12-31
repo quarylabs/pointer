@@ -6,8 +6,10 @@ mod prepared;
 mod query;
 mod random;
 mod regexp;
+mod text;
 mod threads;
 mod transaction;
+use text::TextFn;
 mod value;
 mod variables;
 use query::{StoredTable, membership};
@@ -137,6 +139,9 @@ impl Parser {
         }
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
+        self.parse_expr(min, depth, false)
+    }
+    fn parse_expr(&mut self, min: u8, depth: u8, stop_at_in: bool) -> Result<Expr> {
         if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
@@ -175,6 +180,31 @@ impl Parser {
             }
         {
             self.conditional_call(depth + 1)?
+        } else if self.function("position") {
+            let needle = self.parse_expr(0, depth + 1, true)?;
+            self.require("in")?;
+            let haystack = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::TextCall(TextFn::Instr, vec![haystack, needle])
+        } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
+            && w.quote_style.is_none()
+            && let Some(function) = TextFn::parse(&w.value)
+        {
+            self.tokens.next();
+            self.tokens.next();
+            let mut args = vec![self.expr(0, depth + 1)?];
+            for _ in 1..function.arity() {
+                self.expect(Token::Comma)?;
+                let arg = self.expr(0, depth + 1)?;
+                args.push(match (function, arg) {
+                    (TextFn::Repeat, literal @ Expr::Literal(Value::Text(_))) => {
+                        Expr::Cast(Box::new(literal), Type::BigInt)
+                    }
+                    (_, arg) => arg,
+                });
+            }
+            self.expect(Token::RParen)?;
+            Expr::TextCall(function, args)
         } else if self.function("concat") {
             let mut args = vec![self.expr(0, depth + 1)?];
             while self.eat(Token::Comma) {
@@ -266,6 +296,8 @@ impl Parser {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(1, depth + 1)?));
             } else if min <= 1 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(2, depth + 1)?));
+            } else if stop_at_in && self.at_keyword(0, "in") {
+                break;
             } else if min <= 4
                 && (self.at_keyword(0, "in")
                     || self.at_keyword(0, "not") && self.at_keyword(1, "in"))
@@ -322,6 +354,7 @@ impl Parser {
             } else {
                 let prec = match self.peek() {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
+                    Token::StringConcat | Token::CaretAt => 4,
                     Token::Plus | Token::Minus => 5,
                     Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
                     _ => break,
@@ -332,6 +365,8 @@ impl Parser {
                 let op = self.tokens.next().unwrap();
                 let right = self.expr(prec + 1, depth + 1)?;
                 left = match (op, self.prepared_division) {
+                    (Token::CaretAt, _) => Expr::TextCall(TextFn::Prefix, vec![left, right]),
+                    (Token::StringConcat, _) => Expr::TextCall(TextFn::Concat, vec![left, right]),
                     (Token::Div, None) => Expr::Slash(
                         Box::new(left),
                         self.lookups.division_slot(),
@@ -431,6 +466,7 @@ enum Expr {
     Abs(Box<Expr>),
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
+    TextCall(TextFn, Vec<Expr>),
     Cast(Box<Expr>, Type),
     Slash(Box<Expr>, prepared::Slot, Box<Expr>),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -522,7 +558,9 @@ impl Expr {
         match self {
             Self::Case(case) => case.all_nodes(check),
             Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
-            Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
+            Self::TextCall(_, args) | Self::Concat(args) | Self::Like(_, args) => {
+                args.iter().all(|arg| arg.all_nodes(check))
+            }
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
@@ -599,6 +637,17 @@ impl Expr {
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
             )?,
+            Self::TextCall(function, args) => {
+                for (i, arg) in args.iter_mut().enumerate() {
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    function.check_type(i, arg.ty(columns))?;
+                }
+                if matches!(function, TextFn::Contains)
+                    && args.iter().all(|arg| arg.ty(columns) == Type::Null)
+                {
+                    return Err("ambiguous contains overload".into());
+                }
+            }
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
@@ -722,6 +771,12 @@ impl Expr {
             Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
+            Self::TextCall(TextFn::Concat, args)
+                if args.iter().any(|arg| arg.ty(columns) == Type::Null) =>
+            {
+                Type::Null
+            }
+            Self::TextCall(function, _) => function.ty(),
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
@@ -865,6 +920,7 @@ impl Expr {
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::TextCall(function, args) => function.eval(args, row),
             Self::Concat(args) => {
                 use std::fmt::Write;
                 let mut text = String::with_capacity(24);

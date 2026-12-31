@@ -201,14 +201,22 @@ impl Parser {
 }
 
 pub(super) fn result_type<'a>(
-    args: impl Iterator<Item = &'a Expr>,
+    args: impl Iterator<Item = &'a Expr> + Clone,
     columns: &[Type],
 ) -> Result<Type> {
-    let ty = args
-        .map(|x| super::InferredType::of(x, columns))
-        .reduce(super::InferredType::combine)
-        .unwrap_or(super::InferredType::Typed(Type::Null))
-        .resolve();
+    // Preserve declared types unless a strict text call must fold to NULL to bind.
+    let infer = |fold_nulls: bool| {
+        args.clone()
+            .filter(|x| !fold_nulls || !x.can_fold_text_null())
+            .map(|x| super::InferredType::of(x, columns))
+            .reduce(super::InferredType::combine)
+            .unwrap_or(super::InferredType::Typed(Type::Null))
+            .resolve()
+    };
+    let mut ty = infer(false);
+    if ty == Type::Mixed {
+        ty = infer(true);
+    }
     if ty == Type::Mixed {
         return Err("incompatible conditional result types".into());
     }
@@ -216,7 +224,7 @@ pub(super) fn result_type<'a>(
 }
 
 impl Case {
-    pub(super) fn results(&self) -> impl Iterator<Item = &Expr> {
+    pub(super) fn results(&self) -> impl Iterator<Item = &Expr> + Clone {
         std::iter::once(&self.fallback).chain(self.arms.iter().map(|a| &a.result))
     }
 

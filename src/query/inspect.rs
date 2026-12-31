@@ -155,6 +155,27 @@ impl Expr {
         Ok(match self {
             Self::In(p) => p.default_sql()?,
             Self::Case(case) => case.default_sql()?,
+            Self::TextCall(function, args) => {
+                use crate::text::TextFn;
+                let args = args
+                    .iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?;
+                let name = match function {
+                    TextFn::Concat => return Ok(format!("({} || {})", args[0], args[1])),
+                    TextFn::BitLength => "bit_length",
+                    TextFn::Prefix => "prefix",
+                    TextFn::Suffix => "suffix",
+                    TextFn::Contains => "contains",
+                    TextFn::Instr => "instr",
+                    TextFn::Length => "length",
+                    TextFn::Upper => "upper",
+                    TextFn::Lower => "lower",
+                    TextFn::Repeat => "repeat",
+                    TextFn::Replace => "replace",
+                };
+                format!("{name}({})", args.join(", "))
+            }
             Self::Concat(args) | Self::Coalesce(args, _) => {
                 let name = if matches!(self, Self::Concat(_)) {
                     "concat"
