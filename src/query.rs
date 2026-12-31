@@ -2634,7 +2634,14 @@ impl Catalog {
             }
             let scope = [columns.as_slice(), &types].concat();
             for expr in sort_exprs.iter_mut() {
-                expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;
+                // DuckDB reuses the last identical projection, not a new RNG stream.
+                if matches!(expr, Expr::Random(_))
+                    && let Some(slot) = exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
+                {
+                    *expr = Expr::Slot(columns.len() + slot);
+                } else {
+                    expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;
+                }
                 types.push(expr.ty(&scope));
             }
         }
@@ -2657,6 +2664,13 @@ impl Catalog {
                     for alias in aliases.iter().filter(|a| a.used) {
                         keep[alias.slot] = true;
                     }
+                    for expr in sort_exprs.iter() {
+                        if let Expr::Slot(i) = expr
+                            && *i >= columns.len()
+                        {
+                            keep[*i - columns.len()] = true;
+                        }
+                    }
                 }
                 (0, Some(keep))
             }
@@ -2678,6 +2692,12 @@ impl Catalog {
             }
             let scope = needs_aliases.then(|| [row, &values].concat());
             for expr in sort_exprs.iter() {
+                if let Expr::Slot(i) = expr
+                    && *i >= columns.len()
+                {
+                    values.push(values[*i - columns.len()].clone());
+                    continue;
+                }
                 values.push(evaluate(
                     values.len(),
                     expr,

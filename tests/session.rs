@@ -1,6 +1,34 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn repeated_random_order_reuses_the_last_matching_projection() {
+    let batch = Session::default()
+        .execute(
+            "set threads=1; select setseed(0.42);
+         select random() as x from range(3) order by random();
+         select random();
+         select setseed(0.42);
+         select random() as a, random() as b from range(3) order by random() limit 1;
+         select random()",
+        )
+        .unwrap();
+    assert_eq!(
+        batch[2].rows,
+        [
+            vec![Real(0.6039073183711521)],
+            vec![Real(0.6736244023239688)],
+            vec![Real(0.747204143391125)],
+        ]
+    );
+    assert_eq!(batch[3].rows, [vec![Real(0.44176862017860546)]]);
+    assert_eq!(
+        batch[5].rows,
+        [vec![Real(0.6736244023239688), Real(0.329703331670152)]]
+    );
+    assert_eq!(batch[6].rows, [vec![Real(0.18256470778688086)]]);
+}
+
+#[test]
 fn scalar_sort_keys_reserve_their_random_stream() {
     let mut db = Session::default();
     let batch = db
