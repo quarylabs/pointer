@@ -197,6 +197,9 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Random(_) | Self::SetSeed(..) => {
+                return Err("volatile defaults unsupported".into());
+            }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::BitNot(x) => format!("(~({}))", x.default_sql()?),
             Self::Binary(l, Token::Sharp, r) => {
