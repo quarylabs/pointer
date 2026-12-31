@@ -212,6 +212,7 @@ impl Destination<'_> {
 struct SelectProjection<'a> {
     sort_exprs: &'a mut [Expr],
     mode: Projection<'a>,
+    sort_inputs: Option<&'a mut Vec<Option<usize>>>,
     deferred: Vec<membership::Input>,
 }
 
@@ -317,7 +318,11 @@ enum SortColumn {
 }
 
 impl SortKey {
-    fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
+    fn resolve(
+        &self,
+        branches: &[Vec<String>],
+        input: impl Fn(usize) -> Option<usize>,
+    ) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Expression(i) => branches[0].len() + i,
@@ -327,7 +332,11 @@ impl SortKey {
                 let mut slot = None;
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
-                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
+                        if n != name {
+                            continue;
+                        }
+                        let first = *slot.get_or_insert(i);
+                        if first != i && input(first).is_none_or(|s| input(i) != Some(s)) {
                             return Err(format!("ambiguous ORDER BY column {name}"));
                         }
                     }
@@ -1646,12 +1655,13 @@ fn page_indices(
 fn order_by<'a>(
     order: &'a [SortKey],
     branches: &[Vec<String>],
+    sort_inputs: &[Option<usize>],
     untyped: &[super::Row],
     types: &[Type],
 ) -> Result<impl Fn(&super::Row, &super::Row) -> std::cmp::Ordering + use<'a>> {
     let mut keys = vec![];
     for key in order {
-        for slot in key.resolve(branches)? {
+        for slot in key.resolve(branches, |i| sort_inputs.get(i).copied().flatten())? {
             // VALUES and UNION ALL may mix incomparable types.
             let mut sample = None;
             for value in untyped
@@ -1804,7 +1814,10 @@ impl Catalog {
         }
         let mut keys = vec![];
         for key in &q.order {
-            for i in key.resolve(std::slice::from_ref(&names)).ok()? {
+            for i in key
+                .resolve(std::slice::from_ref(&names), |i| Some(slots[i]))
+                .ok()?
+            {
                 if table.types[slots[i]] == Type::TextList {
                     return None;
                 }
@@ -2114,6 +2127,7 @@ impl Catalog {
                 &q.order,
                 std::slice::from_ref(&table.data.names),
                 &[],
+                &[],
                 &table.types,
             )?;
             return Ok(Table {
@@ -2133,6 +2147,12 @@ impl Catalog {
         let mut branches: Vec<Vec<String>> = vec![];
         let mut grouped_aliases = vec![];
         let union = q.terms.len() > 1;
+        // Input slot numbers are local to one SELECT, never shared across UNION branches.
+        let mut sort_inputs = vec![];
+        let bind_inputs = !union
+            && q.order
+                .iter()
+                .any(|k| matches!(k.column, SortColumn::Name(_)));
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         for (index, term) in q.terms.into_iter().enumerate() {
@@ -2216,6 +2236,7 @@ impl Catalog {
                         qualify,
                         SelectProjection {
                             mode: projection,
+                            sort_inputs: bind_inputs.then_some(&mut sort_inputs),
                             sort_exprs: &mut q.sort_exprs,
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
@@ -2270,7 +2291,7 @@ impl Catalog {
             coerce_input_rows(&types, &mut result.rows, q.membership)?;
         }
         if !q.order.is_empty() {
-            let compare = order_by(&q.order, &branches, &result.rows, &types)?;
+            let compare = order_by(&q.order, &branches, &sort_inputs, &result.rows, &types)?;
             match prefix {
                 _ if offset >= result.rows.len() => {}
                 Some(0) => {}
@@ -2454,6 +2475,7 @@ impl Catalog {
         mut qualify: Option<Box<Qualify>>,
         SelectProjection {
             mode: projection,
+            sort_inputs,
             sort_exprs,
             deferred,
         }: SelectProjection,
@@ -2636,6 +2658,13 @@ impl Catalog {
                 }
             }
         }
+        let input = |i: usize| match exprs[i] {
+            Expr::Slot(slot) => Some(slot),
+            _ => None,
+        };
+        if let Some(slots) = sort_inputs {
+            slots.extend((0..exprs.len()).map(input));
+        }
         // Inside an expression, input names take precedence over SELECT aliases.
         // Bare ORDER BY names still resolve against the visible output.
         if !sort_exprs.is_empty() {
@@ -2669,7 +2698,7 @@ impl Catalog {
                     keep[..exprs.len()].fill(true);
                 }
                 for key in order {
-                    for slot in key.resolve(std::slice::from_ref(&out.names))? {
+                    for slot in key.resolve(std::slice::from_ref(&out.names), input)? {
                         keep[slot] = true;
                     }
                 }
