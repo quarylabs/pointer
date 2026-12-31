@@ -1,6 +1,21 @@
 use super::{Catalog, Expr, Item, Output, Parser, Query, Result, Table, Term, Token, Type, Value};
 
 impl Query {
+    // Give generated cast labels the same storage and collision rules as aliases.
+    pub(super) fn name_cast_columns(&mut self) {
+        match self.terms.first_mut() {
+            Some(Term::Grouped(q)) => q.name_cast_columns(),
+            Some(Term::Select { items, .. }) => {
+                for item in items {
+                    if let Item::Expression(expr, alias @ None) = item {
+                        *alias = expr.cast_label();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     // CTAS binds folded aliases but stores their declared spelling.
     pub(super) fn declared_aliases(
         &self,
@@ -150,6 +165,17 @@ impl Type {
 }
 
 impl Expr {
+    pub(super) fn cast_label(&self) -> Option<String> {
+        let Self::Cast(input, _, Some(name)) = self else {
+            return None;
+        };
+        match input.as_ref() {
+            Self::Column(Some(t), n) => Some(format!("CAST({t}.{n} AS {name})")),
+            Self::Column(None, n) => Some(format!("CAST({n} AS {name})")),
+            _ => self.default_sql().ok(),
+        }
+    }
+
     // Store the expression, not its evaluated insert value (including DEFAULT NULL).
     pub(crate) fn default_sql(&self) -> Result<String> {
         Ok(match self {
@@ -202,7 +228,13 @@ impl Expr {
                 return Err("volatile defaults unsupported".into());
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
-            Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
+            Self::Cast(x, ty, display) => {
+                let name = match display {
+                    Some(name) => name.clone(),
+                    None => ty.sql_name()?,
+                };
+                format!("CAST({} AS {name})", x.default_sql()?)
+            }
             Self::Slash(l, _, r) => format!("({} / {})", l.default_sql()?, r.default_sql()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),

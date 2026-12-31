@@ -335,7 +335,9 @@ impl SortKey {
                 let mut slot = None;
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
-                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
+                        if n.eq_ignore_ascii_case(name)
+                            && slot.replace(i).is_some_and(|old| old != i)
+                        {
                             return Err(format!("ambiguous ORDER BY column {name}"));
                         }
                     }
@@ -1907,7 +1909,7 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(display_name, q, if_missing) => {
+            Statement::CreateAs(display_name, mut q, if_missing) => {
                 let mut result = Output {
                     names: vec!["Count".into()],
                     rows: vec![],
@@ -1923,6 +1925,7 @@ impl Catalog {
                     }
                     return Err(format!("table {name} already exists"));
                 }
+                q.name_cast_columns();
                 let aliases = q.declared_aliases(self);
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
@@ -2427,7 +2430,7 @@ impl Catalog {
             .map(|(i, name)| {
                 super::Binding::new(
                     qualifier.clone(),
-                    source.columns.get(i).unwrap_or(name).clone(),
+                    source.columns.get(i).unwrap_or(name).to_ascii_lowercase(),
                     i,
                 )
             })
@@ -2677,14 +2680,14 @@ impl Catalog {
                 }
                 Item::Expression(mut x, alias) => {
                     out.names
-                        .push(
-                            alias
-                                .map(|a| a.to_ascii_lowercase())
-                                .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
-                                    _ => format!("expr{}", exprs.len()),
-                                }),
-                        );
+                        .push(alias.map(|a| a.to_ascii_lowercase()).unwrap_or_else(|| {
+                            match &x {
+                                Expr::Column(_, n) => n.clone(),
+                                _ => x
+                                    .cast_label()
+                                    .unwrap_or_else(|| format!("expr{}", exprs.len())),
+                            }
+                        }));
                     x.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);

@@ -118,25 +118,82 @@ impl Parser {
         }
     }
     fn ty(&mut self) -> Result<Type> {
-        match self.tokens.next() {
-            Some(Token::Word(w))
-                if w.value.eq_ignore_ascii_case("float") && self.eat(Token::LParen) =>
-            {
-                let Some(Token::Number(bits, false)) = self.tokens.next() else {
-                    return Err("expected integer FLOAT precision".into());
-                };
-                self.expect(Token::RParen)?;
-                match bits.parse::<u64>() {
-                    Ok(0) => Err("precision for type float must be at least 1 bit".into()),
-                    Ok(1..=24) => Ok(Type::Float),
-                    Ok(25..=53) => Ok(Type::Double),
-                    Ok(_) => Err("precision for type float must be less than 54 bits".into()),
-                    Err(_) => Err("expected integer FLOAT precision".into()),
-                }
-            }
-            Some(Token::Word(w)) => Type::parse(&w.value),
-            _ => Err("expected type".into()),
+        Ok(self.type_spec()?.0)
+    }
+    fn cast(&mut self, input: Expr) -> Result<Expr> {
+        let (ty, display) = self.type_spec()?;
+        Ok(Expr::Cast(Box::new(input), ty, display))
+    }
+    fn type_spec(&mut self) -> Result<(Type, Option<String>)> {
+        let Some(Token::Word(word)) = self.tokens.next() else {
+            return Err("expected type".into());
+        };
+        if word.value.eq_ignore_ascii_case("float") && self.eat(Token::LParen) {
+            let Some(Token::Number(bits, false)) = self.tokens.next() else {
+                return Err("expected integer FLOAT precision".into());
+            };
+            self.expect(Token::RParen)?;
+            return match bits.parse::<u64>() {
+                Ok(0) => Err("precision for type float must be at least 1 bit".into()),
+                Ok(1..=24) => Ok((Type::Float, None)),
+                Ok(25..=53) => Ok((Type::Double, None)),
+                Ok(_) => Err("precision for type float must be less than 54 bits".into()),
+                Err(_) => Err("expected integer FLOAT precision".into()),
+            };
         }
+        let mut name = word.value;
+        if word.quote_style.is_none() {
+            match name.to_ascii_lowercase().as_str() {
+                "national" | "nchar" | "character" | "char" => {
+                    if name.eq_ignore_ascii_case("national") && !self.keyword("char") {
+                        self.require("character")?;
+                    }
+                    self.keyword("varying");
+                    name = "VARCHAR".into();
+                }
+                "varchar" => name.make_ascii_uppercase(),
+                _ => {}
+            }
+        }
+        let ty = Type::parse(&name)?;
+        if ty != Type::Text {
+            return Ok((ty, None));
+        }
+        // The length belongs to the SQL spelling, never to the stored type.
+        if self.eat(Token::LParen) && !self.eat(Token::RParen) {
+            let length = self.text_length()?;
+            self.eat(Token::Comma);
+            self.expect(Token::RParen)?;
+            return Ok((ty, Some(format!("{name}({length})"))));
+        }
+        Ok((ty, None))
+    }
+    fn text_length(&mut self) -> Result<String> {
+        let mut negative = false;
+        let mut parens = 0;
+        loop {
+            if self.eat(Token::Minus) {
+                negative = !negative;
+            } else if self.eat(Token::LParen) {
+                parens += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(Token::Number(mut length, false)) = self.tokens.next() else {
+            return Err("expected integer text length".into());
+        };
+        if negative {
+            length.insert(0, '-');
+        }
+        length
+            .replace('_', "")
+            .parse::<i64>()
+            .map_err(|_| "expected BIGINT text length")?;
+        for _ in 0..parens {
+            self.expect(Token::RParen)?;
+        }
+        Ok(length)
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
         if depth + self.outer_depth > 64 {
@@ -232,9 +289,9 @@ impl Parser {
             if !self.keyword("as") {
                 return Err("expected AS".into());
             }
-            let ty = self.ty()?;
+            let cast = self.cast(x)?;
             self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+            cast
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -260,7 +317,7 @@ impl Parser {
         let mut chain = 0;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                left = self.cast(left)?;
             } else if min <= 1 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
@@ -406,7 +463,7 @@ enum Expr {
     Abs(Box<Expr>),
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
-    Cast(Box<Expr>, Type),
+    Cast(Box<Expr>, Type, Option<String>),
     Slash(Box<Expr>, prepared::Slot, Box<Expr>),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
@@ -507,7 +564,7 @@ impl Expr {
             | Self::IsNull(x, _)
             | Self::Neg(x)
             | Self::Abs(x)
-            | Self::Cast(x, _) => x.all_nodes(check),
+            | Self::Cast(x, ..) => x.all_nodes(check),
             Self::In(p) => p.all_nodes(check),
             Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
             Self::Slash(l, _, r)
@@ -621,7 +678,7 @@ impl Expr {
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }
-            Self::Cast(x, ty) => {
+            Self::Cast(x, ty, _) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Keep explicit INT casts distinct from untyped integer literals.
                 if ty.integer()
@@ -693,7 +750,7 @@ impl Expr {
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
-            Self::Cast(_, t) => *t,
+            Self::Cast(_, t, _) => *t,
             Self::Regex(call) => call.ty(),
             Self::Floor(x) => x.ty(columns),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
@@ -879,7 +936,7 @@ impl Expr {
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Random(stream) => Ok(stream.draw()),
             Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
-            Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Cast(x, t, _) => x.eval(row)?.cast(*t),
             Self::Slash(..) => Err("unbound division".into()),
             Self::Binary(l, op, r) => {
                 let left = match l.as_ref() {
@@ -952,6 +1009,23 @@ impl Session {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
             .tokenize()
             .map_err(|e| e.to_string())?;
+        // sqlparser splits 1_000 into a number and a word. Keep the spelling
+        // for type modifiers, without accepting whitespace between the two.
+        if sql.contains('_') {
+            tokens.dedup_by(|next, prev| {
+                if let (Token::Number(n, false), Token::Word(w)) = (prev, next)
+                    && w.quote_style.is_none()
+                    && let Some(groups) = w.value.strip_prefix('_')
+                    && groups
+                        .split('_')
+                        .all(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    n.push_str(&w.value);
+                    return true;
+                }
+                false
+            });
+        }
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
             random: self.random.clone(),

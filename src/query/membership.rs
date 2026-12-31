@@ -48,7 +48,7 @@ impl ProjectionScope<'_> {
         use super::{Item, Term};
         match expr {
             Expr::Literal(v) => Some(v.ty()),
-            Expr::Cast(_, ty) => Some(*ty),
+            Expr::Cast(_, ty, _) => Some(*ty),
             Expr::Neg(x) if x.literal_expression() => {
                 // Evaluation before binding still uses INT for fitting literals.
                 let ty = self.projection_type(x)?;
@@ -124,7 +124,7 @@ impl Fallback {
                 let ty = scope.projection_type(expr).unwrap_or_else(|| expr.ty(&[]));
                 self.ty.common(ty) == self.ty
             }
-            Expr::Cast(_, ty) => self.ty.common(*ty) == self.ty,
+            Expr::Cast(_, ty, _) => self.ty.common(*ty) == self.ty,
             Expr::Abs(x) | Expr::Neg(x) => self.fits(x, scope),
             Expr::Binary(l, Token::Plus | Token::Minus | Token::Mul, r) if self.ty.integer() => {
                 self.fits(l, scope) && self.fits(r, scope)
