@@ -2613,7 +2613,7 @@ impl Catalog {
                             return Err("inconsistent VALUES width".into());
                         }
                         for (unknown, expr) in unresolved.iter_mut().zip(&row) {
-                            *unknown |= matches!(expr, Expr::Parameter(_));
+                            *unknown |= expr.untyped_parameter();
                         }
                         for expr in &mut row {
                             expr.bind(&[], &[])?;

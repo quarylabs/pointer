@@ -366,16 +366,22 @@ impl Input {
     }
 }
 
+impl Expr {
+    pub(super) fn untyped_parameter(&self) -> bool {
+        matches!(self, Self::Parameter(slot) if slot.get().is_none_or(|(ty, _)| *ty == Type::Null))
+    }
+}
+
 impl Query {
     fn untyped_input(&self) -> bool {
         self.terms.iter().any(|term| match term {
             super::Term::Grouped(query) => query.untyped_input(),
             super::Term::Values(rows) => rows
                 .iter()
-                .any(|row| matches!(row.as_slice(), [Expr::Parameter(_)])),
+                .any(|row| matches!(row.as_slice(), [expr] if expr.untyped_parameter())),
             super::Term::Select { items, .. } => matches!(
                 items.as_slice(),
-                [super::Item::Expression(Expr::Parameter(_), _)]
+                [super::Item::Expression(expr, _)] if expr.untyped_parameter()
             ),
             _ => false,
         })

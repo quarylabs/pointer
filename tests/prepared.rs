@@ -1,6 +1,30 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn empty_membership_inputs_still_check_supplied_argument_types() {
+    for input in ["select ?", "values (?)"] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table flags(b bool);
+             prepare p as insert into flags select true in
+                 (select 1::double in ({input}) limit 0) returning b"
+        ))
+        .unwrap();
+        assert!(db.execute_one("execute p(true)").is_err(), "{input}");
+        assert!(
+            db.execute_one("select * from flags")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            db.execute_one("execute p(2)").unwrap().rows,
+            [[Bool(false)]]
+        );
+    }
+}
+
+#[test]
 fn prepared_insert_binds_subqueries_in_the_source_cte_scope() {
     let mut db = Session::default();
     db.execute(
