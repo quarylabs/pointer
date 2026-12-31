@@ -232,7 +232,7 @@ pub(super) struct Query {
     ctes: Box<[cte::Cte]>,
     inputs: Box<[membership::Input]>,
     anchor_inputs: usize,
-    references: Vec<Vec<(Option<String>, String)>>,
+    references: Vec<Vec<membership::RowReference>>,
     membership: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
@@ -1580,7 +1580,18 @@ impl Parser {
                 let mut joins = vec![];
                 while let Some(kind) = self.join_kind()? {
                     let right = self.source(depth)?;
+                    let first_ref = self.row_references.as_ref().map_or(0, Vec::len);
+                    let first_input = self.inputs.len();
                     let condition = self.join_condition(kind)?;
+                    let on = Some((sources.len(), joins.len()));
+                    if let Some(refs) = &mut self.row_references {
+                        for reference in &mut refs[first_ref..] {
+                            reference.on = on;
+                        }
+                    }
+                    for input in &mut self.inputs[first_input..] {
+                        input.on = on;
+                    }
                     joins.push((kind, right, condition));
                 }
                 sources.push(FromItem { first, joins });

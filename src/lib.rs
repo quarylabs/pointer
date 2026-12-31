@@ -76,7 +76,7 @@ struct Parser {
     random: random::Connection,
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
-    row_references: Option<Vec<(Option<String>, String)>>,
+    row_references: Option<Vec<membership::RowReference>>,
     query_depth: u8,
     expanded_tokens: usize,
     outer_depth: u8,
@@ -247,7 +247,11 @@ impl Parser {
                         (None, name)
                     };
                     if let Some(refs) = &mut self.row_references {
-                        refs.push((qualifier.clone(), name.clone()));
+                        refs.push(membership::RowReference {
+                            qualifier: qualifier.clone(),
+                            name: name.clone(),
+                            on: None,
+                        });
                     }
                     Expr::Column(qualifier, name)
                 }

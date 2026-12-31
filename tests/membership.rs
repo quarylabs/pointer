@@ -403,6 +403,28 @@ fn correlated_row_inputs_fail_before_prepared_statement_registration() {
 }
 
 #[test]
+fn row_correlation_uses_join_predicate_scope() {
+    let mut db = Session::default();
+    for (kind, expected) in [("semi", true), ("anti", false)] {
+        let join = format!("(values(1)) l(x) {kind} join (values(1)) r(y)");
+        let sql = format!("select (1,2) in (select x,2 from {join} on x=y) from (values(0)) o(y)");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Bool(expected)]]);
+        db.execute_one(&format!("prepare p as {sql}")).unwrap();
+        let invalid = format!("select x from {join} on (1,2) in (select r.y,2)");
+        for statement in [invalid.clone(), format!("prepare p as {invalid}")] {
+            assert_eq!(
+                db.execute_one(&statement).unwrap_err(),
+                "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+            );
+        }
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [vec![Bool(expected)]]
+        );
+    }
+}
+
+#[test]
 fn row_cte_wildcards_follow_join_visibility() {
     let mut db = Session::default();
     for (projection, join, name) in [

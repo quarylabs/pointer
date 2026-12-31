@@ -17,11 +17,19 @@ enum Target {
     Exists(Scalar),
 }
 
+#[derive(Clone)]
+pub(crate) struct RowReference {
+    pub(crate) qualifier: Option<String>,
+    pub(crate) name: String,
+    pub(crate) on: Option<(usize, usize)>,
+}
+
 // Each enclosing query runs its uncorrelated inputs once, against its own snapshot.
 #[derive(Clone)]
 pub(crate) struct Input {
     pub(super) query: Query,
     pub(super) term: usize,
+    pub(super) on: Option<(usize, usize)>,
     multi_column: bool,
     target: Target,
     pub(super) projected: Option<usize>,
@@ -509,6 +517,7 @@ impl Parser {
             query,
             target,
             term: 0,
+            on: None,
             multi_column: false,
             projected: None,
             unused: false,
@@ -589,6 +598,7 @@ impl Parser {
         self.inputs.push(Input {
             query,
             term: 0,
+            on: None,
             multi_column,
             target: Target::Membership(result.clone()),
             projected: None,
