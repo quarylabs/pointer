@@ -14,7 +14,7 @@ pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
     (quotient as f64 / (1_u128 << shift) as f64).copysign(sum as f64)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Sample {
     count: usize,
     mean: f64,
@@ -39,6 +39,7 @@ impl Sample {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Reduction {
     StddevSamp(Vec<Sample>),
     Avg {
@@ -81,6 +82,7 @@ enum Endpoint {
     AnyValue,
 }
 
+#[derive(Clone)]
 pub(crate) struct Position {
     endpoint: Endpoint,
     pub(super) keys: Vec<super::SortKey<(Expr, Type)>>,
