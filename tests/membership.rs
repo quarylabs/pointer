@@ -640,3 +640,12 @@ fn unused_grouped_membership_skips_only_unreferenced_derived_projections() {
         "invalid numeric cast"
     );
 }
+
+#[test]
+fn unused_membership_checks_filter_after_narrowing_integer_literals() {
+    let mut db = Session::default();
+    let sql = "select exists(select 1 in (select 1 from (select 1) d where 127::tinyint+1=128))";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
+    let valid = sql.replace("127::tinyint+1=128", "126::tinyint+1=127");
+    assert_eq!(db.execute_one(&valid).unwrap().rows, [[Bool(true)]]);
+}

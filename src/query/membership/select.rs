@@ -154,9 +154,13 @@ impl Select {
         let unused_source = unused
             && sources.len() == 1
             && sources[0].joins.is_empty()
-            && filter
-                .as_ref()
-                .is_none_or(|x| x.constant_filter().is_some())
+            && filter.as_ref().is_none_or(|expr| {
+                // Binding can narrow integer literals and expose overflow.
+                let mut bound = expr.clone();
+                expr.literal_expression()
+                    && bound.bind(&[], &[]).is_ok()
+                    && bound.constant_filter().is_some()
+            })
             && items
                 .iter()
                 .all(|item| matches!(item, Item::Expression(expr, _) if expr.slots_match(None)));
