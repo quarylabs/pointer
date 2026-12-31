@@ -2818,6 +2818,11 @@ impl Catalog {
                 }
             }
             if let Some(predicate) = &mut having {
+                for (i, expr) in exprs[..width].iter_mut().enumerate() {
+                    if expr.is_volatile() && expr.depends_only_on(crate::Dependency::Group(None)) {
+                        deferred.push((i, std::mem::replace(expr, Expr::Literal(Value::Null))));
+                    }
+                }
                 // Hidden aggregates precede outputs; input slots follow both.
                 let mut scope = types.clone();
                 scope.rotate_right(hidden_aggregates);

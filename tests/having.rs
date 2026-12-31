@@ -254,3 +254,16 @@ fn having_reuses_a_volatile_group_key_but_not_a_volatile_projection() {
             .is_err()
     );
 }
+
+#[test]
+fn rejected_implicit_groups_do_not_reset_the_seed() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.1)").unwrap();
+    let expected = db.execute_one("select random()").unwrap();
+    db.execute("select setseed(0.1); select setseed(0.2) group by all having false")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        expected.rows
+    );
+}
