@@ -12,8 +12,8 @@ impl Query {
         if let Some(Term::Select { items, sources, .. }) = self.terms.first() {
             if let [source] = sources.as_slice()
                 && source.joins.is_empty()
-                && let super::Relation::Table(name, ..) = &source.first.relation
-                && let Some(table) = catalog.tables.get(name)
+                && let super::Relation::Table(name, qualified) = &source.first.relation
+                && let Some(table) = catalog.source_table(name, *qualified)
             {
                 for item in items {
                     match item {
@@ -213,6 +213,18 @@ impl Expr {
                 )
             }
             Self::Not(x) => format!("(NOT {})", x.default_sql()?),
+            Self::IsTruth(x, expected, not) => format!(
+                "({} IS {}{})",
+                x.default_sql()?,
+                if *not { "NOT " } else { "" },
+                if *expected { "TRUE" } else { "FALSE" }
+            ),
+            Self::Distinct(l, r, not) => format!(
+                "({} IS {}DISTINCT FROM {})",
+                l.default_sql()?,
+                if *not { "NOT " } else { "" },
+                r.default_sql()?
+            ),
             Self::IsNull(x, not) => format!(
                 "({} IS {}NULL)",
                 x.default_sql()?,
