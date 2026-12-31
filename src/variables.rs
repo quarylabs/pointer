@@ -1,11 +1,13 @@
 use super::{
     Expr, Output, Parser, Result, Session, Token, Type, Value,
     query::{NullOrder, Query, Statement},
+    threads::Setting,
 };
 use std::sync::{Arc, OnceLock};
 
 pub(super) enum Action {
     Statement(Statement),
+    PreserveInsertionOrder(bool, Option<Expr>),
     NullOrder(NullOrder),
     ErrorsAsJson(bool),
     IntegerDivision(Scope, Option<Expr>),
@@ -140,19 +142,11 @@ impl Parser {
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
-        if name == "errors_as_json" {
-            if global {
-                return Err("global errors_as_json is not supported".into());
-            }
-        } else if null_order {
-            if global {
-                return Err("global null order is not supported".into());
-            }
-        } else if name != "integer_division" {
-            super::threads::check_name(&name)?;
-            if session {
-                return Err("threads is a global setting".into());
-            }
+        if name == "errors_as_json" && global {
+            return Err("global errors_as_json is not supported".into());
+        }
+        if null_order && global {
+            return Err("global null order is not supported".into());
         }
         if !reset && (pragma || !self.keyword("to")) {
             self.expect(Token::Eq)?;
@@ -192,12 +186,17 @@ impl Parser {
             };
             return Ok(Action::NullOrder(order));
         }
+        let setting = Setting::parse(&name)?;
         let value = if default {
             None
         } else {
             Some(self.expr(0, 0)?)
         };
-        Ok(Action::Statement(Statement::Threads(value)))
+        match setting {
+            Setting::Threads if session => Err("threads is a global setting".into()),
+            Setting::Threads => Ok(Action::Statement(Statement::Threads(value))),
+            Setting::PreserveInsertionOrder => Ok(Action::PreserveInsertionOrder(session, value)),
+        }
     }
 
     pub(super) fn action(&mut self) -> Result<Action> {
@@ -272,6 +271,14 @@ impl Session {
     pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::PreserveInsertionOrder(session, value) => {
+                let order = value.map(super::threads::boolean).transpose()?;
+                if session {
+                    self.session_order = order;
+                } else {
+                    self.committed.lock().unwrap().threads.set_order(order);
+                }
+            }
             Action::IntegerDivision(scope, mut value) => {
                 let mode = value
                     .as_mut()
