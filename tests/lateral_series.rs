@@ -281,3 +281,141 @@ fn earlier_range_bounds_can_seed_later_bounds() {
     ).unwrap();
     assert_eq!(out.rows, [vec![BigInt(0)], vec![BigInt(1)]]);
 }
+
+#[test]
+fn ordinality_restarts_per_input_before_sorting() {
+    let out = Session::default()
+        .execute_one(
+            "select id, s.* from (values (1,5),(2,null),(3,1),(4,5)) t(id,n),
+             range(n,0,-2) with ordinality as s(r,o) order by id,r",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["id", "r", "o"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), BigInt(1), BigInt(3)],
+            vec![Int(1), BigInt(3), BigInt(2)],
+            vec![Int(1), BigInt(5), BigInt(1)],
+            vec![Int(3), BigInt(1), BigInt(1)],
+            vec![Int(4), BigInt(1), BigInt(3)],
+            vec![Int(4), BigInt(3), BigInt(2)],
+            vec![Int(4), BigInt(5), BigInt(1)],
+        ]
+    );
+}
+
+#[test]
+fn ordinality_precedes_join_filter_and_null_padding() {
+    let out = Session::default()
+        .execute_one(
+            "select * from (values (0),(1),(2),(null)) t(n)
+             left join lateral generate_series(1,n) with ordinality s(g)
+             on s.ordinality = 2 order by n",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["n", "g", "ordinality"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(0), Null, Null],
+            vec![Int(1), Null, Null],
+            vec![Int(2), BigInt(2), BigInt(2)],
+            vec![Null, Null, Null],
+        ]
+    );
+}
+
+#[test]
+fn standalone_ordinality_uses_global_offsets_and_keeps_empty_schema() {
+    let mut db = Session::default();
+    db.execute_one("set threads=2").unwrap();
+    let out = db
+        .execute_one("from range(32768) with ordinality where range=16384")
+        .unwrap();
+    assert_eq!(out.names, ["range", "ordinality"]);
+    assert_eq!(out.rows, [vec![BigInt(16384), BigInt(16385)]]);
+    let empty = db
+        .execute_one("from generate_series(null) with ordinality")
+        .unwrap();
+    assert_eq!(empty.names, ["generate_series", "ordinality"]);
+    assert!(empty.rows.is_empty());
+    assert!(db.execute_one("from range(1) with").is_err());
+}
+
+#[test]
+fn correlated_ordinality_binds_aliases_even_without_rows() {
+    let mut db = Session::default();
+    for n in [0, 2] {
+        for call in ["range(i)", "generate_series(1,i)"] {
+            let from = format!("from range({n}) t(i), {call} with ordinality s");
+            let duplicate = format!("select count(*) {from}(x,X)");
+            assert_eq!(
+                db.execute_one(&duplicate).unwrap_err(),
+                "duplicate column x"
+            );
+            let out = db
+                .execute_one(&format!("select s.* {from}(x,o,x)"))
+                .unwrap();
+            assert_eq!(out.names, ["x", "o"]);
+            assert_eq!(out.rows.len(), usize::from(n == 2));
+            assert!(db.execute_one(&format!("select z {from}(x,o,z)")).is_err());
+        }
+    }
+}
+
+#[test]
+fn constant_ordinality_resolves_only_used_aliases() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("select count(*) from range(2) with ordinality r(x,x)")
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(2)]]);
+    for sql in [
+        "select * from range(0) with ordinality r(x,x)",
+        "select x from range(2) with ordinality r(x,x)",
+        "select r.* from range(2) with ordinality r(x,o)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    let out = db
+        .execute_one("select * from range(1) with ordinality r(ordinality)")
+        .unwrap();
+    assert_eq!(out.names, ["ordinality", "ordinality0"]);
+    assert_eq!(out.rows, [vec![BigInt(0), BigInt(1)]]);
+    let out = db
+        .execute_one("select * from range(0) with ordinality r(x,o,z)")
+        .unwrap();
+    assert_eq!(out.names, ["x", "o"]);
+    assert!(out.rows.is_empty());
+}
+
+#[test]
+fn mixed_join_on_binds_both_series_columns_before_the_comma_product() {
+    let mut db = Session::default();
+    for (aliases, ordinal) in [("r(i,o)", "o"), ("r(i)", "ordinality")] {
+        let out = db
+            .execute_one(&format!(
+                "select count(*) from range(1001) a(n), range(1000) b(x)
+             join range(x,x+1) with ordinality {aliases} on r.{ordinal}=r.i+2"
+            ))
+            .unwrap();
+        assert_eq!(out.rows, [vec![BigInt(0)]]);
+    }
+    for call in ["generate_series(x,1)", "lateral range(2)"] {
+        let out = db
+            .execute_one(&format!(
+                "select a.n,r.i,r.o from range(3) a(n), range(1) b(x)
+             left join {call} with ordinality r(i,o) on r.o=a.n order by all"
+            ))
+            .unwrap();
+        assert_eq!(
+            out.rows,
+            [
+                vec![BigInt(0), Null, Null],
+                vec![BigInt(1), BigInt(0), BigInt(1)],
+                vec![BigInt(2), BigInt(1), BigInt(2)],
+            ]
+        );
+    }
+}

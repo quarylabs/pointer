@@ -83,6 +83,13 @@ accept numeric predicates (zero is false); JOIN ON requires booleans.
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
+Both accept WITH ORDINALITY before the alias to append a BIGINT column named
+ordinality. Numbering starts at one per input row before filtering or sorting.
+Unmatched LEFT JOIN rows have NULL for both the value and its ordinal.
+With ordinality, aliases beyond the second are ignored, and naming only the
+first column ordinality makes the second ordinality0. Correlated calls reject
+duplicate aliases even without rows. For constant calls, use * or individual
+columns instead of table.* (ambiguous in the pinned DuckDB).
 Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
