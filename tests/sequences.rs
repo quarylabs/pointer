@@ -774,3 +774,40 @@ fn volatile_variable_name_does_not_cancel_earlier_commit() {
     scalar(&mut peer, "select count(*) from t", 1);
     scalar(&mut peer, "select nextval('s')", 1);
 }
+
+#[test]
+fn grouped_exists_binds_order_before_compact_offset() {
+    let mut s = Session::default();
+    s.execute(
+        "create sequence s; create table src as select i from range(5) t(i);
+         create table dst(i bigint, v varchar);
+         insert into dst select i, concat('x',i) from src",
+    )
+    .unwrap();
+    let query = "select exists((select * from dst limit 2 offset setval('s',10))";
+    for branch in ["", " union all select 1, 'a'"] {
+        assert!(
+            s.execute_one(&format!("{query}{branch} order by missing)"))
+                .unwrap_err()
+                .contains("ORDER BY")
+        );
+    }
+    scalar(&mut s, "select nextval('s')", 1);
+    s.execute_one(&format!("{query} order by i)")).unwrap();
+    scalar(&mut s, "select currval('s')", 10);
+}
+
+#[test]
+fn grouped_offset_does_not_reserve_random_before_earlier_branch() {
+    let mut s = Session::default();
+    s.execute("create sequence s; select setseed(0.42)")
+        .unwrap();
+    let output = s
+        .execute_one(
+            "select (select random() union all
+         (select 1.0 offset setval('s',cast(random()*100 as bigint))))",
+        )
+        .unwrap();
+    assert_eq!(output.rows, [vec![pointer::Value::Real(0.747204143391125)]]);
+    scalar(&mut s, "select currval('s')", 44);
+}
