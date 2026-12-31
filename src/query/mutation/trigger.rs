@@ -349,12 +349,15 @@ impl Catalog {
         }
         drop(source);
         let insert = prepare(self)?;
-        let table = Arc::make_mut(self.tables.get_mut(name).unwrap());
-        table.expand(insert.rows.len())?;
-        let start = table.table.data.rows.len();
-        table.append(insert.rows)?;
+        let added = insert.rows.len();
+        if added != 0 {
+            let table = Arc::make_mut(self.tables.get_mut(name).unwrap());
+            table.expand(added)?;
+            table.append(insert.rows)?;
+        }
         for t in triggers.iter().filter(|t| !t.before) {
             let source = self.tables[name].clone();
+            let start = source.table.data.rows.len() - added;
             self.fire_insert(
                 t,
                 &source.table,
@@ -427,4 +430,23 @@ impl Catalog {
         })?;
         Ok(())
     }
+}
+
+#[test]
+fn empty_insert_keeps_compact_pages_and_fires_statement_trigger() {
+    let mut db = crate::Session::default();
+    db.execute(
+        "create table s as select i from range(3) r(i);
+         create table t(v varchar);
+         insert into t select concat('n', i) from s;
+         create table l(i int);
+         create trigger a after insert on t insert into l values(1);
+         insert into t select 'empty' where false",
+    )
+    .unwrap();
+    assert!(db.committed.lock().unwrap().tables["t"].batch.is_some());
+    assert_eq!(
+        db.execute_one("select * from l").unwrap().rows,
+        [vec![Value::Int(1)]]
+    );
 }
