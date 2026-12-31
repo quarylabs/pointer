@@ -81,7 +81,12 @@ impl StoredTable {
 
 impl Catalog {
     pub(super) fn range_ctas(&self, display: &str, q: &mut Query) -> Result<Option<StoredTable>> {
-        if self.schema_only || !q.order.is_empty() || q.limit.is_some() || q.offset.is_some() {
+        if self.schema_only
+            || !q.ctes.is_empty()
+            || !q.order.is_empty()
+            || q.limit.is_some()
+            || q.offset.is_some()
+        {
             return Ok(None);
         }
         let [
@@ -113,13 +118,15 @@ impl Catalog {
         // Scalar fallback types depend on the source column. Bind those inputs
         // after scanning, just as the ordinary query path does.
         let mut materialize = || -> Result<()> {
+            let mut deferred = Vec::new();
             for input in std::mem::take(&mut q.inputs) {
                 if input.fallback_scope().is_some() {
-                    q.inputs.push(input);
+                    deferred.push(input);
                 } else {
-                    input.materialize(self)?;
+                    input.materialize(self, self)?;
                 }
             }
+            q.inputs = deferred.into_boxed_slice();
             Ok(())
         };
         let (column, batch) = match &mut from.first.relation {
@@ -167,8 +174,9 @@ impl Catalog {
             [Item::Expression(expr, alias)] => {
                 let bindings = [Binding::new(qualifier, column.to_ascii_lowercase(), 0)];
                 self.bind_filter(
+                    self,
                     &mut None,
-                    std::mem::take(&mut q.inputs),
+                    std::mem::take(&mut q.inputs).into_vec(),
                     &bindings,
                     &[Type::BigInt],
                 )?;

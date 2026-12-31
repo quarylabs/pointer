@@ -189,3 +189,22 @@ fn rejected_range_aggregate_does_not_advance_seed() {
     );
     assert_eq!(db.execute_one("select random()").unwrap().rows, first);
 }
+
+#[test]
+fn replacing_a_range_reads_the_old_snapshot_and_respects_cte_scope() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select * from range(1000001) r(i);
+                create or replace table t as select i as j from t;
+                create table small as with t as (select 7 as j) select * from t",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select count(j) from t").unwrap().rows,
+        [[BigInt(1_000_001)]]
+    );
+    assert_eq!(
+        db.execute_one("select j from small").unwrap().rows,
+        [[Int(7)]]
+    );
+}
