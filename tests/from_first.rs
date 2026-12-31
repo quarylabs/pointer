@@ -264,3 +264,12 @@ fn right_groups_share_the_query_depth_limit() {
         "query depth limit"
     );
 }
+
+#[test]
+fn nested_join_groups_retain_cte_dependencies() {
+    let mut db = Session::default();
+    let sql = "with b as (select 1 i), c as (select 2 i)
+        select g.i from (select 2 i) a join
+        (b full join c using(i)) g on a.i=g.i";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(2)]]);
+}
