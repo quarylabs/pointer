@@ -6,6 +6,60 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
+fn optimizer_catalog_matches_duckdb() {
+    let mut db = Session::default();
+    let result = db.execute_one("SELECT * FROM duckdb_optimizers()").unwrap();
+    assert_eq!(result.names, ["name"]);
+    // SELECT * FROM duckdb_optimizers() on DuckDB 0a7e8df597.
+    let expected = "expression_rewriter filter_pullup filter_pushdown empty_result_pullup
+        cte_filter_pusher regex_range in_clause join_order deliminator unnest_rewriter
+        unused_columns statistics_propagation common_subexpressions common_aggregate
+        column_lifetime limit_pushdown row_group_pruner top_n top_n_window_elimination
+        window_fusion build_side_probe_side compressed_materialization duplicate_groups
+        reorder_filter sampling_pushdown join_filter_pushdown extension materialized_cte
+        aggregate_function_rewriter late_materialization cte_inlining common_subplan
+        join_elimination window_self_join window_join_pushdown projection_pullup
+        outer_join_simplification window_rewriter partitioned_execution
+        partial_aggregate_pushdown remote_pushdown grouping_sets type_pushdown
+        scalar_fn_pushdown distinct_aggregate_rewrite aggregate_reuse
+        duplicate_eliminated_domain case_to_filter_aggregate projection_placement
+        redundant_order_keys disjunctive_join_rewriter redundant_order mark_join_simplifier
+        self_join_aggregate scalar_aggregate_merge redundant_distinct
+        set_operation_aggregate join_to_semi_join group_by_top_key constant_propagation";
+    assert_eq!(
+        result.rows,
+        expected
+            .split_ascii_whitespace()
+            .map(|name| vec![text(name)])
+            .collect::<Vec<_>>()
+    );
+    let filtered = db
+        .execute_one("SELECT name FROM duckdb_optimizers() WHERE name='join_order'")
+        .unwrap();
+    assert_eq!(filtered.rows, [vec![text("join_order")]]);
+    let windows = db
+        .execute_one(
+            "SELECT o.name FROM duckdb_optimizers() o WHERE o.name LIKE 'window%' ORDER BY name",
+        )
+        .unwrap();
+    assert_eq!(
+        windows.rows,
+        [
+            vec![text("window_fusion")],
+            vec![text("window_join_pushdown")],
+            vec![text("window_rewriter")],
+            vec![text("window_self_join")],
+        ]
+    );
+    assert!(db.execute_one("FROM duckdb_optimizers(1)").is_err());
+    db.execute("CREATE TABLE optimizers AS FROM duckdb_optimizers() LIMIT 0")
+        .unwrap();
+    let schema = db.execute_one("DESCRIBE optimizers").unwrap();
+    assert_eq!(schema.rows.len(), 1);
+    assert_eq!(schema.rows[0][..2], [text("name"), text("VARCHAR")]);
+}
+
+#[test]
 fn keyword_categories_preserve_overlapping_entries() {
     let mut db = Session::default();
     let result = db
