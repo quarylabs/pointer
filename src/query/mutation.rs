@@ -251,6 +251,13 @@ impl StoredTable {
         self.batch = Some(batch);
     }
 
+    pub(super) fn replace_range(&mut self, batch: Arc<super::compact::Batch>) {
+        // Range edits replace an immutable snapshot; never merge them as row edits.
+        self.schema = Arc::new(());
+        self.next_id = batch.len() as u64;
+        self.batch = Some(batch);
+    }
+
     fn update_range(&mut self, name: &str, change: Mutation) -> Result<Output> {
         let Mutation::Update {
             assignments,
@@ -275,9 +282,7 @@ impl StoredTable {
         }
         let (batch, count) = self.range_batch().unwrap().with_nulls(filter.as_ref())?;
         if count != 0 {
-            // Range edits replace an immutable snapshot; never merge them as row edits.
-            self.schema = Arc::new(());
-            self.batch = Some(batch);
+            self.replace_range(batch);
         }
         let mut projection = Projection::bind(self, target, returning)?;
         projection.set_count(count)?;

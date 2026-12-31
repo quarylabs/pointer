@@ -2025,14 +2025,18 @@ impl Catalog {
                 }
                 return self.mutate(name, change);
             }
-            Statement::Insert(name, columns, q, alias, conflict, returning) => {
+            Statement::Insert(name, columns, mut q, alias, conflict, returning) => {
                 if q.ctes.is_empty()
                     && columns.is_none()
                     && conflict.is_none()
                     && returning.is_empty()
-                    && let Some(output) = self.compact_insert(&name, &q)?
                 {
-                    return Ok(output);
+                    if let Some(output) = self.append_range(&name, &mut q)? {
+                        return Ok(output);
+                    }
+                    if let Some(output) = self.compact_insert(&name, &q)? {
+                        return Ok(output);
+                    }
                 }
                 let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
                 let table = self
