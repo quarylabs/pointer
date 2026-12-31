@@ -1121,6 +1121,30 @@ fn membership_union_defers_only_untyped_input_comparisons() {
 }
 
 #[test]
+fn direct_and_derived_values_replace_statements_at_different_times() {
+    let mut db = Session::default();
+    db.execute("create table t(i int,b bool); prepare p as select ?")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("prepare p as insert into t values ('bad',1 in (1)),(2,true) returning i")
+            .unwrap_err(),
+        "invalid numeric cast"
+    );
+    assert_eq!(db.execute_one("execute p(42)").unwrap().rows, [[Int(42)]]);
+
+    db.execute_one(
+        "prepare p as insert into t select x, x in (1)
+         from (values (?), ('bad'), (2)) v(x) returning i",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p(3)").unwrap_err(),
+        "invalid numeric cast"
+    );
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
+}
+
+#[test]
 fn membership_values_use_insert_and_derived_column_types() {
     let mut db = Session::default();
     db.execute("create table t(i int,b bool);
