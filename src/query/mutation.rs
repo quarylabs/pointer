@@ -551,26 +551,7 @@ impl StoredTable {
 
     fn prepare_edit(&self, name: &str, change: Mutation, tail: &[crate::Row]) -> Result<Edit> {
         Ok(match change {
-            Mutation::Delete(filter, _) => {
-                let indices = self.matching_rows(name, filter, tail)?;
-                if !self.dense() || indices.is_empty() {
-                    Edit::Delete(indices)
-                } else {
-                    // Keep only surviving IDs while flush joins the two row buffers.
-                    let end = self.next_id + tail.len() as u64;
-                    let mut versions = Vec::new();
-                    versions
-                        .try_reserve_exact(end as usize - indices.len())
-                        .map_err(|_| "not enough memory for row versions")?;
-                    let mut deleted = indices.into_iter().peekable();
-                    versions.extend(
-                        (0..end)
-                            .filter(|&id| deleted.next_if_eq(&(id as usize)).is_none())
-                            .map(|id| (id, 0)),
-                    );
-                    Edit::Retain(versions)
-                }
-            }
+            Mutation::Delete(filter, _) => Edit::Delete(self.matching_rows(name, filter, tail)?),
             Mutation::Update {
                 assignments,
                 alias,
@@ -619,16 +600,6 @@ impl StoredTable {
     fn apply_edit(&mut self, edit: Edit) {
         match edit {
             Edit::Delete(indices) => self.delete(indices),
-            Edit::Retain(versions) => {
-                let mut keep = versions.iter().map(|v| v.0).peekable();
-                let mut id = 0;
-                self.table.data.rows.retain(|_| {
-                    let retained = keep.next_if_eq(&id).is_some();
-                    id += 1;
-                    retained
-                });
-                self.versions = OnceLock::from(versions);
-            }
             Edit::Update {
                 indices,
                 slots,
@@ -661,7 +632,6 @@ impl StoredTable {
 }
 
 enum Edit {
-    Retain(Vec<(u64, u64)>),
     Delete(Vec<usize>),
     Update {
         indices: Vec<usize>,
@@ -710,8 +680,6 @@ impl PendingAppend {
             Edit::Delete(indices) | Edit::Update { indices, .. } => {
                 projection.set_count(indices.len())?
             }
-            Edit::Retain(versions) => projection
-                .set_count(table.table.data.rows.len() + self.rows.len() - versions.len())?,
             Edit::DropColumn(_) => {}
         }
         self.edit = Some(edit);
