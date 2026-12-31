@@ -38,6 +38,7 @@ pub(super) enum TextFn {
     BitLength,
     Upper,
     Lower,
+    Trim,
     Repeat,
     Replace,
     Concat,
@@ -54,6 +55,7 @@ impl TextFn {
             "bit_length" => Self::BitLength,
             "upper" | "ucase" => Self::Upper,
             "lower" | "lcase" => Self::Lower,
+            "trim" => Self::Trim,
             "repeat" => Self::Repeat,
             "replace" => Self::Replace,
             _ => return None,
@@ -62,7 +64,7 @@ impl TextFn {
 
     pub fn arity(self) -> usize {
         match self {
-            Self::Length | Self::BitLength | Self::Upper | Self::Lower => 1,
+            Self::Length | Self::BitLength | Self::Upper | Self::Lower | Self::Trim => 1,
             Self::Replace => 3,
             _ => 2,
         }
@@ -136,6 +138,17 @@ impl TextFn {
         Ok(match (self, values) {
             (Self::Upper, [Text(s), ..]) => Text(s.to_uppercase()),
             (Self::Lower, [Text(s), ..]) => Text(s.to_lowercase()),
+            // DuckDB trims Unicode space separators (Zs), not tabs or newlines.
+            (Self::Trim, [Text(s), ..]) => Text(
+                s.trim_matches(|c| {
+                    matches!(
+                        c,
+                        ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+                            ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                    )
+                })
+                .to_owned(),
+            ),
             (Self::Repeat, [Text(s), count, _]) => {
                 let n = count
                     .integer()

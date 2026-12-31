@@ -66,6 +66,12 @@ struct Parser {
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
 }
+enum ScalarFn {
+    Abs,
+    Concat,
+    Text(TextFn),
+}
+
 impl Parser {
     fn peek(&self) -> &Token {
         self.tokens.as_slice().first().unwrap_or(&Token::EOF)
@@ -102,6 +108,57 @@ impl Parser {
             _ => Err("expected type".into()),
         }
     }
+    fn at_method(&self) -> bool {
+        matches!(
+            self.tokens.as_slice(),
+            [Token::Period, Token::Word(_), Token::LParen, ..]
+        )
+    }
+
+    fn scalar_call(
+        &mut self,
+        function: ScalarFn,
+        receiver: Option<Expr>,
+        depth: u8,
+    ) -> Result<Expr> {
+        let method = receiver.is_some();
+        let first = match receiver {
+            Some(expr) => expr,
+            None => self.expr(0, depth + 1)?,
+        };
+        let call = match function {
+            ScalarFn::Abs => Expr::Abs(Box::new(first)),
+            ScalarFn::Concat => {
+                let mut args = vec![first];
+                if method && !matches!(self.peek(), Token::RParen) {
+                    args.push(self.expr(0, depth + 1)?);
+                }
+                while self.eat(Token::Comma) {
+                    args.push(self.expr(0, depth + 1)?);
+                }
+                Expr::Concat(args)
+            }
+            ScalarFn::Text(function) => {
+                let mut args = vec![first];
+                for i in 1..function.arity() {
+                    if !method || i > 1 {
+                        self.expect(Token::Comma)?;
+                    }
+                    let arg = self.expr(0, depth + 1)?;
+                    args.push(match (function, arg) {
+                        (TextFn::Repeat, literal @ Expr::Literal(Value::Text(_))) => {
+                            Expr::Cast(Box::new(literal), Type::BigInt)
+                        }
+                        (_, arg) => arg,
+                    });
+                }
+                Expr::TextCall(function, args)
+            }
+        };
+        self.expect(Token::RParen)?;
+        Ok(call)
+    }
+
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
         self.parse_expr(min, depth, false)
     }
@@ -123,9 +180,9 @@ impl Parser {
             self.expect(Token::RParen)?;
             x
         } else if self.eat(Token::Minus) {
-            // Include the sign when sizing a literal, but postfix casts bind first.
+            // Include the sign when sizing a literal, but postfix operators bind first.
             if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
-                && !matches!(rest.first(), Some(Token::DoubleColon))
+                && !matches!(rest.first(), Some(Token::DoubleColon | Token::Period))
             {
                 let value = Value::number(&format!("-{n}"))?;
                 self.tokens.next();
@@ -156,26 +213,9 @@ impl Parser {
         {
             self.tokens.next();
             self.tokens.next();
-            let mut args = vec![self.expr(0, depth + 1)?];
-            for _ in 1..function.arity() {
-                self.expect(Token::Comma)?;
-                let arg = self.expr(0, depth + 1)?;
-                args.push(match (function, arg) {
-                    (TextFn::Repeat, literal @ Expr::Literal(Value::Text(_))) => {
-                        Expr::Cast(Box::new(literal), Type::BigInt)
-                    }
-                    (_, arg) => arg,
-                });
-            }
-            self.expect(Token::RParen)?;
-            Expr::TextCall(function, args)
+            self.scalar_call(ScalarFn::Text(function), None, depth)?
         } else if self.function("concat") {
-            let mut args = vec![self.expr(0, depth + 1)?];
-            while self.eat(Token::Comma) {
-                args.push(self.expr(0, depth + 1)?);
-            }
-            self.expect(Token::RParen)?;
-            Expr::Concat(args)
+            self.scalar_call(ScalarFn::Concat, None, depth)?
         } else if self.function("getvariable") {
             // Resolve names before rows exist, never against QUALIFY window slots.
             let windows = self.qualify_windows.take();
@@ -205,9 +245,7 @@ impl Parser {
             self.expect(Token::RParen)?;
             Expr::SetSeed(self.random.clone(), Box::new(seed))
         } else if self.function("abs") {
-            let x = self.expr(0, depth + 1)?;
-            self.expect(Token::RParen)?;
-            Expr::Abs(Box::new(x))
+            self.scalar_call(ScalarFn::Abs, None, depth)?
         } else if self.keyword("cast") {
             self.expect(Token::LParen)?;
             let x = self.expr(0, depth + 1)?;
@@ -230,7 +268,7 @@ impl Parser {
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
-                    if self.eat(Token::Period) {
+                    if !self.at_method() && self.eat(Token::Period) {
                         Expr::Column(Some(name), self.ident()?)
                     } else {
                         Expr::Column(None, name)
@@ -241,7 +279,19 @@ impl Parser {
         };
         let mut chain = 0;
         loop {
-            if self.eat(Token::DoubleColon) {
+            if self.at_method() {
+                self.tokens.next();
+                let name = self.ident()?;
+                self.expect(Token::LParen)?;
+                let function = match name.as_str() {
+                    "abs" => ScalarFn::Abs,
+                    "concat" => ScalarFn::Concat,
+                    _ => ScalarFn::Text(TextFn::parse(&name).ok_or_else(|| {
+                        format!("Catalog Error: Scalar Function with name {name} does not exist!")
+                    })?),
+                };
+                left = self.scalar_call(function, Some(left), depth)?;
+            } else if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
             } else if min <= 1 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
