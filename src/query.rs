@@ -1502,6 +1502,7 @@ impl Parser {
                 && let Some(params) = &mut self.parameters
             {
                 params.returning_lookup_start = self.lookups.variables.len();
+                params.source_division_lookup = self.lookups.division.is_some();
                 // RETURNING ends the single-statement template. Count repeated slots too.
                 params.returning_parameter = self
                     .tokens

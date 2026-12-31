@@ -18,6 +18,7 @@ pub(super) struct Parameters {
     pub(super) omitted_alias: std::ops::Range<usize>,
     pub(super) insert_source: Option<(usize, usize)>,
     pub(super) returning_lookup_start: usize,
+    pub(super) source_division_lookup: bool,
     pub(super) returning_parameter: bool,
     pub(super) source_membership: bool,
     pub(super) highest_position: usize,
@@ -199,7 +200,9 @@ impl Template {
                 mut lookups,
                 _,
             ) if !items.is_empty() || params.source_membership => {
-                let can_reuse = conflict.is_none() && params.returning_lookup_start == 0;
+                let can_reuse = conflict.is_none()
+                    && params.returning_lookup_start == 0
+                    && !params.source_division_lookup;
                 let returning = if items.is_empty() {
                     vec![]
                 } else {
