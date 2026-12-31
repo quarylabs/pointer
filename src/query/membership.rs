@@ -161,6 +161,9 @@ impl Input {
                                 AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => {
                                     volatile(key)
                                 }
+                                AggregateKind::Reduce(Reduction::WeightedAvg {
+                                    weight, ..
+                                }) => volatile(weight),
                                 AggregateKind::Reduce(Reduction::Positional(pos)) => {
                                     pos.keys.iter().any(|key| volatile(&key.column.0))
                                         || pos.filter.as_ref().is_some_and(volatile)
