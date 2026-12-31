@@ -183,3 +183,46 @@ fn exists_offset_keeps_scalar_inputs_of_ordinal_keys() {
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(true)]]);
 }
+
+#[test]
+fn cube_reuses_volatile_aggregate_inputs_after_filtering() {
+    let mut db = Session::default();
+    db.execute("set threads=1; select setseed(0.42)").unwrap();
+    let out = db.execute_one(
+        "select i,sum(random()) from (values(1),(2)) t(i) where i=2 group by cube(i) order by i"
+    ).unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(2), Real(0.747204143391125)],
+            vec![Null, Real(0.747204143391125)],
+        ]
+    );
+}
+
+#[test]
+fn volatile_aggregate_filters_short_circuit_before_materialization() {
+    let out = Session::default()
+        .execute_one(
+            "select i,first(i) filter(where true or (random()>0 and cast(v as int)>1))
+         from (values(1,'bad')) t(i,v) group by cube(i) order by all",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1), Int(1)], vec![Null, Int(1)]]);
+}
+
+#[test]
+fn ordinal_keys_reserve_seeded_streams_before_aggregate_inputs() {
+    let mut db = Session::default();
+    db.execute("set threads=1; select setseed(0.42)").unwrap();
+    let out = db
+        .execute_one("select random() as x, sum(random()) from range(2) group by 1,1 order by 1")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Real(0.6736244023239688), Real(0.329703331670152)],
+            vec![Real(0.747204143391125), Real(0.44176862017860546)],
+        ]
+    );
+}

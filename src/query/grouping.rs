@@ -74,6 +74,14 @@ pub(super) struct BoundGrouping {
     computed: Vec<(Expr, Type)>,
 }
 
+impl BoundGrouping {
+    pub(super) fn initialize_random(&self) {
+        for (expr, _) in &self.computed {
+            expr.initialize_random();
+        }
+    }
+}
+
 impl GroupBy {
     pub(super) fn bind(
         self,
@@ -141,6 +149,42 @@ impl GroupBy {
         };
         Ok(BoundGrouping { sets, computed })
     }
+}
+
+pub(super) fn materialize_inputs(
+    rows: &[Row],
+    filter: Option<Expr>,
+    inputs: &[(Expr, bool)],
+    retained: &[bool],
+) -> Result<Vec<Row>> {
+    let mut selected = Vec::new();
+    for row in rows {
+        if let Some(x) = &filter
+            && !x.matches_filter(row, true)?
+        {
+            continue;
+        }
+        let mut extended = Vec::new();
+        extended
+            .try_reserve_exact(row.len() + inputs.len())
+            .map_err(|_| "not enough memory for grouping inputs")?;
+        // Keep slot offsets without copying unused strings or lists.
+        extended.extend(row.iter().zip(retained).map(|(value, &keep)| {
+            if keep { value.clone() } else { Value::Null }
+        }));
+        for (expr, predicate) in inputs {
+            extended.push(if *predicate {
+                Value::Bool(expr.matches_filter(row, true)?)
+            } else {
+                expr.eval(row)?
+            });
+        }
+        selected
+            .try_reserve(1)
+            .map_err(|_| "not enough memory for grouping inputs")?;
+        selected.push(extended);
+    }
+    Ok(selected)
 }
 
 pub(super) fn aggregate_sets(
