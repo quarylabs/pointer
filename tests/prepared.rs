@@ -852,6 +852,23 @@ fn membership_union_defers_only_untyped_input_comparisons() {
 }
 
 #[test]
+fn membership_values_use_insert_and_derived_column_types() {
+    let mut db = Session::default();
+    db.execute("create table t(i int,b bool);
+        prepare p as insert into t values ('1',1 in (1)),(2,true) returning i;
+        prepare q as insert into t select x, x in (1) from (values (?), ('1'), (2)) v(x) returning i").unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [[Int(1)], [Int(2)]]
+    );
+    assert!(db.execute_one("prepare q as insert into t select x, x in (1) from (values (null), ('1'), (2)) v(x) returning i").is_err());
+    assert_eq!(
+        db.execute_one("execute q(3)").unwrap().rows,
+        [[Int(3)], [Int(1)], [Int(2)]]
+    );
+}
+
+#[test]
 fn membership_values_resolve_untyped_parameters_at_execution() {
     let mut db = Session::default();
     db.execute(

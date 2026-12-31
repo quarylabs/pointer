@@ -314,7 +314,7 @@ impl Query {
             input.materialize(scope, &schema)?;
         }
         let signature = self.insert_parameter_types(slots);
-        scope.scoped_query(self, &schema, Destination::Read, None)?;
+        scope.scoped_query(self, &schema, Destination::Insert, None)?;
         Ok(signature)
     }
 
@@ -2774,16 +2774,18 @@ impl Catalog {
                     }
                     for i in 0..width {
                         numeric_strings[i] &= has_text[i];
-                        if numeric_strings[i] && ordered[i] == Type::Mixed {
-                            return Err("incompatible VALUES input types".into());
-                        }
                         // A NULL stand-in cannot establish the type before a string literal.
-                        if q.membership
+                        if (q.membership || numeric_strings[i])
                             && self.schema_only
                             && rows.iter().any(|row| row[i].untyped_parameter())
                         {
                             types[i] = Type::Null;
-                        } else if q.membership || numeric_strings[i] {
+                            continue;
+                        }
+                        if numeric_strings[i] && ordered[i] == Type::Mixed {
+                            return Err("incompatible VALUES input types".into());
+                        }
+                        if q.membership || numeric_strings[i] {
                             types[i] = ordered[i];
                         }
                     }
