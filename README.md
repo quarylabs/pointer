@@ -136,9 +136,10 @@ Each of these single-expression aggregates accepts DISTINCT independently, per g
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
 
-Grouped and ungrouped queries also support numeric AVG and WEIGHTED_AVG (DOUBLE),
+Grouped and ungrouped queries also support numeric AVG, WEIGHTED_AVG and STDDEV_SAMP (DOUBLE),
 BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
-These return NULL on empty input. FIRST and LAST include NULLs; ANY_VALUE
+These return NULL on empty input. STDDEV_SAMP ignores NULLs and returns NULL
+for fewer than two observations. FIRST and LAST include NULLs; ANY_VALUE
 takes the first non-NULL value. These three accept independent input orderings
 and filters, e.g. `first(v ORDER BY k DESC NULLS LAST, id) FILTER (WHERE active)`.
 Values and keys are evaluated even on rows excluded by the aggregate
@@ -166,12 +167,13 @@ integer literal resolves to INT before later rows are considered. BOOLEAN-to-int
 and integer-to-BOOLEAN casts are not supported. Integer arithmetic checks overflow
 at the wider operand width; integer comparisons and grouping stay exact.
 
-Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
+Ungrouped SELECT items can use ROW_NUMBER(), RANK(), DENSE_RANK() and PERCENT_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
 runs after WHERE and before outer ordering and LIMIT. NULL keys group together
 and sort last by default in either direction. ROW_NUMBER breaks ties in input
-order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
-in this pilot. Use a derived table to rank grouped results. Named windows
+order; RANK leaves gaps after ties and DENSE_RANK does not. These return INT.
+PERCENT_RANK returns DOUBLE: (rank − 1) / (partition size − 1), or zero
+for a singleton. Use a derived table to rank grouped results. Named windows
 and frames are not supported.
 
 QUALIFY filters ranked rows before outer ordering and LIMIT. It can reference
