@@ -92,6 +92,10 @@ fn after_join_before_filter_group_and_top_n() {
 
 #[test]
 fn cardinality_and_uniqueness_across_chunks() {
+    assert_eq!(
+        rows("select 7, count(*), count(*) from range(10) using sample 5 (reservoir,42)"),
+        [vec![Int(7), BigInt(5), BigInt(5)]]
+    );
     for (n, clause, k) in [
         (0, "2", 0),
         (10, "0", 0),
