@@ -2,7 +2,7 @@ use super::{Aggregate, AggregateKind, Expr, Parser, Result, Token, Type, Value};
 
 #[derive(Clone)]
 pub(crate) struct Compensated {
-    output: Expr,
+    pub(super) output: Expr,
     average: bool,
     groups: Vec<Accumulator>,
 }
@@ -58,14 +58,12 @@ impl Parser {
         }
         let arg = self.expr(0, 0)?;
         self.expect(Token::RParen)?;
-        // A trailing cast or arithmetic expression sees only the finalized DOUBLE.
-        let output = self.expr_tail(Expr::Slot(0), 0, 0)?;
         Ok(Some(Aggregate {
             arg,
             distinct: false,
             filter: None,
             kind: AggregateKind::Compensated(Box::new(Compensated {
-                output,
+                output: Expr::Slot(0),
                 average,
                 groups: Vec::new(),
             })),

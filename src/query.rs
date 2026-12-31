@@ -1402,6 +1402,9 @@ impl Parser {
                             }
                             self.expect(Token::RParen)?;
                         }
+                        if let AggregateKind::Compensated(call) = &mut agg.kind {
+                            call.output = self.expr_tail(Expr::Slot(0), 0, 0)?;
+                        }
                         items.push(Item::Aggregate(agg, self.alias()?))
                     } else if let Some(window) = self.ranking_window()? {
                         items.push(Item::Window(window, self.alias()?))

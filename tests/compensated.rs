@@ -106,6 +106,17 @@ fn distinct_on_another_aggregate_does_not_filter_compensated_inputs() {
 }
 
 #[test]
+fn casts_and_arithmetic_follow_the_aggregate_filter() {
+    let out = Session::default()
+        .execute_one(
+            "SELECT fsum(i) FILTER (WHERE i < 2)::BIGINT,
+                    favg(i) FILTER (WHERE i > 1) + 1 FROM range(4) t(i)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(1), Real(3.5)]]);
+}
+
+#[test]
 fn filters_apply_independently_alongside_sample_deviation() {
     let out = Session::default()
         .execute_one(
