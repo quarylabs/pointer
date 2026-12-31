@@ -431,6 +431,23 @@ fn qualify_reuses_correlated_alias_across_predicates_and_projection() {
 }
 
 #[test]
+fn correlated_exists_rebinds_nested_in_after_local_lookup_fails() {
+    let mut db = Session::default();
+    for predicate in ["j in (select 1) and j=t.i", "j=t.i and j in (select 1)"] {
+        let sql = format!(
+            "select i from range(3) t(i) where exists(
+                select 1 from range(2) u(j) where {predicate})"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[BigInt(1)]]);
+        let anti = sql.replace("where exists", "where not exists") + " order by i";
+        assert_eq!(
+            db.execute_one(&anti).unwrap().rows,
+            [[BigInt(0)], [BigInt(2)]]
+        );
+    }
+}
+
+#[test]
 fn correlated_exists_charges_only_visited_pairs_per_execution() {
     let mut db = Session::default();
     let sql = "select count(*) from range(1001) t(i) where exists(

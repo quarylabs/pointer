@@ -606,7 +606,10 @@ impl Predicate {
         let mut ty = self.probe.ty(columns);
         match &mut self.candidates {
             Candidates::Query(column) => {
-                let (other, values) = column.lock().unwrap().take().ok_or("unresolved IN query")?;
+                // A local EXISTS bind may retry with outer names after binding this IN.
+                let state = column.lock().unwrap();
+                let (other, values) = state.as_ref().ok_or("unresolved IN query")?;
+                let other = *other;
                 if ty != Type::Null
                     && other != Type::Null
                     && (ty == Type::Text) != (other == Type::Text)
@@ -617,8 +620,9 @@ impl Predicate {
                 ty = comparison_type(ty, other)?;
                 let mut keys = HashSet::new();
                 for value in values {
-                    keys.insert(GroupKey::new(&coerce(value, ty)?));
+                    keys.insert(GroupKey::new(&coerce(value.clone(), ty)?));
                 }
+                drop(state);
                 self.candidates = Candidates::Bound(keys);
             }
             Candidates::Bound(_) => {
