@@ -274,3 +274,91 @@ fn table_copy_preserves_the_suffixed_columns_spelling() {
         db.execute_one("drop table u").unwrap();
     }
 }
+
+#[test]
+fn expanded_positions_do_not_fold_away_matching_scalar_inputs() {
+    let out = Session::default().execute_one("select (select 42) from (select columns(*),0 from (select 1 a,2 b)) t(x,y,z) where y=2").unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(42)]]);
+}
+
+#[test]
+fn expanded_source_shadows_rank_alias() {
+    let out = Session::default().execute_one(r#"select row_number() over () as rn from (select columns(*) as "\0" from (select 1 rn)) qualify rn=1"#).unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(1)]]);
+}
+
+#[test]
+fn exists_tracks_expanded_sort_keys_and_qualify_aliases() {
+    let mut db = Session::default();
+    let err = db.execute_one("select exists(select columns(*),(select a from (values(1),(2)) s(a)) from (select 1 x,2 y) order by 3 limit 1)").unwrap_err();
+    assert!(err.contains("More than one row"), "{err}");
+    let out = db.execute_one(r#"select exists(select columns(*)+(select 1) as "v_\0",row_number() over () as rn from (select 1 a) qualify v_a=2)"#).unwrap();
+    assert_eq!(out.rows, [vec![Value::Bool(true)]]);
+}
+
+#[test]
+fn constant_prefix_before_expansion_can_reject_all_rows() {
+    let mut db = Session::default();
+    let out = db.execute_one("select (select 1 union all select 2) from (select 0 z,columns(*) as x from (select 1 a)) where z=1").unwrap();
+    assert!(out.rows.is_empty());
+}
+
+#[test]
+fn fixed_expansion_alias_does_not_force_unused_rank_keys() {
+    let out = Session::default().execute_one("select row_number() over (order by x) as rn from (select cast(columns(*) as int) as x from (select 'bad' a)) qualify rn=1").unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(1)]]);
+}
+
+#[test]
+fn expanded_random_streams_are_independent_on_the_same_connection() {
+    let mut db = Session::default();
+    db.execute("set threads=1; select setseed(0.42)").unwrap();
+    let out = db
+        .execute_one("select columns(*) + random() from (select 0 a,0 b)")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Value::Real(0.747204143391125),
+            Value::Real(0.44176862017860546)
+        ]]
+    );
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Value::Real(0.18256470778688086)]]
+    );
+    db.execute_one("select setseed(columns(*)) from (select 0.1 a,0.42 b)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Value::Real(0.747204143391125)]]
+    );
+}
+
+#[test]
+fn compact_rows_keep_declared_names_in_scans_and_pages() {
+    let mut db = Session::default();
+    db.execute(
+        "create table s as select i from range(3) r(i);
+                create table t(Id bigint, Txt varchar);
+                insert into t select i,concat('n',i) from s",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select columns('^I') from t order by 1")
+        .unwrap();
+    assert_eq!(out.names, ["Id"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Value::BigInt(0)],
+            vec![Value::BigInt(1)],
+            vec![Value::BigInt(2)]
+        ]
+    );
+    let page = db
+        .execute_one("select columns('^T') from (select * from t limit 1 offset 1)")
+        .unwrap();
+    assert_eq!(page.names, ["Txt"]);
+    assert_eq!(page.rows, [vec![Value::Text("n1".into())]]);
+}

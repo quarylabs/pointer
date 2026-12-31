@@ -1,5 +1,6 @@
 mod autocomplete;
 mod columns;
+mod compact;
 mod constraint;
 mod inspect;
 pub(super) mod membership;
@@ -22,6 +23,7 @@ pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
     pub(super) used: bool,
+    pub(super) volatile: bool,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -801,6 +803,9 @@ impl Source {
         let Relation::Derived(query) = &self.relation else {
             return None;
         };
+        if query.name_mode == NameMode::Selector && columns::may_be_suffixed(name) {
+            return None;
+        }
         let value = match query.terms.as_slice() {
             [Term::Select { items, .. }] => {
                 let mut found = None;
@@ -817,7 +822,16 @@ impl Source {
                             Expr::Column(_, n) => Some(n.as_str()),
                             _ => None,
                         })?;
-                    if column.eq_ignore_ascii_case(name) && found.replace(x).is_some() {
+                    if query.name_mode == NameMode::Selector {
+                        // Derived names are suffixed left to right. Only a fixed
+                        // prefix can be addressed safely before expansion.
+                        if !x.literal_expression() && !matches!(x, Expr::Column(..)) {
+                            return None;
+                        }
+                        if column.eq_ignore_ascii_case(name) {
+                            return x.literal_expression().then(|| x.eval(&[]).ok()).flatten();
+                        }
+                    } else if column.eq_ignore_ascii_case(name) && found.replace(x).is_some() {
                         return None;
                     }
                 }
@@ -1778,6 +1792,9 @@ impl Catalog {
             return None;
         }
         let stored = self.tables.get(name)?;
+        if stored.batch.is_some() {
+            return None;
+        }
         let table = &stored.table;
         let rows = &table.data.rows;
         if rows.len() > MAX_PRODUCT_ROWS {
@@ -1973,6 +1990,13 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
+                if columns.is_none()
+                    && conflict.is_none()
+                    && returning.is_empty()
+                    && let Some(output) = self.compact_insert(&name, &q)?
+                {
+                    return Ok(output);
+                }
                 let data = self
                     .query_for_destination(q, Destination::Insert, None)?
                     .data;
@@ -1993,6 +2017,11 @@ impl Catalog {
                 )?;
                 if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
+                }
+                // Compact tables have no constraints or conflict targets. Validate
+                // the entire insert before allocating or replacing stored rows.
+                if table.batch.is_some() {
+                    Arc::make_mut(table).expand(rows.len())?;
                 }
                 if let Some(slot) = pending
                     && updates.is_empty()
@@ -2043,25 +2072,43 @@ impl Catalog {
             }
             _ => (None, false),
         };
+        // Expanded ordinals and capture aliases are not known until the source binds.
+        let mut expanding = std::collections::BTreeSet::new();
+        if required.is_some()
+            && q.name_mode == NameMode::Selector
+            && let [Term::Select { items, .. }] = q.terms.as_mut_slice()
+        {
+            for (index, item) in items.iter_mut().enumerate() {
+                item.visit_projection(|expr| {
+                    if matches!(expr, Expr::Columns(_)) {
+                        expanding.insert(index);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         let mut deferred = HashMap::<usize, Vec<_>>::new();
         for mut input in std::mem::take(&mut q.inputs) {
-            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+            if let (Some(keys), Some(index), [Term::Select { items, qualify, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
             {
                 let alias = items[index].alias();
                 // A preceding wildcard can shift the output ordinal.
-                let shifted = items[..index]
-                    .iter()
-                    .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                let dynamic = expanding.contains(&index);
+                let shifted = expanding.first().is_some_and(|&i| i <= index)
+                    || items[..index]
+                        .iter()
+                        .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
                 let ordered = keys.iter().any(|key| match &key.column {
                     SortColumn::All => true,
                     SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                    SortColumn::Name(_) if dynamic => true,
                     SortColumn::Name(name) => alias.map_or_else(
                         || shifted || *name == format!("expr{index}"),
                         |a| a.eq_ignore_ascii_case(name),
                     ),
                 });
-                input.unused |= !ordered;
+                input.unused |= !(ordered || dynamic && qualify.is_some());
             }
             // A later COALESCE column can widen an otherwise unused scalar.
             // Resolve its type against the scanned source before binding SELECT.
@@ -2081,6 +2128,19 @@ impl Catalog {
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
         if !self.schema_only
+            && q.order.is_empty()
+            && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
+            && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
+            && let Some(stored) = self.tables.get(name)
+            && stored.batch.is_some()
+        {
+            let mut page = stored.page(offset, n)?;
+            if q.name_mode != NameMode::Folded {
+                page.data.names.clone_from(&stored.column_names);
+            }
+            return Ok(page);
+        }
+        if !self.schema_only
             && q.name_mode != NameMode::Selector
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
@@ -2099,7 +2159,7 @@ impl Catalog {
             && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
         {
-            let table = &stored.table;
+            let table = stored.scan_table(false)?;
             let rows = &table.data.rows;
             if rows.len() > MAX_PRODUCT_ROWS {
                 return Err("cross product limit".into());
@@ -2344,7 +2404,7 @@ impl Catalog {
                     };
                     source.columns = columns::stored_names(source.columns, names);
                 }
-                Cow::Borrowed(&stored.table)
+                stored.scan_table(self.schema_only)?
             }
             Relation::Derived(mut q) => {
                 // Regex selectors see the derived schema, not folded lookup keys.
@@ -2588,6 +2648,7 @@ impl Catalog {
                     slot: exprs.len(),
                     name: alias.clone(),
                     used: false,
+                    volatile: matches!(&item, Item::Expression(x, _) if x.is_volatile()),
                 });
             }
             match item {
@@ -2607,14 +2668,17 @@ impl Catalog {
                             .map(output_alias)
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
-                    agg.arg.bind(&names, &columns)?;
+                    let bind_input = |expr: &mut Expr| {
+                        expr.bind_scope(&names, &mut [], 0, columns.len(), &columns)
+                    };
+                    bind_input(&mut agg.arg)?;
                     if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
                         if let Some(predicate) = &mut position.filter {
-                            predicate.bind(&names, &columns)?;
+                            bind_input(predicate)?;
                         }
                         for key in &mut position.keys {
                             let (expr, ty) = &mut key.column;
-                            expr.bind(&names, &columns)?;
+                            bind_input(expr)?;
                             *ty = expr.ty(&columns);
                             if *ty == Type::Mixed {
                                 return Err("invalid aggregate order key type".into());
@@ -2623,7 +2687,7 @@ impl Catalog {
                     }
                     if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
                     {
-                        key.bind(&names, &columns)?;
+                        bind_input(key)?;
                     }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
@@ -2668,7 +2732,7 @@ impl Catalog {
                             Expr::Column(_, n) => n.clone(),
                             _ => format!("expr{}", exprs.len()),
                         }));
-                    x.bind(&names, &columns)?;
+                    x.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -2744,6 +2808,28 @@ impl Catalog {
                     }
                 }
                 return Ok(Table { types, data: out });
+            }
+        }
+        // Pruned aggregate inputs must not consume seeded streams.
+        for (_, agg, _) in &aggregates {
+            agg.arg.initialize_random();
+            match &agg.kind {
+                AggregateKind::Reduce(Reduction::Positional(position)) => {
+                    if let Some(predicate) = &position.filter {
+                        predicate.initialize_random();
+                    }
+                    for key in &position.keys {
+                        key.column.0.initialize_random();
+                    }
+                }
+                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => key.initialize_random(),
+                _ => {}
+            }
+        }
+        // Reserve projection streams only after the SELECT and QUALIFY have bound.
+        for (i, expr) in exprs.iter().enumerate() {
+            if required.as_ref().is_none_or(|keep| keep[i]) {
+                expr.initialize_random();
             }
         }
         // Reject a known oversized UNION before widening its next branch.
