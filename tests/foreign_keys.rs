@@ -209,3 +209,24 @@ fn computed_inserts_validate_the_entire_batch_before_restart() {
     assert_eq!(db.execute_one("select * from c").unwrap().rows.len(), 3);
     rejected(&mut db, "delete from p where id=2");
 }
+
+#[test]
+fn replacement_respects_parent_dependencies_and_releases_child_keys() {
+    let mut db = Session::default();
+    setup(&mut db);
+    db.execute_one("insert into c values (1)").unwrap();
+    for sql in [
+        "create or replace table P(id int primary key)",
+        "create or replace table P as select * from p",
+        "drop table p cascade",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+        ids(&mut db, "p", &[1, 2, 3]);
+        rejected(&mut db, "delete from p");
+    }
+    db.execute("create or replace table c(id int references p); delete from p")
+        .unwrap();
+    rejected(&mut db, "insert into c values (1)");
+    db.execute("create or replace table c as select * from c; drop table p")
+        .unwrap();
+}

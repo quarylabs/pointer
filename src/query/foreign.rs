@@ -132,15 +132,21 @@ fn check(
 }
 
 impl Catalog {
-    pub(super) fn participates(&self, name: &str) -> bool {
+    pub(super) fn referenced_by_other(&self, name: &str) -> bool {
         self.tables.iter().any(|(child, table)| {
-            !table.foreign_keys.is_empty()
-                && (child == name
-                    || table
-                        .foreign_keys
-                        .iter()
-                        .any(|key| key.reference.parent == name))
+            child != name
+                && table
+                    .foreign_keys
+                    .iter()
+                    .any(|key| key.reference.parent == name)
         })
+    }
+
+    pub(super) fn participates(&self, name: &str) -> bool {
+        self.tables
+            .get(name)
+            .is_some_and(|table| !table.foreign_keys.is_empty())
+            || self.referenced_by_other(name)
     }
 
     // A concurrent ALTER can reuse a referenced column name for a different
