@@ -1,5 +1,7 @@
 mod conditional;
 use conditional::Case;
+mod numeric;
+use numeric::NumericFn;
 mod like;
 mod prepared;
 mod query;
@@ -126,16 +128,25 @@ impl Parser {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             x
+        } else if self.eat(Token::Plus) {
+            Expr::Numeric(
+                NumericFn::Positive,
+                vec![self.expr(8, depth + 1)?],
+                Type::Null,
+            )
         } else if self.eat(Token::Minus) {
             // Include the sign when sizing a literal, but postfix casts bind first.
             if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
-                && !matches!(rest.first(), Some(Token::DoubleColon))
+                && !matches!(
+                    rest.first(),
+                    Some(Token::DoubleColon | Token::ExclamationMark)
+                )
             {
                 let value = Value::number(&format!("-{n}"))?;
                 self.tokens.next();
                 Expr::Literal(value)
             } else {
-                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+                Expr::Neg(Box::new(self.expr(8, depth + 1)?))
             }
         } else if self.keyword("case") {
             self.case_expr(depth + 1)?
@@ -148,6 +159,34 @@ impl Parser {
             )
         {
             self.conditional_call(depth + 1)?
+        } else if self.function("typeof") {
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::TypeOf(Box::new(x), Type::Null)
+        } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
+            && w.quote_style.is_none()
+            && let Some(op) = numeric::arithmetic(&w.value)
+        {
+            self.tokens.next();
+            self.tokens.next();
+            let l = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let r = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Binary(Box::new(l), op, Box::new(r))
+        } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
+            && w.quote_style.is_none()
+            && let Some(function) = NumericFn::parse(&w.value)
+        {
+            self.tokens.next();
+            self.tokens.next();
+            let mut args = vec![self.expr(0, depth + 1)?];
+            if function.binary() {
+                self.expect(Token::Comma)?;
+                args.push(self.expr(0, depth + 1)?);
+            }
+            self.expect(Token::RParen)?;
+            Expr::Numeric(function, args, Type::Null)
         } else if self.function("position") {
             let needle = self.parse_expr(0, depth + 1, true)?;
             self.require("in")?;
@@ -257,6 +296,8 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if self.eat(Token::ExclamationMark) {
+                left = Expr::Numeric(NumericFn::Factorial, vec![left], Type::Null);
             } else if min <= 1 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
@@ -300,6 +341,7 @@ impl Parser {
                     Token::StringConcat | Token::CaretAt => 4,
                     Token::Plus | Token::Minus => 5,
                     Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
+                    Token::Caret => 7,
                     _ => break,
                 };
                 if prec < min {
@@ -308,6 +350,9 @@ impl Parser {
                 let op = self.tokens.next().unwrap();
                 let right = self.expr(prec + 1, depth + 1)?;
                 left = match (op, self.prepared_division) {
+                    (Token::Caret, _) => {
+                        Expr::Numeric(NumericFn::Pow, vec![left, right], Type::Null)
+                    }
                     (Token::CaretAt, _) => Expr::TextCall(TextFn::Prefix, vec![left, right]),
                     (Token::StringConcat, _) => Expr::TextCall(TextFn::Concat, vec![left, right]),
                     (Token::Div, None) => Expr::Slash(
@@ -406,6 +451,8 @@ enum Expr {
     Abs(Box<Expr>),
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
+    TypeOf(Box<Expr>, Type),
+    Numeric(NumericFn, Vec<Expr>, Type),
     TextCall(TextFn, Vec<Expr>),
     Cast(Box<Expr>, Type),
     Slash(Box<Expr>, prepared::Slot, Box<Expr>),
@@ -471,6 +518,7 @@ impl Expr {
 
     fn depends_only_on(&self, slot: Dependency) -> bool {
         self.all_nodes(&|node| match node {
+            Self::TypeOf(x, _) => x.depends_only_on(slot),
             Self::Slot(i) => slot == Dependency::Group(Some(*i)),
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => matches!(slot, Dependency::Group(_)),
@@ -497,13 +545,16 @@ impl Expr {
         }
         match self {
             Self::Case(case) => case.all_nodes(check),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
+            Self::Numeric(_, args, _) | Self::Coalesce(args, _) => {
+                args.iter().all(|x| x.all_nodes(check))
+            }
             Self::TextCall(_, args) | Self::Concat(args) | Self::Like(_, args) => {
                 args.iter().all(|arg| arg.all_nodes(check))
             }
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
+            Self::TypeOf(..) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
             | Self::Not(x)
@@ -575,6 +626,22 @@ impl Expr {
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
             )?,
+            Self::TypeOf(x, ty) => {
+                // Resolve QUALIFY aliases without scheduling their values for evaluation.
+                let used: Vec<_> = aliases.iter().map(|alias| alias.used).collect();
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                for (alias, was_used) in aliases.iter_mut().zip(used) {
+                    alias.used = was_used;
+                }
+                *ty = x.ty(columns);
+                ty.sql_name()?;
+            }
+            Self::Numeric(function, args, ty) => {
+                for arg in args.iter_mut() {
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                }
+                *ty = function.bind(args, columns)?;
+            }
             Self::TextCall(function, args) => {
                 for (i, arg) in args.iter_mut().enumerate() {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
@@ -688,6 +755,8 @@ impl Expr {
             Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
+            Self::TypeOf(..) => Type::Text,
+            Self::Numeric(_, _, ty) => *ty,
             Self::TextCall(TextFn::Concat, args)
                 if args.iter().any(|arg| arg.ty(columns) == Type::Null) =>
             {
@@ -824,6 +893,8 @@ impl Expr {
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::TypeOf(_, ty) => Ok(Value::Text(ty.sql_name()?)),
+            Self::Numeric(function, args, ty) => function.eval(args, *ty, row),
             Self::TextCall(function, args) => function.eval(args, row),
             Self::Concat(args) => {
                 use std::fmt::Write;

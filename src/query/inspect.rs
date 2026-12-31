@@ -131,7 +131,7 @@ impl Catalog {
 }
 
 impl Type {
-    fn sql_name(&self) -> Result<String> {
+    pub(crate) fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Bool => "BOOLEAN",
             Self::TinyInt => "TINYINT",
@@ -143,7 +143,8 @@ impl Type {
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
             Self::TextList => "VARCHAR[]",
-            Self::Null | Self::Mixed => return Err("invalid stored type".into()),
+            Self::Null => r#""NULL""#,
+            Self::Mixed => return Err("invalid stored type".into()),
         }
         .into())
     }
@@ -155,6 +156,37 @@ impl Expr {
         Ok(match self {
             Self::In(p) => p.default_sql()?,
             Self::Case(case) => case.default_sql()?,
+            Self::TypeOf(x, _) => format!("typeof({})", x.default_sql()?),
+            Self::Numeric(function, args, _) => {
+                use crate::numeric::NumericFn;
+                let args = args
+                    .iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?;
+                let name = match function {
+                    NumericFn::Positive => return Ok(format!("(+({}))", args[0])),
+                    NumericFn::BitCount => "bit_count",
+                    NumericFn::Factorial => "factorial",
+                    NumericFn::Binom => "binom",
+                    NumericFn::Gcd => "gcd",
+                    NumericFn::Lcm => "lcm",
+                    NumericFn::Sign => "sign",
+                    NumericFn::Floor => "floor",
+                    NumericFn::Ceil => "ceil",
+                    NumericFn::Trunc => "trunc",
+                    NumericFn::Even => "even",
+                    NumericFn::Pow => "pow",
+                    NumericFn::Sqrt => "sqrt",
+                    NumericFn::Cbrt => "cbrt",
+                    NumericFn::Exp => "exp",
+                    NumericFn::Sin => "sin",
+                    NumericFn::Cos => "cos",
+                    NumericFn::Tan => "tan",
+                    NumericFn::Atan => "atan",
+                    NumericFn::Atan2 => "atan2",
+                };
+                format!("{name}({})", args.join(", "))
+            }
             Self::TextCall(function, args) => {
                 use crate::text::TextFn;
                 let args = args
@@ -245,9 +277,11 @@ impl Expr {
             ),
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
-                let (_, value) = slot.get().ok_or("invalid column default")?;
-                match value {
-                    Value::Float(_) => format!("CAST({value} AS FLOAT)"),
+                let (ty, value) = slot.get().ok_or("invalid column default")?;
+                match ty {
+                    Type::TinyInt | Type::SmallInt | Type::BigInt | Type::HugeInt | Type::Float => {
+                        format!("CAST({value} AS {})", ty.sql_name()?)
+                    }
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }

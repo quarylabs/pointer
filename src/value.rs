@@ -48,7 +48,7 @@ impl Type {
             "hugeint" | "int128" => Ok(Self::HugeInt),
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
-            "double" => Ok(Self::Double),
+            "double" | "float8" => Ok(Self::Double),
             "varchar" | "text" | "string" => Ok(Self::Text),
             _ => Err(format!("unsupported type {s}")),
         }

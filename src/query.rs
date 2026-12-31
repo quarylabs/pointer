@@ -210,8 +210,9 @@ impl Destination<'_> {
 }
 
 struct SelectProjection<'a> {
-    sort_exprs: &'a mut [Expr],
+    sort_exprs: &'a mut Vec<Expr>,
     mode: Projection<'a>,
+    order: &'a mut [SortKey],
     deferred: Vec<membership::Input>,
 }
 
@@ -220,7 +221,8 @@ enum Projection<'a> {
         prior_rows: usize,
     },
     Exists {
-        order: &'a [&'a SortKey],
+        outer: &'a [&'a SortKey],
+        local: bool,
         distinct: bool,
     },
 }
@@ -2013,17 +2015,11 @@ impl Catalog {
         }
         let inserting = matches!(destination, Destination::Insert);
         let (required, needs_order) = match destination {
-            Destination::Exists {
-                mut keys,
-                needs_order,
-            } if q.terms.len() == 1 => {
+            Destination::Exists { keys, needs_order } if q.terms.len() == 1 => {
                 // Outer ordering supersedes an inner sort unless it selects a page.
                 // The inner ORDER BY still binds even if its keys are not evaluated.
                 let needs_order = needs_order || q.limit.is_some() || q.offset.is_some();
-                if needs_order {
-                    keys.extend(&q.order);
-                }
-                (Some(keys), needs_order && q.order.is_empty())
+                (Some(keys), needs_order)
             }
             _ => (None, false),
         };
@@ -2032,17 +2028,18 @@ impl Catalog {
             if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
             {
+                let local = if needs_order { &q.order[..] } else { &[] };
+                let mut keys = keys.iter().copied().chain(local);
                 if index == items.len() {
-                    input.unused |= !keys
-                        .iter()
-                        .any(|key| matches!(key.column, SortColumn::Expression(_)));
+                    input.unused |=
+                        !keys.any(|key| matches!(key.column, SortColumn::Expression(_)));
                 } else {
                     let alias = items[index].alias();
                     // A preceding wildcard can shift the output ordinal.
                     let shifted = items[..index]
                         .iter()
                         .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
-                    let ordered = keys.iter().any(|key| match &key.column {
+                    let ordered = keys.any(|key| match &key.column {
                         SortColumn::All => true,
                         // Only explicit aliases can be referenced inside a scalar key.
                         SortColumn::Expression(i) => {
@@ -2050,7 +2047,11 @@ impl Catalog {
                         }
                         SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
                         SortColumn::Name(name) => alias.map_or_else(
-                            || shifted || *name == format!("expr{index}"),
+                            || {
+                                name.strip_prefix("expr")
+                                    .and_then(|suffix| suffix.parse::<usize>().ok())
+                                    .is_some_and(|slot| slot == index || (shifted && slot > index))
+                            },
                             |a| a.eq_ignore_ascii_case(name),
                         ),
                     });
@@ -2142,10 +2143,16 @@ impl Catalog {
             } = match term {
                 Term::Grouped(query) => {
                     let inner = match &required {
-                        Some(keys) => Destination::Exists {
-                            keys: keys.clone(),
-                            needs_order,
-                        },
+                        Some(keys) => {
+                            let mut keys = keys.clone();
+                            if needs_order {
+                                keys.extend(&q.order);
+                            }
+                            Destination::Exists {
+                                keys,
+                                needs_order: needs_order && q.order.is_empty(),
+                            }
+                        }
                         None => Destination::Read,
                     };
                     self.query_for_destination(*query, inner, Some(&mut grouped_aliases))?
@@ -2199,7 +2206,8 @@ impl Catalog {
                         && (!distinct || !q.sort_exprs.is_empty())
                     {
                         Projection::Exists {
-                            order: keys,
+                            outer: keys,
+                            local: needs_order && !q.order.is_empty(),
                             distinct,
                         }
                     } else {
@@ -2215,8 +2223,15 @@ impl Catalog {
                         group,
                         qualify,
                         SelectProjection {
-                            mode: projection,
                             sort_exprs: &mut q.sort_exprs,
+                            order: if union
+                                || (distinct && !matches!(projection, Projection::Exists { .. }))
+                            {
+                                &mut []
+                            } else {
+                                &mut q.order
+                            },
+                            mode: projection,
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
                     )?;
@@ -2455,6 +2470,7 @@ impl Catalog {
         SelectProjection {
             mode: projection,
             sort_exprs,
+            order,
             deferred,
         }: SelectProjection,
     ) -> Result<Table> {
@@ -2493,7 +2509,8 @@ impl Catalog {
             let destination = if matches!(
                 projection,
                 Projection::Exists {
-                    order: [],
+                    outer: [],
+                    local: false,
                     distinct: false
                 }
             ) && filter
@@ -2658,17 +2675,39 @@ impl Catalog {
                 types.push(expr.ty(&scope));
             }
         }
+        // Bare names prefer the output, then use the same hidden slots as scalar keys.
+        if group.is_none()
+            && aggregates.is_empty()
+            && !matches!(projection, Projection::Exists { distinct: true, .. })
+        {
+            for key in order.iter_mut() {
+                if let SortColumn::Name(name) = &key.column
+                    && !out.names.contains(name)
+                {
+                    let mut expr = Expr::Column(None, name.clone());
+                    expr.bind(&names, &columns)?;
+                    key.column = SortColumn::Expression(sort_exprs.len());
+                    types.push(expr.ty(&columns));
+                    sort_exprs.push(expr);
+                }
+            }
+        }
         let needs_aliases = aliases.iter().any(|alias| alias.used);
         // QUALIFY still evaluates referenced aliases itself. Only the final
         // projection can omit values, and ORDER BY must keep its keys.
         let (prior_rows, required) = match projection {
             Projection::All { prior_rows } => (prior_rows, None),
-            Projection::Exists { order, distinct } => {
+            Projection::Exists {
+                outer,
+                local,
+                distinct,
+            } => {
                 let mut keep = vec![false; types.len()];
                 if distinct {
                     keep[..exprs.len()].fill(true);
                 }
-                for key in order {
+                let local = if local { &order[..] } else { &[] };
+                for key in outer.iter().copied().chain(local) {
                     for slot in key.resolve(std::slice::from_ref(&out.names))? {
                         keep[slot] = true;
                     }
@@ -2857,6 +2896,7 @@ impl Catalog {
                         // A projection always has at least one column.
                         *row = Vec::new();
                     } else if required.is_none()
+                        && sort_exprs.is_empty()
                         && row.len() == 1
                         && let [expr] = exprs.as_slice()
                     {
