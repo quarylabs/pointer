@@ -354,6 +354,12 @@ fn distinct_on_resolves_mixed_case_window_aliases_before_inputs() {
 fn distinct_on_binds_hidden_keys_without_exposing_them() {
     let mut db = Session::default();
     assert_eq!(
+        db.execute_one("select distinct on (i) i from range(3) t(i) order by i+1 desc")
+            .unwrap()
+            .rows,
+        [vec![BigInt(2)], vec![BigInt(1)], vec![BigInt(0)]]
+    );
+    assert_eq!(
         db.execute_one(
             "select distinct on (k) v from (values (1,2),(1,4),(2,3)) t(k,v)
                         order by v + 1 desc"
