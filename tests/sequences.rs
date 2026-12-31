@@ -987,3 +987,76 @@ fn quoted_csv_cte_preserves_hidden_sequence_order() {
     );
     scalar(&mut s, "select currval('s')", 2);
 }
+
+#[test]
+fn sequence_cte_respects_seeded_filter_boundaries() {
+    use pointer::Value::Real;
+    for (hint, page, expected, next) in [
+        ("", "", vec![vec![BigInt(1), Real(0.9107525869365474)]], 2),
+        (
+            "materialized",
+            "",
+            vec![vec![BigInt(3), Real(0.9892476208822552)]],
+            4,
+        ),
+        (
+            "",
+            "limit 2",
+            vec![
+                vec![BigInt(1), Real(0.07603062320814813)],
+                vec![BigInt(2), Real(0.14253815035047324)],
+            ],
+            3,
+        ),
+    ] {
+        let mut s = Session::default();
+        s.execute("set threads=1; select setseed(-0.7); create sequence s")
+            .unwrap();
+        let rows = s
+            .execute_one(&format!(
+                "with x as {hint} (select nextval('s') a,random() b from range(3) {page})
+             select * from x where random()>0.2"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(rows, expected, "{hint} {page}");
+        scalar(&mut s, "select nextval('s')", next);
+    }
+}
+
+#[test]
+fn sequence_filter_does_not_change_window_or_aggregate_inputs() {
+    for (expr, expected) in [
+        ("row_number() over()", vec![vec![pointer::Value::Int(3)]]),
+        ("count(*)", vec![]),
+    ] {
+        let mut s = Session::default();
+        s.execute("set threads=1; select setseed(-0.7); create sequence s")
+            .unwrap();
+        let result = s
+            .execute_one(&format!(
+                "with x as (select nextval('s') a, random() b, {expr} v from range(3))
+             select v from x where random()>0.2"
+            ))
+            .unwrap();
+        assert_eq!(result.rows, expected);
+    }
+}
+
+#[test]
+fn schema_only_cte_does_not_reserve_filter_stream() {
+    let mut s = Session::default();
+    s.execute("set threads=1; select setseed(-0.7); create sequence s")
+        .unwrap();
+    let result = s
+        .execute_one(
+            "with x as materialized (select nextval('s') a, random() b)
+        select * from x where random()>0.2 limit (1-1) offset 'bad'",
+        )
+        .unwrap();
+    assert!(result.rows.is_empty());
+    assert_eq!(
+        s.execute_one("select nextval('s'), random()").unwrap().rows,
+        [vec![BigInt(1), pointer::Value::Real(0.07603062320814813)]]
+    );
+}

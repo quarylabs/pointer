@@ -2600,7 +2600,10 @@ impl Catalog {
             input.materialize(self, catalog)?;
         }
         if let Some(predicate) = filter {
-            predicate.bind(names, types)?;
+            predicate.bind_scope(names, &mut [], 0, types.len(), types)?;
+            if !self.schema_only {
+                predicate.initialize_random();
+            }
         }
         Ok(())
     }

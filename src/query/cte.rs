@@ -1,6 +1,6 @@
 use super::{
-    Catalog, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, StoredTable, Table, Term, Token,
-    Type, Value,
+    Catalog, Expr, Item, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, StoredTable, Table,
+    Term, Token, Type, Value,
 };
 use std::{collections::HashSet, sync::Arc};
 
@@ -10,6 +10,7 @@ pub(super) struct Cte {
     columns: Vec<String>,
     query: Query,
     recursive: bool,
+    materialized: bool,
     pub(super) has_sequence: bool,
 }
 
@@ -28,12 +29,12 @@ impl Parser {
             }
             let columns = self.column_aliases()?;
             self.require("as")?;
-            // Both hints use the same materializing executor.
-            if self.keyword("not") {
+            let materialized = if self.keyword("not") {
                 self.require("materialized")?;
+                false
             } else {
-                self.keyword("materialized");
-            }
+                self.keyword("materialized")
+            };
             self.expect(Token::LParen)?;
             let outer_sequence = std::mem::take(&mut self.cte_sequence);
             let query = self.query(depth + 1)?;
@@ -43,6 +44,7 @@ impl Parser {
                 columns,
                 query,
                 recursive,
+                materialized,
                 has_sequence: self.cte_sequence,
             });
             self.cte_sequence |= outer_sequence;
@@ -53,7 +55,82 @@ impl Parser {
     }
 }
 
+// Independent conjuncts reserve streams before the sequence projection,
+// even when grouping or ranking prevents moving the filter itself.
+fn reserve_filter_streams(expr: &Expr) -> bool {
+    if expr.all_nodes(&|e| {
+        !matches!(
+            e,
+            Expr::Column(..) | Expr::Scalar(_) | Expr::Sequence(..) | Expr::SetSeed(..)
+        )
+    }) && expr.is_volatile()
+    {
+        expr.initialize_random();
+        return true;
+    }
+    if let Expr::And(left, right) = expr {
+        reserve_filter_streams(left);
+        reserve_filter_streams(right);
+    }
+    false
+}
+
 impl Query {
+    // A single-use CTE can filter before projecting its sequence values
+    // only when the predicate needs none of those projected columns.
+    fn sequence_filter(&mut self) {
+        let dynamic = self.has_dynamic_page();
+        if let [cte] = self.ctes.as_mut()
+            && cte.has_sequence
+            && !cte.recursive
+            && self.inputs.is_empty()
+            && let [
+                Term::Select {
+                    sources, filter, ..
+                },
+            ] = self.terms.as_mut_slice()
+            && let [from] = sources.as_slice()
+            && from.joins.is_empty()
+            && matches!(&from.first.relation, Relation::Table(name) if name == &cte.name)
+            && let Some(predicate) = filter
+        {
+            if cte.materialized {
+                predicate.initialize_random();
+                return;
+            }
+            if cte.query.limit.is_some() || cte.query.offset.is_some() {
+                return;
+            }
+            if !reserve_filter_streams(predicate) {
+                return;
+            }
+            if !dynamic
+                && cte.query.order.is_empty()
+                && cte.query.ctes.is_empty()
+                && cte.query.inputs.is_empty()
+                && let [
+                    Term::Select {
+                        items,
+                        sources,
+                        distinct: false,
+                        group: None,
+                        qualify: None,
+                        filter: inner,
+                    },
+                ] = cte.query.terms.as_mut_slice()
+                && inner.is_none()
+                && (sources.is_empty()
+                    || matches!(sources.as_slice(), [source] if source.joins.is_empty()
+                    && matches!(source.first.relation, Relation::Table(_) | Relation::Range(..))))
+                && items
+                    .iter()
+                    .all(|item| matches!(item, Item::Expression(..)))
+            {
+                *inner = filter.take();
+            }
+        }
+    }
+
     // Walk backwards so a definition can only use earlier bindings. Nested
     // queries contribute just their free names, not names they shadow.
     fn source_names(terms: &[Term]) -> HashSet<String> {
@@ -129,6 +206,9 @@ impl Catalog {
         // Catalog clones share the original tables. Bindings never enter the
         // transaction or replace the target of an INSERT.
         let mut scope = self.clone();
+        if !self.schema_only {
+            q.sequence_filter();
+        }
         let (_, mut used) = q.dependencies();
         for (index, cte) in std::mem::take(&mut q.ctes).into_iter().enumerate() {
             if used.last() == Some(&index) {
