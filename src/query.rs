@@ -1059,6 +1059,12 @@ impl Parser {
         let slot = aggregates.len();
         if let Some(mut agg) = self.aggregate(depth)? {
             if self.function("filter") {
+                if matches!(
+                    agg.kind,
+                    AggregateKind::Reduce(Reduction::WeightedAvg { .. })
+                ) {
+                    return Err("FILTER cannot be applied to a weighted average macro".into());
+                }
                 self.keyword("where");
                 let predicate = self.expr(0, depth + 1)?;
                 self.expect(Token::RParen)?;

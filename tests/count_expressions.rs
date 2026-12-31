@@ -190,6 +190,21 @@ fn global_scalar_seed_runs_after_filter() {
 }
 
 #[test]
+fn weighted_average_macros_reject_filter_before_execution() {
+    for sql in [
+        "select weighted_avg(1, cast('bad' as int)) filter (where false) + 1",
+        "select wavg(1, 2) filter (where true)",
+    ] {
+        assert!(
+            Session::default()
+                .execute_one(sql)
+                .unwrap_err()
+                .contains("FILTER")
+        );
+    }
+}
+
+#[test]
 fn filtered_counts_keep_independent_predicates_in_expressions() {
     let result = Session::default()
         .execute_one(
