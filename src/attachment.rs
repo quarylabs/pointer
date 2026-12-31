@@ -1,18 +1,19 @@
 use super::{Catalog, HashMap, Mutex, Parser, Result, Session, Token};
+use crate::search_path::{Entry, Setting};
 use std::sync::Arc;
 
 pub(super) type SharedCatalog = Arc<Mutex<Catalog>>;
 pub(super) type Attachments = Arc<Mutex<HashMap<String, SharedCatalog>>>;
 
 pub(super) struct Selection {
-    name: String,
-    schema: String,
-    catalog: SharedCatalog,
+    pub name: String,
+    pub entries: Vec<Entry>,
+    pub catalog: SharedCatalog,
 }
 
 pub(super) enum Action {
     Attach(String),
-    Use(String, String),
+    Use(Entry),
 }
 
 impl Parser {
@@ -36,29 +37,28 @@ impl Parser {
             return Ok(Some(Action::Attach(self.catalog_name()?)));
         }
         if self.keyword("use") {
-            let name = if let Token::SingleQuotedString(name) = self.peek() {
+            let (database, schema) = if let Token::SingleQuotedString(name) = self.peek() {
                 let name = name.clone();
                 self.tokens.next();
-                name
+                (None, name)
             } else {
-                self.catalog_name()?
+                let first = self.catalog_name()?;
+                if self.eat(Token::Period) {
+                    (Some(first), self.catalog_name()?)
+                } else {
+                    (None, first)
+                }
             };
-            let schema = if self.eat(Token::Period) {
-                self.catalog_name()?.to_ascii_lowercase()
-            } else {
-                "main".into()
-            };
-            return Ok(Some(Action::Use(name, schema)));
+            if schema.is_empty() {
+                return Err("Parser Error: Empty schema name not supported".into());
+            }
+            return Ok(Some(Action::Use(Entry { database, schema })));
         }
         Ok(None)
     }
 }
 
 impl Session {
-    pub(super) fn selected_schema(&self) -> &str {
-        self.selected.as_ref().map_or("main", |s| &s.schema)
-    }
-
     pub(super) fn active_catalog(&self) -> &SharedCatalog {
         self.selected
             .as_ref()
@@ -103,19 +103,7 @@ impl Session {
                 };
                 attached.insert(key, Arc::new(Mutex::new(catalog)));
             }
-            Action::Use(name, schema) => {
-                let catalog = self
-                    .lookup_catalog(&name)
-                    .ok_or_else(|| format!("unknown database {name}"))?;
-                if !catalog.lock().unwrap().has_schema(&schema) {
-                    return Err(format!("unknown schema {name}.{schema}"));
-                }
-                self.selected = Some(Selection {
-                    name,
-                    schema,
-                    catalog,
-                });
-            }
+            Action::Use(entry) => self.select_entries(vec![entry], Setting::Schema)?,
         }
         Ok(())
     }
@@ -132,6 +120,6 @@ pub(super) enum Prefix {
 pub(super) struct Scope {
     pub target: String,
     pub selected: String,
-    pub schema: String,
+    pub path: Vec<(String, String)>,
     pub others: HashMap<String, Catalog>,
 }

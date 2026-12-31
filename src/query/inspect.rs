@@ -60,15 +60,27 @@ impl Catalog {
         let mut names: Vec<_> = if self.schema_only {
             vec![]
         } else {
-            self.selected_catalog()
-                .tables
-                .iter()
-                .filter(|(name, _)| {
-                    name.schema.as_deref() == Some("main")
-                        || name.schema.as_deref() == Some(self.selected_schema())
-                })
-                .map(|(_, t)| t.display_name.clone())
-                .collect()
+            let mut names = vec![];
+            let mut collect = |catalog: &Self, schema: &str| {
+                names.extend(
+                    catalog
+                        .tables
+                        .iter()
+                        .filter(|(name, _)| name.schema.as_deref() == Some(schema))
+                        .map(|(_, t)| t.display_name.clone()),
+                );
+            };
+            if let Some(scope) = &self.scope {
+                let mut seen = std::collections::HashSet::new();
+                for entry @ (db, schema) in &scope.path {
+                    if seen.insert(entry) {
+                        collect(scope.others.get(db).unwrap_or(self), schema);
+                    }
+                }
+            } else {
+                collect(self, "main");
+            }
+            names
         };
         names.sort_unstable();
         Table {

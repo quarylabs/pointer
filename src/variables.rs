@@ -2,11 +2,13 @@ use super::{
     Expr, Output, Parser, Result, Session, Token, Type, Value,
     query::{NullOrder, Query, Statement},
 };
+use crate::search_path::Setting;
 use std::sync::{Arc, OnceLock};
 
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
+    Path(Setting, Option<Expr>),
     IntegerDivision(Scope, Option<Expr>),
     Reset(String),
     Set(String, Expr),
@@ -18,6 +20,7 @@ pub(super) enum Action {
 #[derive(Default)]
 pub(super) struct Lookups {
     database: Option<super::prepared::Slot>,
+    schemas: Vec<(Option<Setting>, super::prepared::Slot)>,
     division: Option<super::prepared::Slot>,
     variables: Vec<Lookup>,
 }
@@ -85,6 +88,12 @@ struct Lookup {
 }
 
 impl Parser {
+    pub(super) fn schema_lookup(&mut self, setting: Option<Setting>) -> Expr {
+        let value = super::prepared::Slot::default();
+        self.lookups.schemas.push((setting, value.clone()));
+        Expr::Variable(value)
+    }
+
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
         let value = Arc::new(OnceLock::new());
         self.lookups.variables.push(Lookup {
@@ -143,6 +152,26 @@ impl Parser {
         let global = !pragma && self.keyword("global");
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
+        if let Some(setting) = Setting::parse(&name) {
+            if global {
+                return Err(format!("{name} is a session setting"));
+            }
+            if !reset
+                && !self.keyword("to")
+                && !(setting == Setting::Schema
+                    && matches!(self.peek(), Token::SingleQuotedString(_)))
+            {
+                self.expect(Token::Eq)?;
+            }
+            let expr = if reset || self.keyword("default") {
+                None
+            } else if let Some(text) = self.setting_text() {
+                Some(Expr::Literal(Value::Text(text)))
+            } else {
+                Some(self.expr(0, 0)?)
+            };
+            return Ok(Action::Path(setting, expr));
+        }
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
         if null_order {
             if global {
@@ -248,6 +277,13 @@ impl Session {
         if let Some(slot) = lookups.database {
             slot.get_or_init(|| (Type::Text, Value::Text(self.current_database())));
         }
+        for (setting, slot) in lookups.schemas {
+            let value = setting.map_or_else(
+                || self.current_schema().to_owned(),
+                |setting| self.path_setting(setting),
+            );
+            slot.get_or_init(|| (Type::Text, Value::Text(value)));
+        }
         for mut lookup in lookups.variables {
             let value = match lookup.name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
@@ -273,6 +309,16 @@ impl Session {
     ) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::Path(setting, expr) => {
+                let text = match expr {
+                    None => None,
+                    Some(mut e) => match e.eval_constant()? {
+                        Value::Text(text) => Some(text),
+                        _ => return Err("expected a schema path string".into()),
+                    },
+                };
+                self.set_path(text, setting)?;
+            }
             Action::IntegerDivision(scope, mut value) => {
                 let mode = value
                     .as_mut()
@@ -295,7 +341,7 @@ impl Session {
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let scope = self.resolve_catalogs(prefixes, None, None, false)?;
+                let scope = self.resolve_catalogs(prefixes, None, None, false, false)?;
                 let mut table =
                     self.with_catalog(true, scope, |catalog, _| catalog.query(query))?;
                 let mut output = table.data;

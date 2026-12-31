@@ -200,20 +200,42 @@ impl TableName {
     pub(super) fn resolve<'a>(
         &'a self,
         is_catalog: impl FnOnce(&str) -> bool,
-        selected: &str,
-        schema: &str,
+        path: &[(String, String)],
     ) -> (Option<&'a str>, Cow<'a, Self>) {
         let mut key = Cow::Borrowed(self);
         let db = if let Some(db) = &self.catalog {
             key.to_mut().catalog = None;
             Some(db.as_ref())
         } else if let Some(db) = self.schema.as_deref().filter(|prefix| is_catalog(prefix)) {
-            key.to_mut().schema = Some(if db == selected { schema } else { "main" }.into());
+            let schema = path
+                .iter()
+                .find(|(catalog, _)| db == catalog)
+                .map_or("main", |(_, schema)| schema.as_str());
+            key.to_mut().schema = Some(schema.into());
             Some(db)
         } else {
             None
         };
         (db, key)
+    }
+
+    pub(super) fn unqualified(&self) -> bool {
+        self.schema.is_none()
+    }
+
+    pub(super) fn bind_path<'a>(
+        &mut self,
+        path: &'a [(String, String)],
+        mut exists: impl FnMut(&str, &Self) -> bool,
+    ) -> &'a str {
+        for (db, schema) in path {
+            self.schema = Some(schema.as_str().into());
+            if exists(db, self) {
+                return db;
+            }
+        }
+        // The last entry is always main in the selected catalog.
+        &path.last().unwrap().0
     }
 
     fn qualifier(&self, db: &str) -> crate::Qualifier {
@@ -238,34 +260,33 @@ impl Statement {
 }
 
 impl Catalog {
-    fn selected_schema(&self) -> &str {
-        self.scope.as_ref().map_or("main", |s| &s.schema)
-    }
-
-    fn bind_schema(&self, name: &mut TableName, create: bool) {
-        if name.schema.is_some() {
-            return;
+    fn bind_schema<'a>(&'a self, name: &mut TableName, create: bool) -> &'a Self {
+        if !name.unqualified() {
+            return self;
         }
-        let schema = self.selected_schema();
-        name.schema = Some(schema.into());
-        if !create && schema != "main" && !self.selected_catalog().tables.contains_key(name) {
+        let Some(scope) = &self.scope else {
             name.schema = Some("main".into());
-        }
+            return self;
+        };
+        let catalog = |db: &str| scope.others.get(db).unwrap_or(self);
+        let db = name.bind_path(&scope.path, |db, key| {
+            create || catalog(db).tables.contains_key(key)
+        });
+        catalog(db)
     }
 
     fn source<'a, 'n>(&'a self, name: &'n TableName) -> (&'a Self, Cow<'n, TableName>) {
         if name.schema.is_none() {
             let mut key = name.clone();
-            self.bind_schema(&mut key, false);
-            return (self.selected_catalog(), Cow::Owned(key));
+            let catalog = self.bind_schema(&mut key, false);
+            return (catalog, Cow::Owned(key));
         }
         let Some(scope) = &self.scope else {
             return (self, Cow::Borrowed(name));
         };
         let (db, key) = name.resolve(
             |prefix| scope.others.contains_key(prefix) || scope.target == prefix,
-            &scope.selected,
-            &scope.schema,
+            &scope.path,
         );
         (
             scope
@@ -2013,8 +2034,12 @@ impl Catalog {
         mut pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
         let create = matches!(stmt, Statement::Create(..) | Statement::CreateAs(..));
-        if let Some(name) = stmt.target() {
-            self.bind_schema(name, create);
+        // Routing precedes snapshot acquisition. Bind again alongside the
+        // sources, and never write through a different catalog's snapshot.
+        if let Some(name) = stmt.target()
+            && !std::ptr::eq(self.bind_schema(name, create), self)
+        {
+            return Err("catalog changed during search path resolution".into());
         }
         if let Some(slot) = &mut pending
             && let Some(mut batch) = slot.take()

@@ -1,5 +1,6 @@
 mod attachment;
 mod conditional;
+mod search_path;
 use conditional::Case;
 mod like;
 mod prepared;
@@ -115,6 +116,13 @@ impl Parser {
         if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
+        if (self.at_keyword(0, "main") || self.at_keyword(0, "pg_catalog"))
+            && self.tokens.as_slice().get(1) == Some(&Token::Period)
+            && (self.at_keyword(2, "current_schema") || self.at_keyword(2, "current_setting"))
+            && self.tokens.as_slice().get(3) == Some(&Token::LParen)
+        {
+            self.tokens.nth(1);
+        }
         let mut left = if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
         } else if self.keyword("not") {
@@ -157,6 +165,9 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Expr::Concat(args)
+        } else if self.function("current_schema") {
+            self.expect(Token::RParen)?;
+            self.schema_lookup(None)
         } else if self.function("current_database") || self.function("current_catalog") {
             self.expect(Token::RParen)?;
             Expr::Variable(self.lookups.database_slot())
@@ -179,7 +190,9 @@ impl Parser {
                 return Err("expected setting name".into());
             };
             self.expect(Token::RParen)?;
-            if name.eq_ignore_ascii_case("integer_division") {
+            if let Some(setting) = search_path::Setting::parse(&name.to_ascii_lowercase()) {
+                self.schema_lookup(Some(setting))
+            } else if name.eq_ignore_ascii_case("integer_division") {
                 Expr::Variable(self.lookups.division_slot())
             } else {
                 threads::check_name(&name)?;
