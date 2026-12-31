@@ -24,8 +24,34 @@ fn output_name(item: &Item, slot: usize) -> String {
 }
 
 impl Source {
+    // Only names are needed here. Leave unknown derived column names
+    // conservative rather than evaluating a subquery to discover them.
+    fn add_local_names(&self, catalog: &super::Catalog, scope: &mut Vec<crate::Binding>) -> bool {
+        if self.range_needs_outer(scope) || matches!(self.relation, Relation::Lateral(_)) {
+            return false;
+        }
+        if matches!(self.relation, Relation::Range(..)) {
+            scope.push(self.range_binding());
+            return true;
+        }
+        let mut names = self.columns.clone();
+        if let Relation::Table(table) = &self.relation
+            && let Some(stored) = catalog.tables.get(table)
+        {
+            names.extend(stored.table.data.names.iter().skip(names.len()).cloned());
+        }
+        scope.extend(
+            names
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| crate::Binding::new(self.qualifier().map(str::to_owned), name, i)),
+        );
+        true
+    }
+
     pub(super) fn projection_needs_prefix(
         &self,
+        catalog: &super::Catalog,
         query: &Query,
         prefix: &[crate::Binding],
         local: &[crate::Binding],
@@ -42,11 +68,30 @@ impl Source {
             [
                 Term::Select {
                     items,
+                    sources,
                     filter,
                     qualify,
                     ..
                 },
             ] => {
+                let mut scope = local.to_vec();
+                for chain in sources {
+                    if !chain.first.add_local_names(catalog, &mut scope) {
+                        return true;
+                    }
+                    for (kind, right, on) in &chain.joins {
+                        let width = scope.len();
+                        if !right.add_local_names(catalog, &mut scope)
+                            || matches!(on, super::Condition::On(expr) if !expr.uses_only_local_columns(&scope))
+                        {
+                            return true;
+                        }
+                        if matches!(kind, Join::Semi | Join::Anti) {
+                            scope.truncate(width);
+                        }
+                    }
+                }
+                let external = |expr: &Expr| !expr.uses_only_local_columns(&scope);
                 if filter.as_ref().is_some_and(external)
                     || qualify
                         .as_ref()
@@ -54,6 +99,9 @@ impl Source {
                     || items.iter().any(|item| match item {
                         Item::Expression(expr, _) => external(expr),
                         Item::Window(w, _) => w.keys.iter().any(|k| external(&k.column)),
+                        Item::Star | Item::QualifiedStar(_) if !sources.is_empty() => {
+                            matches!(condition, super::Condition::On(_))
+                        }
                         _ => true,
                     })
                 {
@@ -82,6 +130,8 @@ impl Source {
 impl Input<'_> {
     pub(super) fn join_lateral(
         &mut self,
+        catalog: &super::Catalog,
+        root: &super::Catalog,
         outer: usize,
         kind: Join,
         source: Source,
@@ -93,7 +143,7 @@ impl Input<'_> {
         let Relation::Lateral(query) = source.relation else {
             unreachable!()
         };
-        let (plan, mut names, columns) = Projection::bind(query, self, outer)?;
+        let (plan, mut names, columns) = Projection::bind(query, self, outer, catalog, root)?;
         if source.columns.len() > names.len() {
             return Err("too many column aliases".into());
         }
@@ -109,13 +159,7 @@ impl Input<'_> {
             columns,
             rows: Cow::Owned(vec![]),
         };
-        self.join(
-            outer,
-            kind,
-            right,
-            on,
-            Some(super::Lateral::Projection(&plan)),
-        )
+        self.join(outer, kind, right, on, Some(plan))
     }
 }
 
@@ -126,7 +170,9 @@ impl Projection {
         mut query: Query,
         left: &Input<'_>,
         outer: usize,
-    ) -> Result<(Self, Vec<String>, Vec<Type>)> {
+        catalog: &super::Catalog,
+        root: &super::Catalog,
+    ) -> Result<(super::Lateral, Vec<String>, Vec<Type>)> {
         if query.terms.len() != 1
             || !query.ctes.is_empty()
             || !query.inputs.is_empty()
@@ -166,6 +212,24 @@ impl Projection {
                 }
                 plan.values_types = Some(types.clone());
                 plan.rows = rows;
+            }
+            Term::Select {
+                distinct: false,
+                items,
+                mut sources,
+                filter,
+                group: None,
+                qualify: None,
+            } if sources.len() == 1 => {
+                return Self::bind_chain(
+                    catalog,
+                    root,
+                    left,
+                    outer,
+                    sources.pop().unwrap(),
+                    items,
+                    filter,
+                );
             }
             Term::Select {
                 distinct: false,
@@ -226,7 +290,100 @@ impl Projection {
             }
             _ => return Err("unsupported lateral query".into()),
         }
-        Ok((plan, names, types))
+        Ok((super::Lateral::Projection(Box::new(plan)), names, types))
+    }
+
+    fn bind_chain(
+        catalog: &super::Catalog,
+        root: &super::Catalog,
+        left: &Input<'_>,
+        outer: usize,
+        chain: super::FromItem,
+        items: Vec<Item>,
+        mut filter: Option<Expr>,
+    ) -> Result<(super::Lateral, Vec<String>, Vec<Type>)> {
+        let mut names = vec![];
+        let mut types = vec![];
+        // Carry an unbound row number through the inner joins. Equal
+        // prefix rows must remain distinct, including for LEFT JOIN.
+        let tag = left.columns.len();
+        let mut input = Input {
+            names: left.join_names(outer).into_owned(),
+            columns: left.columns.clone(),
+            rows: Cow::Owned(
+                left.rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let mut row = row.clone();
+                        row.push(Value::Int(i as i32));
+                        row
+                    })
+                    .collect(),
+            ),
+        };
+        input.columns.push(Type::Int);
+        let prefix = input.names.len();
+
+        let schema;
+        let catalog = if left.rows.is_empty() && !catalog.schema_only {
+            schema = super::Catalog {
+                schema_only: true,
+                ..catalog.clone()
+            };
+            &schema
+        } else {
+            catalog
+        };
+        let input = catalog.scan_chain(root, Some(input), chain)?;
+        let scope = input.join_names(prefix);
+        if let Some(predicate) = &mut filter {
+            predicate.bind(&scope, &input.columns)?;
+        }
+        let mut exprs = vec![];
+        for item in items {
+            let name = output_name(&item, exprs.len());
+            match item {
+                Item::Expression(mut expr, _) => {
+                    expr.bind(&scope, &input.columns)?;
+                    names.push(name);
+                    types.push(expr.ty(&input.columns));
+                    exprs.push(expr);
+                }
+                Item::Star | Item::QualifiedStar(_) => {
+                    super::expand_star(
+                        item,
+                        &input.names[prefix..],
+                        &input.columns,
+                        &mut names,
+                        &mut types,
+                        &mut exprs,
+                    )?;
+                }
+                _ => return Err("unsupported lateral projection".into()),
+            }
+        }
+        let mut groups = vec![vec![]; left.rows.len()];
+        for row in input.rows.iter() {
+            if let Some(predicate) = &filter
+                && !predicate.matches_filter(row, true)?
+            {
+                continue;
+            }
+            let Value::Int(index) = row[tag] else {
+                unreachable!()
+            };
+            groups[index as usize].push(
+                exprs
+                    .iter()
+                    .map(|expr| expr.eval(row))
+                    .collect::<Result<Row>>()?,
+            );
+        }
+        for group in &mut groups {
+            super::Table::promote_wide_rows(&types, group)?;
+        }
+        Ok((super::Lateral::Groups(groups), names, types))
     }
 
     pub(super) fn len(&self) -> usize {
