@@ -469,3 +469,22 @@ fn null_bound_does_not_hide_invalid_arithmetic_types() {
         [vec![Null, Null]]
     );
 }
+
+#[test]
+fn volatile_addends_are_not_folded_during_binding() {
+    let mut db = Session::default();
+    db.execute("set threads=1; select setseed(0.42)").unwrap();
+    let rows = db
+        .execute_one("select 0+random()::int=1 from range(10)")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows[6..],
+        [
+            vec![Bool(true)],
+            vec![Bool(false)],
+            vec![Bool(true)],
+            vec![Bool(false)]
+        ]
+    );
+}
