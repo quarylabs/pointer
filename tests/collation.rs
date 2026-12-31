@@ -94,6 +94,13 @@ fn ordering_grouping_and_peer_comparisons_preserve_spelling() {
         [["A"], ["Z"], ["a"], ["NULL"]]
     );
     assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s FROM t ORDER BY concat(s, '') COLLATE nocase"
+        ),
+        [["NULL"], ["a"], ["A"], ["Z"]]
+    );
+    assert_eq!(
         rows(&mut db, "SELECT s, count(*) FROM t GROUP BY s ORDER BY s"),
         [["a", "2"], ["Z", "1"], ["NULL", "1"]]
     );
