@@ -98,6 +98,13 @@ fn independent_output(expr: &Expr) -> bool {
 }
 
 impl Qualify {
+    pub(super) fn from_filter(expr: Expr) -> Box<Self> {
+        Box::new(Self {
+            predicate: Predicate::new(expr),
+            windows: vec![],
+        })
+    }
+
     // The first unpartitioned row number is always 1 on nonempty input.
     // Its order keys must bind but need not be evaluated when no row data escapes.
     pub(super) fn only_first_rank(&self, items: &[super::Item], source: &super::Source) -> bool {

@@ -162,7 +162,7 @@ impl Input {
         }
     }
 
-    fn inline_projection(&self) -> Option<&Expr> {
+    pub(super) fn inline_projection(&self) -> Option<&Expr> {
         use super::{Item, RowCount, Term};
         let constant_count = |count: &RowCount, null_value: usize| match count {
             RowCount::Literal(n) => Some(*n),

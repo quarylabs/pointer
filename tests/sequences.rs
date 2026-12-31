@@ -1060,3 +1060,55 @@ fn schema_only_cte_does_not_reserve_filter_stream() {
         [vec![BigInt(1), pointer::Value::Real(0.07603062320814813)]]
     );
 }
+
+#[test]
+fn materialized_sequence_filter_stream_follows_blocking_consumer() {
+    use pointer::Value::Real;
+    let first = vec![BigInt(1), Real(0.07603062320814813)];
+    let second = vec![BigInt(2), Real(0.14253815035047324)];
+    let third = vec![BigInt(3), Real(0.5239738264675857)];
+    for (suffix, expected) in [
+        ("limit (select 2)", vec![first.clone(), second.clone()]),
+        ("offset (select 1)", vec![second.clone(), third.clone()]),
+        ("order by a", vec![first, second, third]),
+        ("limit 1", vec![vec![BigInt(3), Real(0.9892476208822552)]]),
+    ] {
+        let mut s = Session::default();
+        s.execute("set threads=1; select setseed(-0.7); create sequence s")
+            .unwrap();
+        let rows = s
+            .execute_one(&format!(
+                "with x as materialized (select nextval('s') a, random() b from range(3))
+             select * from x where random()>0.2 {suffix}"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(rows, expected, "{suffix}");
+        scalar(&mut s, "select nextval('s')", 4);
+    }
+}
+
+#[test]
+fn inline_sequence_filter_keeps_ranks_and_skips_discarded_draws() {
+    use pointer::Value::{Int, Real};
+    for (item, tail, value) in [
+        ("row_number() over() r", "where i>0", Int(3)),
+        ("*", "where i>0 order by a", BigInt(3)),
+    ] {
+        let mut s = Session::default();
+        s.execute("set threads=1; select setseed(-0.7); create sequence s")
+            .unwrap();
+        let rows = s
+            .execute_one(&format!(
+                "with x as (select nextval('s') a, random() b, {item} from range(5) t(i) {tail})
+             select *, (select 42) from x where random()>0.2"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            [vec![BigInt(1), Real(0.9107525869365474), value, Int(42)]]
+        );
+        scalar(&mut s, "select nextval('s')", 2);
+    }
+}

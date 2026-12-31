@@ -83,7 +83,6 @@ impl Query {
         if let [cte] = self.ctes.as_mut()
             && cte.has_sequence
             && !cte.recursive
-            && self.inputs.is_empty()
             && let [
                 Term::Select {
                     sources, filter, ..
@@ -95,17 +94,32 @@ impl Query {
             && let Some(predicate) = filter
         {
             if cte.materialized {
-                predicate.initialize_random();
+                // Sorting and scalar pagination build the materialized input
+                // before the consumer initializes its filter streams.
+                if self.inputs.is_empty()
+                    && self.order.is_empty()
+                    && !self.limit.iter().chain(&self.offset).any(|count| {
+                        matches!(count, super::RowCount::Expression(expr) if !expr.1.is_empty())
+                    })
+                {
+                    predicate.initialize_random();
+                }
                 return;
             }
-            if cte.query.limit.is_some() || cte.query.offset.is_some() {
+            if cte.query.limit.is_some()
+                || cte.query.offset.is_some()
+                || !self.inputs.iter().all(|input| {
+                    input.projected.is_some()
+                        && matches!(input.inline_projection(), Some(Expr::Literal(_)))
+                })
+            {
                 return;
             }
             if !reserve_filter_streams(predicate) {
                 return;
             }
             if !dynamic
-                && cte.query.order.is_empty()
+                && cte.query.sort_exprs.is_empty()
                 && cte.query.ctes.is_empty()
                 && cte.query.inputs.is_empty()
                 && let [
@@ -114,19 +128,31 @@ impl Query {
                         sources,
                         distinct: false,
                         group: None,
-                        qualify: None,
+                        qualify,
                         filter: inner,
                     },
                 ] = cte.query.terms.as_mut_slice()
-                && inner.is_none()
+                && qualify.is_none()
+                && inner.as_ref().is_none_or(|expr| !expr.is_volatile())
                 && (sources.is_empty()
                     || matches!(sources.as_slice(), [source] if source.joins.is_empty()
                     && matches!(source.first.relation, Relation::Table(_) | Relation::Range(..))))
-                && items
-                    .iter()
-                    .all(|item| matches!(item, Item::Expression(..)))
+                && items.iter().all(|item| match item {
+                    Item::Window(window, _) => window.keys.is_empty(),
+                    Item::Aggregate(..) => false,
+                    _ => true,
+                })
             {
-                *inner = filter.take();
+                if items.iter().any(|item| matches!(item, Item::Window(..))) {
+                    // Keep every input for ranking; filter only before the sequence projection.
+                    *qualify = filter.take().map(super::Qualify::from_filter);
+                } else if let Some(earlier) = inner.take() {
+                    *inner = filter
+                        .take()
+                        .map(|later| Expr::And(Box::new(earlier), Box::new(later)));
+                } else {
+                    *inner = filter.take();
+                }
             }
         }
     }
