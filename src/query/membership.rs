@@ -443,10 +443,9 @@ impl Parser {
         while tokens.get(first) == Some(&Token::LParen) {
             first += 1;
         }
-        if !["select", "from", "values"]
-            .iter()
-            .any(|k| self.at_keyword(first, k))
-        {
+        let values =
+            self.at_keyword(first, "values") && tokens.get(first + 1) == Some(&Token::LParen);
+        if !self.at_keyword(first, "select") && !self.at_keyword(first, "from") && !values {
             return false;
         }
 
@@ -884,8 +883,8 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn depends_only_on(&self, slot: Option<usize>) -> bool {
-        self.probe.iter().all(|field| field.depends_only_on(slot))
+    pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.probe.iter().all(|field| field.all_nodes(check))
             && match &self.candidates {
                 Candidates::Query(..)
                 | Candidates::Bound(_)
@@ -893,7 +892,7 @@ impl Predicate {
                 | Candidates::Unequal { .. }
                 | Candidates::Ordered { .. } => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.depends_only_on(slot))
+                    xs.iter().all(|x| x.all_nodes(check))
                 }
             }
     }

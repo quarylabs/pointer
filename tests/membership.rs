@@ -181,6 +181,17 @@ fn row_subqueries_only_propagate_null_for_compatible_rows() {
 }
 
 #[test]
+fn values_column_can_start_a_row_probe() {
+    let result = Session::default()
+        .execute_one(
+            r#"select (values,x) in (select 1,2), (values+1,x) in (values (2,2))
+               from (values (1,2)) t("values",x)"#,
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+}
+
+#[test]
 fn row_membership_can_nest_with_scalar_and_exists_inputs() {
     let result = Session::default()
         .execute_one(
