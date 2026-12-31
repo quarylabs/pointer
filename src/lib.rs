@@ -170,7 +170,7 @@ impl Parser {
                 args.push(self.expr(0, depth + 1)?);
             }
             self.expect(Token::RParen)?;
-            Expr::Extremum(kind, args)
+            Expr::Extremum(kind, args, Type::Null)
         } else if self.function("current_setting") {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
@@ -356,7 +356,7 @@ enum Expr {
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
-    Extremum(scalar_extrema::Kind, Vec<Expr>),
+    Extremum(scalar_extrema::Kind, Vec<Expr>, Type),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -433,7 +433,7 @@ impl Expr {
         }
         match self {
             Self::Case(case) => case.all_nodes(check),
-            Self::Coalesce(args, _) | Self::Extremum(_, args) => {
+            Self::Coalesce(args, _) | Self::Extremum(_, args, _) => {
                 args.iter().all(|x| x.all_nodes(check))
             }
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
@@ -528,7 +528,13 @@ impl Expr {
                 };
                 *self = Self::Slot(offset + slot);
             }
-            Self::Concat(args) | Self::Like(_, args) | Self::Extremum(_, args) => {
+            Self::Extremum(kind, args, ty) => {
+                for arg in args.iter_mut() {
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                }
+                *ty = kind.result_type(args, columns)?;
+            }
+            Self::Concat(args) | Self::Like(_, args) => {
                 for arg in args {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
@@ -596,7 +602,7 @@ impl Expr {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
-            Self::Coalesce(_, ty) => *ty,
+            Self::Coalesce(_, ty) | Self::Extremum(_, _, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
@@ -612,7 +618,6 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
-            Self::Extremum(..) => Type::Float,
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
         }
@@ -782,7 +787,7 @@ impl Expr {
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
-            Self::Extremum(kind, args) => kind.eval(args, row),
+            Self::Extremum(kind, args, ty) => kind.eval(args, *ty, row),
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Random(stream) => Ok(stream.draw()),
             Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),

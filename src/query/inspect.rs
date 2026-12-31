@@ -197,7 +197,7 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
-            Self::Extremum(kind, args) => {
+            Self::Extremum(kind, args, _) => {
                 let args = args
                     .iter()
                     .map(Self::default_sql)

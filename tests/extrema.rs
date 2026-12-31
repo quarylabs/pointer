@@ -62,12 +62,57 @@ fn qualify_binds_extrema_arguments_to_projection_aliases() {
 }
 
 #[test]
-fn require_nonempty_float_arguments_and_bind_every_column() {
+fn require_nonempty_numeric_arguments_and_bind_every_column() {
     for sql in [
         "select least()",
         "select greatest(1::float, true)",
+        "select least(i, 'x'::varchar) from range(0) t(i)",
+        "select greatest(null::boolean, null)",
         "select least(1::float, missing)",
     ] {
         assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn integer_extrema_keep_precision_and_coerce_the_winner() {
+    let rows = Session::default()
+        .execute_one(
+            "select least(9007199254740993,9007199254740992), greatest(null,1,0::bigint),
+                least(null,null), least(3::float,2::bigint), greatest(1,2::double),
+                greatest(9223372036854775807::bigint,9223372036854775808::hugeint)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [vec![
+            BigInt(9007199254740992),
+            BigInt(1),
+            Null,
+            Float(2.0),
+            Real(2.0),
+            HugeInt(9223372036854775808),
+        ]]
+    );
+}
+
+#[test]
+fn narrow_literals_and_nullable_columns_determine_the_result_type() {
+    let rows = Session::default()
+        .execute_one(
+            "select least(1, 2::tinyint), greatest(1::tinyint, 300),
+                    least(2::tinyint, 3::smallint), greatest(1::float, null::double),
+                    least(i, j, 5::tinyint)
+             from (values (2::int, null::bigint), (null, 3::bigint)) t(i,j)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 2);
+    for (row, n) in rows.iter().zip([2, 3]) {
+        assert_eq!(
+            row,
+            &[TinyInt(1), Int(300), SmallInt(2), Real(1.0), BigInt(n)]
+        );
     }
 }
