@@ -44,8 +44,27 @@ pub struct Session {
     transaction: Option<Transaction>,
 }
 
+type CsvReader = dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync;
+
+impl Session {
+    /// Install a host-supplied data source. SQL itself has no filesystem access.
+    pub fn with_csv_reader(
+        reader: impl Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        let catalog = Catalog {
+            csv: Some(Arc::new(reader)),
+            ..Catalog::default()
+        };
+        Self {
+            committed: Arc::new(Mutex::new(catalog)),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Catalog {
+    csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -482,7 +501,7 @@ impl Expr {
     fn is_volatile(&self) -> bool {
         !self.all_nodes(&|node| match node {
             Self::Random(_) | Self::SetSeed(..) => false,
-            Self::Exists(cell) => !matches!(cell.get(), Some(membership::Prepared::Select { probe, .. }) if probe.is_volatile()),
+            Self::Exists(cell) => !matches!(cell.lock().unwrap().as_ref(), Some(membership::Prepared::Select { probe, .. }) if probe.is_volatile()),
             Self::Probe(probe) => !probe.is_volatile(),
             _ => true,
         })
@@ -557,9 +576,15 @@ impl Expr {
         }
         match self {
             Self::Exists(cell) => {
-                let prepared = cell.get().ok_or("unresolved EXISTS")?;
+                let bind = |scope: &[Binding]| {
+                    cell.lock()
+                        .unwrap()
+                        .as_mut()
+                        .ok_or("unresolved EXISTS")?
+                        .bind(scope, columns, offset)
+                };
                 if aliases.is_empty() {
-                    *self = prepared.bind(names, columns, offset)?;
+                    *self = bind(names)?;
                     return Ok(());
                 }
                 let mut scope = names.to_vec();
@@ -577,7 +602,7 @@ impl Expr {
                     }
                     scope.push(binding);
                 }
-                *self = prepared.bind(&scope, columns, offset)?;
+                *self = bind(&scope)?;
                 for alias in aliases {
                     let slot = offset + input_width + alias.slot;
                     let usage = if alias.window || alias.volatile {
@@ -613,7 +638,7 @@ impl Expr {
                     return Err("setseed expects a DOUBLE".into());
                 }
             }
-            Self::Scalar(cell) if cell.get().is_none() => {
+            Self::Scalar(cell) if cell.lock().unwrap().is_none() => {
                 return Err("unresolved scalar subquery".into());
             }
             Self::In(p) => p.bind(
@@ -733,7 +758,13 @@ impl Expr {
             Self::Threads(_) => Type::Int,
             Self::Random(_) => Type::Double,
             Self::SetSeed(..) => Type::Null,
-            Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
+            Self::Scalar(cell) => {
+                cell.lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("materialized subquery")
+                    .0
+            }
             Self::Exists(_) | Self::Probe(_) | Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
@@ -903,7 +934,13 @@ impl Expr {
             Self::In(p) => p.eval(row, false),
             Self::Exists(_) => Err("unresolved EXISTS".into()),
             Self::Probe(p) => p.eval(row),
-            Self::Scalar(cell) => Ok(cell.get().ok_or("unresolved scalar subquery")?.1.clone()),
+            Self::Scalar(cell) => Ok(cell
+                .lock()
+                .unwrap()
+                .as_ref()
+                .ok_or("unresolved scalar subquery")?
+                .1
+                .clone()),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Variable(slot) | Self::Parameter(slot) => {

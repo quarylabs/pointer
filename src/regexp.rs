@@ -11,7 +11,7 @@ enum Kind {
     Escape,
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone, Default)]
 struct Options {
     insensitive: bool,
     literal: bool,
