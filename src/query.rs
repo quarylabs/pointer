@@ -274,7 +274,7 @@ impl RowCount {
         };
         let (mut expr, _) = *expression;
         if catalog.schema_only {
-            expr.bind(&[], &[])?;
+            expr.bind_scope(&[], &mut [], 0, 0, &[])?;
             if expr.literal_expression()
                 && let Ok(value) = expr.eval(&[])
                 && let Ok(Value::BigInt(n)) = value.cast(Type::BigInt)

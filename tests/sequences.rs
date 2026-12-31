@@ -644,3 +644,18 @@ fn grouped_exists_binds_order_before_compact_offset() {
     s.execute_one(&format!("{query} order by i)")).unwrap();
     scalar(&mut s, "select currval('s')", 10);
 }
+
+#[test]
+fn grouped_offset_does_not_reserve_random_before_earlier_branch() {
+    let mut s = Session::default();
+    s.execute("create sequence s; select setseed(0.42)")
+        .unwrap();
+    let output = s
+        .execute_one(
+            "select (select random() union all
+         (select 1.0 offset setval('s',cast(random()*100 as bigint))))",
+        )
+        .unwrap();
+    assert_eq!(output.rows, [vec![pointer::Value::Real(0.747204143391125)]]);
+    scalar(&mut s, "select currval('s')", 44);
+}
