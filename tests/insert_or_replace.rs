@@ -82,6 +82,56 @@ fn generated_constraints_use_defaults_only_for_new_rows() {
 }
 
 #[test]
+fn generated_checks_precede_both_returning_streams() {
+    let mut db = Session::default();
+    db.execute(
+        "set threads=1;
+         create table t(i int primary key, v int, g tinyint as (random()*200));
+         select setseed(0)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("insert or replace into t values(1,0) returning random()")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Real(0.5986428282519952)]]);
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.4803071930634627)]]
+    );
+    db.execute_one("select setseed(0.42)").unwrap();
+    assert!(
+        db.execute_one("insert or replace into t values(1,3) returning i")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select v from t").unwrap().rows,
+        [vec![Int(0)]]
+    );
+}
+
+#[test]
+fn replacement_returning_uses_separate_update_and_insert_streams() {
+    let mut db = Session::default();
+    db.execute(
+        "set threads=1;
+         create table t(i int primary key, v int, g as (random()));
+         insert into t values(1,0);
+         select setseed(0.42)",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("insert or replace into t values(1,3),(2,4) returning *")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), Int(3), Real(0.18256470778688086)],
+            vec![Int(2), Int(4), Real(0.7935885720545943)],
+        ]
+    );
+}
+
+#[test]
 fn requires_one_key_and_rejects_explicit_conflict_actions() {
     let mut db = Session::default();
     db.execute(

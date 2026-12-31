@@ -205,11 +205,12 @@ impl StoredTable {
             self.generated
                 .validate(&bindings, &self.table.types, inserts.iter(), None)?;
         }
+        let returning_replacement = replace && !projection.exprs.is_empty();
         self.generated.validate(
             &bindings,
             &self.table.types,
             updates.values(),
-            Some(&assignments),
+            (!returning_replacement).then_some(assignments.as_slice()),
         )?;
         // Validate all keys (including non-target keys) before publishing any writes.
         let result = stored
@@ -221,7 +222,18 @@ impl StoredTable {
             key.check(result.clone())?;
         }
         if !projection.exprs.is_empty() {
-            for row in updates.values().chain(&inserts) {
+            // DuckDB reserves distinct RETURNING streams for both actions, even
+            // when only one has rows. Generated constraints run before either.
+            if replace {
+                projection.initialize_random();
+            }
+            for row in updates.values() {
+                projection.push(row)?;
+            }
+            if replace {
+                projection.restart_random();
+            }
+            for row in &inserts {
                 projection.push(row)?;
             }
         }
