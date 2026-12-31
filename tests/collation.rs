@@ -325,3 +325,19 @@ fn collated_constant_case_skips_unreachable_scalar_results() {
         .is_err()
     );
 }
+
+#[test]
+fn collated_sort_resolves_qualified_star_before_input_names() {
+    let mut db = Session::default();
+    db.execute(
+        "CREATE TABLE t(label VARCHAR); INSERT INTO t VALUES ('Z'), ('a');
+                CREATE TABLE u(label VARCHAR); INSERT INTO u VALUES ('u')",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT t.* FROM t, u ORDER BY label COLLATE nocase",
+        "SELECT t.* FROM t QUALIFY rank() OVER (ORDER BY label)>0 ORDER BY label COLLATE nocase",
+    ] {
+        assert_eq!(rows(&mut db, sql), [["a"], ["Z"]]);
+    }
+}

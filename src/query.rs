@@ -323,23 +323,26 @@ enum SortColumn {
 }
 
 impl SortKey {
+    fn output_slot(branches: &[Vec<String>], name: &str) -> Result<Option<usize>> {
+        let mut slot = None;
+        for names in branches {
+            for (i, n) in names.iter().enumerate() {
+                if n == name && slot.replace(i).is_some_and(|old| old != i) {
+                    return Err(format!("ambiguous ORDER BY column {name}"));
+                }
+            }
+        }
+        Ok(slot)
+    }
+
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Expression(i) => branches[0].len() + i,
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
-            SortColumn::Name(name) => {
-                let mut slot = None;
-                for names in branches {
-                    for (i, n) in names.iter().enumerate() {
-                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
-                            return Err(format!("ambiguous ORDER BY column {name}"));
-                        }
-                    }
-                }
-                slot.ok_or_else(|| format!("unknown ORDER BY column {name}"))?
-            }
+            SortColumn::Name(name) => Self::output_slot(branches, name)?
+                .ok_or_else(|| format!("unknown ORDER BY column {name}"))?,
         };
         Ok(index..index + 1)
     }
@@ -1398,9 +1401,16 @@ impl Parser {
         let sort_start = self.inputs.len();
         if self.keyword("order") {
             self.require("by")?;
-            let visible_name = |name: &str| match terms.as_slice() {
-                [Term::Select { items, .. }] => items.iter().any(|item| match item {
-                    Item::Star => true,
+            let output_only = |name: &str| match terms.as_slice() {
+                [
+                    Term::Select {
+                        items,
+                        group: None,
+                        qualify: None,
+                        ..
+                    },
+                ] => items.iter().any(|item| match item {
+                    Item::Star | Item::Window(..) | Item::Aggregate(..) => true,
                     Item::Expression(Expr::Column(_, column), None) => {
                         column.eq_ignore_ascii_case(name)
                     }
@@ -1418,7 +1428,7 @@ impl Parser {
                     // Collated names and positions still refer to visible output columns.
                     let expr = match self.expr(0, 0)? {
                         Expr::Collate(inner, c, ..)
-                            if matches!(&*inner, Expr::Column(None, name) if visible_name(name))
+                            if matches!(&*inner, Expr::Column(None, _))
                                 || matches!(&*inner, Expr::Literal(v) if v.integer().is_some()) =>
                         {
                             collation = Some(c);
@@ -1427,7 +1437,9 @@ impl Parser {
                         expr => expr,
                     };
                     match expr {
-                        Expr::Column(None, name) => SortColumn::Name(name),
+                        Expr::Column(None, name) if collation.is_none() || output_only(&name) => {
+                            SortColumn::Name(name)
+                        }
                         Expr::Literal(value) => SortColumn::Position(
                             value
                                 .integer()
@@ -2708,10 +2720,16 @@ impl Catalog {
             }
             let scope = [columns.as_slice(), &types].concat();
             for expr in sort_exprs.iter_mut() {
-                // DuckDB reuses the last identical projection, not a new RNG stream.
-                if matches!(expr, Expr::Random(_))
-                    && let Some(slot) = exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
-                {
+                let output = match expr {
+                    // Qualified stars and generated names are known only after projection binding.
+                    Expr::Column(None, name) => {
+                        SortKey::output_slot(std::slice::from_ref(&out.names), name)?
+                    }
+                    // DuckDB reuses the last identical projection, not a new RNG stream.
+                    Expr::Random(_) => exprs.iter().rposition(|x| matches!(x, Expr::Random(_))),
+                    _ => None,
+                };
+                if let Some(slot) = output {
                     *expr = Expr::Slot(columns.len() + slot);
                 } else {
                     expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;
