@@ -83,6 +83,7 @@ fn cartesian_fallback_keeps_binding_and_materialization_limits() {
     for sql in [
         "select sum(i+j) from range(1001) a(i), range(1000) b(j)",
         "select sum(i) from range(1001) a(i), range(1000) b(j) where j=1",
+        "select sum(i) filter (where j=1) from range(1001) a(i), range(1000) b(j)",
         "select sum(i) from range(1001) a(i), range(1000) b(j) group by j",
         "select sum(i) from range(1001) a(i) join range(1000) b(j) on i>j",
     ] {
