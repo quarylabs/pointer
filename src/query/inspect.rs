@@ -163,6 +163,7 @@ impl Expr {
                     .collect::<Result<Vec<_>>>()?;
                 let name = match function {
                     TextFn::Concat => return Ok(format!("({} || {})", args[0], args[1])),
+                    TextFn::Glob => return Ok(format!("({} ~~~ {})", args[0], args[1])),
                     TextFn::BitLength => "bit_length",
                     TextFn::Prefix => "prefix",
                     TextFn::Suffix => "suffix",

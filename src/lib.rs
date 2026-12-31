@@ -1,5 +1,6 @@
 mod conditional;
 use conditional::Case;
+mod glob;
 mod like;
 mod numeric;
 mod prepared;
@@ -138,6 +139,35 @@ impl Parser {
             _ => Err("expected type".into()),
         }
     }
+    fn glob_operator(&mut self) -> bool {
+        use sqlparser::keywords::Keyword;
+        // The tokenizer splits DuckDB's ~~~ into the LIKE token and a tilde.
+        if let [Token::DoubleTilde, Token::Tilde, ..] = self.tokens.as_slice() {
+            self.tokens.nth(1);
+            return true;
+        }
+        // At a projection boundary, GLOB can be an implicit column alias.
+        match self.tokens.as_slice().get(1) {
+            None | Some(Token::EOF | Token::SemiColon | Token::Comma | Token::RParen) => false,
+            Some(Token::Word(w))
+                if matches!(
+                    w.keyword,
+                    Keyword::FROM
+                        | Keyword::WHERE
+                        | Keyword::GROUP
+                        | Keyword::HAVING
+                        | Keyword::QUALIFY
+                        | Keyword::ORDER
+                        | Keyword::LIMIT
+                        | Keyword::OFFSET
+                        | Keyword::UNION
+                ) =>
+            {
+                false
+            }
+            _ => self.keyword("glob"),
+        }
+    }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
         self.parse_expr(min, depth, false)
     }
@@ -167,7 +197,7 @@ impl Parser {
                 self.tokens.next();
                 Expr::Literal(value)
             } else {
-                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+                Expr::Neg(Box::new(self.expr(8, depth + 1)?))
             }
         } else if self.keyword("case") {
             self.case_expr(depth + 1)?
@@ -286,7 +316,7 @@ impl Parser {
             }
         };
         let mut chain = 0;
-        // LIKE, BETWEEN and IS close the predicate even across casts.
+        // LIKE, GLOB, BETWEEN and IS close the predicate even across casts.
         // Parentheses and comparison RHSs get a fresh expr call.
         let mut predicate_ended = false;
         loop {
@@ -296,6 +326,12 @@ impl Parser {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(1, depth + 1)?));
             } else if min <= 1 && self.keyword("and") {
                 left = Expr::And(Box::new(left), Box::new(self.expr(2, depth + 1)?));
+            } else if min <= 4 && self.glob_operator() {
+                if predicate_ended {
+                    return Err("Parser Error: unexpected GLOB".into());
+                }
+                predicate_ended = true;
+                left = Expr::TextCall(TextFn::Glob, vec![left, self.expr(5, depth + 1)?]);
             } else if stop_at_in && self.at_keyword(0, "in") {
                 break;
             } else if min <= 4
@@ -354,9 +390,9 @@ impl Parser {
             } else {
                 let prec = match self.peek() {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
-                    Token::StringConcat | Token::CaretAt => 4,
-                    Token::Plus | Token::Minus => 5,
-                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
+                    Token::StringConcat | Token::CaretAt => 5,
+                    Token::Plus | Token::Minus => 6,
+                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 7,
                     _ => break,
                 };
                 if prec < min {
