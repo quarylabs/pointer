@@ -570,3 +570,40 @@ fn runtime_page_bounds_filters_for_discarded_projections() {
         scalar(&mut s, "select currval('s')", 2048);
     }
 }
+
+#[test]
+fn computed_insert_page_uses_runtime_sequence_offset() {
+    use pointer::Value::Text;
+    let mut s = Session::default();
+    s.execute(
+        "create sequence s start 9999;
+         create table src as select i, concat('old',i) v from range(10000) t(i);
+         create table dst as select * from src;
+         insert into dst select i-1, concat('new',i-1) from src",
+    )
+    .unwrap();
+    let page = s
+        .execute_one("select * from dst limit 2 offset nextval('s')")
+        .unwrap();
+    assert_eq!(
+        page.rows,
+        [
+            vec![BigInt(9999), Text("old9999".into())],
+            vec![BigInt(-1), Text("new-1".into())],
+        ]
+    );
+    scalar(&mut s, "select currval('s')", 9999);
+}
+
+#[test]
+fn setval_initializes_nested_random_stream() {
+    let mut s = Session::default();
+    s.execute("create sequence s; select setseed(0.42)")
+        .unwrap();
+    scalar(
+        &mut s,
+        "select setval('s', cast(random()*100 as bigint))",
+        75,
+    );
+    scalar(&mut s, "select nextval('s')", 76);
+}
