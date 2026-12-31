@@ -57,6 +57,18 @@ impl Template {
     }
 }
 
+// Leave runtime slots unbound until EXECUTE initializes them.
+fn static_query(command: Command, params: Parameters) -> Option<Box<Query>> {
+    match command {
+        Command::Sql(SqlAction::Statement(Statement::Read(query)), None, _, lookups)
+            if params.slots.is_empty() && lookups.is_empty() =>
+        {
+            Some(Box::new(query))
+        }
+        _ => None,
+    }
+}
+
 impl Parser {
     pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
         let suffix = &key[1..];
@@ -115,19 +127,10 @@ impl Parser {
             };
             // Binding VALUES can reserve random streams. Only EXECUTE owns session draws.
             let (command, params) = template.instantiate(Default::default())?;
-            // Leave runtime slots unbound until EXECUTE initializes them.
-            let query = match command {
-                Command::BindError(message) => {
-                    self.bind_error = Some(message);
-                    None
-                }
-                Command::Sql(SqlAction::Statement(Statement::Read(query)), None, _, lookups)
-                    if params.slots.is_empty() && !lookups.has_variables() =>
-                {
-                    Some(Box::new(query))
-                }
-                _ => None,
-            };
+            if let Command::BindError(message) = command {
+                self.bind_error = Some(message);
+            }
+            let query = static_query(command, params);
             return Ok(Some(Action::Prepare(name, template, query)));
         }
         if self.keyword("deallocate") {
@@ -174,16 +177,11 @@ impl Session {
                     super::variables::DivisionMode::Integer
                 ));
                 if template.tokens.contains(&Token::Div) {
-                    let (command, _) = template.instantiate(Default::default())?;
-                    match command {
-                        Command::BindError(message) => return Err(message.into()),
-                        Command::Sql(SqlAction::Statement(Statement::Read(q)), ..)
-                            if query.is_some() =>
-                        {
-                            query = Some(Box::new(q));
-                        }
-                        _ => {}
+                    let (command, params) = template.instantiate(Default::default())?;
+                    if let Command::BindError(message) = command {
+                        return Err(message.into());
                     }
+                    query = static_query(command, params);
                 }
                 if let Some(query) = query {
                     self.with_catalog(true, |catalog, _| catalog.bind_query(*query))?;

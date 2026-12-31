@@ -233,7 +233,7 @@ SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:
 `?` in occurrence order, one-based `$1` or `?1`, or named `$x` with
 `EXECUTE p(x := 42)`. Do not mix named and positional parameters.
 PREPARE validates syntax and stores tokens, not a cached query plan.
-For queries without parameters, variable lookups or thread settings it binds the
+For queries without parameters, variable lookups or setting reads it binds the
 query against the active catalog without running it. A binding failure
 leaves any previous statement of the same name intact.
 EXECUTE binds scalar arguments as typed values and resolves tables and

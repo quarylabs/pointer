@@ -22,8 +22,8 @@ pub(super) struct Lookups {
 }
 
 impl Lookups {
-    pub(super) fn has_variables(&self) -> bool {
-        !self.variables.is_empty()
+    pub(super) fn is_empty(&self) -> bool {
+        self.variables.is_empty() && self.division.is_none()
     }
 
     pub(super) fn bind_division(&self, mode: impl FnOnce() -> DivisionMode) {

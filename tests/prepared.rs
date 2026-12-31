@@ -38,7 +38,21 @@ fn prepare_binds_reads_before_replacing_a_statement() {
 #[test]
 fn prepared_aggregate_uses_the_captured_division_mode() {
     let mut db = Session::default();
-    db.execute("set integer_division=true; prepare p as select sum(3/2); reset integer_division")
+    db.execute(
+        "prepare setting_only as select current_setting('integer_division');
+         prepare mixed as select current_setting('integer_division'), 3/2;
+         set integer_division=true",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute setting_only").unwrap().rows,
+        [vec![Bool(true)]]
+    );
+    assert_eq!(
+        db.execute_one("execute mixed").unwrap().rows,
+        [vec![Bool(true), Real(1.5)]]
+    );
+    db.execute("prepare p as select sum(3/2); reset integer_division")
         .unwrap();
     assert_eq!(
         db.execute_one("execute p").unwrap().rows,
