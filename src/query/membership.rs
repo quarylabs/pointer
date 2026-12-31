@@ -487,7 +487,7 @@ impl Parser {
 }
 
 // VALUES combines rows in order, unlike the more permissive UNION and comparison casts.
-pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
+pub(super) fn values_type(left: Type, right: Type, expr: &Expr) -> Type {
     use Type::*;
     // A string literal can adopt an established type, but a leading string
     // establishes VARCHAR and an explicit VARCHAR never acts as a literal.
@@ -504,7 +504,7 @@ pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
             .combine(InferredType::Literal(*n))
             .resolve();
     }
-    typed_input(left, expr.ty(&[]))
+    typed_input(left, right)
 }
 
 // Unlike UNION and scalar tuples, typed inputs do not widen BOOLEAN to floats.

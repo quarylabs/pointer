@@ -197,6 +197,13 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Extremum(kind, args, _) => {
+                let args = args
+                    .iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?;
+                format!("{}({})", kind.name(), args.join(", "))
+            }
             Self::Floor(x) => format!("floor({})", x.default_sql()?),
             Self::Random(_) | Self::SetSeed(..) => {
                 return Err("volatile defaults unsupported".into());

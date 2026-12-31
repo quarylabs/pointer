@@ -202,7 +202,7 @@ impl Value {
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
-        // Rounding BIGINT or HUGEINT through f64 can change the nearest f32.
+        // Rounding through f64 can move a wide integer onto an f32 midpoint.
         if t == Type::Float
             && let Some(n) = self.integer()
         {

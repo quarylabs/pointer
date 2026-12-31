@@ -6,6 +6,7 @@ mod prepared;
 mod query;
 mod random;
 mod regexp;
+mod scalar_extrema;
 mod threads;
 mod transaction;
 mod value;
@@ -198,6 +199,16 @@ impl Parser {
             expr
         } else if let Some(call) = self.regexp(depth)? {
             call
+        } else if let Some(kind) = [scalar_extrema::Kind::Least, scalar_extrema::Kind::Greatest]
+            .into_iter()
+            .find(|kind| self.function(kind.name()))
+        {
+            let mut args = vec![self.expr(0, depth + 1)?];
+            while self.eat(Token::Comma) {
+                args.push(self.expr(0, depth + 1)?);
+            }
+            self.expect(Token::RParen)?;
+            Expr::Extremum(kind, args, Type::Null)
         } else if self.function("current_setting") {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
@@ -439,6 +450,7 @@ enum Expr {
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
+    Extremum(scalar_extrema::Kind, Vec<Expr>, Type),
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
@@ -563,7 +575,9 @@ impl Expr {
         }
         match self {
             Self::Case(case) => case.all_nodes(check),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
+            Self::Coalesce(args, _) | Self::Extremum(_, args, _) => {
+                args.iter().all(|x| x.all_nodes(check))
+            }
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_)
@@ -678,6 +692,12 @@ impl Expr {
                 };
                 *self = Self::Slot(offset + slot);
             }
+            Self::Extremum(kind, args, ty) => {
+                for arg in args.iter_mut() {
+                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                }
+                *ty = kind.result_type(args, columns)?;
+            }
             Self::Concat(args) | Self::Like(_, args) => {
                 for arg in args.iter_mut() {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
@@ -739,6 +759,17 @@ impl Expr {
                 }
                 if matches!(op, Token::Div | Token::DuckIntDiv) {
                     Self::bind_float_division(l, op, r, columns);
+                } else if matches!(
+                    op,
+                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
+                ) && let Some(value) = l
+                    .compare_constant_sum(op, r, false)
+                    .or_else(|| r.compare_constant_sum(op, l, true))
+                {
+                    *self = match value {
+                        Value::Null => Self::Cast(Box::new(Self::Literal(Value::Null)), Type::Bool),
+                        _ => Self::Literal(value),
+                    };
                 }
             }
             Self::Distinct(l, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
@@ -766,11 +797,100 @@ impl Expr {
             *self = Self::Literal(value);
         }
     }
+    fn is_constant_scalar(&self) -> bool {
+        if !self.all_nodes(&|node| {
+            matches!(
+                node,
+                Self::Literal(_)
+                    | Self::Case(_)
+                    | Self::Coalesce(..)
+                    | Self::Neg(_)
+                    | Self::Abs(_)
+                    | Self::Binary(..)
+                    | Self::Cast(..)
+                    | Self::Not(_)
+                    | Self::IsNull(..)
+                    | Self::NullIf(..)
+                    | Self::And(..)
+                    | Self::Or(..)
+            )
+        }) {
+            return false;
+        }
+        // Check types only after excluding slots. A cast must not hide invalid arithmetic under NULL.
+        let numeric = |x: &Self| match x.ty(&[]) {
+            Type::Null | Type::Float | Type::Double => true,
+            ty => ty.integer(),
+        };
+        self.all_nodes(&|node| match node {
+            Self::Neg(x) | Self::Abs(x) => numeric(x),
+            Self::Binary(
+                l,
+                Token::Plus
+                | Token::Minus
+                | Token::Mul
+                | Token::Div
+                | Token::DuckIntDiv
+                | Token::Mod,
+                r,
+            ) => numeric(l) && numeric(r),
+            _ => true,
+        })
+    }
+
+    // DuckDB's MoveConstantsRule compares b with c - a for a + b COMP c.
+    // A wider comparison casts the whole sum first, blocking the rewrite.
+    fn compare_constant_sum(&self, op: &Token, other: &Self, reversed: bool) -> Option<Value> {
+        let Self::Binary(_, Token::Plus, _) = self else {
+            return None;
+        };
+        if !self.is_constant_scalar() || !other.is_constant_scalar() {
+            return None;
+        }
+        let ty = self.ty(&[]);
+        let fitting_literal =
+            matches!(other, Self::Literal(Value::Int(n)) if Value::Int(*n).cast(ty).is_ok());
+        if !ty.integer() || (!fitting_literal && ty.common(other.ty(&[])) != ty) {
+            return None;
+        }
+        self.compare_sum_bound(op, other.eval(&[]).ok()?, reversed)
+    }
+
+    fn compare_sum_bound(&self, op: &Token, bound: Value, reversed: bool) -> Option<Value> {
+        let Self::Binary(left, Token::Plus, right) = self else {
+            return None;
+        };
+        let ty = self.ty(&[]);
+        // If the left sum overflows, move the right constant first instead.
+        let (a, rest) = match left.eval(&[]) {
+            Ok(value) => (value, right),
+            Err(_) => (right.eval(&[]).ok()?, left),
+        };
+        let a = a.integer()?;
+        let b = rest.eval(&[]);
+        if matches!(b, Ok(Value::Null)) || bound == Value::Null {
+            return Some(Value::Null);
+        }
+        let adjusted = bound.integer()?.checked_sub(a)?;
+        let Ok(bound) = Value::HugeInt(adjusted).cast(ty) else {
+            // Only equality can fold an unrepresentable adjusted bound.
+            return (*op == Token::Eq && b.is_ok()).then_some(Value::Bool(false));
+        };
+        let Ok(b) = b else {
+            return (rest.ty(&[]) == ty).then(|| rest.compare_sum_bound(op, bound, reversed))?;
+        };
+        if reversed {
+            bound.binary(op, &b).ok()
+        } else {
+            b.binary(op, &bound).ok()
+        }
+    }
+
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
-            Self::Coalesce(_, ty) => *ty,
+            Self::Coalesce(_, ty) | Self::Extremum(_, _, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
@@ -996,6 +1116,7 @@ impl Expr {
             }
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
+            Self::Extremum(kind, args, ty) => kind.eval(args, *ty, row),
             Self::Floor(x) => match x.eval(row)? {
                 Value::Float(n) => Ok(Value::Float(n.floor())),
                 Value::Null => Ok(Value::Null),
