@@ -2,12 +2,14 @@ use super::{Expr, Parser, Result, SortKey, Token, Value};
 use crate::{Binding, Row, Type};
 use std::cmp::Ordering;
 
+#[derive(Clone)]
 pub(crate) struct Qualify {
     predicate: Predicate,
     pub(super) windows: Vec<Window>,
 }
 
 // Keep alias evaluation behind the same short-circuit as matches_filter.
+#[derive(Clone)]
 enum Predicate {
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -91,7 +93,7 @@ fn independent_output(expr: &Expr) -> bool {
         Expr::Scalar(_) => true,
         Expr::Cast(x, _) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
         Expr::Binary(l, _, r) => independent_output(l) && independent_output(r),
-        _ => expr.depends_only_on(None),
+        _ => expr.depends_only_on(crate::Dependency::Constant),
     }
 }
 
@@ -212,19 +214,23 @@ impl Qualify {
     }
 }
 
+#[derive(Clone)]
 enum Function {
     RowNumber,
     Rank,
     DenseRank,
+    PercentRank,
     Lead(Box<Lead>),
 }
 
+#[derive(Clone)]
 struct Lead {
     value: Expr,
     offset: Expr,
     default: Expr,
 }
 
+#[derive(Clone)]
 pub(crate) struct Window {
     function: Function,
     keys: Vec<SortKey<Expr>>,
@@ -256,6 +262,8 @@ impl Parser {
                 offset,
                 default,
             }))
+        } else if self.function("percent_rank") {
+            Function::PercentRank
         } else {
             return Ok(None);
         };
@@ -336,7 +344,11 @@ impl Window {
             lead.default.bind(names, columns)?;
             return Ok(lead.value.ty(columns));
         }
-        Ok(Type::Int)
+        Ok(if matches!(self.function, Function::PercentRank) {
+            Type::Double
+        } else {
+            Type::Int
+        })
     }
 
     pub(super) fn is_lead(&self) -> bool {
@@ -396,15 +408,7 @@ impl Window {
         if let Function::Lead(lead) = self.function {
             let ty = lead.value.ty(columns);
             let values = WindowKey::evaluate(&lead.value, rows)?;
-            let mut start = 0;
-            while start < indices.len() {
-                let mut end = start + 1;
-                while end < indices.len()
-                    && compare(indices[start], indices[end], self.partition_len).is_eq()
-                {
-                    end += 1;
-                }
-                let partition = &indices[start..end];
+            for partition in indices.chunk_by(|&a, &b| compare(a, b, self.partition_len).is_eq()) {
                 for (pos, &index) in partition.iter().enumerate() {
                     let offset = lead.offset.eval(rows[index])?.cast(Type::BigInt)?;
                     let default = match lead.default.eval(rows[index])? {
@@ -424,33 +428,34 @@ impl Window {
                         _ => Value::Null,
                     };
                 }
-                start = end;
             }
             return Ok(());
         }
-        let mut start = 0;
-        let mut rank = 1;
-        let mut dense = 1;
-        for (pos, &index) in indices.iter().enumerate() {
-            if pos > 0 {
-                let prev = indices[pos - 1];
-                if !compare(prev, index, self.partition_len).is_eq() {
-                    start = pos;
-                    rank = 1;
-                    dense = 1;
-                } else if !compare(prev, index, keys.len()).is_eq() {
-                    rank = pos - start + 1;
+        for partition in indices.chunk_by(|&a, &b| compare(a, b, self.partition_len).is_eq()) {
+            let mut peer_start = 0;
+            let mut dense = 1;
+            for (pos, &index) in partition.iter().enumerate() {
+                if pos > 0 && !compare(partition[pos - 1], index, keys.len()).is_eq() {
+                    peer_start = pos;
                     dense += 1;
                 }
+                let number = match self.function {
+                    Function::RowNumber => pos + 1,
+                    Function::Rank => peer_start + 1,
+                    Function::DenseRank => dense,
+                    Function::Lead(_) => unreachable!(),
+                    Function::PercentRank => {
+                        output[index][slot] = Value::Real(if partition.len() == 1 {
+                            0.0
+                        } else {
+                            peer_start as f64 / (partition.len() - 1) as f64
+                        });
+                        continue;
+                    }
+                };
+                output[index][slot] =
+                    Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
             }
-            let number = match self.function {
-                Function::RowNumber => pos - start + 1,
-                Function::Rank => rank,
-                Function::DenseRank => dense,
-                Function::Lead(_) => unreachable!(),
-            };
-            output[index][slot] =
-                Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
         }
         Ok(())
     }
