@@ -97,8 +97,7 @@ impl Like {
 
     fn fold(self, c: char) -> char {
         if self.insensitive {
-            // DuckDB uses simple lowercase (one scalar even for U+0130).
-            c.to_lowercase().next().unwrap()
+            super::text::simple_lower(c)
         } else {
             c
         }

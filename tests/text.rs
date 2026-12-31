@@ -1,6 +1,29 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn lowercase_and_ilike_share_simple_scalar_mappings() {
+    let result = Session::default()
+        .execute_one(
+            "select lower(s), lcase(s), s ilike p, lower(s) like lower(p)
+             from (values ('İKſ', 'ik_'), ('ΟΣ', 'οσ'), ('i', 'İ'),
+                          ('i\u{307}', 'İ'), ('A\0İ', 'a\0i'), (null, 'i')) t(s,p)",
+        )
+        .unwrap();
+    let matched = |s: &str, b| vec![Text(s.into()), Text(s.into()), Bool(b), Bool(b)];
+    assert_eq!(
+        result.rows,
+        [
+            matched("ikſ", true),
+            matched("οσ", true),
+            matched("i", true),
+            matched("i\u{307}", false),
+            matched("a\0i", true),
+            vec![Null; 4],
+        ]
+    );
+}
+
+#[test]
 fn text_arguments_participate_in_random_stream_order() {
     let results = Session::default()
         .execute(

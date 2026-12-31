@@ -2,6 +2,11 @@ use super::{Expr, Result, Type, Value};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
+pub(super) fn simple_lower(c: char) -> char {
+    // DuckDB maps one scalar at a time, even for U+0130 and Greek sigma.
+    c.to_lowercase().next().unwrap()
+}
+
 impl Expr {
     fn text_arg<'a>(&'a self, row: &'a [Value], tmp: &'a mut Value) -> Result<Option<&'a str>> {
         let value = match self {
@@ -135,7 +140,7 @@ impl TextFn {
         }
         Ok(match (self, values) {
             (Self::Upper, [Text(s), ..]) => Text(s.to_uppercase()),
-            (Self::Lower, [Text(s), ..]) => Text(s.to_lowercase()),
+            (Self::Lower, [Text(s), ..]) => Text(s.chars().map(simple_lower).collect()),
             (Self::Repeat, [Text(s), count, _]) => {
                 let n = count
                     .integer()
