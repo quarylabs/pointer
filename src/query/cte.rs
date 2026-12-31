@@ -49,6 +49,24 @@ impl Parser {
     }
 }
 
+impl super::FromItem {
+    fn collect_source_names(&self, names: &mut HashSet<String>) {
+        for source in std::iter::once(&self.first).chain(self.joins.iter().map(|j| &j.1)) {
+            match &source.relation {
+                Relation::Table(name) => {
+                    names.insert(name.clone());
+                }
+                Relation::Group(group) => group.collect_source_names(names),
+                Relation::Derived(q) => names.extend(q.dependencies().0),
+                Relation::Range(..)
+                | Relation::Autocomplete(_)
+                | Relation::Csv(_)
+                | Relation::DatabaseSize => {}
+            }
+        }
+    }
+}
+
 impl Query {
     // Walk backwards so a definition can only use earlier bindings. Nested
     // queries contribute just their free names, not names they shadow.
@@ -59,20 +77,7 @@ impl Query {
                 names.extend(q.dependencies().0);
             } else if let Term::Select { sources, .. } = term {
                 for chain in sources {
-                    for source in
-                        std::iter::once(&chain.first).chain(chain.joins.iter().map(|j| &j.1))
-                    {
-                        match &source.relation {
-                            Relation::Table(name) => {
-                                names.insert(name.clone());
-                            }
-                            Relation::Derived(q) => names.extend(q.dependencies().0),
-                            Relation::Range(..)
-                            | Relation::Autocomplete(_)
-                            | Relation::Csv(_)
-                            | Relation::DatabaseSize => {}
-                        }
-                    }
+                    chain.collect_source_names(&mut names);
                 }
             }
         }
