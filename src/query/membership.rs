@@ -578,13 +578,11 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn depends_only_on(&self, key: Option<&Expr>) -> bool {
-        self.probe.depends_only_on(key)
+    pub(crate) fn all_children(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        check(&self.probe)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
-                Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.depends_only_on(key))
-                }
+                Candidates::Expressions(xs) | Candidates::List(xs, _) => xs.iter().all(check),
             }
     }
 

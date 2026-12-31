@@ -271,13 +271,13 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, key: Option<&Expr>) -> bool {
-        self.operand.as_ref().is_none_or(|x| x.depends_only_on(key))
-            && self.fallback.depends_only_on(key)
-            && self.arms.iter().all(|a| {
-                a.result.depends_only_on(key)
-                    && a.tests.iter().all(|(_, x, _)| x.depends_only_on(key))
-            })
+    pub(super) fn all_children(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.operand.as_ref().is_none_or(check)
+            && self
+                .arms
+                .iter()
+                .all(|a| a.tests.iter().all(|(_, x, _)| check(x)) && check(&a.result))
+            && check(&self.fallback)
     }
 
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
