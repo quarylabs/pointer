@@ -1,4 +1,4 @@
-use super::variables::Lookup;
+use super::variables::Lookups;
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
@@ -9,7 +9,8 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
-    highest_position: usize,
+    pub(super) highest_position: usize,
+    positional: bool,
     slots: HashMap<String, Slot>,
 }
 
@@ -19,17 +20,20 @@ pub(super) enum Action {
         String,
         Vec<(Option<String>, Expr)>,
         Option<Arc<OnceLock<i32>>>,
-        Vec<Lookup>,
+        Lookups,
         super::enums::References,
     ),
     Deallocate(String),
 }
 
-pub(super) struct Template(Vec<Token>);
+pub(super) struct Template {
+    tokens: Vec<Token>,
+    integer_division: Option<bool>,
+}
 
 impl Parameters {
     fn named(&self) -> bool {
-        self.highest_position == 0
+        !self.positional
     }
 }
 
@@ -44,7 +48,8 @@ impl Template {
         let mut parser = Parser {
             enum_refs,
             random,
-            tokens: self.0.clone().into_iter(),
+            tokens: self.tokens.clone().into_iter(),
+            prepared_division: self.integer_division,
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -85,6 +90,7 @@ impl Parser {
                     .map_err(|_| "invalid parameter index")?
                     .get()
             };
+            params.positional = true;
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
@@ -108,7 +114,10 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
-            let template = Template(self.tokens.by_ref().take(len).collect());
+            let template = Template {
+                tokens: self.tokens.by_ref().take(len).collect(),
+                integer_division: None,
+            };
             if let (Command::BindError(message), _) =
                 template.instantiate(self.random.clone(), Default::default())?
             {
@@ -154,7 +163,15 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template) => {
+            Action::Prepare(name, mut template) => {
+                // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
+                template.integer_division = Some(matches!(
+                    self.division_mode(),
+                    super::variables::DivisionMode::Integer
+                ));
+                if template.tokens.contains(&Token::Div) {
+                    template.instantiate(self.random.clone(), Default::default())?;
+                }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {
@@ -220,7 +237,7 @@ mod tests {
         let (command, _) = db.prepared["p"]
             .instantiate(db.random.clone(), refs.clone())
             .unwrap();
-        db.resolve_arguments(refs, vec![]).unwrap();
+        db.resolve_arguments(refs, Default::default()).unwrap();
         db.connect()
             .execute("drop type e; create type e as enum ('a','z')")
             .unwrap();

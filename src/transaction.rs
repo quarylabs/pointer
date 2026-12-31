@@ -1,9 +1,9 @@
-use super::variables::{Action, Lookup};
+use super::variables::{Action, Lookups};
 use super::{Catalog, Output, Parser, Result, Session, Token};
 use std::sync::Arc;
 
 pub(super) enum Command {
-    Deferred(Vec<Token>, super::enums::References),
+    Deferred(Vec<Token>, super::enums::References, Option<bool>),
     BindError(&'static str),
     Prepared(super::prepared::Action),
     Begin,
@@ -14,7 +14,7 @@ pub(super) enum Command {
         Action,
         Option<Arc<std::sync::OnceLock<i32>>>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
-        Vec<Lookup>,
+        Lookups,
         super::enums::References,
     ),
 }
@@ -51,14 +51,19 @@ impl Parser {
                 .iter()
                 .any(|k| self.at_keyword(i, k))
         });
-        let replay = conditional.then(|| tokens[..len].to_vec());
+        let division = self.parameters.is_none() && tokens[..len].contains(&Token::Div);
+        let replay = (division || conditional).then(|| tokens[..len].to_vec());
         let command = self.bound_sql()?;
-        if std::mem::take(&mut self.has_scalar)
-            && let Some(tokens) = replay
+        let scalar = std::mem::take(&mut self.has_scalar);
+        if let Some(tokens) = replay
             && let Command::Sql(_, _, _, _, refs) = &command
-            && refs.values().any(|ty| !ty.is_resolved())
+            && (division || (scalar && refs.values().any(|ty| !ty.is_resolved())))
         {
-            return Ok(Command::Deferred(tokens, refs.clone()));
+            return Ok(Command::Deferred(
+                tokens,
+                refs.clone(),
+                self.prepared_division,
+            ));
         }
         Ok(command)
     }
@@ -135,6 +140,8 @@ impl Session {
     pub fn connect(&self) -> Self {
         Self {
             committed: self.committed.clone(),
+            global_integer_division: self.global_integer_division.clone(),
+            integer_division: None,
             temporary_owner: false,
             transaction: None,
             variables: Default::default(),
@@ -154,26 +161,35 @@ impl Session {
         }
     }
 
-    // Rebuild only conditional statements with scalar inputs and unresolved names.
-    // This lets the usual pruning rules run with catalog types. Execution rechecks
-    // the same references before reading or writing the catalog.
+    // Fold branches with resolved ENUMs and the division mode at statement start.
+    // Prepared statements keep the operator mode captured at PREPARE.
     pub(super) fn bind_deferred(
         &mut self,
         command: Command,
         parameters: Option<super::prepared::Parameters>,
     ) -> Result<(Command, Option<super::prepared::Parameters>)> {
-        let Command::Deferred(tokens, enum_refs) = command else {
+        let Command::Deferred(tokens, enum_refs, prepared_division) = command else {
             return Ok((command, parameters));
         };
-        self.resolve_arguments(enum_refs.clone(), vec![])?;
+        self.resolve_arguments(enum_refs.clone(), Default::default())?;
+        let mode = self.division_mode();
         let mut parser = Parser {
             random: self.random.clone(),
+            prepared_division: prepared_division.or(Some(matches!(
+                mode,
+                super::variables::DivisionMode::Integer
+            ))),
             enum_refs,
             tokens: tokens.into_iter(),
             parameters: parameters.map(|_| Default::default()),
             ..Default::default()
         };
         let command = parser.bound_sql()?;
+        if prepared_division.is_none()
+            && let Command::Sql(_, _, _, lookups, _) = &command
+        {
+            lookups.bind_division(|| mode);
+        }
         parser.expect(Token::EOF)?;
         Ok((
             parser.bind_error.map_or(command, Command::BindError),
@@ -254,9 +270,10 @@ impl Session {
         &mut self,
         read_only: bool,
         refs: super::enums::References,
-        lookups: Vec<Lookup>,
+        lookups: Lookups,
         run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
     ) -> Result<T> {
+        lookups.bind_division(|| self.division_mode());
         let run = |catalog: &mut Catalog, pending| {
             catalog.resolve_enums(refs)?;
             Self::resolve_variables(&self.variables, lookups)?;
