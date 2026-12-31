@@ -15,7 +15,6 @@ struct Arm {
 }
 
 impl Expr {
-    // Only evaluate expressions that need neither binding nor a row.
     pub(super) fn literal_expression(&self) -> bool {
         match self {
             Self::Literal(_) => true,
@@ -29,41 +28,52 @@ impl Expr {
         }
     }
 
+    // Bind a private copy for pruning: the original still needs its normal
+    // binding pass, and unbound comparisons and NULLIF lack collation keys.
+    fn literal_copy(&self) -> Option<Self> {
+        Some(match self {
+            Self::Literal(v) => Self::Literal(v.clone()),
+            Self::Cast(x, ty) => Self::Cast(Box::new(x.literal_copy()?), *ty),
+            Self::Collate(x, c, name) => {
+                Self::Collate(Box::new(x.literal_copy()?), *c, name.clone())
+            }
+            Self::Abs(x) => Self::Abs(Box::new(x.literal_copy()?)),
+            Self::Neg(x) => Self::Neg(Box::new(x.literal_copy()?)),
+            Self::Not(x) => Self::Not(Box::new(x.literal_copy()?)),
+            Self::IsNull(x, negated) => Self::IsNull(Box::new(x.literal_copy()?), *negated),
+            Self::Binary(l, op, r) => Self::Binary(
+                Box::new(l.literal_copy()?),
+                op.clone(),
+                Box::new(r.literal_copy()?),
+            ),
+            Self::NullIf(l, r, c) => {
+                Self::NullIf(Box::new(l.literal_copy()?), Box::new(r.literal_copy()?), *c)
+            }
+            _ => return None,
+        })
+    }
+
+    pub(super) fn literal_value(&self) -> Option<Value> {
+        self.literal_copy()?.eval_constant().ok()
+    }
+
     fn known_non_null(&self) -> bool {
-        self.literal_expression() && self.eval(&[]).is_ok_and(|v| v != Value::Null)
+        self.literal_value().is_some_and(|v| v != Value::Null)
     }
 
     pub(super) fn constant_filter(&self) -> Option<bool> {
-        self.literal_expression()
-            .then(|| self.matches_filter(&[], true).ok())
-            .flatten()
+        let mut filter = self.literal_copy()?;
+        filter.bind(&[], &[]).ok()?;
+        filter.matches_filter(&[], true).ok()
     }
-}
-
-fn constant_operand(mut expr: &Expr) -> Option<Value> {
-    while let Expr::Collate(inner, ..) = expr {
-        expr = inner;
-    }
-    expr.literal_expression()
-        .then(|| expr.eval(&[]).ok())
-        .flatten()
 }
 
 fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
-    let (left, op, right) = match (operand, test) {
-        (Some(left), _) => (left, op, test),
-        (
-            None,
-            Expr::Binary(
-                left,
-                op @ (Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq),
-                right,
-            ),
-        ) => (left.as_ref(), op, right.as_ref()),
-        _ => return test.constant_filter(),
+    let Some(left) = operand else {
+        return test.constant_filter();
     };
-    let (a, b) = (constant_operand(left)?, constant_operand(right)?);
-    let c = Collation::resolve([left.ty(&[]), right.ty(&[])]).ok()?;
+    let (a, b) = (left.literal_value()?, test.literal_value()?);
+    let c = Collation::resolve([left.ty(&[]), test.ty(&[])]).ok()?;
     Some(c.key(a).binary(op, &c.key(b)).ok()? == Value::Bool(true))
 }
 

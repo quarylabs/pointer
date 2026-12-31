@@ -39,6 +39,8 @@ pub struct Session {
     integer_division: Option<variables::DivisionMode>,
     random: random::Connection,
     default_null_order: query::NullOrder,
+    global_collation: Arc<Mutex<Arc<collation::Setting>>>,
+    session_collation: Option<Arc<collation::Setting>>,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,
@@ -190,7 +192,9 @@ impl Parser {
                 return Err("expected setting name".into());
             };
             self.expect(Token::RParen)?;
-            if name.eq_ignore_ascii_case("integer_division") {
+            if name.eq_ignore_ascii_case("default_collation") {
+                Expr::DefaultCollation
+            } else if name.eq_ignore_ascii_case("integer_division") {
                 Expr::Variable(self.lookups.division_slot())
             } else {
                 threads::check_name(&name)?;
@@ -385,6 +389,7 @@ enum Expr {
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
+    DefaultCollation,
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -505,6 +510,7 @@ impl Expr {
             Self::Coalesce(args, _) => args.iter().all(check),
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(check),
             Self::Regex(call) => call.args.iter().all(check),
+            Self::DefaultCollation => true,
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => check(seed),
@@ -617,6 +623,15 @@ impl Expr {
                 for arg in args {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
+                if let Self::Like(_, args) = self {
+                    match args.as_mut_slice() {
+                        [input, pattern] => Collation::bind_keys([input, pattern], columns)?,
+                        [input, pattern, escape] => {
+                            Collation::bind_keys([input, pattern, escape], columns)?
+                        }
+                        _ => unreachable!(),
+                    }
+                }
             }
             Self::Neg(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
@@ -704,6 +719,7 @@ impl Expr {
             Self::Collate(_, c, _) => Type::Collated(*c),
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
+            Self::DefaultCollation => Type::Text,
             Self::Threads(_) => Type::Int,
             Self::Random(_) => Type::Double,
             Self::SetSeed(..) => Type::Null,
@@ -899,6 +915,7 @@ impl Expr {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
+            Self::DefaultCollation => Ok(Value::Text(collation::Setting::current().name.clone())),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),

@@ -3,7 +3,7 @@ use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
-    BindDivision(Vec<super::Token>),
+    BindSettings(Vec<super::Token>),
     BindError(&'static str),
     Prepared(super::prepared::Action),
     Begin,
@@ -34,17 +34,23 @@ impl Parser {
             Command::Rollback
         } else {
             // Validate the batch up front, but fold constant branches only with
-            // the division mode in effect when this statement runs.
+            // the division mode and collation in effect when this statement runs.
             let tokens = self.tokens.as_slice();
             let len = tokens
                 .iter()
                 .take_while(|t| **t != super::Token::SemiColon)
                 .count();
-            let deferred = tokens[..len]
-                .contains(&super::Token::Div)
-                .then(|| tokens[..len].to_vec());
+            let statement = &tokens[..len];
+            let subquery = statement.iter().enumerate().any(|(i, t)| {
+                *t == super::Token::LParen
+                    && ["select", "from", "values"]
+                        .iter()
+                        .any(|k| self.at_keyword(i + 1, k))
+            });
+            let deferred =
+                (statement.contains(&super::Token::Div) || subquery).then(|| statement.to_vec());
             let command = self.sql_command()?;
-            return Ok(deferred.map_or(command, Command::BindDivision));
+            return Ok(deferred.map_or(command, Command::BindSettings));
         };
         self.keyword("transaction");
         Ok(command)
@@ -113,6 +119,8 @@ impl Session {
             transaction: None,
             variables: Default::default(),
             prepared: Default::default(),
+            global_collation: self.global_collation.clone(),
+            session_collation: None,
             default_null_order: Default::default(),
             random: Default::default(),
         }
@@ -129,8 +137,16 @@ impl Session {
     }
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
+        let setting = self
+            .session_collation
+            .clone()
+            .unwrap_or_else(|| self.global_collation.lock().unwrap().clone());
+        setting.scope(|| self.run_scoped(command))
+    }
+
+    pub(super) fn run_scoped(&mut self, command: Command) -> Result<Output> {
         match command {
-            Command::BindDivision(tokens) => {
+            Command::BindSettings(tokens) => {
                 let mode = self.division_mode();
                 let mut parser = Parser {
                     random: self.random.clone(),
@@ -146,7 +162,7 @@ impl Session {
                     // A concurrent SET GLOBAL cannot split / and current_setting.
                     lookups.bind_division(|| mode);
                 }
-                return self.run(parser.bind_error.map_or(command, Command::BindError));
+                return self.run_scoped(parser.bind_error.map_or(command, Command::BindError));
             }
             Command::Checkpoint => {
                 if self.transaction.is_some() {

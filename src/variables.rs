@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
+    Collation { session: bool, value: Option<Expr> },
     IntegerDivision(Scope, Option<Expr>),
     Reset(String),
     Set(String, Expr),
@@ -143,7 +144,7 @@ impl Parser {
             if global {
                 return Err("global null order is not supported".into());
             }
-        } else if name != "integer_division" {
+        } else if name != "integer_division" && name != "default_collation" {
             super::threads::check_name(&name)?;
             if session {
                 return Err("threads is a global setting".into());
@@ -153,7 +154,7 @@ impl Parser {
             self.expect(Token::Eq)?;
         }
         let default = reset || (!pragma && self.keyword("default"));
-        if name == "integer_division" {
+        if name == "integer_division" || name == "default_collation" {
             let scope = if global {
                 Scope::Global
             } else {
@@ -166,6 +167,9 @@ impl Parser {
             } else {
                 Some(self.expr(0, 0)?)
             };
+            if name == "default_collation" {
+                return Ok(Action::Collation { session, value });
+            }
             return Ok(Action::IntegerDivision(scope, value));
         }
         if null_order {
@@ -260,6 +264,19 @@ impl Session {
     pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::Collation { session, value } => {
+                let setting = value
+                    .map(|mut expr| {
+                        super::collation::Setting::parse(expr.eval_constant()?.to_string())
+                            .map(Arc::new)
+                    })
+                    .transpose()?;
+                if session {
+                    self.session_collation = setting;
+                } else {
+                    *self.global_collation.lock().unwrap() = setting.unwrap_or_default();
+                }
+            }
             Action::IntegerDivision(scope, mut value) => {
                 let mode = value
                     .as_mut()

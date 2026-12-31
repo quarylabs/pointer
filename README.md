@@ -84,8 +84,13 @@ VARCHAR (also TEXT or STRING) columns and expressions accept COLLATE NOCASE,
 NOACCENT, or both separated by a dot in either order. Comparisons, BETWEEN,
 ordering, ranking, MIN/MAX, DISTINCT aggregates and single-column grouping use Unicode lowercase and/or
 canonical decomposition with combining marks removed. Projection and storage
-keep the original strings. Uncollated text, C, POSIX and BINARY use byte order;
-key constraints remain binary. No locale-specific or session default collations.
+keep the original strings. For otherwise uncollated text, use
+`SET default_collation='NOCASE.NOACCENT'` (database-wide) or
+`SET SESSION default_collation='NOCASE'` (connection override).
+`RESET SESSION default_collation` reveals the database default;
+`RESET default_collation` restores byte order for the database.
+Explicit and declared collations take precedence, including C, POSIX and BINARY.
+Key constraints remain binary. No locale-specific collations.
 
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
@@ -111,7 +116,7 @@ CONCAT accepts one or more arguments and skips NULLs, returning an empty string 
 Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
 and optional ESCAPE. Patterns match the entire value: `_` consumes one
 Unicode scalar, `%` any sequence. ESCAPE takes one byte or an empty string
-to disable escaping (the default). ILIKE uses simple lowercase, not collation.
+to disable escaping (the default). LIKE applies text collation; ILIKE also uses simple lowercase.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON or USING (key, ...). Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
