@@ -124,7 +124,12 @@ pub(crate) enum Mutation {
         filter: Option<Expr>,
         returning: Vec<Returning>,
     },
-    Delete(Option<Expr>, Vec<Returning>),
+    Delete {
+        alias: Option<String>,
+        sources: Vec<super::FromItem>,
+        filter: Option<Expr>,
+        returning: Vec<Returning>,
+    },
     DropTable {
         if_exists: bool,
     },
@@ -486,6 +491,63 @@ impl StoredTable {
             .collect()
     }
 
+    fn mutation_bindings(
+        &self,
+        target: &str,
+        source: Option<&super::Input<'_>>,
+    ) -> (Vec<crate::Binding>, Vec<Type>) {
+        let mut bindings = self.bindings(target);
+        let mut columns = self.table.types.clone();
+        if let Some(input) = source {
+            let width = bindings.len();
+            bindings.extend(input.names.iter().cloned().map(|b| b.offset(width)));
+            columns.extend_from_slice(&input.columns);
+        }
+        (bindings, columns)
+    }
+
+    fn matching_using(
+        &self,
+        target: &str,
+        input: &super::Input<'_>,
+        filter: Option<Expr>,
+    ) -> Result<Vec<usize>> {
+        let rows = &self.table.data.rows;
+        let Some(mut filter) = filter else {
+            return Ok(if input.rows.is_empty() {
+                vec![]
+            } else {
+                (0..rows.len()).collect()
+            });
+        };
+        let (bindings, columns) = self.mutation_bindings(target, Some(input));
+        filter.bind(&bindings, &columns)?;
+
+        // An integer equijoin needs only the distinct non-NULL source keys.
+        let width = self.table.types.len();
+        if let Expr::Binary(left, Token::Eq, right) = &filter
+            && let (Expr::Slot(a), Expr::Slot(b)) = (&**left, &**right)
+            && columns[*a].integer()
+            && columns[*b].integer()
+            && (*a < width) != (*b < width)
+        {
+            let (probe, build) = (*a.min(b), *a.max(b) - width);
+            let keys: std::collections::HashSet<_> = input
+                .rows
+                .iter()
+                .filter_map(|row| row[build].integer())
+                .collect();
+            return Ok(rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| row[probe].integer().filter(|v| keys.contains(v)).map(|_| i))
+                .collect());
+        }
+
+        let (indices, _, _) = self.stage_from(&input.rows, Some(&filter), &[])?;
+        Ok(indices)
+    }
+
     fn stage_from(
         &self,
         source: &[crate::Row],
@@ -503,6 +565,7 @@ impl StoredTable {
             let mut row = original.clone();
             let width = row.len();
             let start = values.len();
+            let previous_matches = matched;
             for right in source {
                 row.truncate(width);
                 row.extend_from_slice(right);
@@ -511,7 +574,7 @@ impl StoredTable {
                 {
                     continue;
                 }
-                // DuckDB counts every join match, even though we publish one post-image.
+                // UPDATE counts pairs; DELETE counts distinct target indices.
                 matched += 1;
                 values.truncate(start);
                 for (slot, expr) in updates {
@@ -524,7 +587,7 @@ impl StoredTable {
                     values.push(value);
                 }
             }
-            if values.len() != start {
+            if matched != previous_matches {
                 indices.push(index);
             }
         }
@@ -552,7 +615,9 @@ impl StoredTable {
 
     fn prepare_edit(&self, name: &str, change: Mutation, tail: &[crate::Row]) -> Result<Edit> {
         Ok(match change {
-            Mutation::Delete(filter, _) => Edit::Delete(self.matching_rows(name, filter, tail)?),
+            Mutation::Delete { alias, filter, .. } => {
+                Edit::Delete(self.matching_rows(alias.as_deref().unwrap_or(name), filter, tail)?)
+            }
             Mutation::Update {
                 assignments,
                 alias,
@@ -667,8 +732,10 @@ impl PendingAppend {
             && match change {
                 Mutation::Update {
                     sources, returning, ..
+                }
+                | Mutation::Delete {
+                    sources, returning, ..
                 } => sources.is_empty() && returning.is_empty(),
-                Mutation::Delete(_, returning) => returning.is_empty(),
                 Mutation::DropColumn(_) => true,
                 _ => false,
             }
@@ -721,10 +788,14 @@ impl Catalog {
         }
         // Finish scanning before borrowing the target for writes, including self joins.
         let source = match &mut change {
-            Mutation::Update { sources, .. } if !sources.is_empty() => Some(
-                self.scan_sources(std::mem::take(sources), self)?
-                    .into_owned(),
-            ),
+            Mutation::Update { sources, .. } | Mutation::Delete { sources, .. }
+                if !sources.is_empty() =>
+            {
+                Some(
+                    self.scan_sources(std::mem::take(sources), self)?
+                        .into_owned(),
+                )
+            }
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
@@ -748,9 +819,18 @@ impl Catalog {
     ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
-            Mutation::Delete(filter, returning) => {
-                let mut projection = Projection::bind(stored, &name, returning)?;
-                let indices = stored.matching_rows(&name, filter, &[])?;
+            Mutation::Delete {
+                alias,
+                filter,
+                returning,
+                ..
+            } => {
+                let target = alias.as_deref().unwrap_or(&name);
+                let mut projection = Projection::bind(stored, target, returning)?;
+                let indices = match source {
+                    Some(input) => stored.matching_using(target, &input, filter)?,
+                    None => stored.matching_rows(target, filter, &[])?,
+                };
                 projection.set_count(indices.len())?;
                 if !projection.exprs.is_empty() {
                     for &i in &indices {
@@ -769,13 +849,7 @@ impl Catalog {
             } => {
                 let target = alias.as_deref().unwrap_or(&name);
                 let mut projection = Projection::bind(stored, target, returning)?;
-                let mut bindings = stored.bindings(target);
-                let mut columns = stored.table.types.clone();
-                if let Some(input) = &source {
-                    let width = bindings.len();
-                    bindings.extend(input.names.iter().cloned().map(|b| b.offset(width)));
-                    columns.extend_from_slice(&input.columns);
-                }
+                let (bindings, columns) = stored.mutation_bindings(target, source.as_ref());
                 let mut updates = vec![];
                 for (col, mut expr) in assignments {
                     let slot = stored.slot(&col)?;
