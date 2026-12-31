@@ -496,7 +496,7 @@ impl Parser {
 
     pub(crate) fn quantified(&mut self, probe: Expr, op: Token, depth: u8) -> Result<Expr> {
         let all = self.keyword("all");
-        if !all {
+        if !all && !self.keyword("some") {
             self.require("any")?;
         }
         self.expect(Token::LParen)?;

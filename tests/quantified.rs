@@ -1,6 +1,29 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn some_is_an_alias_for_any() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select false in (1 = SOME (select 2)), 2 <> some(select 1),
+                1 < SoMe(values (null),(2)), 2 <= some(select 2),
+                2 > some(values (2),(null)), null >= some(select 1 where false)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Bool(true),
+            Bool(true),
+            Bool(true),
+            Bool(true),
+            Null,
+            Bool(false)
+        ]]
+    );
+}
+
+#[test]
 fn empty_and_unknown_inputs() {
     let mut db = Session::default();
     let result = db
