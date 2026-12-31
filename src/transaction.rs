@@ -148,6 +148,7 @@ impl Session {
                     ..Default::default()
                 };
                 let command = parser.sql_command().inspect_err(|_| self.abort())?;
+                parser.check_inputs().inspect_err(|_| self.abort())?;
                 parser
                     .expect(super::Token::EOF)
                     .inspect_err(|_| self.abort())?;

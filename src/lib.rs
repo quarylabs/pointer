@@ -85,6 +85,12 @@ struct Parser {
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
+    fn check_inputs(&self) -> Result<()> {
+        if !self.inputs.is_empty() {
+            return Err("subqueries require a query or mutation".into());
+        }
+        Ok(())
+    }
     fn peek(&self) -> &Token {
         self.tokens.as_slice().first().unwrap_or(&Token::EOF)
     }
@@ -960,9 +966,7 @@ impl Session {
             }
             parser.expanded_tokens = 0;
             let stmt = parser.command()?;
-            if !parser.inputs.is_empty() {
-                return Err("subqueries require a query or mutation".into());
-            }
+            parser.check_inputs()?;
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }

@@ -1601,6 +1601,7 @@ impl Parser {
                 ..Default::default()
             };
             parser.sql_command()?;
+            parser.check_inputs()?;
             parser.expect(Token::EOF)
         };
         validate(false).or_else(|_| validate(true))

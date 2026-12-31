@@ -182,3 +182,14 @@ fn nested_query_sources_bind_division_at_execution_or_prepare() {
         [vec![Value::Real(1.5)]]
     );
 }
+
+#[test]
+fn unsupported_scalar_source_rejects_batch_before_writes() {
+    let mut session = Session::default();
+    session.execute_one("create table t(i int)").unwrap();
+    let result = session.execute(
+        "insert into t values (1); set variable foo = 1 + (select * from query('select 42'))",
+    );
+    assert!(result.is_err());
+    assert!(session.execute_one("from t").unwrap().rows.is_empty());
+}
