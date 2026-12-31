@@ -9,6 +9,7 @@ mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
+pub(super) use mutation::trigger::TriggerScope;
 pub(super) use mutation::{PendingAppend, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
@@ -171,6 +172,7 @@ pub(super) struct Table {
 }
 
 pub(super) enum Statement {
+    Trigger(String, mutation::trigger::Trigger),
     Threads(Option<Expr>),
     Create(
         String,
@@ -1106,6 +1108,9 @@ impl Parser {
     }
     pub(super) fn statement(&mut self) -> Result<Statement> {
         if self.keyword("create") {
+            if self.keyword("trigger") {
+                return self.create_trigger();
+            }
             self.require("table")?;
             let if_missing = matches!(self.tokens.as_slice().get(1), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("not"))
                 && self.keyword("if");
@@ -1253,6 +1258,9 @@ impl Parser {
             return Err("query depth limit".into());
         }
         if self.keyword("show") || self.keyword("describe") || self.keyword("desc") {
+            if self.trigger_scope.is_some() {
+                return Err("inspection in trigger unsupported".into());
+            }
             return Ok(Query {
                 terms: vec![self.inspection()?],
                 ..Query::default()
@@ -1611,6 +1619,9 @@ impl Parser {
             Relation::Table(self.ident()?)
         };
         let alias = self.table_alias()?;
+        if let Some(scope) = &mut self.trigger_scope {
+            scope.record_source(&relation, alias.as_deref())?;
+        }
         let mut columns = vec![];
         if alias.is_some() && self.eat(Token::LParen) {
             loop {
@@ -1862,7 +1873,11 @@ impl Catalog {
         &mut self,
         mut stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
+        null_order: NullOrder,
     ) -> Result<Output> {
+        if let Statement::Mutate(name, change, _) = &stmt {
+            self.check_trigger_change(name, change)?;
+        }
         if let Some(slot) = &mut pending
             && let Some(mut batch) = slot.take()
         {
@@ -1893,6 +1908,7 @@ impl Catalog {
             });
         }
         match stmt {
+            Statement::Trigger(name, trigger) => self.install_trigger(name, trigger, null_order)?,
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, if_missing) => {
@@ -1972,6 +1988,32 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
+                if self
+                    .tables
+                    .get(&name)
+                    .is_some_and(|table| !table.triggers.is_empty())
+                {
+                    self.check_trigger_insert(&name, !returning.is_empty())?;
+                    if conflict.is_some() {
+                        return Err("ON CONFLICT with triggers unsupported".into());
+                    }
+                    // BEFORE actions may write to the input of this INSERT SELECT.
+                    let mut staged = self.clone();
+                    let output = staged.triggered_append(&name, 0, null_order, |catalog| {
+                        let data = catalog
+                            .query_for_destination(q, Destination::Insert, None)?
+                            .data;
+                        catalog.tables[&name].prepare_insert(
+                            alias.as_deref().unwrap_or(&name),
+                            columns,
+                            data,
+                            None,
+                            returning,
+                        )
+                    })?;
+                    *self = staged;
+                    return Ok(output);
+                }
                 if columns.is_none()
                     && conflict.is_none()
                     && returning.is_empty()
@@ -2613,7 +2655,7 @@ impl Catalog {
                             alias
                                 .map(|a| a.to_ascii_lowercase())
                                 .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
+                                    Expr::Column(_, n) | Expr::NewColumn(n, _) => n.clone(),
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );

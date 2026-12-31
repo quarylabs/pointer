@@ -55,6 +55,7 @@ struct Catalog {
 #[derive(Default)]
 struct Parser {
     projection: Option<Vec<query::Aggregate>>,
+    trigger_scope: Option<Box<query::TriggerScope>>,
     random: random::Connection,
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
@@ -187,9 +188,15 @@ impl Parser {
             self.expect(Token::RParen)?;
             Expr::Floor(Box::new(Expr::Binary(Box::new(x), Token::Div, Box::new(y))))
         } else if self.function("random") {
+            if self.trigger_scope.is_some() {
+                return Err("random in trigger unsupported".into());
+            }
             self.expect(Token::RParen)?;
             Expr::Random(Box::new(random::Stream::new(self.random.clone())))
         } else if self.function("setseed") {
+            if self.trigger_scope.is_some() {
+                return Err("setseed in trigger unsupported".into());
+            }
             let seed = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::SetSeed(self.random.clone(), Box::new(seed))
@@ -220,7 +227,14 @@ impl Parser {
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
-                        Expr::Column(Some(name), self.ident()?)
+                        let column = self.ident()?;
+                        if name == "new"
+                            && let Some(scope) = &mut self.trigger_scope
+                        {
+                            scope.new_column(column)?
+                        } else {
+                            Expr::Column(Some(name), column)
+                        }
                     } else {
                         Expr::Column(None, name)
                     }
@@ -357,6 +371,7 @@ impl Binding {
 }
 
 enum Expr {
+    NewColumn(String, Box<(Type, Value)>),
     Random(Box<random::Stream>),
     SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
@@ -441,8 +456,8 @@ impl Expr {
     fn depends_only_on(&self, slot: Dependency) -> bool {
         self.all_nodes(&|node| match node {
             Self::Slot(i) => slot == Dependency::Group(Some(*i)),
-            // Scalars are independent of the group key but not foldable constants.
-            Self::Scalar(_) => matches!(slot, Dependency::Group(_)),
+            // Scalars and NEW fields are independent of the group key but not foldable constants.
+            Self::Scalar(_) | Self::NewColumn(..) => matches!(slot, Dependency::Group(_)),
             Self::Column(..) => false,
             _ => true,
         })
@@ -470,7 +485,11 @@ impl Expr {
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
+            Self::NewColumn(..)
+            | Self::Column(..)
+            | Self::Slot(_)
+            | Self::Random(_)
+            | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
             | Self::Not(x)
@@ -647,6 +666,7 @@ impl Expr {
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::NewColumn(_, field) => field.0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Random(_) => Type::Double,
@@ -825,6 +845,7 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
+            Self::NewColumn(_, field) => Ok(field.1.clone()),
             Self::Literal(v) => Ok(v.clone()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
