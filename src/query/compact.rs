@@ -266,7 +266,8 @@ impl Aggregate {
         columns: &[Type],
         len: usize,
     ) -> Option<Value> {
-        if let (AggregateKind::Sum, Expr::Slot(i)) = (&self.kind, &self.arg)
+        if self.filter.is_none()
+            && let (AggregateKind::Sum, Expr::Slot(i)) = (&self.kind, &self.arg)
             && columns[*i] == Type::Double
         {
             // Rounding depends on the running total across period boundaries.

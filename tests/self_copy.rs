@@ -150,6 +150,21 @@ fn constraints_and_non_identity_queries_still_bind() {
 }
 
 #[test]
+fn filtered_double_sum_visits_matching_rows_only() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i double); insert into t values (1),(2); insert into t select * from t",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select sum(i) filter(where i>1) from t")
+            .unwrap()
+            .rows,
+        [vec![Real(4.0)]]
+    );
+}
+
+#[test]
 fn sums_keep_logical_order_across_periods() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
