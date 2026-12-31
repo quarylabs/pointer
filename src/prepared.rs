@@ -9,13 +9,14 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
+    pub(crate) unsupported_row: bool,
     pub(super) highest_position: usize,
     positional: bool,
     slots: HashMap<String, Slot>,
 }
 
 pub(super) enum Action {
-    Prepare(String, Template),
+    Prepare(String, Template, Option<Box<super::query::Query>>, bool),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -112,10 +113,28 @@ impl Parser {
                 tokens: self.tokens.by_ref().take(len).collect(),
                 integer_division: None,
             };
-            if let (Command::BindError(message), _) = template.instantiate(self.random.clone())? {
-                self.bind_error = Some(message);
-            }
-            return Ok(Some(Action::Prepare(name, template)));
+            let (command, params) = template.instantiate(self.random.clone())?;
+            let query = match command {
+                Command::BindError(message) => {
+                    self.bind_error = Some(message);
+                    None
+                }
+                Command::Sql(action, ..) => match *action {
+                    super::variables::Action::Statement(super::query::Statement::Read(q))
+                        if q.has_row_inputs() =>
+                    {
+                        Some(Box::new(q))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            return Ok(Some(Action::Prepare(
+                name,
+                template,
+                query,
+                params.unsupported_row,
+            )));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -154,7 +173,13 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, mut template) => {
+            Action::Prepare(name, mut template, query, unsupported_row) => {
+                if let Some(query) = query {
+                    self.with_catalog(true, |catalog, _| query.check_row_inputs(catalog))?;
+                }
+                if unsupported_row {
+                    return Err("unsupported row value".into());
+                }
                 // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
                 template.integer_division = Some(matches!(
                     self.division_mode(),

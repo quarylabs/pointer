@@ -3,6 +3,7 @@ use super::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+mod correlation;
 
 // Recursive members reuse the parsed expressions but refresh their inputs each iteration.
 type QueryResult = Arc<Mutex<Option<super::Table>>>;
@@ -16,10 +17,29 @@ enum Target {
     Exists(Scalar),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ReferenceClause {
+    Term,
+    Order,
+    Page,
+}
+
+#[derive(Clone)]
+pub(crate) struct RowReference {
+    pub(crate) term: usize,
+    pub(crate) clause: ReferenceClause,
+    pub(crate) qualifier: Option<String>,
+    pub(crate) name: String,
+    pub(crate) on: Option<(usize, usize)>,
+}
+
 // Each enclosing query runs its uncorrelated inputs once, against its own snapshot.
 #[derive(Clone)]
 pub(crate) struct Input {
     pub(super) query: Query,
+    pub(super) term: usize,
+    pub(super) on: Option<(usize, usize)>,
+    multi_column: bool,
     target: Target,
     pub(super) projected: Option<usize>,
     pub(crate) unused: bool,
@@ -342,9 +362,26 @@ impl Input {
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
-    Query(QueryResult),
+    Query(QueryResult, Token),
     Bound(HashSet<GroupKey>),
     Rows(RowKeys),
+    Unequal {
+        fields: Vec<MismatchField>,
+        has_null: bool,
+        empty: bool,
+    },
+    Ordered {
+        types: Vec<Type>,
+        op: Token,
+        extreme: Option<Vec<Value>>,
+    },
+}
+
+#[derive(Clone)]
+struct MismatchField {
+    ty: Type,
+    first: Option<GroupKey>,
+    varied: bool,
 }
 
 #[derive(Clone)]
@@ -362,14 +399,21 @@ struct RowIndex {
 }
 
 fn present(key: &[GroupKey]) -> Vec<usize> {
-    key.iter()
-        .enumerate()
-        .filter_map(|(i, v)| (*v != GroupKey::Null).then_some(i))
-        .collect()
+    let mut columns = Vec::new();
+    for (i, value) in key.iter().enumerate() {
+        if *value != GroupKey::Null {
+            columns.push(i);
+        }
+    }
+    columns
 }
 
 fn project(key: &[GroupKey], columns: &[usize]) -> Vec<GroupKey> {
-    columns.iter().map(|&i| key[i].clone()).collect()
+    let mut projected = Vec::with_capacity(columns.len());
+    for &i in columns {
+        projected.push(key[i].clone());
+    }
+    projected
 }
 
 impl RowIndex {
@@ -394,20 +438,24 @@ impl RowIndex {
             }
             columns
         });
-        let mut matches = Vec::new();
+        let mut matches: Vec<&[usize]> = Vec::new();
+        let mut rarest = 0;
         for (value, column) in probe.iter().zip(postings) {
             if *value != GroupKey::Null {
                 let Some(ids) = column.get(value) else {
                     return false;
                 };
+                if matches.is_empty() || ids.len() < matches[rarest].len() {
+                    rarest = matches.len();
+                }
                 matches.push(ids);
             }
         }
         // IDs are appended in order. Intersect starting with the rarest value.
-        matches.sort_unstable_by_key(|ids| ids.len());
-        matches[0]
+        let candidates = matches.swap_remove(rarest);
+        candidates
             .iter()
-            .any(|id| matches[1..].iter().all(|ids| ids.binary_search(id).is_ok()))
+            .any(|id| matches.iter().all(|ids| ids.binary_search(id).is_ok()))
     }
 }
 
@@ -491,6 +539,9 @@ impl Parser {
         self.inputs.push(Input {
             query,
             target,
+            term: 0,
+            on: None,
+            multi_column: false,
             projected: None,
             unused: false,
             fallback: None,
@@ -507,11 +558,77 @@ impl Parser {
         if min > 4 {
             return Err("unexpected row probe".into());
         }
+        if min <= 3
+            && fields.len() > 1
+            && matches!(
+                self.peek(),
+                Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
+            )
+        {
+            let op = self.tokens.next().unwrap();
+            let all = self.keyword("all");
+            if !all {
+                self.require("any")?;
+            }
+            self.expect(Token::LParen)?;
+            if !self.starts_query(0) {
+                return Err("expected row comparison subquery".into());
+            }
+            // As for scalar quantifiers, ALL is NOT ANY with the inverse comparison.
+            let op = if all {
+                match op {
+                    Token::Eq => Token::Neq,
+                    Token::Neq => Token::Eq,
+                    Token::Lt => Token::GtEq,
+                    Token::LtEq => Token::Gt,
+                    Token::Gt => Token::LtEq,
+                    Token::GtEq => Token::Lt,
+                    _ => unreachable!(),
+                }
+            } else {
+                op
+            };
+            return Ok(Expr::In(Box::new(Predicate {
+                probe: fields,
+                candidates: self.comparison_input(depth, op, true)?,
+                negated: all,
+                ty: Type::Null,
+            })));
+        }
+        // Resolve outer references before reporting an unsupported nested tuple value.
+        if self.row_references.is_some() && !self.at_keyword(0, "in") && !self.at_keyword(0, "not")
+        {
+            if let Some(params) = &mut self.parameters {
+                params.unsupported_row = true;
+            }
+            return Ok(Expr::UnsupportedRow);
+        }
         self.in_predicate(fields, depth, true)
     }
 
     pub(crate) fn membership(&mut self, probe: Expr, depth: u8) -> Result<Expr> {
         self.in_predicate(vec![probe], depth, false)
+    }
+
+    fn comparison_input(&mut self, depth: u8, op: Token, multi_column: bool) -> Result<Candidates> {
+        let previous = self.row_references.take();
+        if multi_column || previous.is_some() {
+            self.row_references = Some(vec![]);
+        }
+        let query = self.nested_input(depth)?;
+        self.row_references = previous;
+        let result = QueryResult::default();
+        self.inputs.push(Input {
+            query,
+            term: 0,
+            on: None,
+            multi_column,
+            target: Target::Membership(result.clone()),
+            projected: None,
+            unused: false,
+            fallback: None,
+        });
+        Ok(Candidates::Query(result, op))
     }
 
     fn in_predicate(&mut self, probe: Vec<Expr>, depth: u8, require_query: bool) -> Result<Expr> {
@@ -522,16 +639,7 @@ impl Parser {
             self.expect(Token::LParen)?;
         }
         let candidates = if !list && self.starts_query(0) {
-            let query = self.nested_input(depth)?;
-            let result = QueryResult::default();
-            self.inputs.push(Input {
-                query,
-                target: Target::Membership(result.clone()),
-                projected: None,
-                unused: false,
-                fallback: None,
-            });
-            Candidates::Query(result)
+            self.comparison_input(depth, Token::Eq, probe.len() > 1)?
         } else if require_query {
             return Err("row IN requires a subquery".into());
         } else {
@@ -640,32 +748,130 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
 }
 
 fn query_type(field: &Expr, columns: &[Type], other: Type) -> Result<Type> {
+    comparison_field_type(field, columns, other, true)
+}
+
+fn comparison_field_type(
+    field: &Expr,
+    columns: &[Type],
+    other: Type,
+    allow_literal: bool,
+) -> Result<Type> {
     let ty = field.ty(columns);
     if ty != Type::Null
         && other != Type::Null
         && (ty == Type::Text) != (other == Type::Text)
-        && !matches!(field, Expr::Literal(Value::Text(_)))
+        // Equality unpacks the row; preserved tuple fields lose literal coercion.
+        && !(allow_literal && matches!(field, Expr::Literal(Value::Text(_))))
     {
         return Err("IN subquery requires an explicit cast".into());
     }
     comparison_type(ty, other)
 }
 
+// Ordered tuples have a total order with NULL last, independent of ORDER BY settings.
+fn row_order(left: &[Value], right: &[Value]) -> Result<std::cmp::Ordering> {
+    for (a, b) in left.iter().zip(right) {
+        let order = match (a, b) {
+            (Value::Null, Value::Null) => continue,
+            (Value::Null, _) => std::cmp::Ordering::Greater,
+            (_, Value::Null) => std::cmp::Ordering::Less,
+            _ => a.compare(b)?,
+        };
+        if !order.is_eq() {
+            return Ok(order);
+        }
+    }
+    Ok(std::cmp::Ordering::Equal)
+}
+
+fn row_types(
+    probe: &[Expr],
+    columns: &[Type],
+    rhs: &[Type],
+    allow_literal: bool,
+) -> Result<Vec<Type>> {
+    let mut types = Vec::with_capacity(probe.len());
+    for (field, &other) in probe.iter().zip(rhs) {
+        types.push(comparison_field_type(field, columns, other, allow_literal)?);
+    }
+    Ok(types)
+}
+
+impl Candidates {
+    fn rows(probe: &[Expr], columns: &[Type], table: &super::Table, op: &Token) -> Result<Self> {
+        if *op == Token::Eq {
+            return RowKeys::bind(probe, columns, table).map(Self::Rows);
+        }
+        let types = row_types(probe, columns, &table.types, false)?;
+        if *op != Token::Neq {
+            // Only the maximum can witness < ANY or <= ANY; use the minimum for > and >=.
+            let better = if matches!(op, Token::Lt | Token::LtEq) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            };
+            let mut extreme: Option<Vec<Value>> = None;
+            for row in &table.data.rows {
+                let mut values = Vec::with_capacity(types.len());
+                for (value, &ty) in row.iter().zip(&types) {
+                    values.push(coerce(value.clone(), ty)?);
+                }
+                if let Some(current) = &extreme
+                    && row_order(&values, current)? != better
+                {
+                    continue;
+                }
+                extreme = Some(values);
+            }
+            return Ok(Self::Ordered {
+                types,
+                op: op.clone(),
+                extreme,
+            });
+        }
+
+        // A mismatch in any column witnesses <> ANY. Two distinct non-NULL
+        // candidates in one column rule out every non-NULL probe there.
+        let mut fields = Vec::with_capacity(types.len());
+        for ty in types {
+            fields.push(MismatchField {
+                ty,
+                first: None,
+                varied: false,
+            });
+        }
+        let mut has_null = false;
+        for row in &table.data.rows {
+            for (field, value) in fields.iter_mut().zip(row) {
+                let value = coerce(value.clone(), field.ty)?;
+                if value == Value::Null {
+                    has_null = true;
+                } else if let Some(first) = &field.first {
+                    field.varied |= *first != GroupKey::new(&value);
+                } else {
+                    field.first = Some(GroupKey::new(&value));
+                }
+            }
+        }
+        Ok(Self::Unequal {
+            fields,
+            has_null,
+            empty: table.data.rows.is_empty(),
+        })
+    }
+}
+
 impl RowKeys {
     fn bind(probe: &[Expr], columns: &[Type], table: &super::Table) -> Result<Self> {
-        let types = probe
-            .iter()
-            .zip(&table.types)
-            .map(|(field, &other)| query_type(field, columns, other))
-            .collect::<Result<Vec<_>>>()?;
+        let types = row_types(probe, columns, &table.types, true)?;
         let mut complete = RowIndex::default();
         let mut partial = HashMap::<_, RowIndex>::new();
         for row in &table.data.rows {
-            let mut key = row
-                .iter()
-                .zip(&types)
-                .map(|(v, &ty)| Ok(GroupKey::new(&coerce(v.clone(), ty)?)))
-                .collect::<Result<Vec<_>>>()?;
+            let mut key = Vec::with_capacity(types.len());
+            for (value, &ty) in row.iter().zip(&types) {
+                key.push(GroupKey::new(&coerce(value.clone(), ty)?));
+            }
             if key.contains(&GroupKey::Null) {
                 let columns = present(&key);
                 key.retain(|v| *v != GroupKey::Null);
@@ -682,11 +888,10 @@ impl RowKeys {
     }
 
     fn eval(&self, fields: &[Expr], row: &[Value], negated: bool) -> Result<Value> {
-        let probe = fields
-            .iter()
-            .zip(&self.types)
-            .map(|(field, &ty)| Ok(GroupKey::new(&coerce(field.eval(row)?, ty)?)))
-            .collect::<Result<Vec<_>>>()?;
+        let mut probe = Vec::with_capacity(self.types.len());
+        for (field, &ty) in fields.iter().zip(&self.types) {
+            probe.push(GroupKey::new(&coerce(field.eval(row)?, ty)?));
+        }
         if self.complete.compatible(&probe) {
             return Ok(if probe.contains(&GroupKey::Null) {
                 Value::Null
@@ -728,7 +933,11 @@ impl Predicate {
     pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
         self.probe.iter().all(|field| field.all_nodes(check))
             && match &self.candidates {
-                Candidates::Query(_) | Candidates::Bound(_) | Candidates::Rows(_) => true,
+                Candidates::Query(..)
+                | Candidates::Bound(_)
+                | Candidates::Rows(_)
+                | Candidates::Unequal { .. }
+                | Candidates::Ordered { .. } => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
                     xs.iter().all(|x| x.all_nodes(check))
                 }
@@ -745,14 +954,13 @@ impl Predicate {
         }
         let mut ty = self.probe[0].ty(columns);
         match &mut self.candidates {
-            Candidates::Query(result) => {
+            Candidates::Query(result, op) => {
                 let table = result.lock().unwrap().take().ok_or("unresolved IN query")?;
                 if table.types.len() != self.probe.len() {
                     return Err("IN subquery column count mismatch".into());
                 }
                 if self.probe.len() > 1 {
-                    self.candidates =
-                        Candidates::Rows(RowKeys::bind(&self.probe, columns, &table)?);
+                    self.candidates = Candidates::rows(&self.probe, columns, &table, op)?;
                     return Ok(());
                 }
                 ty = query_type(&self.probe[0], columns, table.types[0])?;
@@ -762,7 +970,10 @@ impl Predicate {
                 }
                 self.candidates = Candidates::Bound(keys);
             }
-            Candidates::Bound(_) | Candidates::Rows(_) => {
+            Candidates::Bound(_)
+            | Candidates::Rows(_)
+            | Candidates::Unequal { .. }
+            | Candidates::Ordered { .. } => {
                 return Ok(());
             }
             Candidates::List(xs, element) => {
@@ -802,7 +1013,46 @@ impl Predicate {
     pub(crate) fn eval(&self, row: &[Value], filter: bool) -> Result<Value> {
         let scalar = || coerce(self.probe[0].eval(row)?, self.ty);
         let (matched, unknown) = match &self.candidates {
-            Candidates::Query(_) => return Err("unbound IN query".into()),
+            Candidates::Query(..) => return Err("unbound IN query".into()),
+            Candidates::Ordered { types, op, extreme } => {
+                let mut probe = Vec::with_capacity(types.len());
+                for (field, &ty) in self.probe.iter().zip(types) {
+                    probe.push(coerce(field.eval(row)?, ty)?);
+                }
+                let Some(extreme) = extreme else {
+                    return Ok(Value::Bool(self.negated));
+                };
+                let order = row_order(&probe, extreme)?;
+                let matched = match op {
+                    Token::Lt => order.is_lt(),
+                    Token::LtEq => order.is_le(),
+                    Token::Gt => order.is_gt(),
+                    Token::GtEq => order.is_ge(),
+                    _ => unreachable!(),
+                };
+                (matched, false)
+            }
+            Candidates::Unequal {
+                fields,
+                has_null,
+                empty,
+            } => {
+                let mut mismatch = false;
+                let mut unknown = *has_null;
+                for (expr, field) in self.probe.iter().zip(fields) {
+                    let value = coerce(expr.eval(row)?, field.ty)?;
+                    if value == Value::Null {
+                        unknown |= !empty;
+                    } else {
+                        mismatch |= field.varied
+                            || field
+                                .first
+                                .as_ref()
+                                .is_some_and(|key| *key != GroupKey::new(&value));
+                    }
+                }
+                (mismatch, unknown)
+            }
             Candidates::Rows(keys) => return keys.eval(&self.probe, row, self.negated),
             Candidates::Bound(keys) => {
                 let probe = scalar()?;

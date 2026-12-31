@@ -159,6 +159,22 @@ fn storage_error(error: impl std::fmt::Display) -> String {
     format!("temporary database: {error}")
 }
 
+pub(super) fn database_size_names() -> Vec<String> {
+    [
+        "database_name",
+        "database_size",
+        "block_size",
+        "total_blocks",
+        "used_blocks",
+        "free_blocks",
+        "wal_size",
+        "memory_usage",
+        "memory_limit",
+    ]
+    .map(String::from)
+    .into()
+}
+
 impl Catalog {
     pub(super) fn database_size(&self) -> Result<Table, String> {
         let metadata = self
@@ -200,19 +216,7 @@ impl Catalog {
                 Type::Text,
             ],
             data: Output {
-                names: [
-                    "database_name",
-                    "database_size",
-                    "block_size",
-                    "total_blocks",
-                    "used_blocks",
-                    "free_blocks",
-                    "wal_size",
-                    "memory_usage",
-                    "memory_limit",
-                ]
-                .map(String::from)
-                .into(),
+                names: database_size_names(),
                 rows: vec![vec![
                     Value::Text(name.into()),
                     Value::Text(format!("{bytes} bytes")),

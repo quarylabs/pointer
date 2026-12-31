@@ -74,6 +74,7 @@ struct Parser {
     random: random::Connection,
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
+    row_references: Option<Vec<membership::RowReference>>,
     query_depth: u8,
     expanded_tokens: usize,
     outer_depth: u8,
@@ -253,11 +254,21 @@ impl Parser {
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
-                    if self.eat(Token::Period) {
-                        Expr::Column(Some(name), self.ident()?)
+                    let (qualifier, name) = if self.eat(Token::Period) {
+                        (Some(name), self.ident()?)
                     } else {
-                        Expr::Column(None, name)
+                        (None, name)
+                    };
+                    if let Some(refs) = &mut self.row_references {
+                        refs.push(membership::RowReference {
+                            term: 0,
+                            clause: membership::ReferenceClause::Term,
+                            qualifier: qualifier.clone(),
+                            name: name.clone(),
+                            on: None,
+                        });
                     }
+                    Expr::Column(qualifier, name)
                 }
                 t => return Err(format!("unsupported expression {t:?}")),
             }
@@ -417,6 +428,7 @@ impl Binding {
 
 #[derive(Clone)]
 enum Expr {
+    UnsupportedRow,
     Random(Arc<random::Stream>),
     SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
@@ -505,7 +517,7 @@ impl Expr {
             Self::Slot(i) => slot == Dependency::Group(Some(*i)),
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => matches!(slot, Dependency::Group(_)),
-            Self::Column(..) => false,
+            Self::Column(..) | Self::UnsupportedRow => false,
             _ => true,
         })
     }
@@ -532,7 +544,11 @@ impl Expr {
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
+            Self::Column(..)
+            | Self::UnsupportedRow
+            | Self::Slot(_)
+            | Self::Random(_)
+            | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
             | Self::Not(x)
@@ -585,6 +601,7 @@ impl Expr {
             *self = Self::Binary(l, op, r);
         }
         match self {
+            Self::UnsupportedRow => return Err("unsupported row value".into()),
             Self::SetSeed(_, seed) => {
                 seed.bind_scope(names, aliases, offset, input_width, columns)?;
                 let ty = seed.ty(columns);
@@ -726,7 +743,9 @@ impl Expr {
     }
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
-            Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
+            Self::Slash(..) | Self::Column(..) | Self::UnsupportedRow => {
+                unreachable!("unbound expression")
+            }
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
@@ -915,6 +934,7 @@ impl Expr {
                 }
             }
             Self::Slot(i) => Ok(row[*i].clone()),
+            Self::UnsupportedRow => Err("unsupported row value".into()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsTruth(x, expected, negated) => {
                 let matches = x.eval(row)?.truth()? == Some(*expected);

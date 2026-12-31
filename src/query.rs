@@ -241,6 +241,7 @@ pub(super) struct Query {
     ctes: Box<[cte::Cte]>,
     inputs: Box<[membership::Input]>,
     anchor_inputs: usize,
+    references: Vec<membership::RowReference>,
     membership: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
@@ -1343,7 +1344,10 @@ impl Parser {
         let start = self.inputs.len();
         let mut anchor_inputs = 0;
         let mut terms = vec![];
+        let reference_start = self.row_references.as_ref().map_or(0, Vec::len);
         loop {
+            let first_input = self.inputs.len();
+            let first_ref = self.row_references.as_ref().map_or(0, Vec::len);
             if self.outer_depth > 0 && self.eat(Token::LParen) {
                 terms.push(Term::Grouped(Box::new(self.query(depth + 1)?)));
                 self.expect(Token::RParen)?;
@@ -1481,6 +1485,14 @@ impl Parser {
                     qualify,
                 });
             }
+            for input in &mut self.inputs[first_input..] {
+                input.term = terms.len() - 1;
+            }
+            if let Some(refs) = &mut self.row_references {
+                for reference in &mut refs[first_ref..] {
+                    reference.term = terms.len() - 1;
+                }
+            }
             if terms.len() == 1 {
                 anchor_inputs = self.inputs.len() - start;
             }
@@ -1492,6 +1504,7 @@ impl Parser {
         let mut order = vec![];
         let mut sort_exprs = vec![];
         let sort_start = self.inputs.len();
+        let sort_refs = self.row_references.as_ref().map_or(0, Vec::len);
         if self.keyword("order") {
             self.require("by")?;
             loop {
@@ -1526,6 +1539,7 @@ impl Parser {
                 input.projected = Some(items.len());
             }
         }
+        let page_refs = self.row_references.as_ref().map_or(0, Vec::len);
         let page_start = self.inputs.len();
         let mut limit = None;
         let mut offset = None;
@@ -1544,11 +1558,24 @@ impl Parser {
         if terms.len() > 1 && self.inputs.len() != page_start {
             self.bind_error = Some("Subquery in LIMIT/OFFSET not supported in set operation");
         }
+        // Sort and pagination references belong to this query, not the
+        // enclosing term (which can be collecting references for a JOIN).
+        let mut references = vec![];
+        if let Some(refs) = &mut self.row_references {
+            for reference in &mut refs[sort_refs..page_refs] {
+                reference.clause = membership::ReferenceClause::Order;
+            }
+            for reference in &mut refs[page_refs..] {
+                reference.clause = membership::ReferenceClause::Page;
+            }
+            references = refs.split_off(reference_start);
+        }
         self.query_depth = previous_depth;
         Ok(Query {
             ctes: ctes.into(),
             inputs: self.inputs.split_off(start).into(),
             anchor_inputs,
+            references,
             membership: self.outer_depth > 0,
             terms,
             order,
@@ -1692,6 +1719,8 @@ impl Parser {
                         break;
                     };
                     let right = self.source(depth)?;
+                    let first_ref = self.row_references.as_ref().map_or(0, Vec::len);
+                    let first_input = self.inputs.len();
                     let condition = if natural {
                         if kind == Join::Cross {
                             return Err("NATURAL CROSS JOIN is not supported".into());
@@ -1700,6 +1729,15 @@ impl Parser {
                     } else {
                         self.join_condition(kind)?
                     };
+                    let on = Some((sources.len(), joins.len()));
+                    if let Some(refs) = &mut self.row_references {
+                        for reference in &mut refs[first_ref..] {
+                            reference.on = on;
+                        }
+                    }
+                    for input in &mut self.inputs[first_input..] {
+                        input.on = on;
+                    }
                     joins.push((kind, right, condition));
                 }
                 sources.push(FromItem { first, joins });
@@ -2172,6 +2210,7 @@ impl Catalog {
         destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
+        q.check_row_inputs(self)?;
         if !self.schema_only && q.membership && q.guaranteed_empty() {
             let mut scope = self.clone();
             scope.schema_only = true;

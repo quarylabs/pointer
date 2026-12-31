@@ -347,6 +347,354 @@ fn row_subqueries_bind_each_field_and_check_width_before_lookup() {
 }
 
 #[test]
+fn quantified_rows_compare_lexicographically_with_nulls_last() {
+    let out = Session::default()
+        .execute_one(
+            "select row(0, null) < any(select 1, null),
+                (null, 1) < all(values (null, 2), (null, 1)),
+                (1, 2, 3) >= all(values (1, 2, 3), (0, 3, 4)),
+                (1, null) > any(values (1, null), (1, 3)),
+                (1, 3) <= any(values (1, 3), (1, 2)),
+                (1, 3) > all(values (0, 4), (1, 4)),
+                (null, 1) < all(select 1, 2 where false),
+                (1, 2) >= any(select 1, 2 limit 0)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Bool(true),
+            Bool(false),
+            Bool(true),
+            Bool(true),
+            Bool(true),
+            Bool(false),
+            Bool(true),
+            Bool(false)
+        ]]
+    );
+}
+
+#[test]
+fn quantified_row_mismatch_overrides_unknown() {
+    let out = Session::default()
+        .execute_one(
+            "select (x,y) <> any(values (1,null::int),(1,2)),
+                (x,y) = all(values (1,null::int),(1,2)),
+                (x,y) = any(values (1,null::int),(1,2)),
+                (x,y) <> all(values (1,null::int),(1,2)),
+                (x,y) != any(select 1,2 where false)
+         from (values (1,2),(null,3),(2,null)) t(x,y)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Null, Null, Bool(true), Bool(false), Bool(false)],
+            vec![Bool(true), Bool(false), Null, Null, Bool(false)],
+            vec![
+                Bool(true),
+                Bool(false),
+                Bool(false),
+                Bool(true),
+                Bool(false)
+            ],
+        ]
+    );
+}
+
+#[test]
+fn unequal_rows_ignore_variation_in_null_probe_fields() {
+    let out = Session::default()
+        .execute_one(
+            "select (1,2) <> any(values (1,2),(1,3)),
+                (1,null) <> any(values (1,2),(1,3)),
+                (null,2) = all(values (1,2),(1,3)),
+                (null,2) = all(select 1,3 where false)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Null, Bool(false), Bool(true)]]);
+}
+
+#[test]
+fn quantified_rows_check_types_and_arity_before_lookup() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select (1::int, 2::int) <> any(select 1::bigint, 3::bigint),
+                ('01', 2) = any(select 1, 2)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true); 2]]
+    );
+    for sql in [
+        "select (1,2) > any(select 1 where false)",
+        "select (1,2) = all(select 1,2,3)",
+        "select ('1',2) <> any(select 1,2)",
+        "select (1,2) < all(select '1'::varchar,2)",
+        "select (1,2) <> any(select x,2) from (values (1)) t(x)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn correlated_row_inputs_fail_before_prepared_statement_registration() {
+    let mut db = Session::default();
+    db.execute("create table outer_t(i int); create table rhs(x int,y int)")
+        .unwrap();
+    for sql in [
+        "select i, (1,10) <> any(select x,y from (values (1,null::int),(2,20)) t(x,y) where x=i) from (values (1),(2),(3)) outer_t(i) order by i",
+        "select row(a,b) <> any(select s from (values (1,row(1,null::int))) rhs(k,s) where k=lhs.a) from (values (1,1)) lhs(a,b)",
+        "select (1,2) in (select x,y from rhs where x=i) from outer_t",
+        "select (1,2) not in (select x,o.i from rhs) from outer_t o",
+        "select (1,2) < all(select x,y from rhs where x=o.i) from outer_t o",
+        "select (1,2) = any(select a.suggestion_start,2) from sql_auto_complete('sel') a",
+        "select (1,2) in (select suggestion_start,o.i from sql_auto_complete('sel')) from outer_t o",
+    ] {
+        for statement in [sql.to_owned(), format!("prepare p as {sql}")] {
+            assert_eq!(
+                db.execute_one(&statement).unwrap_err(),
+                "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+            );
+        }
+        assert_eq!(
+            db.execute_one("execute p").unwrap_err(),
+            "unknown prepared statement"
+        );
+    }
+}
+
+#[test]
+fn later_union_outputs_shadow_outer_sort_names() {
+    let mut db = Session::default();
+    for branch in [
+        "select 3 as z,4",
+        "select z,4 from (values(3)) t(z)",
+        "(select 3 as a,4 union all select 5 as z,6)",
+    ] {
+        let sql = format!(
+            "select (1,2) in (select 1 as x,2 union all {branch} order by z) from (values(0)) o(z)"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Bool(true)]]);
+        db.execute_one(&format!("prepare p as {sql}")).unwrap();
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [vec![Bool(true)]]
+        );
+    }
+}
+
+#[test]
+fn generated_sort_labels_do_not_hide_outer_columns() {
+    let mut db = Session::default();
+    let sql = "select (1,2) in (select 1 as expr0,2 order by expr0 + 1) from (values(1)) o(expr0)";
+    db.execute_one(&format!("prepare p as {sql}")).unwrap();
+    for key in ["expr0", "expr0 + 1"] {
+        let sql = format!("select (1,2) in (select 1,2 order by {key}) from (values(1)) o(expr0)");
+        for statement in [format!("prepare p as {sql}"), sql] {
+            assert_eq!(
+                db.execute_one(&statement).unwrap_err(),
+                "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+            );
+        }
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [vec![Bool(true)]]
+        );
+    }
+}
+
+#[test]
+fn nested_sort_and_page_correlations_fail_before_registration() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 42").unwrap();
+    for clause in ["order by o.i", "order by i", "limit o.i", "offset o.i"] {
+        let sql = format!("select (1,2) in (select (select 1 {clause}),2) from (values(1)) o(i)");
+        let expected = if clause.starts_with("order") {
+            "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+        } else {
+            "Binder Error: Correlated columns not supported in LIMIT/OFFSET"
+        };
+        for statement in [format!("prepare p as {sql}"), sql] {
+            assert_eq!(db.execute_one(&statement).unwrap_err(), expected);
+        }
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    }
+}
+
+#[test]
+fn scalar_sort_keys_do_not_leak_into_join_scope() {
+    let mut db = Session::default();
+    let sql = "select (1,2) in (
+        select x,2 from (values(1)) l(x)
+        join (values(1)) r(y) on x=(select 1 as z order by z)
+        cross join (values(1)) s(z)
+    ) from (values(0)) o(z)";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Bool(true)]]);
+    db.execute_one(&format!("prepare p as {sql}")).unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![Bool(true)]]
+    );
+}
+
+#[test]
+fn qualified_join_reference_survives_an_unknown_sibling_schema() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 42").unwrap();
+    for source in ["pragma_database_size()", "read_csv('missing.csv')"] {
+        let sql = format!(
+            "prepare p as select x from (values(1)) l(x) semi join {source} d on (1,2) in (select l.x,2)"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+        );
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    }
+}
+
+#[test]
+fn row_correlation_uses_join_predicate_scope() {
+    let mut db = Session::default();
+    for (kind, expected) in [("semi", true), ("anti", false)] {
+        let join = format!("(values(1)) l(x) {kind} join (values(1)) r(y)");
+        let sql = format!("select (1,2) in (select x,2 from {join} on x=y) from (values(0)) o(y)");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Bool(expected)]]);
+        db.execute_one(&format!("prepare p as {sql}")).unwrap();
+        let invalid = format!("select x from {join} on (1,2) in (select r.y,2)");
+        for statement in [invalid.clone(), format!("prepare p as {invalid}")] {
+            assert_eq!(
+                db.execute_one(&statement).unwrap_err(),
+                "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+            );
+        }
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [vec![Bool(expected)]]
+        );
+    }
+}
+
+#[test]
+fn row_cte_wildcards_follow_join_visibility() {
+    let mut db = Session::default();
+    for (projection, join, condition, name) in [
+        ("*", "join", "using(x)", "expr1"),
+        ("a.*, b.*", "join", "using(x)", "expr2"),
+        ("*", "semi join", "using(x)", "expr1"),
+        ("*", "natural join", "", "expr1"),
+    ] {
+        let sql = format!(
+            "select (1,2) in (with rhs as (
+            select {projection},2 from (values(1)) a(x) {join} (values(1)) b(x) {condition}
+        ) select 1,{name} from rhs) from (values(3)) o({name})"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Bool(true)]]);
+        db.execute_one(&format!("prepare p as {sql}")).unwrap();
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [vec![Bool(true)]]
+        );
+    }
+}
+
+#[test]
+fn row_comparison_resolves_ctes_before_stored_tables() {
+    let mut db = Session::default();
+    db.execute_one("create table rhs(z int)").unwrap();
+    assert_eq!(db.execute_one("with rhs as (select 1 as i) select (1,2) = any(select i,2 from rhs) from (values(1)) o(i)").unwrap().rows, [vec![Bool(true)]]);
+    for sql in [
+        "select (1,2) = any(with rhs as (select 1 as i) select i,2 from rhs) from (values(1)) o(i)",
+        "select (1,2) in (with rhs(i) as (values(1)) select i,2 from rhs) from (values(1)) o(i)",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Bool(true)]]);
+        db.execute_one(&format!("prepare p as {sql}")).unwrap();
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [vec![Bool(true)]]
+        );
+    }
+    assert_eq!(db.execute_one("prepare p as select (1,2) in (with rhs as (select 1 as i) select z,2 from rhs) from (values(1)) o(z)").unwrap_err(),
+        "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported");
+}
+
+#[test]
+fn declared_csv_columns_bind_without_reading_the_file_at_prepare() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 42").unwrap();
+    let csv = "read_csv('missing.csv',columns={'i':'INTEGER'})";
+    for sql in [
+        format!("select (1,2) in (select c.i,2) from {csv} c"),
+        format!("select (1,2) = any(select i,o.j from {csv}) from (values(1)) o(j)"),
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("prepare p as {sql}")).unwrap_err(),
+            "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+        );
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    }
+    db.execute_one(&format!(
+        "prepare p as select (1,2) in (select i,2 from {csv}) from (values(1)) o(i)"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn nested_row_correlation_cannot_replace_a_prepared_statement() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 42").unwrap();
+    for sql in [
+        "select (select (1,2) = any(select t.i,2) from (values(1)) t(i))",
+        "select exists(select (1,2) in (select t.i,2) from (values(1)) t(i))",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("prepare p as {sql}")).unwrap_err(),
+            "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+        );
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    }
+    db.execute_one("prepare p as select (select (1,2) = any(select 1,2))")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![Bool(true)]]
+    );
+}
+
+#[test]
+fn unsupported_tuple_cannot_replace_a_prepared_statement() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 42").unwrap();
+    for sql in [
+        "prepare p as select (1,2) = any(select row(1,2))",
+        "prepare p as select (1,2) in (select s from (values ((1,2))) t(s))",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap_err(), "unsupported row value");
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    }
+}
+
+#[test]
+fn prepare_row_inputs_respects_local_names_and_defers_parameters() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int, j int); insert into t values (1,2);
+        prepare p as select (i,j) = any(select i,j from t where i=$1),
+            (i,j) in (select a.i,a.j from (values (1,2)) a(i,j)),
+            (i,j) > all(select i,j from (select 0 as i, 3 as j) s)
+        from t a",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p(1)").unwrap().rows,
+        [vec![Bool(true); 3]]
+    );
+}
+
+#[test]
 fn mutation_subqueries_see_the_statement_snapshot() {
     let mut db = Session::default();
     db.execute(
