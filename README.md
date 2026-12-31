@@ -46,8 +46,13 @@ work). The count defaults to one. OFFSET accepts an optional ROW or ROWS.
 
 WITH definitions are local to their query and can reference earlier definitions.
 They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
-… WITH. Only referenced definitions run; both MATERIALIZED and NOT MATERIALIZED
-use the same materializing executor.
+… WITH. Only referenced query definitions run; both MATERIALIZED and NOT
+MATERIALIZED use the same materializing executor.
+
+Top-level nonrecursive WITH queries also accept DELETE bodies. They run once in
+definition order even if unused. RETURNING exposes the deleted rows; without it,
+the CTE contains one Count row. Later definitions and the outer query see the
+deletions, but an error anywhere in the statement publishes none of them.
 
 WITH RECURSIVE supports one anchor and one recursive member joined by UNION ALL.
 Each iteration reads the preceding iteration's rows and casts its output to the

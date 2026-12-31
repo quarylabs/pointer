@@ -201,6 +201,7 @@ pub(super) enum Statement {
     ),
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
+    DeleteQuery(Query),
 }
 enum Destination<'a> {
     Read,
@@ -1316,10 +1317,10 @@ impl Parser {
                 std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("delete") {
-            self.require("from")?;
+            let delete = self.delete_clause(false)?;
             Ok(Statement::Mutate(
-                self.ident()?,
-                Mutation::Delete(self.filter()?, self.returning()?),
+                delete.target,
+                Mutation::Delete(delete.filter, delete.returning),
                 std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("alter") {
@@ -1340,7 +1341,12 @@ impl Parser {
                 vec![],
             ))
         } else {
-            Ok(Statement::Read(self.top_level_query(0)?))
+            let q = self.top_level_query(0)?;
+            Ok(if q.has_delete() {
+                Statement::DeleteQuery(q)
+            } else {
+                Statement::Read(q)
+            })
         }
     }
     fn filter(&mut self) -> Result<Option<Expr>> {
@@ -2072,6 +2078,11 @@ impl Catalog {
                     **slot = Some(batch);
                     return Ok(output);
                 }
+                Statement::DeleteQuery(q) if q.can_stage_delete(&batch) => {
+                    let output = self.pending_delete_query(q, &mut batch)?;
+                    **slot = Some(batch);
+                    return Ok(output);
+                }
                 _ => batch.flush(self)?,
             }
         }
@@ -2092,6 +2103,7 @@ impl Catalog {
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
+            Statement::DeleteQuery(q) => return self.delete_query(q),
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, mode) => {
                 let mut result = Output {
@@ -2237,7 +2249,7 @@ impl Catalog {
             return scope.scoped_query(q, catalog, destination, outer_aliases);
         }
         if !q.ctes.is_empty() {
-            return self.with_scope(&mut q, catalog)?.scoped_query(
+            return self.with_scope(&mut q, catalog, None)?.scoped_query(
                 q,
                 catalog,
                 destination,
