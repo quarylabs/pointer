@@ -204,6 +204,7 @@ pub(super) enum Statement {
 enum Destination<'a> {
     Read,
     Insert,
+    BatchInsert(&'a mut bool),
     Exists {
         keys: Vec<&'a SortKey>,
         needs_order: bool,
@@ -2085,16 +2086,19 @@ impl Catalog {
                 {
                     return Ok(output);
                 }
-                let batch_insert = returning.is_empty()
-                    && conflict.is_none()
-                    && self.threads.count() > 1
-                    && q.supports_batch_insert();
-                let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
+                let mut opens_append = false;
+                let destination =
+                    if returning.is_empty() && conflict.is_none() && self.threads.count() > 1 {
+                        Destination::BatchInsert(&mut opens_append)
+                    } else {
+                        Destination::Insert
+                    };
+                let data = self.scoped_query(q, self, destination, None)?.data;
+                opens_append |= !data.rows.is_empty();
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
-                let opens_append = batch_insert || !data.rows.is_empty();
                 let mutation::PreparedInsert {
                     rows,
                     updates,
@@ -2162,8 +2166,12 @@ impl Catalog {
                 outer_aliases,
             );
         }
-        let inserting = matches!(destination, Destination::Insert);
-        let (required, needs_order) = match destination {
+        let inserting = matches!(
+            destination,
+            Destination::Insert | Destination::BatchInsert(_)
+        );
+        let (required, needs_order, batch_insert) = match destination {
+            Destination::BatchInsert(opens_append) => (None, false, Some(opens_append)),
             Destination::Exists {
                 mut keys,
                 needs_order,
@@ -2174,9 +2182,9 @@ impl Catalog {
                 if needs_order {
                     keys.extend(&q.order);
                 }
-                (Some(keys), needs_order && q.order.is_empty())
+                (Some(keys), needs_order && q.order.is_empty(), None)
             }
-            _ => (None, false),
+            _ => (None, false, None),
         };
         let mut deferred = HashMap::<usize, Vec<_>>::new();
         for mut input in std::mem::take(&mut q.inputs) {
@@ -2221,6 +2229,9 @@ impl Catalog {
             .take()
             .map(|n| n.count(usize::MAX, self.schema_only))
             .transpose()?;
+        if let Some(opens_append) = batch_insert {
+            *opens_append = limit == Some(0) || q.supports_batch_insert();
+        }
         let offset = q
             .offset
             .take()
