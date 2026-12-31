@@ -22,6 +22,10 @@ pub(super) struct Lookups {
 }
 
 impl Lookups {
+    pub(super) fn is_empty(&self) -> bool {
+        self.variables.is_empty() && self.division.is_none()
+    }
+
     pub(super) fn bind_division(&self, mode: impl FnOnce() -> DivisionMode) {
         if let Some(slot) = &self.division {
             slot.get_or_init(|| {
@@ -273,10 +277,19 @@ impl Session {
                 }
             }
             Action::NullOrder(order) => self.default_null_order = order,
-            Action::Statement(stmt) => {
+            Action::Statement(mut stmt) => {
+                if let Statement::Create(.., generated) = &mut stmt
+                    && !generated.is_empty()
+                {
+                    let integer = matches!(self.division_mode(), DivisionMode::Integer);
+                    for definition in generated {
+                        definition.integer_division.get_or_insert(integer);
+                    }
+                }
+                let random = self.random.clone();
                 return self
                     .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
+                        catalog.run(stmt, pending, &random)
                     });
             }
             Action::Reset(name) => {

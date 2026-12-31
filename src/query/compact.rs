@@ -80,9 +80,11 @@ impl Catalog {
             || !from.joins.is_empty()
             || !from.first.columns.is_empty()
             || source.batch.is_some()
+            || !source.generated.is_empty()
             || rows.is_empty()
             || rows.len() > MAX_PRODUCT_ROWS
             || dest.batch.is_some()
+            || !dest.generated.is_empty()
             || !dest.constraints.is_empty()
             || !dest.dense()
             || !dest.table.types.contains(&Type::Text)

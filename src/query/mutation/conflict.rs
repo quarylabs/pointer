@@ -71,7 +71,7 @@ impl Parser {
 impl StoredTable {
     pub(super) fn upsert(
         &self,
-        name: &str,
+        mut bindings: Vec<crate::Binding>,
         clause: ConflictClause,
         rows: Vec<Row>,
         mut projection: Projection,
@@ -91,16 +91,20 @@ impl StoredTable {
         let mut assignments = vec![];
         let mut filter = None;
         if let Some(update) = clause.update {
-            let mut bindings = self.bindings(name);
             let width = bindings.len();
-            bindings.extend(self.bindings("excluded").into_iter().map(|mut b| {
-                b.visible = None;
-                b.offset(width)
-            }));
+            bindings.extend(
+                self.bindings("excluded")
+                    .into_iter()
+                    .filter(|b| !self.generated.contains(b.slot))
+                    .map(|mut b| {
+                        b.visible = None;
+                        b.offset(width)
+                    }),
+            );
             let columns = self.table.types.repeat(2);
             let bind = |expr: &mut Expr| expr.bind(&bindings, &columns);
             for (col, expr) in update.assignments {
-                let slot = self.slot(&col)?;
+                let slot = self.update_slot(&col)?;
                 if assignments.iter().any(|(i, _)| *i == slot) {
                     return Err(format!("duplicate assignment to {col}"));
                 }
@@ -158,6 +162,12 @@ impl StoredTable {
                 updates.insert(i, updated);
             }
         }
+        self.generated.validate(
+            &bindings,
+            &self.table.types,
+            updates.values(),
+            Some(&assignments),
+        )?;
         // Validate all keys (including non-target keys) before publishing any writes.
         let result = stored
             .iter()

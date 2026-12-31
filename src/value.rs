@@ -184,6 +184,15 @@ impl Value {
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
+        if t == Type::Bool
+            && let Self::Text(s) = &self
+        {
+            return Ok(Self::Bool(match s.to_ascii_lowercase().as_str() {
+                "true" | "t" | "yes" | "y" | "on" | "1" => true,
+                "false" | "f" | "no" | "n" | "off" | "0" => false,
+                _ => return Err("invalid boolean cast".into()),
+            }));
+        }
         if t.integer() {
             if let Some(n) = self.integer() {
                 return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());

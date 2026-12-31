@@ -20,6 +20,7 @@ struct Schema {
     types: Vec<Type>,
     defaults: Vec<(Value, Option<String>)>,
     constraints: Vec<super::constraint::Definition>,
+    generated: Vec<super::generated::Definition>,
     count: usize,
 }
 
@@ -217,6 +218,7 @@ impl Catalog {
                     .cloned()
                     .zip(stored.default_sql.iter().cloned())
                     .collect(),
+                generated: stored.generated.definitions(),
                 count: rows.len(),
             };
             rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
@@ -323,6 +325,7 @@ impl Snapshot {
                 types,
                 defaults,
                 constraints,
+                generated,
                 count,
             }: Schema = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
             let rows = read_rows(&mut reader, count, types.len())?;
@@ -331,6 +334,7 @@ impl Snapshot {
                 data: Output { names, rows },
             };
             let mut stored = StoredTable::new(display_name, table, defaults);
+            stored.bind_generated(generated).map_err(storage_error)?;
             let batch: Option<super::compact::Batch> =
                 rmp_serde::from_read(&mut reader).map_err(storage_error)?;
             if let Some(batch) = batch {

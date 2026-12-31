@@ -73,6 +73,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    generated_refs: Option<Vec<usize>>,
     random: random::Connection,
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
@@ -233,6 +234,9 @@ impl Parser {
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
+                    if let Some(refs) = &mut self.generated_refs {
+                        refs.push(self.tokens.len());
+                    }
                     if self.eat(Token::Period) {
                         Expr::Column(Some(name), self.ident()?)
                     } else {
@@ -318,6 +322,7 @@ struct Binding {
     table: Option<String>,
     name: String,
     slot: usize,
+    generated: Option<Arc<query::generated::Reference>>,
     // USING keeps the qualified slot, but redirects or hides the bare name and *.
     visible: Option<usize>,
 }
@@ -329,6 +334,7 @@ impl Binding {
             name,
             slot,
             visible: Some(slot),
+            generated: None,
         }
     }
 
@@ -571,7 +577,8 @@ impl Expr {
             }
             Self::Column(qualifier, name) => {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
-                    i
+                    *self = Binding::expression(names, i, offset, columns)?;
+                    return Ok(());
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
                     let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
                     let alias = matches

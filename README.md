@@ -185,6 +185,16 @@ with the number of rows stored (zero for an empty result). With CREATE TABLE
 IF NOT EXISTS ... AS, an existing table skips execution after binding and
 returns the Count column with no rows. Plain column definitions emit no rows.
 
+CREATE TABLE supports virtual columns, e.g. `CREATE TABLE t(x INT, total
+AS (x * qty), qty INT)`. INSERT takes only the ordinary columns, so
+`INSERT INTO t VALUES (3, 4) RETURNING *` returns `3, 12, 4`. A declared
+type before AS casts the result. GENERATED ALWAYS before AS and VIRTUAL
+after the expression are optional. Expressions can reference later columns
+and other generated columns, but not cycles or subqueries. Writes validate
+the result; reads evaluate only referenced expressions and their dependencies.
+Each reference gets its own random stream. Generated columns cannot be assigned
+or used as keys. DROP COLUMN CASCADE removes dependent generated columns.
+
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,
 default and extra in declaration order. Use a parenthesized inspection as a
