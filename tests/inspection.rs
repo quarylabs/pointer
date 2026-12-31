@@ -6,6 +6,17 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
+fn described_defaults_preserve_integer_casts_before_folding() {
+    let mut db = Session::default();
+    db.execute_one("create table a(i bigint default 2147483647::bigint + 1)")
+        .unwrap();
+    let default = &db.execute_one("describe a").unwrap().rows[0][4];
+    assert_eq!(*default, text("(CAST(2147483647 AS BIGINT) + 1)"));
+    db.execute_one(&format!("create table b(i bigint default {default})"))
+        .unwrap();
+}
+
+#[test]
 fn restart_preserves_committed_spelling_and_default_expressions() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(
@@ -233,6 +244,18 @@ fn defaults_remain_valid_expressions() {
     assert_eq!(
         db.execute_one("select n,b from dst").unwrap().rows,
         [vec![Value::Int(1), Value::Bool(true)]]
+    );
+}
+
+#[test]
+fn describes_setting_defaults_without_folding_them() {
+    let mut db = Session::default();
+    db.execute_one("create table t(a int default current_setting('threads'), b bool default current_setting('preserve_insertion_order'))").unwrap();
+    let rows = db.execute_one("describe t").unwrap().rows;
+    assert_eq!(rows[0][4], text("current_setting('threads')"));
+    assert_eq!(
+        rows[1][4],
+        text("current_setting('preserve_insertion_order')")
     );
 }
 

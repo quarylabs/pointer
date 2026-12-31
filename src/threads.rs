@@ -1,15 +1,54 @@
 use super::{Expr, Result, Row, Value};
 use std::{sync::Mutex, thread};
 
-pub(super) fn check_name(name: &str) -> Result<()> {
-    if name.eq_ignore_ascii_case("threads") || name.eq_ignore_ascii_case("worker_threads") {
-        Ok(())
-    } else {
-        Err(format!("unsupported setting {name}"))
+#[derive(Clone, Copy)]
+pub(super) enum Setting {
+    Threads,
+    PreserveInsertionOrder,
+}
+
+impl Setting {
+    pub(super) fn parse(name: &str) -> Result<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "threads" | "worker_threads" => Ok(Self::Threads),
+            "preserve_insertion_order" => Ok(Self::PreserveInsertionOrder),
+            _ => Err(format!("unsupported setting {name}")),
+        }
+    }
+}
+
+pub(super) struct Snapshot {
+    pub threads: i32,
+    pub preserve_insertion_order: bool,
+}
+
+pub(super) fn boolean(value: Expr) -> Result<bool> {
+    let value = match value {
+        Expr::Column(None, name) => Value::Text(name),
+        mut expr => expr.eval_constant()?,
+    };
+    match value {
+        Value::Bool(b) => Ok(b),
+        Value::TinyInt(n) => Ok(n != 0),
+        Value::SmallInt(n) => Ok(n != 0),
+        Value::Int(n) => Ok(n != 0),
+        Value::BigInt(n) => Ok(n != 0),
+        Value::HugeInt(n) => Ok(n != 0),
+        Value::Float(n) => Ok(n != 0.0),
+        Value::Real(n) => Ok(n != 0.0),
+        Value::Text(s) => match s.to_ascii_lowercase().as_str() {
+            "true" | "t" | "yes" | "y" | "on" | "1" => Ok(true),
+            "false" | "f" | "no" | "n" | "off" | "0" => Ok(false),
+            _ => Err("expected boolean for preserve_insertion_order".into()),
+        },
+        Value::Null | Value::TextList(_) => {
+            Err("preserve_insertion_order requires a boolean".into())
+        }
     }
 }
 
 const MAX_THREADS: i32 = 64;
+pub(super) const PARALLEL_ROW_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct Threads {
     default: i32,
@@ -18,6 +57,7 @@ pub(super) struct Threads {
 
 struct State {
     limit: i32,
+    preserve_insertion_order: bool,
     helpers: usize,
 }
 
@@ -29,6 +69,7 @@ impl Default for Threads {
             default,
             state: Mutex::new(State {
                 limit: default,
+                preserve_insertion_order: true,
                 helpers: 0,
             }),
         }
@@ -45,10 +86,12 @@ impl Threads {
     ) -> Result<()> {
         const GRAIN: usize = 16_384;
         let partitions = rows.len() / GRAIN;
-        // Both range and projection allocate a buffer per row. On large scans,
-        // allocator contention across helpers can dominate the query's CPU time.
-        const PARALLEL_ROW_BYTES: usize = 8 * 1024 * 1024;
-        if partitions < 2 || std::mem::size_of_val(rows) > PARALLEL_ROW_BYTES {
+        // Count at least one value per row, not just the Vec headers. Large
+        // scans spread across helpers can fragment the allocator's arenas.
+        let bytes = rows
+            .len()
+            .saturating_mul(size_of::<Row>() + size_of::<Value>());
+        if partitions < 2 || bytes > PARALLEL_ROW_BYTES {
             return work(0, rows);
         }
         let reservation = {
@@ -89,14 +132,21 @@ impl Threads {
         })
     }
 
-    pub(super) fn count(&self) -> i32 {
-        self.state.lock().unwrap().limit
+    pub(super) fn snapshot(&self, session_order: Option<bool>) -> Snapshot {
+        let state = self.state.lock().unwrap();
+        Snapshot {
+            threads: state.limit,
+            preserve_insertion_order: session_order.unwrap_or(state.preserve_insertion_order),
+        }
+    }
+
+    pub(super) fn set_order(&self, order: Option<bool>) {
+        self.state.lock().unwrap().preserve_insertion_order = order.unwrap_or(true);
     }
 
     pub(super) fn set(&self, value: Option<Expr>) -> Result<()> {
         let n = match value.map(|mut x| x.eval_constant()).transpose()? {
             None => self.default,
-            Some(Value::Int(n)) => n,
             Some(Value::Text(s)) => s
                 .trim()
                 .parse()
@@ -104,7 +154,9 @@ impl Threads {
             Some(Value::Null) => {
                 return Err("Invalid Input Error: threads must be a positive integer".into());
             }
-            _ => return Err("expected integer thread count".into()),
+            Some(value) => value
+                .implicit_int()
+                .ok_or("expected integer thread count")?,
         };
         if n < 1 {
             return Err("Syntax Error: Must have at least 1 thread!".into());
@@ -139,14 +191,16 @@ mod tests {
         let threads = Threads::default();
         threads.set(Some(Expr::Literal(Value::Int(16)))).unwrap();
         let caller = thread::current().id();
-        let mut rows = vec![vec![]; 1_000_000];
-        threads
-            .for_rows(&mut rows, |offset, chunk| {
-                assert_eq!(thread::current().id(), caller);
-                assert_eq!((offset, chunk.len()), (0, 1_000_000));
-                Ok(())
-            })
-            .unwrap();
+        for rows_len in [200_000, 1_000_000] {
+            let mut rows = vec![vec![]; rows_len];
+            threads
+                .for_rows(&mut rows, |offset, chunk| {
+                    assert_eq!(thread::current().id(), caller);
+                    assert_eq!((offset, chunk.len()), (0, rows_len));
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 
     #[test]
