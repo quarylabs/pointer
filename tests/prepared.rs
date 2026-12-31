@@ -1748,3 +1748,23 @@ fn prepared_division_metadata_keeps_prepare_time_mode() {
         );
     }
 }
+
+#[test]
+fn volatile_weighted_average_displays_only_source_arguments() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select weighted_avg(random()+?::int,1), ?::int")
+        .unwrap();
+    let sql = "SELECT weighted_avg((random() + CAST($1 AS INTEGER)), 1), CAST($2 AS INTEGER)";
+    for view in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("select statement from {view}"))
+                .unwrap()
+                .rows,
+            [vec![Text(sql.into())]]
+        );
+    }
+    db.execute_one(&format!("prepare q as {sql}")).unwrap();
+}

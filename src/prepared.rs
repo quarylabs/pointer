@@ -9,12 +9,17 @@ use std::{
 pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
-pub(super) struct Parameters {
+pub(super) struct DisplayTokens {
     occurrences: Vec<String>,
-    display_words: Vec<(usize, &'static str)>,
-    display_starts: Vec<(usize, &'static str)>,
+    words: Vec<(usize, &'static str)>,
+    starts: Vec<(usize, &'static str)>,
     binary_ends: Vec<usize>,
     cast_types: Vec<(usize, Type)>,
+}
+
+#[derive(Default)]
+pub(super) struct Parameters {
+    pub(super) display: DisplayTokens,
     pub(super) omitted_alias: std::ops::Range<usize>,
     pub(super) insert_source: Option<(usize, usize)>,
     pub(super) returning_lookup_start: usize,
@@ -274,25 +279,25 @@ impl Template {
 impl Parser {
     pub(super) fn display_word(&mut self, text: &'static str) {
         if let Some(params) = &mut self.parameters {
-            params.display_words.push((self.tokens.len(), text));
+            params.display.words.push((self.tokens.len(), text));
         }
     }
 
     pub(super) fn display_binary(&mut self, start: usize) {
         if let Some(params) = &mut self.parameters {
-            params.display_starts.push((start, "("));
-            params.binary_ends.push(self.tokens.len());
+            params.display.starts.push((start, "("));
+            params.display.binary_ends.push(self.tokens.len());
         }
     }
 
     pub(super) fn display_parenthesized(&mut self, start: usize) {
         // The original parentheses already group this binary expression.
         if let Some(params) = &mut self.parameters
-            && params.display_starts.last() == Some(&(start, "("))
-            && params.binary_ends.last() == Some(&self.tokens.len())
+            && params.display.starts.last() == Some(&(start, "("))
+            && params.display.binary_ends.last() == Some(&self.tokens.len())
         {
-            params.display_starts.pop();
-            params.binary_ends.pop();
+            params.display.starts.pop();
+            params.display.binary_ends.pop();
         }
     }
 
@@ -300,9 +305,9 @@ impl Parser {
         let ty = self.ty()?;
         if let Some(params) = &mut self.parameters {
             if let Some(start) = postfix_start {
-                params.display_starts.push((start, "CAST("));
+                params.display.starts.push((start, "CAST("));
             }
-            params.cast_types.push((self.tokens.len(), ty));
+            params.display.cast_types.push((self.tokens.len(), ty));
         }
         Ok(ty)
     }
@@ -338,7 +343,7 @@ impl Parser {
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
-        params.occurrences.push(name.clone());
+        params.display.occurrences.push(name.clone());
         Ok(Expr::Parameter(
             params.slots.entry(name).or_default().clone(),
         ))
@@ -692,6 +697,8 @@ fn render(template: &Template, mut params: Parameters) -> String {
     let tokens = &template.tokens;
     use std::fmt::Write;
     const CALLS: &[&str] = &[
+        "weighted_avg",
+        "random",
         "abs",
         "getvariable",
         "current_setting",
@@ -739,12 +746,12 @@ fn render(template: &Template, mut params: Parameters) -> String {
     let insert_source = params.insert_source.filter(|&(start, _)| {
         matches!(&tokens[tokens.len()-start], Token::Word(w) if w.value.eq_ignore_ascii_case("values"))
     });
-    let mut words = params.display_words.into_iter().peekable();
-    let mut names = params.occurrences.into_iter();
+    let mut words = params.display.words.into_iter().peekable();
+    let mut names = params.display.occurrences.into_iter();
     // For equal starts, pop outer expressions first (they finished last).
-    params.display_starts.sort_by_key(|&(start, _)| start);
-    let mut binary_ends = params.binary_ends.into_iter().peekable();
-    let mut cast_types = params.cast_types.into_iter().peekable();
+    params.display.starts.sort_by_key(|&(start, _)| start);
+    let mut binary_ends = params.display.binary_ends.into_iter().peekable();
+    let mut cast_types = params.display.cast_types.into_iter().peekable();
     let mut sql = String::new();
     let mut space = false;
     for (i, token) in tokens.iter().enumerate() {
@@ -767,7 +774,8 @@ fn render(template: &Template, mut params: Parameters) -> String {
             sql.push('(');
         }
         while let Some((_, text)) = params
-            .display_starts
+            .display
+            .starts
             .pop_if(|(start, _)| *start == remaining)
         {
             sql.push_str(text);
