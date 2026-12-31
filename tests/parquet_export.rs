@@ -104,6 +104,18 @@ fn rejecting_non_queries_does_not_abort_pending_writes() {
 }
 
 #[test]
+fn export_binds_division_and_variables_with_session_settings() {
+    let mut db = Session::default();
+    db.execute_one("set variable n = 7").unwrap();
+    let sql = "select getvariable('n') / 2 as i";
+    assert!(db.export_parquet(sql, Vec::new()).is_err());
+    db.execute_one("set integer_division = true").unwrap();
+    let file = export(&mut db, sql);
+    let row = file.get_row_iter(None).unwrap().next().unwrap().unwrap();
+    assert_eq!(row.into_columns(), [("i".into(), Field::Int(3))]);
+}
+
+#[test]
 fn reports_sink_failure_on_close() {
     struct Sink;
     impl Write for Sink {

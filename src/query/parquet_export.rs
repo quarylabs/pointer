@@ -16,8 +16,9 @@ impl Session {
     /// Write one query's single nullable INTEGER column as Snappy Parquet.
     /// Supply a fresh sink and discard its contents on error. SQL never selects the sink.
     pub fn export_parquet(&mut self, sql: &str, sink: impl Write + Send) -> Result<()> {
+        let command = self.single_command(sql)?;
         let Command::Sql(Action::Statement(Statement::Read(query)), threads, order, lookups) =
-            self.single_command(sql)?
+            self.bind_command(command)?
         else {
             return Err("expected a query".into());
         };
