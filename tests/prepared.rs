@@ -10,6 +10,14 @@ fn prepared_insert_binds_subqueries_in_the_source_cte_scope() {
     )
     .unwrap();
     assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(42)]]);
+    db.execute(
+        "create table flags(b bool);
+         prepare q as insert into flags with a as
+             (select 1::double in (values (1), (?) union all select true) as b)
+             select b from a returning b",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute q(2)").unwrap().rows, [[Bool(true)]]);
 }
 
 #[test]

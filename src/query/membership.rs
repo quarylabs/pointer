@@ -309,17 +309,9 @@ impl Input {
     }
 
     pub(crate) fn materialize(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
-        self.resolve(scope, catalog, false)
-    }
-
-    pub(super) fn bind_schema(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
         // A sibling UNION branch must not determine an unresolved input's
         // comparison type. Still bind every branch and validate its width.
-        let unresolved = self.query.untyped_input();
-        self.resolve(scope, catalog, unresolved)
-    }
-
-    fn resolve(self, scope: &Catalog, catalog: &Catalog, unresolved: bool) -> Result<()> {
+        let unresolved = scope.schema_only && self.query.untyped_input();
         let signature = match self.target {
             Target::Scalar(_) => self.query.scalar_input(),
             _ => None,

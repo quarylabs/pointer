@@ -289,7 +289,7 @@ impl Query {
             &local
         };
         for input in std::mem::take(&mut self.inputs) {
-            input.bind_schema(scope, &schema)?;
+            input.materialize(scope, &schema)?;
         }
         let signature = self.insert_parameter_types(slots);
         scope.scoped_query(self, &schema, Destination::Read, None)?;
