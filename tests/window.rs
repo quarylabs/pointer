@@ -31,6 +31,28 @@ fn row_number_arithmetic_widens_in_qualify_and_outer_queries() {
 }
 
 #[test]
+fn input_order_breaks_ties_without_splitting_computed_peers() {
+    let out = Session::default()
+        .execute_one(
+            "select i,
+                row_number() over (partition by p order by i%6),
+                rank() over (partition by p order by i%6),
+                dense_rank() over (partition by p order by i%6)
+             from (select i, i%2 as p from range(120) t(i)) s order by i",
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 120);
+    for (i, row) in out.rows.iter().enumerate() {
+        let group = (i % 6) / 2;
+        let rank = group * 20 + 1;
+        assert_eq!(
+            row.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [i, rank + i / 6, rank, group + 1].map(|n| n.to_string())
+        );
+    }
+}
+
+#[test]
 fn qualify_ranks_after_where_before_outer_sort_and_limit() {
     check(
         "select i, row_number() over (partition by i%2 order by i desc) as rn

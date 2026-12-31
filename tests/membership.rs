@@ -1,6 +1,33 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn membership_values_keep_fitting_literals_narrow_before_string_conversion() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select 1 in (values (1::tinyint), (0), ('128'))")
+            .unwrap_err(),
+        "integer out of range"
+    );
+    assert_eq!(
+        db.execute_one("select 1 in (values (1::tinyint), (128), ('128'))")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+}
+
+#[test]
+fn ordered_aggregate_preserves_narrow_values_with_membership_filter() {
+    let result = Session::default()
+        .execute_one(
+            "select first(x order by k) filter (where x in (values (1::smallint), (0)))
+             from (values (0::tinyint, 2), (1::tinyint, 1), (2::tinyint, 0)) t(x,k)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![TinyInt(1)]]);
+}
+
+#[test]
 fn tuple_membership_uses_three_valued_logic() {
     let result = Session::default()
         .execute_one(
