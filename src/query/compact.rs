@@ -52,7 +52,7 @@ impl Catalog {
     pub(super) fn compact_insert(&mut self, target: &str, q: &Query) -> Result<Option<Output>> {
         let [
             Term::Select {
-                distinct: false,
+                distinct: None,
                 items,
                 sources,
                 filter: None,

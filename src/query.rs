@@ -225,7 +225,10 @@ struct SelectProjection<'a> {
     order: &'a [SortKey],
     hidden_group: &'a mut Option<String>,
     sort_exprs: &'a mut Vec<Expr>,
+    sort_inputs: Vec<membership::Input>,
     mode: Projection<'a>,
+    on: Vec<Expr>,
+    slots: &'a mut Vec<usize>,
     deferred: Vec<membership::Input>,
 }
 
@@ -341,11 +344,12 @@ impl SortKey {
     fn resolve(
         &self,
         branches: &[Vec<String>],
+        expression_start: usize,
         hidden_group: Option<&str>,
     ) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
-            SortColumn::Expression(i) => branches[0].len() + i,
+            SortColumn::Expression(i) => expression_start + i,
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
             SortColumn::Name(name) => {
@@ -359,7 +363,7 @@ impl SortKey {
                         }
                     }
                 }
-                slot.or_else(|| (hidden_group == Some(name)).then_some(branches[0].len()))
+                slot.or_else(|| (hidden_group == Some(name)).then_some(expression_start))
                     .ok_or_else(|| format!("unknown ORDER BY column {name}"))?
             }
         };
@@ -405,11 +409,11 @@ pub(super) enum Term {
     Describe(String),
     Values(Vec<Vec<Expr>>),
     Select {
-        distinct: bool,
+        distinct: Option<Vec<Expr>>,
         items: Vec<Item>,
         sources: Vec<FromItem>,
         filter: Option<Expr>,
-        group: Option<Expr>,
+        group: Option<Box<Expr>>,
         qualify: Option<Box<Qualify>>,
     },
 }
@@ -1417,10 +1421,22 @@ impl Parser {
                 } else {
                     !self.keyword("select")
                 };
-                let distinct = !implicit_star && self.keyword("distinct");
-                if distinct && self.keyword("on") {
-                    return Err("DISTINCT ON is not supported".into());
-                }
+                let distinct = if !implicit_star && self.keyword("distinct") {
+                    let mut keys = vec![];
+                    if self.keyword("on") {
+                        self.expect(Token::LParen)?;
+                        loop {
+                            keys.push(self.expr(0, 0)?);
+                            if !self.eat(Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(Token::RParen)?;
+                    }
+                    Some(keys)
+                } else {
+                    None
+                };
                 let projection_start = self.inputs.len();
                 let mut items = vec![];
                 loop {
@@ -1458,7 +1474,7 @@ impl Parser {
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
-                    if !distinct {
+                    if distinct.is_none() {
                         for input in &mut self.inputs[start..] {
                             input.projected = Some(items.len() - 1);
                         }
@@ -1479,7 +1495,7 @@ impl Parser {
                 };
                 let group = if self.keyword("group") {
                     self.require("by")?;
-                    Some(self.expr(0, 0)?)
+                    Some(Box::new(self.expr(0, 0)?))
                 } else {
                     None
                 };
@@ -1885,12 +1901,13 @@ fn order_by<'a>(
     order: &'a [SortKey],
     hidden_group: Option<&str>,
     branches: &[Vec<String>],
+    expression_start: usize,
     untyped: &[super::Row],
     types: &[Type],
 ) -> Result<impl Fn(&super::Row, &super::Row) -> std::cmp::Ordering + use<'a>> {
     let mut keys = vec![];
     for key in order {
-        for slot in key.resolve(branches, hidden_group)? {
+        for slot in key.resolve(branches, expression_start, hidden_group)? {
             // VALUES and UNION ALL may mix incomparable types.
             let mut sample = None;
             for value in untyped
@@ -1950,7 +1967,7 @@ impl Query {
     fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
         if let [
             Term::Select {
-                distinct: false,
+                distinct: None,
                 items,
                 sources,
                 filter: None,
@@ -1998,7 +2015,7 @@ impl Catalog {
     fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
         let [
             Term::Select {
-                distinct: false,
+                distinct: None,
                 items,
                 sources,
                 filter: None,
@@ -2048,7 +2065,10 @@ impl Catalog {
         }
         let mut keys = vec![];
         for key in &q.order {
-            for i in key.resolve(std::slice::from_ref(&names), None).ok()? {
+            for i in key
+                .resolve(std::slice::from_ref(&names), names.len(), None)
+                .ok()?
+            {
                 if table.types[slots[i]] == Type::TextList {
                     return None;
                 }
@@ -2280,11 +2300,24 @@ impl Catalog {
             _ => (None, false),
         };
         let mut deferred = HashMap::<usize, Vec<_>>::new();
+        let mut sort_inputs = vec![];
         for mut input in std::mem::take(&mut q.inputs) {
-            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
-                (&required, input.projected, q.terms.as_slice())
+            if let (
+                Some(keys),
+                Some(index),
+                [
+                    Term::Select {
+                        items, distinct, ..
+                    },
+                ],
+            ) = (&required, input.projected, q.terms.as_slice())
             {
                 if index == items.len() {
+                    // DISTINCT ON may still need this sort to select a representative.
+                    if distinct.as_ref().is_some_and(|on| !on.is_empty()) {
+                        sort_inputs.push(input);
+                        continue;
+                    }
                     input.unused |= !keys
                         .iter()
                         .any(|key| matches!(key.column, SortColumn::Expression(_)));
@@ -2379,6 +2412,7 @@ impl Catalog {
                 &q.order,
                 None,
                 std::slice::from_ref(&table.data.names),
+                table.types.len(),
                 &[],
                 &table.types,
             )?;
@@ -2406,6 +2440,7 @@ impl Catalog {
                 .preserve_insertion_order
         });
         let mut has_distinct = false;
+        let mut already_ordered = false;
         let standalone = !inserting && !union && !q.membership;
         for (index, term) in q.terms.into_iter().enumerate() {
             let Table {
@@ -2488,47 +2523,77 @@ impl Catalog {
                     group,
                     qualify,
                 } => {
+                    let deduplicate = distinct.is_some();
+                    let on = distinct.unwrap_or_default();
+                    let ordered_distinct = !on.is_empty() && !union && !q.order.is_empty();
+                    let mut slots = vec![];
                     let projection = if let Some(keys) = &required
-                        && (!distinct || !q.sort_exprs.is_empty())
+                        && (!deduplicate || !q.sort_exprs.is_empty())
                     {
                         Projection::Exists {
                             order: keys,
-                            distinct,
+                            distinct: deduplicate,
                         }
                     } else {
                         // DISTINCT only determines its contribution after deduplication.
                         Projection::All {
-                            prior_rows: if distinct { 0 } else { result.rows.len() },
+                            prior_rows: if deduplicate { 0 } else { result.rows.len() },
                         }
                     };
                     let mut table = self.select(
                         items,
                         sources,
                         filter,
-                        group,
+                        group.map(|key| *key),
                         qualify,
                         SelectProjection {
                             catalog,
                             order: if union { &[] } else { &q.order },
                             hidden_group: &mut hidden_group,
                             mode: projection,
+                            on,
+                            slots: &mut slots,
                             sort_exprs: &mut q.sort_exprs,
+                            sort_inputs: std::mem::take(&mut sort_inputs),
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
                     )?;
-                    if distinct {
+                    if ordered_distinct {
+                        // A UNION's ORDER BY belongs to the combined result, not its branches.
+                        let compare = order_by(
+                            &q.order,
+                            hidden_group.as_deref(),
+                            std::slice::from_ref(&table.data.names),
+                            table.types.len() - q.sort_exprs.len(),
+                            &table.data.rows,
+                            &table.types,
+                        )?;
+                        table.data.rows.sort_by(compare);
+                        already_ordered = true;
+                    }
+                    if deduplicate {
                         has_distinct = true;
-                        let mut seen = HashSet::new();
                         let width = table.data.names.len();
-                        table.data.rows.retain(|row| {
-                            seen.insert(
-                                row.iter()
-                                    .take(width)
-                                    .zip(&table.types)
-                                    .map(|(value, &ty)| GroupKey::typed(value, ty))
+                        let distinct_on = !slots.is_empty();
+                        if !distinct_on {
+                            slots.extend(0..width);
+                        }
+                        let mut seen = HashSet::new();
+                        table.data.rows.retain_mut(|row| {
+                            let keep = seen.insert(
+                                slots
+                                    .iter()
+                                    .map(|&i| GroupKey::typed(&row[i], table.types[i]))
                                     .collect::<Vec<_>>(),
-                            )
+                            );
+                            if distinct_on {
+                                row.truncate(width);
+                            }
+                            keep
                         });
+                        if distinct_on {
+                            table.types.truncate(width);
+                        }
                     }
                     table
                 }
@@ -2566,11 +2631,12 @@ impl Catalog {
         if union {
             coerce_input_rows(&types, &mut result.rows, q.membership, &[])?;
         }
-        if !q.order.is_empty() {
+        if !already_ordered && !q.order.is_empty() {
             let compare = order_by(
                 &q.order,
                 hidden_group.as_deref(),
                 &branches,
+                types.len() - q.sort_exprs.len(),
                 &result.rows,
                 &types,
             )?;
@@ -2764,7 +2830,10 @@ impl Catalog {
             catalog,
             mode: projection,
             sort_exprs,
+            sort_inputs,
             deferred,
+            on,
+            slots,
             order,
             hidden_group,
         }: SelectProjection,
@@ -2798,9 +2867,10 @@ impl Catalog {
             // A single derived source can discard values when the outer
             // EXISTS needs only its row count, not any input columns.
             let source = sources.pop().unwrap().first;
-            let top_rank = qualify
-                .as_ref()
-                .is_some_and(|q| q.only_first_rank(&items, &source));
+            let top_rank = on.is_empty()
+                && qualify
+                    .as_ref()
+                    .is_some_and(|q| q.only_first_rank(&items, &source));
             let destination = if matches!(
                 projection,
                 Projection::Exists {
@@ -2950,6 +3020,37 @@ impl Catalog {
                 }
             }
         }
+        // Keep non-projected keys alongside each row until representative selection.
+        for mut key in on {
+            let slot = if let Expr::Literal(v) = &key
+                && let Some(n) = v.integer()
+            {
+                if !(1..=out.names.len() as i128).contains(&n) {
+                    return Err("DISTINCT ON position out of range".into());
+                }
+                n as usize - 1
+            } else if let Expr::Column(None, name) = &key
+                && let Some(i) = out.names.iter().position(|n| n.eq_ignore_ascii_case(name))
+            {
+                if out.names[i + 1..]
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(name))
+                {
+                    return Err(format!("ambiguous DISTINCT ON column {name}"));
+                }
+                i
+            } else if matches!(key, Expr::Random(_))
+                && let Some(i) = exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
+            {
+                i
+            } else {
+                key.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
+                types.push(key.ty(&columns));
+                exprs.push(key);
+                exprs.len() - 1
+            };
+            slots.push(slot);
+        }
         // Output names take precedence. Keep a single extra slot outside the visible schema.
         if let Some(slot) = group
             && sort_exprs.is_empty()
@@ -2970,6 +3071,44 @@ impl Catalog {
                     }
                 }
             }
+        }
+        // QUALIFY still evaluates referenced aliases itself. Only the final
+        // projection can omit values, and ORDER BY must keep its keys.
+        let (prior_rows, mut required) = match projection {
+            Projection::All { prior_rows } => (prior_rows, None),
+            // DuckDB retains the inner sort when DISTINCT ON adds a hidden projection.
+            Projection::Exists { .. } if exprs.len() > out.names.len() => (0, None),
+            Projection::Exists { order, distinct } => {
+                let mut keep = vec![false; exprs.len() + sort_exprs.len()];
+                if distinct {
+                    keep[..exprs.len()].fill(true);
+                }
+                let mut remaining: HashSet<_> = slots.iter().copied().collect();
+                for key in order {
+                    for slot in key.resolve(
+                        std::slice::from_ref(&out.names),
+                        exprs.len(),
+                        hidden_group.as_deref(),
+                    )? {
+                        // Until the outer ordering uniquely identifies a group, a
+                        // non-key value depends on which representative won.
+                        if !remaining.is_empty() {
+                            if !slots.contains(&slot) {
+                                keep[exprs.len()..].fill(true);
+                            }
+                            remaining.remove(&slot);
+                        }
+                        keep[slot] = true;
+                    }
+                }
+                (0, Some(keep))
+            }
+        };
+        for mut input in sort_inputs {
+            input.unused |= required
+                .as_ref()
+                .is_some_and(|keep| !keep[exprs.len()..].contains(&true));
+            input.materialize(self, catalog)?;
         }
         // Inside an expression, input names take precedence over SELECT aliases.
         if !sort_exprs.is_empty() && hidden_group.is_none() {
@@ -2993,37 +3132,20 @@ impl Catalog {
             }
         }
         let needs_aliases = aliases.iter().any(|alias| alias.used);
-        // QUALIFY still evaluates referenced aliases itself. Only the final
-        // projection can omit values, and ORDER BY must keep its keys.
-        let (prior_rows, required) = match projection {
-            Projection::All { prior_rows } => (prior_rows, None),
-            Projection::Exists { order, distinct } => {
-                let mut keep = vec![false; types.len()];
-                if distinct {
-                    keep[..exprs.len()].fill(true);
-                }
-                for key in order {
-                    for slot in
-                        key.resolve(std::slice::from_ref(&out.names), hidden_group.as_deref())?
-                    {
-                        keep[slot] = true;
-                    }
-                }
-                if keep[exprs.len()..].contains(&true) {
-                    for alias in aliases.iter().filter(|a| a.used) {
-                        keep[alias.slot] = true;
-                    }
-                    for expr in sort_exprs.iter() {
-                        if let Expr::Slot(i) = expr
-                            && *i >= columns.len()
-                        {
-                            keep[*i - columns.len()] = true;
-                        }
-                    }
-                }
-                (0, Some(keep))
+        if let Some(keep) = &mut required
+            && keep[exprs.len()..].contains(&true)
+        {
+            for alias in aliases.iter().filter(|a| a.used) {
+                keep[alias.slot] = true;
             }
-        };
+            for expr in sort_exprs.iter() {
+                if let Expr::Slot(i) = expr
+                    && *i >= columns.len()
+                {
+                    keep[*i - columns.len()] = true;
+                }
+            }
+        }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values

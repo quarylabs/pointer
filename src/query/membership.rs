@@ -184,7 +184,7 @@ impl Input {
             }
             && let [
                 Term::Select {
-                    distinct: false,
+                    distinct: None,
                     sources,
                     items,
                     filter: None,

@@ -41,6 +41,26 @@ fn repeated_random_order_reuses_the_last_matching_projection() {
 }
 
 #[test]
+fn distinct_on_reuses_the_projected_random_stream() {
+    let batch = Session::default()
+        .execute(
+            "set threads=1; select setseed(0.42);
+         select distinct on (random()) random() as x from range(3) order by random();
+         select random()",
+        )
+        .unwrap();
+    assert_eq!(
+        batch[2].rows,
+        [
+            vec![Real(0.6039073183711521)],
+            vec![Real(0.6736244023239688)],
+            vec![Real(0.747204143391125)],
+        ]
+    );
+    assert_eq!(batch[3].rows, [vec![Real(0.44176862017860546)]]);
+}
+
+#[test]
 fn scalar_sort_keys_reserve_their_random_stream() {
     let mut db = Session::default();
     let batch = db
@@ -64,11 +84,26 @@ fn exists_keeps_only_live_sort_keys_and_their_aliases() {
             "select
         exists((select 1 order by cast('bad' as int)) order by 1),
         exists((select distinct 1 order by cast('bad' as int)) order by 1),
+        exists((select distinct on (i) i from range(2) t(i) order by cast('bad' as int)) order by 1),
         exists((select 1 order by (select cast('bad' as int))) order by 1),
         exists(select (select cast('bad' as int)) as bad, 1 as n order by n+1)",
         )
         .unwrap();
-    assert_eq!(result.rows, [vec![Bool(true); 4]]);
+    assert_eq!(result.rows, [vec![Bool(true); 5]]);
+    assert!(
+        db.execute_one(
+            "select exists((select distinct on (i) 1 from range(2) t(i)
+                        order by cast('bad' as int)) order by 1)"
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute_one(
+            "select exists(select distinct on (i) i from range(2) t(i)
+                        order by cast('bad' as int))"
+        )
+        .is_err()
+    );
     assert!(
         db.execute_one(
             "select exists((select distinct cast('bad' as int) order by 1+1) order by 1)"
@@ -85,6 +120,47 @@ fn exists_keeps_only_live_sort_keys_and_their_aliases() {
         db.execute_one("select exists(select cast('bad' as int) as a order by a+1)")
             .is_err()
     );
+}
+
+#[test]
+fn exists_keeps_the_winner_sort_for_non_key_ordering() {
+    let mut db = Session::default();
+    let guarded = "select distinct on (k) k,v from (values (1,'bad'),(1,'2')) t(k,v)
+                   order by if((select 1) is null, v::int, 0)";
+    assert_eq!(
+        db.execute_one(&format!("select exists(({guarded}) order by v)"))
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    let scalar = "select distinct on (k) k,v from (values (1,2)) t(k,v)
+                  order by (select 'bad'::int)";
+    assert!(
+        db.execute_one(&format!("select exists(({scalar}) order by v)"))
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one(&format!("select exists(({scalar}) order by k)"))
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    let inner = "select distinct on (k) k, v from (values (1,'bad'),(1,'2')) t(k,v)
+                 order by v::int";
+    for order in ["v", "2,1"] {
+        assert!(
+            db.execute_one(&format!("select exists(({inner}) order by {order})"))
+                .is_err()
+        );
+    }
+    for order in ["k", "1,2"] {
+        assert_eq!(
+            db.execute_one(&format!("select exists(({inner}) order by {order})"))
+                .unwrap()
+                .rows,
+            [vec![Bool(true)]]
+        );
+    }
 }
 
 #[test]
@@ -304,7 +380,104 @@ fn distinct_precedes_top_n_and_stays_local_to_each_select() {
             .rows,
         [vec![Int(2)]]
     );
-    assert!(db.execute_one("select distinct on (x) x from t").is_err());
+    assert_eq!(
+        db.execute_one("select distinct on (x) x from t order by x")
+            .unwrap()
+            .rows,
+        [vec![Int(1)], vec![Int(2)], vec![Int(3)]]
+    );
+}
+
+#[test]
+fn distinct_on_orders_before_selection_and_outer_filtering() {
+    let mut db = Session::default();
+    db.execute("create table foo(a int, b int); insert into foo values (1,1),(2,1),(2,2)")
+        .unwrap();
+    let inner = "select distinct on (a) a,b from foo order by a,b desc";
+    assert_eq!(
+        db.execute_one(&format!("select * from ({inner}) sub"))
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(1)], vec![Int(2), Int(2)]]
+    );
+    assert_eq!(
+        db.execute_one(&format!("select * from ({inner}) sub where b <> 2"))
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(1)]]
+    );
+    assert_eq!(
+        db.execute_one("select distinct on (1) * from foo order by a desc,b desc limit 1 offset 1")
+            .unwrap()
+            .rows,
+        [vec![Int(1), Int(1)]]
+    );
+    assert_eq!(
+        db.execute_one("select distinct on (a) * from foo union all select 3,3 order by b desc,a")
+            .unwrap()
+            .rows,
+        [
+            vec![Int(3), Int(3)],
+            vec![Int(1), Int(1)],
+            vec![Int(2), Int(1)]
+        ]
+    );
+}
+
+#[test]
+fn distinct_on_resolves_mixed_case_window_aliases_before_inputs() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select distinct on (Rn) k, row_number() over (order by k) as Rn
+                        from (values (1,0),(1,0)) t(k,rn) order by 2"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(1), Int(1)], vec![Int(1), Int(2)]]
+    );
+}
+
+#[test]
+fn distinct_on_binds_hidden_keys_without_exposing_them() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select distinct on (i) i from range(3) t(i) order by i+1 desc")
+            .unwrap()
+            .rows,
+        [vec![BigInt(2)], vec![BigInt(1)], vec![BigInt(0)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select distinct on (k) v from (values (1,2),(1,4),(2,3)) t(k,v)
+                        order by v + 1 desc"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(4)], vec![Int(3)]]
+    );
+    let result = db
+        .execute_one(
+            "select * from (select distinct on (t.k+1, label) v, tag as label
+         from (select * from (values (1,1,0),(1,2,0),(1,3,1)) s(k,v,tag) order by v desc) t
+         ) d order by v",
+        )
+        .unwrap();
+    assert_eq!(result.names, ["v", "label"]);
+    assert_eq!(result.rows, [vec![Int(2), Int(0)], vec![Int(3), Int(1)]]);
+    assert_eq!(
+        db.execute_one("select distinct on (k) * from (values(null,1),(null,null),(2,5),(2,4)) t(k,v) order by 2 nulls first")
+            .unwrap().rows,
+        [vec![Null, Null], vec![Int(2), Int(4)]]
+    );
+    for sql in [
+        "select distinct on () 1",
+        "select distinct on (2) 1",
+        "select distinct on (missing) 1",
+        "select distinct on (k) v from (values(1,2)) t(k,v) order by 2",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
 }
 
 #[test]
