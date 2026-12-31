@@ -35,23 +35,20 @@ const UNSUPPORTED: &str = "unsupported EXPLAIN operator";
 impl Expr {
     // Opt in only known pure scalar operations. In particular, binding a range
     // or a LIMIT normally evaluates its arguments, including volatile calls.
-    pub(super) fn plan_constant(&self) -> bool {
+    fn plan_constant(&self) -> bool {
         use Expr::*;
-        match self {
-            Case(case) => case.all_expressions(Self::plan_constant),
-            Regex(call) => call.args.iter().all(Self::plan_constant),
-            In(p) => p.plan_constant(),
-            Literal(_) | Parameter(_) | Variable(_) | Threads(_) => true,
-            Neg(x) | Abs(x) | Cast(x, _) | Not(x) | IsNull(x, _) => x.plan_constant(),
-            Coalesce(args, _) | Concat(args) | Like(_, args) => {
-                args.iter().all(Self::plan_constant)
-            }
-            Between(args) => args.iter().all(Self::plan_constant),
-            Binary(x, _, y) | And(x, y) | Or(x, y) | NullIf(x, y) => {
-                x.plan_constant() && y.plan_constant()
-            }
+        self.all_nodes(&|node| match node {
+            In(p) => !p.has_query(),
+            Case(_) | Regex(_) | Literal(_) | Parameter(_) | Variable(_) | Threads(_) | Neg(_)
+            | Abs(_) | Cast(..) | Not(_) | IsNull(..) | Coalesce(..) | Concat(_) | Like(..)
+            | Between(_) | Binary(..) | And(..) | Or(..) | NullIf(..) => true,
             _ => false,
-        }
+        })
+    }
+
+    fn bind_for_plan(&mut self, names: &[Binding], types: &[Type]) -> Result<()> {
+        // Execution binding also initializes random streams on the connection.
+        self.bind_scope(names, &mut [], 0, types.len(), types)
     }
 
     fn plan_operand(&self, column: &str) -> Result<String> {
@@ -215,7 +212,7 @@ impl Query {
         let names = [Binding::new(qualifier.clone(), input.name.clone(), 0)];
         let types = [input.ty];
         if let Some(predicate) = &mut filter {
-            predicate.bind(&names, &types)?;
+            predicate.bind_for_plan(&names, &types)?;
             ops.push(predicate.plan_filter(&input.label, &types)?);
         }
         let (output, identity) = match item {
@@ -224,7 +221,7 @@ impl Query {
             }
             Item::Star | Item::QualifiedStar(_) => (input, true),
             Item::Expression(mut expr, alias) => {
-                expr.bind(&names, &types)?;
+                expr.bind_for_plan(&names, &types)?;
                 let identity = matches!(expr, Expr::Slot(0));
                 let name = if identity { input.name } else { "expr0".into() };
                 let label = expr.plan_label(&input.label)?;
@@ -236,7 +233,7 @@ impl Query {
             Item::Aggregate(mut agg, alias)
                 if matches!(agg.kind, AggregateKind::Sum) && !agg.distinct =>
             {
-                agg.arg.bind(&names, &types)?;
+                agg.arg.bind_for_plan(&names, &types)?;
                 let ty = agg.bind_type(agg.arg.ty(&types))?;
                 let arg = agg.arg.plan_label(&input.label)?;
                 let label = format!("sum({arg})");

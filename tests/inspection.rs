@@ -487,3 +487,25 @@ fn explain_uses_select_output_names_for_derived_bindings() {
         explain(&mut db, query);
     }
 }
+
+#[test]
+fn explain_does_not_initialize_random_streams() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.42)").unwrap();
+    let expected = db.execute_one("select random()").unwrap().rows;
+    for sql in [
+        "select random() from range(1) limit 0",
+        "from range(1) where random() > 0.5",
+        "select sum(random()) from range(1)",
+        "from range(case when true then 1 else random() end)",
+        "from range(1) limit cast(random() as integer)",
+    ] {
+        db.execute_one("select setseed(0.42)").unwrap();
+        assert!(db.execute_one(&format!("explain {sql}")).is_err(), "{sql}");
+        assert_eq!(
+            db.execute_one("select random()").unwrap().rows,
+            expected,
+            "{sql}"
+        );
+    }
+}
