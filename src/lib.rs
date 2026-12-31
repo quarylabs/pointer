@@ -120,6 +120,21 @@ impl Parser {
     }
     fn ty(&mut self) -> Result<Type> {
         match self.tokens.next() {
+            Some(Token::Word(w))
+                if w.value.eq_ignore_ascii_case("float") && self.eat(Token::LParen) =>
+            {
+                let Some(Token::Number(bits, false)) = self.tokens.next() else {
+                    return Err("expected integer FLOAT precision".into());
+                };
+                self.expect(Token::RParen)?;
+                match bits.parse::<u64>() {
+                    Ok(0) => Err("precision for type float must be at least 1 bit".into()),
+                    Ok(1..=24) => Ok(Type::Float),
+                    Ok(25..=53) => Ok(Type::Double),
+                    Ok(_) => Err("precision for type float must be less than 54 bits".into()),
+                    Err(_) => Err("expected integer FLOAT precision".into()),
+                }
+            }
             Some(Token::Word(w)) => Type::parse(&w.value),
             _ => Err("expected type".into()),
         }
@@ -156,11 +171,11 @@ impl Parser {
             self.case_expr(depth + 1)?
         } else if matches!(self.tokens.as_slice().get(1), Some(Token::LParen))
             && let Token::Word(w) = self.peek()
-            && w.quote_style.is_none()
-            && matches!(
-                w.value.to_ascii_lowercase().as_str(),
-                "if" | "ifnull" | "coalesce" | "nullif"
-            )
+            && match w.value.to_ascii_lowercase().as_str() {
+                "if" | "ifnull" | "nullif" => true,
+                "coalesce" => w.quote_style.is_none(),
+                _ => false,
+            }
         {
             self.conditional_call(depth + 1)?
         } else if self.function("getvariable") {
