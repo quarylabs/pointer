@@ -47,6 +47,19 @@ fn duckdb_tables_preserves_quotes_and_transaction_visibility() {
 }
 
 #[test]
+fn duckdb_tables_excludes_ctes_even_when_they_shadow_tables() {
+    let mut db = Session::default();
+    db.execute_one("create table RealTable(i int)").unwrap();
+    let result = db
+        .execute_one(
+            "with realtable as (select 1 as i), extra as (select * from realtable)
+             select table_name from duckdb_tables, extra",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![text("RealTable")]]);
+}
+
+#[test]
 fn user_table_shadows_duckdb_tables() {
     let mut db = Session::default();
     db.execute("create table DuckDB_Tables(i int); insert into duckdb_tables values (42)")
