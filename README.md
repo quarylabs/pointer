@@ -200,7 +200,9 @@ or NULL if none is set. Explicit NULL stays NULL. Defaults containing
 `getvariable` read the writing session at each use, including after restart.
 Parameters such as `$x` are not allowed in defaults. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
-do not leave partial changes. DROP TABLE accepts IF EXISTS.
+do not leave partial changes. DROP TABLE [IF EXISTS] name [CASCADE] removes
+the table and its constraints. CASCADE has the same effect as plain DROP
+for these tables; foreign keys and other cross-table dependencies are unsupported.
 UPDATE ... FROM uses the same sources and joins as SELECT. Alias the source
 for a self join. SET and WHERE see the original target and source rows.
 The target/source product is limited to one million pairs. For duplicate
