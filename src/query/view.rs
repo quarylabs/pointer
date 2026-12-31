@@ -7,6 +7,7 @@ const MAX_VIEW_EXPANSIONS: usize = 1024;
 pub(crate) struct View {
     pub(super) display_name: String,
     tokens: Vec<Token>,
+    integer_division: Option<bool>,
     aliases: Vec<String>,
 }
 
@@ -41,6 +42,7 @@ impl Parser {
             View {
                 display_name,
                 tokens,
+                integer_division: self.prepared_division,
                 aliases,
             },
             replace,
@@ -117,6 +119,8 @@ impl Catalog {
             } else {
                 self.view_random.clone().unwrap_or_default()
             },
+            // The slash operator is fixed at CREATE, unlike current_setting.
+            prepared_division: view.integer_division,
             tokens: view.tokens.clone().into_iter(),
             ..Default::default()
         };
@@ -133,7 +137,8 @@ impl Catalog {
             order.get_or_init(|| self.view_null_order);
         }
         if let Some(variables) = &self.view_variables {
-            crate::variables::resolve(variables, parser.lookups)?;
+            parser.lookups.bind_division(|| self.view_division);
+            parser.lookups.resolve(variables)?;
         }
         Ok(query)
     }

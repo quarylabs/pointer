@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
+    IntegerDivision(Scope, Option<Expr>),
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
@@ -14,7 +15,65 @@ pub(super) enum Action {
 
 // A batch parses up front. Resolve names in expression order at statement
 // start so nested calls and assignments see the previous statement's values.
-pub(super) struct Lookup {
+#[derive(Default)]
+pub(super) struct Lookups {
+    division: Option<super::prepared::Slot>,
+    variables: Vec<Lookup>,
+}
+
+impl Lookups {
+    pub(super) fn bind_division(&self, mode: impl FnOnce() -> DivisionMode) {
+        if let Some(slot) = &self.division {
+            slot.get_or_init(|| {
+                let value = match mode() {
+                    DivisionMode::Floating => Value::Bool(false),
+                    DivisionMode::Integer => Value::Bool(true),
+                    DivisionMode::Null => Value::Null,
+                };
+                (Type::Bool, value)
+            });
+        }
+    }
+
+    pub(super) fn division_slot(&mut self) -> super::prepared::Slot {
+        self.division.get_or_insert_default().clone()
+    }
+}
+
+pub(super) enum Scope {
+    Global,
+    Session,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum DivisionMode {
+    #[default]
+    Floating,
+    Integer,
+    Null,
+}
+
+impl DivisionMode {
+    fn parse(value: Value) -> Result<Self> {
+        let enabled = match value {
+            Value::Null => return Ok(Self::Null),
+            Value::Bool(b) => b,
+            Value::Text(s) => match s.to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" | "yes" | "on" => true,
+                "false" | "f" | "0" | "no" | "off" => false,
+                _ => return Err("expected boolean integer_division".into()),
+            },
+            n => n.real()? != 0.0,
+        };
+        Ok(if enabled {
+            Self::Integer
+        } else {
+            Self::Floating
+        })
+    }
+}
+
+struct Lookup {
     name: Expr,
     required: bool,
     value: Arc<OnceLock<(Type, Value)>>,
@@ -23,7 +82,7 @@ pub(super) struct Lookup {
 impl Parser {
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
         let value = Arc::new(OnceLock::new());
-        self.lookups.push(Lookup {
+        self.lookups.variables.push(Lookup {
             name,
             required,
             value: value.clone(),
@@ -84,7 +143,7 @@ impl Parser {
             if global {
                 return Err("global null order is not supported".into());
             }
-        } else {
+        } else if name != "integer_division" {
             super::threads::check_name(&name)?;
             if session {
                 return Err("threads is a global setting".into());
@@ -94,6 +153,21 @@ impl Parser {
             self.expect(Token::Eq)?;
         }
         let default = reset || (!pragma && self.keyword("default"));
+        if name == "integer_division" {
+            let scope = if global {
+                Scope::Global
+            } else {
+                Scope::Session
+            };
+            let value = if default {
+                None
+            } else if let Some(text) = self.setting_text() {
+                Some(Expr::Literal(Value::Text(text)))
+            } else {
+                Some(self.expr(0, 0)?)
+            };
+            return Ok(Action::IntegerDivision(scope, value));
+        }
         if null_order {
             let order = if default {
                 NullOrder::default()
@@ -160,42 +234,67 @@ impl Parser {
 
 pub(super) type Variables = std::collections::HashMap<String, (Type, Value)>;
 
-pub(super) fn resolve(variables: &Variables, lookups: Vec<Lookup>) -> Result<()> {
-    for mut lookup in lookups {
-        let value = match lookup.name.eval_constant()? {
-            Value::Text(name) => match variables.get(&name.to_ascii_lowercase()) {
-                Some(value) => value.clone(),
-                None if lookup.required => {
-                    return Err(format!("Values were not provided for parameter {name}"));
-                }
-                None => (Type::Null, Value::Null),
-            },
-            Value::Null => (Type::Null, Value::Null),
-            _ => return Err("getvariable requires a constant VARCHAR name".into()),
-        };
-        lookup.value.get_or_init(|| value);
+impl Lookups {
+    pub(super) fn resolve(self, variables: &Variables) -> Result<()> {
+        for mut lookup in self.variables {
+            let value = match lookup.name.eval_constant()? {
+                Value::Text(name) => match variables.get(&name.to_ascii_lowercase()) {
+                    Some(value) => value.clone(),
+                    None if lookup.required => {
+                        return Err(format!("Values were not provided for parameter {name}"));
+                    }
+                    None => (Type::Null, Value::Null),
+                },
+                Value::Null => (Type::Null, Value::Null),
+                _ => return Err("getvariable requires a constant VARCHAR name".into()),
+            };
+            lookup.value.get_or_init(|| value);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 impl Session {
-    pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
-        resolve(&self.variables, lookups)
+    pub(super) fn division_mode(&self) -> DivisionMode {
+        self.integer_division
+            .unwrap_or_else(|| *self.global_integer_division.lock().unwrap())
     }
 
-    pub(super) fn execute_action(
-        &mut self,
-        action: Action,
-        lookups: Vec<Lookup>,
-    ) -> Result<Output> {
-        self.resolve_variables(lookups)?;
+    pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<DivisionMode> {
+        // A deferred slash may already have captured the statement's global setting.
+        let division = match lookups.division.as_ref().and_then(|slot| slot.get()) {
+            Some((_, Value::Bool(true))) => DivisionMode::Integer,
+            Some((_, Value::Bool(false))) => DivisionMode::Floating,
+            Some(_) => DivisionMode::Null,
+            None => self.division_mode(),
+        };
+        lookups.bind_division(|| division);
+        lookups.resolve(&self.variables)?;
+        Ok(division)
+    }
+
+    pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
+        let division = self.resolve_variables(lookups)?;
         match action {
+            Action::IntegerDivision(scope, mut value) => {
+                let mode = value
+                    .as_mut()
+                    .map(|x| DivisionMode::parse(x.eval_constant()?))
+                    .transpose()?;
+                match scope {
+                    Scope::Session => self.integer_division = mode,
+                    Scope::Global => {
+                        *self.global_integer_division.lock().unwrap() = mode.unwrap_or_default()
+                    }
+                }
+            }
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
-                    });
+                return self.with_catalog(
+                    division,
+                    matches!(stmt, Statement::Read(_)),
+                    |catalog, pending| catalog.run(stmt, pending),
+                );
             }
             Action::Reset(name) => {
                 Arc::make_mut(&mut self.variables).remove(&name);
@@ -205,7 +304,8 @@ impl Session {
                 Arc::make_mut(&mut self.variables).insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
+                let mut table =
+                    self.with_catalog(division, true, |catalog, _| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());

@@ -1,6 +1,31 @@
 use pointer::{Session, Value::Int};
 
 #[test]
+fn view_slash_uses_creation_mode_but_current_setting_uses_reader_mode() {
+    use pointer::Value::{Bool, Real};
+    let mut db = Session::default();
+    db.execute(
+        "create view v as select 5/2 as n, current_setting('integer_division') as mode;
+        set integer_division=true;
+        create view w as select 5/2 as n",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from v").unwrap().rows,
+        [vec![Real(2.5), Bool(true)]]
+    );
+    let mut reader = db.connect();
+    assert_eq!(
+        reader.execute_one("select * from v").unwrap().rows,
+        [vec![Real(2.5), Bool(false)]]
+    );
+    assert_eq!(
+        reader.execute_one("select * from w").unwrap().rows,
+        [vec![Int(2)]]
+    );
+}
+
+#[test]
 fn binding_random_predicates_does_not_advance_the_reader() {
     use pointer::Value::Real;
     let mut db = Session::default();
