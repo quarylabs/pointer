@@ -643,6 +643,22 @@ mod tests {
     }
 
     #[test]
+    fn replacement_rows_do_not_inherit_the_old_update_cutoff() {
+        for replacement in [
+            "create or replace table t(k int); insert into t values (1)",
+            "create or replace table t as select * from t",
+        ] {
+            let mut db = Session::default();
+            db.execute(&format!(
+                "create table t(k int); insert into t values (1); create index idx on t(k);
+                 begin; {replacement}; update t set k=2; create index idx on t(k); commit"
+            ))
+            .unwrap();
+            compare(&mut db, 2, 1);
+        }
+    }
+
+    #[test]
     fn outstanding_updates_are_column_and_transaction_scoped() {
         let mut a = Session::default();
         a.execute("create table t(k int, v int); insert into t values (1,2)")

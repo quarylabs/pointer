@@ -171,18 +171,26 @@ pub(super) struct Table {
     pub(super) data: Output,
 }
 
+#[derive(PartialEq)]
+pub(super) enum CreateMode {
+    Error,
+    Ignore,
+    Replace,
+}
+
 pub(super) enum Statement {
     CreateIndex(String, String, String, bool),
     DropIndex(String, bool),
     Threads(Option<Expr>),
     Create(
         String,
+        CreateMode,
         Vec<String>,
         Vec<Type>,
         Vec<Option<Expr>>,
         Vec<constraint::Definition>,
     ),
-    CreateAs(String, Query, bool),
+    CreateAs(String, Query, CreateMode),
     Insert(
         String,
         Option<Vec<String>>,
@@ -1117,16 +1125,28 @@ impl Parser {
             if self.keyword("index") {
                 return self.create_index();
             }
+            let replace = self.keyword("or");
+            if replace {
+                self.require("replace")?;
+            }
             self.require("table")?;
             let if_missing = matches!(self.tokens.as_slice().get(1), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("not"))
                 && self.keyword("if");
-            if if_missing {
+            let mode = if if_missing {
+                if replace {
+                    return Err("OR REPLACE cannot be combined with IF NOT EXISTS".into());
+                }
                 self.require("not")?;
                 self.require("exists")?;
-            }
+                CreateMode::Ignore
+            } else if replace {
+                CreateMode::Replace
+            } else {
+                CreateMode::Error
+            };
             let name = self.declared_name()?;
             if self.keyword("as") {
-                return Ok(Statement::CreateAs(name, self.query(0)?, if_missing));
+                return Ok(Statement::CreateAs(name, self.query(0)?, mode));
             }
             if if_missing {
                 return Err("IF NOT EXISTS requires CREATE TABLE AS".into());
@@ -1155,7 +1175,14 @@ impl Parser {
                 }
             }
             self.expect(Token::RParen)?;
-            Ok(Statement::Create(name, names, types, defaults, constraints))
+            Ok(Statement::Create(
+                name,
+                mode,
+                names,
+                types,
+                defaults,
+                constraints,
+            ))
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
@@ -1246,8 +1273,11 @@ impl Parser {
             if if_exists {
                 self.require("exists")?;
             }
+            let name = self.ident()?;
+            // All supported constraints belong to the table; there are no external dependents.
+            self.keyword("cascade");
             Ok(Statement::Mutate(
-                self.ident()?,
+                name,
                 Mutation::DropTable { if_exists },
                 vec![],
             ))
@@ -1922,14 +1952,14 @@ impl Catalog {
             }
             Statement::DropIndex(name, optional) => self.drop_index(name, optional)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(display_name, q, if_missing) => {
+            Statement::CreateAs(display_name, q, mode) => {
                 let mut result = Output {
                     names: vec!["Count".into()],
                     rows: vec![],
                 };
                 let name = display_name.to_ascii_lowercase();
-                if self.tables.contains_key(&name) {
-                    if if_missing {
+                if mode != CreateMode::Replace && self.tables.contains_key(&name) {
+                    if mode == CreateMode::Ignore {
                         // DuckDB binds a skipped CTAS but does not execute its source.
                         let mut scope = self.clone();
                         scope.schema_only = true;
@@ -1963,15 +1993,16 @@ impl Catalog {
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
                 let defaults = vec![(Value::Null, None); table.types.len()];
+                self.pending_updates.remove(&name);
                 self.tables.insert(
                     name,
                     Arc::new(StoredTable::new(display_name, table, defaults)),
                 );
                 return Ok(result);
             }
-            Statement::Create(display_name, names, types, defaults, constraints) => {
+            Statement::Create(display_name, mode, names, types, defaults, constraints) => {
                 let name = display_name.to_ascii_lowercase();
-                if self.tables.contains_key(&name) {
+                if mode != CreateMode::Replace && self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
                 let defaults = defaults
@@ -1990,6 +2021,7 @@ impl Catalog {
                 for def in constraints {
                     stored.add_constraint(def)?;
                 }
+                self.pending_updates.remove(&name);
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change, inputs) => {
