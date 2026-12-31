@@ -1,4 +1,5 @@
 mod autocomplete;
+pub(crate) use autocomplete::execution_tokens;
 mod compact;
 mod constraint;
 mod cte;
@@ -13,7 +14,7 @@ use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet, TryReserveError, hash_map::Entry};
 use std::sync::Arc;
 use window::Qualify;
 pub(super) use window::Window;
@@ -221,7 +222,9 @@ impl Destination<'_> {
 
 struct SelectProjection<'a> {
     catalog: &'a Catalog,
-    sort_exprs: &'a mut [Expr],
+    order: &'a [SortKey],
+    hidden_group: &'a mut Option<String>,
+    sort_exprs: &'a mut Vec<Expr>,
     mode: Projection<'a>,
     deferred: Vec<membership::Input>,
 }
@@ -238,6 +241,7 @@ enum Projection<'a> {
 
 #[derive(Clone, Default)]
 pub(super) struct Query {
+    settings: Option<super::Settings>,
     ctes: Box<[cte::Cte]>,
     inputs: Box<[membership::Input]>,
     anchor_inputs: usize,
@@ -334,7 +338,11 @@ enum SortColumn {
 }
 
 impl SortKey {
-    fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
+    fn resolve(
+        &self,
+        branches: &[Vec<String>],
+        hidden_group: Option<&str>,
+    ) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Expression(i) => branches[0].len() + i,
@@ -351,7 +359,8 @@ impl SortKey {
                         }
                     }
                 }
-                slot.ok_or_else(|| format!("unknown ORDER BY column {name}"))?
+                slot.or_else(|| (hidden_group == Some(name)).then_some(branches[0].len()))
+                    .ok_or_else(|| format!("unknown ORDER BY column {name}"))?
             }
         };
         Ok(index..index + 1)
@@ -667,6 +676,38 @@ enum Join {
     Anti,
 }
 
+fn copy_scan(rows: &[super::Row]) -> std::result::Result<Vec<super::Row>, TryReserveError> {
+    fn copy_text(text: &str) -> std::result::Result<String, TryReserveError> {
+        let mut copy = String::new();
+        copy.try_reserve_exact(text.len())?;
+        copy.push_str(text);
+        Ok(copy)
+    }
+
+    let mut output = Vec::new();
+    output.try_reserve_exact(rows.len())?;
+    for row in rows {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(row.len())?;
+        for value in row {
+            copy.push(match value {
+                Value::Text(text) => Value::Text(copy_text(text)?),
+                Value::TextList(items) => {
+                    let mut list = Vec::new();
+                    list.try_reserve_exact(items.len())?;
+                    for item in items {
+                        list.push(item.as_deref().map(copy_text).transpose()?);
+                    }
+                    Value::TextList(list)
+                }
+                scalar => scalar.clone(),
+            });
+        }
+        output.push(copy);
+    }
+    Ok(output)
+}
+
 struct Input<'a> {
     names: Vec<super::Binding>,
     columns: Vec<Type>,
@@ -903,6 +944,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, ..) => Some(kind.name()),
+            Relation::Tokenize(_) => Some("sql_tokenize"),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) | Relation::Csv(_) => None,
@@ -914,6 +956,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
+    Tokenize(Box<Expr>),
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
     Csv(Box<csv::Scan>),
@@ -1165,7 +1208,7 @@ impl Parser {
             };
             let name = self.declared_name()?;
             if self.keyword("as") {
-                return Ok(Statement::CreateAs(name, self.query(0)?, mode));
+                return Ok(Statement::CreateAs(name, self.top_level_query(0)?, mode));
             }
             if if_missing {
                 return Err("IF NOT EXISTS requires CREATE TABLE AS".into());
@@ -1281,9 +1324,17 @@ impl Parser {
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
+            let name = self.ident()?;
+            let alias = self.table_alias()?;
+            let sources = self.parse_sources("using", 0)?;
             Ok(Statement::Mutate(
-                self.ident()?,
-                Mutation::Delete(self.filter()?, self.returning()?),
+                name,
+                Mutation::Delete {
+                    alias,
+                    sources,
+                    filter: self.filter()?,
+                    returning: self.returning()?,
+                },
                 std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("alter") {
@@ -1304,12 +1355,21 @@ impl Parser {
                 vec![],
             ))
         } else {
-            Ok(Statement::Read(self.query(0)?))
+            Ok(Statement::Read(self.top_level_query(0)?))
         }
     }
     fn filter(&mut self) -> Result<Option<Expr>> {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
+    fn top_level_query(&mut self, depth: u8) -> Result<Query> {
+        let mut query = self.query(depth)?;
+        // Nested results can feed scalar assignments and order-sensitive aggregates.
+        if query.terms.len() > 1 && query.order.is_empty() {
+            query.settings = Some(self.settings.get_or_insert_default().clone());
+        }
+        Ok(query)
+    }
+
     fn insert_source(&mut self) -> Result<Query> {
         let mut depth = 0;
         while self.eat(Token::LParen) {
@@ -1322,7 +1382,7 @@ impl Parser {
         if depth > 0 && !self.at_keyword(0, "values") {
             return Err("expected VALUES".into());
         }
-        let query = self.query(depth)?;
+        let query = self.top_level_query(depth)?;
         for _ in 0..depth {
             self.expect(Token::RParen)?;
         }
@@ -1546,6 +1606,7 @@ impl Parser {
         }
         self.query_depth = previous_depth;
         Ok(Query {
+            settings: None,
             ctes: ctes.into(),
             inputs: self.inputs.split_off(start).into(),
             anchor_inputs,
@@ -1678,8 +1739,11 @@ impl Parser {
         Ok(None)
     }
     fn parse_from_clause(&mut self, depth: u8) -> Result<Vec<FromItem>> {
+        self.parse_sources("from", depth)
+    }
+    fn parse_sources(&mut self, keyword: &str, depth: u8) -> Result<Vec<FromItem>> {
         let mut sources = vec![];
-        if self.keyword("from") {
+        if self.keyword(keyword) {
             loop {
                 let first = self.source(depth)?;
                 let mut joins = vec![];
@@ -1715,6 +1779,14 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("sql_tokenize") {
+            let inputs = self.inputs.len();
+            let sql = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            if self.inputs.len() != inputs {
+                return Err("Table function cannot contain subqueries".into());
+            }
+            Relation::Tokenize(Box::new(sql))
         } else if self.function("sql_auto_complete") {
             Relation::Autocomplete(Box::new(self.autocomplete_args()?))
         } else if self.function("pragma_database_size") {
@@ -1811,13 +1883,14 @@ fn page_indices(
 
 fn order_by<'a>(
     order: &'a [SortKey],
+    hidden_group: Option<&str>,
     branches: &[Vec<String>],
     untyped: &[super::Row],
     types: &[Type],
 ) -> Result<impl Fn(&super::Row, &super::Row) -> std::cmp::Ordering + use<'a>> {
     let mut keys = vec![];
     for key in order {
-        for slot in key.resolve(branches)? {
+        for slot in key.resolve(branches, hidden_group)? {
             // VALUES and UNION ALL may mix incomparable types.
             let mut sample = None;
             for value in untyped
@@ -1897,14 +1970,19 @@ impl Query {
     }
 }
 
-// Ordinary queries defer floating casts to their destination. Subqueries
-// used by predicates need a common type before sorting or projecting.
-fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
+// Preserve exact integers until the destination cast unless a predicate or
+// a VALUES column with string literals needs a common type before sorting.
+fn coerce_input_rows(
+    types: &[Type],
+    rows: &mut [super::Row],
+    membership: bool,
+    numeric_strings: &[bool],
+) -> Result<()> {
     for (i, &ty) in types.iter().enumerate() {
         if membership && ty == Type::Mixed {
             return Err("incompatible IN input types".into());
         }
-        if membership || ty.integer() {
+        if membership || numeric_strings.get(i) == Some(&true) || ty.integer() {
             for row in rows.iter_mut() {
                 if row[i].ty() != ty {
                     row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
@@ -1970,7 +2048,7 @@ impl Catalog {
         }
         let mut keys = vec![];
         for key in &q.order {
-            for i in key.resolve(std::slice::from_ref(&names)).ok()? {
+            for i in key.resolve(std::slice::from_ref(&names), None).ok()? {
                 if table.types[slots[i]] == Type::TextList {
                     return None;
                 }
@@ -2256,9 +2334,20 @@ impl Catalog {
             && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
             && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
-            && stored.batch.is_some()
         {
-            return stored.page(offset, n);
+            if stored.batch.is_some() {
+                return stored.page(offset, n);
+            }
+            let table = &stored.table;
+            let rows = table.data.rows.get(offset..).unwrap_or_default();
+            return Ok(Table {
+                types: table.types.clone(),
+                data: Output {
+                    names: table.data.names.clone(),
+                    rows: copy_scan(&rows[..n.min(rows.len())])
+                        .map_err(|_| "not enough memory for scan")?,
+                },
+            });
         }
         if q.sort_exprs.is_empty()
             && !self.schema_only
@@ -2288,6 +2377,7 @@ impl Catalog {
             }
             let compare = order_by(
                 &q.order,
+                None,
                 std::slice::from_ref(&table.data.names),
                 &[],
                 &table.types,
@@ -2308,9 +2398,15 @@ impl Catalog {
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let mut grouped_aliases = vec![];
+        let mut hidden_group = None;
         let union = q.terms.len() > 1;
+        let unordered = q.settings.as_ref().is_some_and(|s| {
+            !s.get()
+                .expect("statement initialized")
+                .preserve_insertion_order
+        });
         let mut has_distinct = false;
-        let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
+        let standalone = !inserting && !union && !q.membership;
         for (index, term) in q.terms.into_iter().enumerate() {
             let Table {
                 types: branch_types,
@@ -2328,38 +2424,59 @@ impl Catalog {
                 }
                 Term::ShowTables => catalog.show_tables(),
                 Term::Describe(name) => catalog.describe(&name)?,
-                Term::Values(rows) => {
+                Term::Values(mut rows) => {
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
                     let mut types = vec![Type::Null; width];
+                    // Track the ordered type from the first row: a string can appear
+                    // after several numeric rows, or before the final widening.
+                    let mut ordered = vec![Type::Null; width];
+                    let mut numeric_strings = vec![false; width];
+                    let mut has_text = vec![false; width];
+                    for row in &mut rows {
+                        if row.len() != width {
+                            return Err("inconsistent VALUES width".into());
+                        }
+                        for (i, expr) in row.iter_mut().enumerate() {
+                            expr.bind(&[], &[])?;
+                            let inferred = super::InferredType::of(expr, &[]);
+                            let next = inferred.resolve();
+                            if standalone {
+                                has_text[i] |= next == Type::Text;
+                                numeric_strings[i] |=
+                                    next.integer() || matches!(next, Type::Float | Type::Double);
+                            }
+                            if standalone || q.membership {
+                                ordered[i] = membership::values_type(ordered[i], next, expr);
+                            }
+                            types[i] = super::InferredType::Typed(types[i])
+                                .combine(inferred)
+                                .resolve();
+                        }
+                    }
+                    for i in 0..width {
+                        numeric_strings[i] &= has_text[i];
+                        if numeric_strings[i] && ordered[i] == Type::Mixed {
+                            return Err("incompatible VALUES input types".into());
+                        }
+                        if q.membership || numeric_strings[i] {
+                            types[i] = ordered[i];
+                        }
+                    }
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for mut row in rows {
-                        if row.len() != width {
-                            return Err("inconsistent VALUES width".into());
-                        }
-                        for expr in &mut row {
-                            expr.bind(&[], &[])?;
-                        }
-                        if !self.schema_only {
+                    if !self.schema_only && (!standalone || limit != Some(0)) {
+                        for row in rows {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
-                        for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = if q.membership {
-                                membership::values_type(*ty, &expr)
-                            } else {
-                                super::InferredType::Typed(*ty)
-                                    .combine(super::InferredType::of(&expr, &[]))
-                                    .resolve()
-                            };
-                        }
                     }
-                    // Resolve VALUES before UNION can widen the branch to VARCHAR.
-                    if q.membership {
-                        coerce_input_rows(&types, &mut data.rows, true)?;
+                    // Cast to the final width before sorting. Ordinary UNION combines
+                    // branch types first; IN resolves each branch independently.
+                    if !union || q.membership {
+                        coerce_input_rows(&types, &mut data.rows, q.membership, &numeric_strings)?;
                     }
                     Table { types, data }
                 }
@@ -2392,6 +2509,8 @@ impl Catalog {
                         qualify,
                         SelectProjection {
                             catalog,
+                            order: if union { &[] } else { &q.order },
+                            hidden_group: &mut hidden_group,
                             mode: projection,
                             sort_exprs: &mut q.sort_exprs,
                             deferred: deferred.remove(&index).unwrap_or_default(),
@@ -2435,19 +2554,26 @@ impl Catalog {
                 }
             }
             branches.push(data.names);
-            if result.rows.is_empty() {
-                result.rows = data.rows;
-            } else {
-                result.rows.extend(data.rows);
+            let mut rows = data.rows;
+            // An unordered UNION ALL can grow the larger buffer instead of moving its rows.
+            if result.rows.is_empty() || (unordered && rows.len() > result.rows.len()) {
+                std::mem::swap(&mut result.rows, &mut rows);
             }
+            result.rows.extend(rows);
         }
         // Parentheses preserve branch aliases for an enclosing ORDER BY.
         branches.extend(grouped_aliases);
-        if union || (has_values && !q.membership) {
-            coerce_input_rows(&types, &mut result.rows, q.membership)?;
+        if union {
+            coerce_input_rows(&types, &mut result.rows, q.membership, &[])?;
         }
         if !q.order.is_empty() {
-            let compare = order_by(&q.order, &branches, &result.rows, &types)?;
+            let compare = order_by(
+                &q.order,
+                hidden_group.as_deref(),
+                &branches,
+                &result.rows,
+                &types,
+            )?;
             match prefix {
                 _ if offset >= result.rows.len() => {}
                 Some(0) => {}
@@ -2523,6 +2649,7 @@ impl Catalog {
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
+            Relation::Tokenize(arg) => Cow::Owned(self.sql_tokenize(*arg)?),
             Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
             Relation::Csv(scan) => Cow::Owned(scan.read(self)?),
@@ -2638,6 +2765,8 @@ impl Catalog {
             mode: projection,
             sort_exprs,
             deferred,
+            order,
+            hidden_group,
         }: SelectProjection,
     ) -> Result<Table> {
         let mut types = vec![];
@@ -2728,9 +2857,9 @@ impl Catalog {
                     }
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
+                    types.push(window.ty());
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
-                    types.push(Type::Int);
                 }
                 Item::Aggregate(mut agg, alias) => {
                     out.names.push(
@@ -2821,9 +2950,29 @@ impl Catalog {
                 }
             }
         }
+        // Output names take precedence. Keep a single extra slot outside the visible schema.
+        if let Some(slot) = group
+            && sort_exprs.is_empty()
+        {
+            for key in order {
+                if let SortColumn::Name(name) = &key.column
+                    && !out.names.contains(name)
+                {
+                    let mut input = Expr::Column(None, name.clone());
+                    input.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
+                    if !matches!(input, Expr::Slot(i) if i == slot) {
+                        return Err("ungrouped column in ORDER BY".into());
+                    }
+                    if hidden_group.is_none() {
+                        *hidden_group = Some(name.clone());
+                        sort_exprs.push(Expr::Slot(slot));
+                        types.push(columns[slot]);
+                    }
+                }
+            }
+        }
         // Inside an expression, input names take precedence over SELECT aliases.
-        // Bare ORDER BY names still resolve against the visible output.
-        if !sort_exprs.is_empty() {
+        if !sort_exprs.is_empty() && hidden_group.is_none() {
             if group.is_some() || !aggregates.is_empty() || !windows.is_empty() || qualify.is_some()
             {
                 return Err(
@@ -2854,7 +3003,9 @@ impl Catalog {
                     keep[..exprs.len()].fill(true);
                 }
                 for key in order {
-                    for slot in key.resolve(std::slice::from_ref(&out.names))? {
+                    for slot in
+                        key.resolve(std::slice::from_ref(&out.names), hidden_group.as_deref())?
+                    {
                         keep[slot] = true;
                     }
                 }
@@ -3031,7 +3182,13 @@ impl Catalog {
             out.rows = if let Some(slot) = group {
                 group_identity(rows, slot, columns[slot])?
             } else {
-                rows.into_owned()
+                match rows {
+                    Cow::Owned(rows) => rows,
+                    // Drop the partial copy before allocating the diagnostic.
+                    Cow::Borrowed(rows) => {
+                        copy_scan(rows).map_err(|_| "not enough memory for scan")?
+                    }
+                }
             };
             return Ok(Table { types, data: out });
         }
@@ -3130,6 +3287,12 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::StddevSamp(samples)) = &agg.kind {
+                for (row, sample) in out.rows.iter_mut().zip(samples) {
+                    row[i] = sample.stddev();
+                }
+                continue;
+            }
             if let AggregateKind::Reduce(Reduction::WeightedAvg { totals, .. }) = &agg.kind {
                 // Built-in macros always use floating division, even under integer_division.
                 for (row, total) in out.rows.iter_mut().zip(totals) {

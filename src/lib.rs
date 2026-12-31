@@ -20,6 +20,7 @@ use transaction::{Command, Transaction};
 use value::Type;
 pub use value::Value;
 
+type Settings = Arc<OnceLock<threads::Snapshot>>;
 type Result<T> = std::result::Result<T, String>;
 pub type Row = Vec<Value>;
 
@@ -31,6 +32,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    session_order: Option<bool>,
     global_integer_division: Arc<Mutex<variables::DivisionMode>>,
     integer_division: Option<variables::DivisionMode>,
     random: random::Connection,
@@ -82,7 +84,7 @@ struct Parser {
     prepared_division: Option<bool>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
-    current_threads: Option<Arc<OnceLock<i32>>>,
+    settings: Option<Settings>,
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
@@ -204,8 +206,8 @@ impl Parser {
             if name.eq_ignore_ascii_case("integer_division") {
                 Expr::Variable(self.lookups.division_slot())
             } else {
-                threads::check_name(&name)?;
-                Expr::Threads(self.current_threads.get_or_insert_default().clone())
+                let setting = threads::Setting::parse(&name)?;
+                Expr::Setting(setting, self.settings.get_or_insert_default().clone())
             }
         } else if self.function("fdiv") {
             let x = self.expr(0, depth + 1)?;
@@ -244,6 +246,7 @@ impl Parser {
                 Some(Token::Placeholder(key)) => self.placeholder(&key)?,
                 Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
+                Some(Token::DollarQuotedString(s)) => Expr::Literal(Value::Text(s.value)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
@@ -418,7 +421,7 @@ enum Expr {
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::ArgumentSlot),
     Variable(prepared::Slot),
-    Threads(Arc<OnceLock<i32>>),
+    Setting(threads::Setting, Settings),
     Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
@@ -525,7 +528,7 @@ impl Expr {
             Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
@@ -696,6 +699,17 @@ impl Expr {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
                 ) {
                     Self::bind_integer_text(l, op, r, columns)?;
+                    if let Some(value) = l
+                        .compare_constant_sum(op, r, false)
+                        .or_else(|| r.compare_constant_sum(op, l, true))
+                    {
+                        *self = match value {
+                            Value::Null => {
+                                Self::Cast(Box::new(Self::Literal(Value::Null)), Type::Bool)
+                            }
+                            _ => Self::Literal(value),
+                        };
+                    }
                 }
             }
             Self::Distinct(l, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
@@ -764,6 +778,95 @@ impl Expr {
             *self = Self::Literal(value);
         }
     }
+    fn is_constant_scalar(&self) -> bool {
+        if !self.all_nodes(&|node| {
+            matches!(
+                node,
+                Self::Literal(_)
+                    | Self::Case(_)
+                    | Self::Coalesce(..)
+                    | Self::Neg(_)
+                    | Self::Abs(_)
+                    | Self::Binary(..)
+                    | Self::Cast(..)
+                    | Self::Not(_)
+                    | Self::IsNull(..)
+                    | Self::NullIf(..)
+                    | Self::And(..)
+                    | Self::Or(..)
+            )
+        }) {
+            return false;
+        }
+        // Check types only after excluding slots. A cast must not hide invalid arithmetic under NULL.
+        let numeric = |x: &Self| match x.ty(&[]) {
+            Type::Null | Type::Float | Type::Double => true,
+            ty => ty.integer(),
+        };
+        self.all_nodes(&|node| match node {
+            Self::Neg(x) | Self::Abs(x) => numeric(x),
+            Self::Binary(
+                l,
+                Token::Plus
+                | Token::Minus
+                | Token::Mul
+                | Token::Div
+                | Token::DuckIntDiv
+                | Token::Mod,
+                r,
+            ) => numeric(l) && numeric(r),
+            _ => true,
+        })
+    }
+
+    // DuckDB's MoveConstantsRule compares b with c - a for a + b COMP c.
+    // A wider comparison casts the whole sum first, blocking the rewrite.
+    fn compare_constant_sum(&self, op: &Token, other: &Self, reversed: bool) -> Option<Value> {
+        let Self::Binary(_, Token::Plus, _) = self else {
+            return None;
+        };
+        if !self.is_constant_scalar() || !other.is_constant_scalar() {
+            return None;
+        }
+        let ty = self.ty(&[]);
+        let fitting_literal =
+            matches!(other, Self::Literal(Value::Int(n)) if Value::Int(*n).cast(ty).is_ok());
+        if !ty.integer() || (!fitting_literal && ty.common(other.ty(&[])) != ty) {
+            return None;
+        }
+        self.compare_sum_bound(op, other.eval(&[]).ok()?, reversed)
+    }
+
+    fn compare_sum_bound(&self, op: &Token, bound: Value, reversed: bool) -> Option<Value> {
+        let Self::Binary(left, Token::Plus, right) = self else {
+            return None;
+        };
+        let ty = self.ty(&[]);
+        // If the left sum overflows, move the right constant first instead.
+        let (a, rest) = match left.eval(&[]) {
+            Ok(value) => (value, right),
+            Err(_) => (right.eval(&[]).ok()?, left),
+        };
+        let a = a.integer()?;
+        let b = rest.eval(&[]);
+        if matches!(b, Ok(Value::Null)) || bound == Value::Null {
+            return Some(Value::Null);
+        }
+        let adjusted = bound.integer()?.checked_sub(a)?;
+        let Ok(bound) = Value::HugeInt(adjusted).cast(ty) else {
+            // Only equality can fold an unrepresentable adjusted bound.
+            return (*op == Token::Eq && b.is_ok()).then_some(Value::Bool(false));
+        };
+        let Ok(b) = b else {
+            return (rest.ty(&[]) == ty).then(|| rest.compare_sum_bound(op, bound, reversed))?;
+        };
+        if reversed {
+            bound.binary(op, &b).ok()
+        } else {
+            b.binary(op, &bound).ok()
+        }
+    }
+
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
@@ -774,7 +877,8 @@ impl Expr {
             Self::Variable(slot) => slot.get().expect("variable bound").0,
             Self::Parameter(slot) => slot.get().expect("parameter bound").ty,
             Self::Literal(v) => v.ty(),
-            Self::Threads(_) => Type::Int,
+            Self::Setting(threads::Setting::Threads, _) => Type::Int,
+            Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::Random(_) => Type::Double,
             Self::SetSeed(..) => Type::Null,
             Self::Scalar(cell) => {
@@ -982,7 +1086,15 @@ impl Expr {
             Self::Variable(slot) => Ok(slot.get().expect("variable bound").1.clone()),
             Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").value.clone()),
             Self::Literal(v) => Ok(v.clone()),
-            Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
+            Self::Setting(setting, snapshot) => {
+                let snapshot = snapshot.get().expect("statement initialized");
+                Ok(match setting {
+                    threads::Setting::Threads => Value::Int(snapshot.threads),
+                    threads::Setting::PreserveInsertionOrder => {
+                        Value::Bool(snapshot.preserve_insertion_order)
+                    }
+                })
+            }
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Floor(x) => match x.eval(row)? {
@@ -1063,8 +1175,7 @@ impl Session {
         self.run(statements.remove(0))
     }
     fn parse(&self, sql: &str) -> Result<Vec<Command>> {
-        let mut tokens = numeric::tokenize(sql)?;
-        tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+        let tokens = query::execution_tokens(sql)?;
         let mut parser = Parser {
             random: self.random.clone(),
             tokens: tokens.into_iter(),
