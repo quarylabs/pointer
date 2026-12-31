@@ -308,3 +308,57 @@ fn fixed_expansion_alias_does_not_force_unused_rank_keys() {
     let out = Session::default().execute_one("select row_number() over (order by x) as rn from (select cast(columns(*) as int) as x from (select 'bad' a)) qualify rn=1").unwrap();
     assert_eq!(out.rows, [vec![Value::Int(1)]]);
 }
+
+#[test]
+fn expanded_random_streams_are_independent_on_the_same_connection() {
+    let mut db = Session::default();
+    db.execute("set threads=1; select setseed(0.42)").unwrap();
+    let out = db
+        .execute_one("select columns(*) + random() from (select 0 a,0 b)")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Value::Real(0.747204143391125),
+            Value::Real(0.44176862017860546)
+        ]]
+    );
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Value::Real(0.18256470778688086)]]
+    );
+    db.execute_one("select setseed(columns(*)) from (select 0.1 a,0.42 b)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Value::Real(0.747204143391125)]]
+    );
+}
+
+#[test]
+fn compact_rows_keep_declared_names_in_scans_and_pages() {
+    let mut db = Session::default();
+    db.execute(
+        "create table s as select i from range(3) r(i);
+                create table t(Id bigint, Txt varchar);
+                insert into t select i,concat('n',i) from s",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select columns('^I') from t order by 1")
+        .unwrap();
+    assert_eq!(out.names, ["Id"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Value::BigInt(0)],
+            vec![Value::BigInt(1)],
+            vec![Value::BigInt(2)]
+        ]
+    );
+    let page = db
+        .execute_one("select columns('^T') from (select * from t limit 1 offset 1)")
+        .unwrap();
+    assert_eq!(page.names, ["Txt"]);
+    assert_eq!(page.rows, [vec![Value::Text("n1".into())]]);
+}

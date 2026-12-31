@@ -69,7 +69,7 @@ fn visit(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> Result<()>) -> Result
     match expr {
         Case(case) => case.visit(|x| visit(x, f))?,
         In(predicate) => predicate.visit(|x| visit(x, f))?,
-        Not(x) | IsNull(x, _) | Neg(x) | Abs(x) | Cast(x, _) => visit(x, f)?,
+        SetSeed(_, x) | Not(x) | IsNull(x, _) | Neg(x) | Abs(x) | Cast(x, _) => visit(x, f)?,
         Binary(l, _, r) | And(l, r) | Or(l, r) | NullIf(l, r) => {
             visit(l, f)?;
             visit(r, f)?;
