@@ -111,6 +111,27 @@ fn exists_keeps_only_live_sort_keys_and_their_aliases() {
 }
 
 #[test]
+fn exists_keeps_the_winner_sort_for_non_key_ordering() {
+    let mut db = Session::default();
+    let inner = "select distinct on (k) k, v from (values (1,'bad'),(1,'2')) t(k,v)
+                 order by v::int";
+    for order in ["v", "2,1"] {
+        assert!(
+            db.execute_one(&format!("select exists(({inner}) order by {order})"))
+                .is_err()
+        );
+    }
+    for order in ["k", "1,2"] {
+        assert_eq!(
+            db.execute_one(&format!("select exists(({inner}) order by {order})"))
+                .unwrap()
+                .rows,
+            [vec![Bool(true)]]
+        );
+    }
+}
+
+#[test]
 fn scalar_sort_keys_are_hidden_and_use_the_session_null_order() {
     let mut db = Session::default();
     db.execute(

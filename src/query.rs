@@ -2762,8 +2762,17 @@ impl Catalog {
                 if distinct {
                     keep[..exprs.len()].fill(true);
                 }
+                let mut remaining: HashSet<_> = slots.iter().copied().collect();
                 for key in order {
                     for slot in key.resolve(std::slice::from_ref(&out.names), exprs.len())? {
+                        // Until the outer ordering uniquely identifies a group, a
+                        // non-key value depends on which representative won.
+                        if !remaining.is_empty() {
+                            if !slots.contains(&slot) {
+                                keep[exprs.len()..].fill(true);
+                            }
+                            remaining.remove(&slot);
+                        }
                         keep[slot] = true;
                     }
                 }
