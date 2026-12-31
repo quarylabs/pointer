@@ -729,6 +729,18 @@ impl PendingAppend {
         let stored = Arc::make_mut(catalog.tables.get_mut(&self.name).unwrap());
         stored.append(self.rows)?;
         if let Some(edit) = self.edit {
+            // The first edit needs row identities for the entire expanded batch.
+            if let Edit::Delete(indices) | Edit::Update { indices, .. } = &edit
+                && !indices.is_empty()
+                && stored.dense()
+            {
+                let mut versions = Vec::new();
+                versions
+                    .try_reserve_exact(stored.len())
+                    .map_err(|_| "not enough memory for row versions")?;
+                versions.extend((0..stored.next_id).map(|id| (id, 0)));
+                stored.versions = versions.into();
+            }
             stored.apply_edit(edit);
         }
         Ok(())
@@ -760,9 +772,10 @@ impl Catalog {
         }
         // Finish scanning before borrowing the target for writes, including self joins.
         let source = match &mut change {
-            Mutation::Update { sources, .. } if !sources.is_empty() => {
-                Some(self.scan_sources(std::mem::take(sources))?.into_owned())
-            }
+            Mutation::Update { sources, .. } if !sources.is_empty() => Some(
+                self.scan_sources(std::mem::take(sources), self)?
+                    .into_owned(),
+            ),
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
