@@ -2992,15 +2992,16 @@ impl Catalog {
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
         }
-        if !windows.is_empty() {
-            // Keep the borrowed scan even if EXISTS drops every window.
-            if let Some(keep) = &required {
-                windows.retain(|(slot, _)| {
-                    *slot >= exprs.len()
-                        || keep[*slot]
-                        || qualify.as_ref().is_some_and(|q| q.uses_alias(*slot))
-                });
-            }
+        // After pruning, only owned scans can reuse their rows in place.
+        let borrowed_window_scan = !windows.is_empty() && matches!(rows, Cow::Borrowed(_));
+        if let Some(keep) = &required {
+            windows.retain(|(slot, _)| {
+                *slot >= exprs.len()
+                    || keep[*slot]
+                    || qualify.as_ref().is_some_and(|q| q.uses_alias(*slot))
+            });
+        }
+        if !windows.is_empty() || qualify.is_some() || borrowed_window_scan {
             let mut selected = Vec::new();
             for row in rows.iter() {
                 if let Some(x) = &filter
