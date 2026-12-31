@@ -177,8 +177,9 @@ impl Parameters {
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self) -> Result<(Command, Parameters)> {
+    fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
+            random,
             tokens: self.tokens.clone().into_iter(),
             parameters: Some(Parameters::default()),
             ..Default::default()
@@ -250,7 +251,8 @@ impl Parser {
                 tokens: self.tokens.by_ref().take(len).collect(),
                 returning: None,
             };
-            let (command, params) = template.instantiate()?;
+            // Binding may initialize random streams. Only EXECUTE consumes the session seed.
+            let (command, params) = template.instantiate(Default::default())?;
             let insert = match command {
                 Command::BindError(message) => {
                     self.bind_error = Some(message);
@@ -460,7 +462,7 @@ impl Session {
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (mut command, mut params) = template.instantiate()?;
+                let (mut command, mut params) = template.instantiate(self.random.clone())?;
                 let mut bound = template.returning.clone();
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());

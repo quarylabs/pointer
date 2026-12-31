@@ -1,6 +1,32 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn prepared_insert_reuses_bindings_but_not_random_values() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i double); set variable x=1; select setseed(0.42);
+         prepare p as insert into t values(random()) returning i,random(),getvariable('x');
+         prepare s as insert into t values(setseed(?)) returning getvariable('x');
+         set variable x=7",
+    )
+    .unwrap();
+    for (source, result) in [
+        (0.747204143391125, 0.44176862017860546),
+        (0.18256470778688086, 0.7935885720545943),
+    ] {
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [[Real(source), Real(result), Int(1)]]
+        );
+    }
+    assert_eq!(
+        db.execute_one("execute s(0::double)").unwrap().rows,
+        [[Int(1)]]
+    );
+    assert_eq!(db.execute_one("execute s(0.0)").unwrap().rows, [[Int(7)]]);
+}
+
+#[test]
 fn values_are_typed_and_not_reparsed() {
     let mut db = Session::default();
     let batch = db
