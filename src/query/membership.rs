@@ -572,12 +572,12 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn all_inputs(&self, check: &mut impl FnMut(Option<usize>) -> bool) -> bool {
-        self.probe.all_inputs(check)
+    pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.probe.all_nodes(check)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.all_inputs(check))
+                    xs.iter().all(|x| x.all_nodes(check))
                 }
             }
     }
