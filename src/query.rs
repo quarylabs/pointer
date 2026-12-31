@@ -1530,6 +1530,7 @@ impl Parser {
             if let Some(params) = &mut self.parameters {
                 params.source_membership = self.has_query_input;
                 params.source_reads_threads = self.current_threads.is_some();
+                params.source_division_lookup = self.lookups.division.is_some();
             }
             let conflict = self.conflict_clause()?;
             // Only ON CONFLICT introduces the target alias into DuckDB's binder.
@@ -1538,7 +1539,6 @@ impl Parser {
                 && let Some(params) = &mut self.parameters
             {
                 params.returning_lookup_start = self.lookups.variables.len();
-                params.source_division_lookup = self.lookups.division.is_some();
                 // RETURNING ends the single-statement template. Count repeated slots too.
                 params.returning_parameter = self
                     .tokens

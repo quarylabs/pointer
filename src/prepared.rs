@@ -218,6 +218,7 @@ impl Template {
                     && lookups.variables.is_empty()
                     && conflict.is_none()
                     && !params.source_reads_threads
+                    && !params.source_division_lookup
                 {
                     source.take_plain_values()
                 } else {

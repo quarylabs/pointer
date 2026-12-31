@@ -320,6 +320,7 @@ fn constant_values_cast_before_replacement_but_do_not_write_rows() {
         "('bad'::int in (1,2))",
         "(1), ('bad')",
         "('bad') returning current_setting('threads')",
+        "('bad') returning current_setting('integer_division')",
     ] {
         let sql = format!("prepare p as insert into t(i) values {values}");
         assert!(db.execute_one(&sql).is_err(), "{sql}");
@@ -337,6 +338,36 @@ fn constant_values_cast_before_replacement_but_do_not_write_rows() {
         db.execute_one("select i from t order by i").unwrap().rows,
         [[Int(1)], [Int(2)], [Int(3)]]
     );
+}
+
+#[test]
+fn division_setting_does_not_defer_values_width_validation() {
+    let mut db = Session::default();
+    db.execute("create table t(b bool); prepare p as insert into t values(true) returning b")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "prepare p as insert into t values(current_setting('integer_division'),?) returning b",
+        )
+        .unwrap_err(),
+        "wrong insert width"
+    );
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Bool(true)]]);
+}
+
+#[test]
+fn insert_values_read_division_setting_at_execute() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int);
+         set integer_division=false;
+         prepare p as insert into t values
+             (case when current_setting('integer_division') then 1 else 'bad'::int end);
+         set integer_division=true;
+         execute p",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(1)]]);
 }
 
 #[test]
