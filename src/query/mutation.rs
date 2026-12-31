@@ -41,6 +41,7 @@ pub(crate) struct StoredTable {
     index_schema: Arc<()>,
     column_updates: Vec<Arc<()>>,
     schema: Arc<()>,
+    pub(super) batch: Option<Arc<super::compact::Batch>>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: Arc<OnceLock<Vec<(u64, u64)>>>,
     next_id: u64,
@@ -235,11 +236,13 @@ impl Parser {
 pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Option<String>)> {
     match expr {
         Some(mut x) => {
+            // Binding can fold away casts needed to replay the default.
+            let sql = x.default_sql()?;
             x.bind(&[], &[])?;
             let value = x.eval(&[])?;
             // Validate now, but preserve the constant if the column later changes type.
             value.clone().cast(ty)?;
-            Ok((value, Some(x.default_sql()?)))
+            Ok((value, Some(sql)))
         }
         None => Ok((Value::Null, None)),
     }
@@ -270,6 +273,7 @@ impl StoredTable {
             schema: Arc::new(()),
             versions: Default::default(),
             indexes: Default::default(),
+            batch: None,
             next_id,
         }
     }
@@ -286,13 +290,46 @@ impl StoredTable {
             || self.constraints.iter().any(|key| key.indexes(slot))
     }
 
+    pub(super) fn dense(&self) -> bool {
+        self.versions.get().is_none()
+    }
+
+    pub(super) fn install_batch(&mut self, batch: Arc<super::compact::Batch>) {
+        self.next_id += batch.len as u64;
+        self.batch = Some(batch);
+    }
+
     // Until the first edit, row IDs are dense and all revisions are zero.
     fn versions(&self) -> &[(u64, u64)] {
         self.versions
             .get_or_init(|| (0..self.next_id).map(|id| (id, 0)).collect())
     }
 
-    pub(super) fn append(&mut self, rows: Vec<crate::Row>) {
+    fn reserve_append(&mut self, additional: usize) -> Result<()> {
+        // Doubling a large table can exceed the address budget even when
+        // the incoming batch fits. Keep amortized growth for small inserts.
+        let stored = &mut Arc::make_mut(&mut self.table).data.rows;
+        if !stored.is_empty() {
+            if additional.saturating_mul(size_of::<crate::Row>()) >= 1024 * 1024 {
+                stored.try_reserve_exact(additional)
+            } else {
+                stored
+                    .try_reserve(additional)
+                    .or_else(|_| stored.try_reserve_exact(additional))
+            }
+            .map_err(|_| "not enough memory for appended rows")?;
+        }
+        if let Some(versions) = Arc::make_mut(&mut self.versions).get_mut() {
+            versions
+                .try_reserve(additional)
+                .map_err(|_| "not enough memory for row versions")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn append(&mut self, rows: Vec<crate::Row>) -> Result<()> {
+        self.reserve_append(rows.len())?;
+        let stored = &mut Arc::make_mut(&mut self.table).data.rows;
         let end = self.next_id + rows.len() as u64;
         for index in &mut self.indexes {
             index.extend(&rows, self.next_id..end);
@@ -301,12 +338,12 @@ impl StoredTable {
             versions.extend((self.next_id..end).map(|id| (id, 0)));
         }
         self.next_id = end;
-        let target = &mut Arc::make_mut(&mut self.table).data.rows;
-        if target.is_empty() {
-            *target = rows;
+        if stored.is_empty() {
+            *stored = rows;
         } else {
-            target.extend(rows);
+            stored.extend(rows);
         }
+        Ok(())
     }
 
     // Copy-on-write can detach a table even when no rows match.
@@ -324,6 +361,7 @@ impl StoredTable {
         if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
             return Err("transaction conflict: schema changed".into());
         }
+        self.expand(0)?;
         if !Arc::ptr_eq(&local.index_schema, &base.index_schema) {
             if !Arc::ptr_eq(&self.index_schema, &base.index_schema) {
                 return Err("transaction conflict: indexes changed".into());
@@ -358,7 +396,12 @@ impl StoredTable {
         }
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
-        self.append(local.table.data.rows[first..].to_vec());
+        let rows = if local.batch.is_some() {
+            local.page(first, local.len())?.data.rows
+        } else {
+            local.table.data.rows[first..].to_vec()
+        };
+        self.append(rows)?;
         // This is still the staged catalog: disjoint edits can collide on a key.
         for key in &self.constraints {
             key.check(self.table.data.rows.iter())?;
@@ -473,7 +516,7 @@ impl StoredTable {
         })
     }
 
-    fn bindings(&self, name: &str) -> Vec<crate::Binding> {
+    pub(super) fn bindings(&self, name: &str) -> Vec<crate::Binding> {
         self.table
             .data
             .names
@@ -710,12 +753,13 @@ impl PendingAppend {
         Ok(projection.result)
     }
 
-    pub(crate) fn flush(self, catalog: &mut Catalog) {
+    pub(crate) fn flush(self, catalog: &mut Catalog) -> Result<()> {
         let stored = Arc::make_mut(catalog.tables.get_mut(&self.name).unwrap());
-        stored.append(self.rows);
+        stored.append(self.rows)?;
         if let Some(edit) = self.edit {
             stored.apply_edit(edit);
         }
+        Ok(())
     }
 }
 
@@ -768,6 +812,35 @@ impl Catalog {
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
+        let batch = stored.batch.clone();
+        let base_len = stored.table.data.rows.len();
+        stored.expand(0)?;
+        Self::mutate_rows(
+            stored,
+            self.pending_updates.get_mut(&name),
+            name,
+            change,
+            source,
+        )
+        .inspect_err(|_| {
+            // Edit validation rolls back row changes. Restore the storage layout too.
+            if batch.is_some() {
+                Arc::make_mut(&mut stored.table)
+                    .data
+                    .rows
+                    .truncate(base_len);
+                stored.batch = batch;
+            }
+        })
+    }
+
+    fn mutate_rows(
+        stored: &mut StoredTable,
+        pending: Option<&mut PendingUpdates>,
+        name: String,
+        change: Mutation,
+        source: Option<super::Input<'_>>,
+    ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
@@ -859,7 +932,7 @@ impl Catalog {
                 }
                 // Indexed updates are delete/insert operations in DuckDB, not
                 // in-place changes that would block construction of an index.
-                if let Some(pending) = self.pending_updates.get_mut(&name)
+                if let Some(pending) = pending
                     && !updates.iter().any(|(slot, _)| stored.indexed(*slot))
                 {
                     for (offset, (slot, _)) in updates.iter().enumerate() {
@@ -978,5 +1051,33 @@ impl Catalog {
         }
         stored.schema = Arc::new(());
         Ok(Output::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_growth_and_failed_reservations_preserve_row_ids() {
+        let mut db = crate::Session::default();
+        db.execute("create table t(i int); insert into t values (42)")
+            .unwrap();
+        let mut catalog = db.committed.lock().unwrap();
+        let table = Arc::make_mut(catalog.tables.get_mut("t").unwrap());
+        assert_eq!(table.versions(), [(0, 0)]);
+        assert!(table.reserve_append(usize::MAX).is_err());
+        assert_eq!(table.table.data.rows, [[Value::Int(42)]]);
+        assert_eq!(table.versions(), [(0, 0)]);
+        assert_eq!(table.next_id, 1);
+
+        for _ in 0..3 {
+            table.append(vec![vec![Value::Int(7)]; 50_000]).unwrap();
+        }
+        let rows = &table.table.data.rows;
+        assert_eq!(rows.len(), 150_001);
+        assert!(rows.capacity() < 200_000);
+        assert_eq!(table.versions().len(), rows.len());
+        assert_eq!(table.versions().last(), Some(&(150_000, 0)));
     }
 }
