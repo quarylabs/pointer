@@ -265,7 +265,7 @@ impl Catalog {
 
     pub(super) fn autocomplete(&self, mut args: Arguments) -> Result<Table> {
         args.sql.bind(&[], &[])?;
-        let rows = if self.schema_only {
+        let rows = if self.mode != super::QueryMode::Execute {
             vec![]
         } else {
             match args.sql.eval(&[])? {

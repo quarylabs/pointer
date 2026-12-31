@@ -942,16 +942,28 @@ fn float_operations_keep_single_precision() {
 }
 
 #[test]
-fn projected_page_rejects_list_sort_keys() {
+fn projected_page_matches_list_sort_with_null_elements() {
     let mut db = Session::default();
-    db.execute_one("create table lists as select regexp_extract_all('ab','.') as xs from range(2)")
-        .unwrap();
+    db.execute_one(
+        "create table lists as select regexp_extract_all(x,'(a)?b',1) as xs
+         from (values ('b'), ('ab'), ('z')) t(x)",
+    )
+    .unwrap();
     let sql = "select xs from lists order by xs";
-    let error = db.execute_one(sql).unwrap_err();
+    let rows = db.execute_one(sql).unwrap().rows;
+    assert_eq!(
+        rows,
+        [
+            vec![TextList(vec![])],
+            vec![TextList(vec![Some("a".into())])],
+            vec![TextList(vec![None])],
+        ]
+    );
     assert_eq!(
         db.execute_one(&format!("{sql} limit 1 offset 1"))
-            .unwrap_err(),
-        error
+            .unwrap()
+            .rows,
+        rows[1..2]
     );
 }
 

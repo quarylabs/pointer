@@ -11,14 +11,21 @@ mod storage;
 mod window;
 use super::prepared::InputType;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
-use mutation::Mutation;
-pub(super) use mutation::{PendingAppend, Returning, StoredTable};
+pub(super) use mutation::{Mutation, PendingAppend, Returning, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, TryReserveError, hash_map::Entry};
 use std::sync::Arc;
 use window::Qualify;
 pub(super) use window::Window;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum QueryMode {
+    #[default]
+    Execute,
+    BindOnly,
+    PreparedMetadata,
+}
 
 pub(super) struct SelectAlias {
     pub(super) name: String,
@@ -253,6 +260,37 @@ pub(super) struct Query {
 }
 
 impl Query {
+    pub(super) fn bind_metadata_parameters(
+        &self,
+        slots: &HashMap<String, crate::prepared::Slot>,
+        tokens: &[Token],
+    ) -> Option<()> {
+        let [Term::Select { items, .. }] = self.terms.as_slice() else {
+            return None;
+        };
+        // Only seed the disposable PREPARE AST. EXECUTE instantiates fresh slots.
+        let signature = self.insert_parameter_types(slots.len())?;
+        if !signature.reusable(tokens) {
+            return None;
+        }
+        for slot in slots.values() {
+            let InputType::Native(ty) = signature.input(slot.index)? else {
+                return None;
+            };
+            slot.bind((ty, Value::Null));
+        }
+        for item in items {
+            let Item::Expression(expr, _) = item else {
+                return None;
+            };
+            // Runtime DOUBLE would lose the declared precision of a DECIMAL result.
+            if matches!(InputType::of(expr, Type::Double), InputType::Decimal(..)) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     pub(super) fn scalar_input(&self) -> Option<InputType> {
         let expr = match self.terms.as_slice() {
             [Term::Grouped(query)] => return query.scalar_input(),
@@ -266,21 +304,22 @@ impl Query {
         Some(InputType::of(expr, Type::Double))
     }
 
-    pub(super) fn reads_table(&self) -> bool {
-        fn reads(source: &Source) -> bool {
-            match &source.relation {
-                Relation::Derived(query) => query.reads_table(),
-                other => matches!(other, Relation::Table(_)),
+    pub(super) fn reads_table(&self, catalog: &Catalog) -> bool {
+        let reads = |source: &Source| match &source.relation {
+            Relation::Derived(query) => query.reads_table(catalog),
+            Relation::Prepared(_, MetadataSource::PgView) => {
+                catalog.tables.contains_key("pg_prepared_statements")
             }
-        }
+            other => matches!(other, Relation::Table(_)),
+        };
         for input in &self.inputs {
-            if input.reads_table() {
+            if input.reads_table(catalog) {
                 return true;
             }
         }
         for term in &self.terms {
             match term {
-                Term::Grouped(query) if query.reads_table() => return true,
+                Term::Grouped(query) if query.reads_table(catalog) => return true,
                 Term::Select { sources, .. } => {
                     for from in sources {
                         if reads(&from.first)
@@ -302,7 +341,7 @@ impl Query {
         slots: usize,
     ) -> Result<Option<SourceParameters>> {
         let mut schema = catalog.clone();
-        schema.schema_only = true;
+        schema.mode = QueryMode::BindOnly;
         let local;
         let scope = if self.ctes.is_empty() {
             &schema
@@ -1176,6 +1215,13 @@ struct Source {
     alias: Option<String>,
     columns: Vec<String>,
 }
+#[derive(Clone, Copy)]
+enum MetadataSource {
+    Function,
+    PgView,
+    QualifiedPgView,
+}
+
 impl Source {
     fn rejects_all(&self, filter: Option<&Expr>) -> bool {
         let Relation::Derived(query) = &self.relation else {
@@ -1257,6 +1303,8 @@ impl Source {
 
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
+            Relation::Prepared(_, MetadataSource::Function) => Some("duckdb_prepared_statements"),
+            Relation::Prepared(_, _) => Some("pg_prepared_statements"),
             Relation::Table(name) => Some(name),
             Relation::Range(kind, ..) => Some(kind.name()),
             Relation::Tokenize(_) => Some("sql_tokenize"),
@@ -1268,6 +1316,7 @@ impl Source {
 }
 #[derive(Clone)]
 enum Relation {
+    Prepared(super::prepared::Snapshot, MetadataSource),
     Table(String),
     Derived(Query),
     DatabaseSize,
@@ -1563,7 +1612,9 @@ impl Parser {
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
+            let before_alias = self.tokens.len();
             let alias = self.keyword("as").then(|| self.ident()).transpose()?;
+            let after_alias = self.tokens.len();
             // (values) and (values, b) are target lists, unlike (VALUES (...)).
             let columns = if matches!(
                 self.tokens.as_slice(),
@@ -1584,12 +1635,20 @@ impl Parser {
             } else {
                 None
             };
+            let before_source = self.tokens.len();
             let query = self.insert_source()?;
             if let Some(params) = &mut self.parameters {
                 params.source_membership = self.has_query_input;
+                params.insert_source = Some((before_source, self.tokens.len()));
             }
             let conflict = self.conflict_clause()?;
             // Only ON CONFLICT introduces the target alias into DuckDB's binder.
+            if alias.is_some()
+                && conflict.is_none()
+                && let Some(params) = &mut self.parameters
+            {
+                params.omitted_alias = after_alias..before_alias;
+            }
             let alias = alias.filter(|_| conflict.is_some());
             if self.at_keyword(0, "returning")
                 && let Some(params) = &mut self.parameters
@@ -2111,6 +2170,12 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("duckdb_prepared_statements") {
+            self.expect(Token::RParen)?;
+            Relation::Prepared(
+                self.prepared_snapshot.get_or_insert_default().clone(),
+                MetadataSource::Function,
+            )
         } else if self.function("sql_tokenize") {
             let inputs = self.inputs.len();
             let sql = self.expr(0, 0)?;
@@ -2143,7 +2208,23 @@ impl Parser {
                 ..Query::default()
             })
         } else {
-            Relation::Table(self.ident()?)
+            let name = self.ident()?;
+            if name == "pg_prepared_statements" {
+                Relation::Prepared(
+                    self.prepared_snapshot.get_or_insert_default().clone(),
+                    MetadataSource::PgView,
+                )
+            } else if name == "pg_catalog" && self.eat(Token::Period) {
+                if self.ident()? != "pg_prepared_statements" {
+                    return Err("unknown pg_catalog view".into());
+                }
+                Relation::Prepared(
+                    self.prepared_snapshot.get_or_insert_default().clone(),
+                    MetadataSource::QualifiedPgView,
+                )
+            } else {
+                Relation::Table(name)
+            }
         };
         let alias = self.table_alias()?;
         let columns = if alias.is_some() {
@@ -2278,6 +2359,14 @@ impl Query {
                 && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
     }
 
+    fn direct_table(terms: &mut [Term]) -> Option<&str> {
+        match Self::direct_scan(terms)? {
+            Relation::Table(name) => Some(name),
+            Relation::Prepared(_, MetadataSource::PgView) => Some("pg_prepared_statements"),
+            _ => None,
+        }
+    }
+
     fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
         if let [
             Term::Select {
@@ -2380,9 +2469,6 @@ impl Catalog {
         let mut keys = vec![];
         for key in &q.order {
             for i in key.resolve(std::slice::from_ref(&names)).ok()? {
-                if table.types[slots[i]] == Type::TextList {
-                    return None;
-                }
                 keys.push((slots[i], key));
             }
         }
@@ -2453,7 +2539,7 @@ impl Catalog {
                     if mode == CreateMode::Ignore {
                         // DuckDB binds a skipped CTAS but does not execute its source.
                         let mut scope = self.clone();
-                        scope.schema_only = true;
+                        scope.mode = QueryMode::BindOnly;
                         scope.query(q)?;
                         return Ok(result);
                     }
@@ -2581,9 +2667,9 @@ impl Catalog {
         destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
-        if !self.schema_only && q.membership && q.guaranteed_empty() {
+        if self.mode == QueryMode::Execute && q.membership && q.guaranteed_empty() {
             let mut scope = self.clone();
-            scope.schema_only = true;
+            scope.mode = QueryMode::BindOnly;
             return scope.scoped_query(q, catalog, destination, outer_aliases);
         }
         if !q.ctes.is_empty() {
@@ -2651,19 +2737,19 @@ impl Catalog {
         let limit = q
             .limit
             .take()
-            .map(|n| n.count(usize::MAX, self.schema_only))
+            .map(|n| n.count(usize::MAX, self.mode != QueryMode::Execute))
             .transpose()?;
         let offset = q
             .offset
             .take()
-            .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
+            .map_or(Ok(0), |n| n.count(0, self.mode != QueryMode::Execute))?;
         if !q.sort_exprs.is_empty() && !matches!(q.terms.as_slice(), [Term::Select { .. }]) {
             return Err("ORDER BY expressions require a single SELECT".into());
         }
-        if !self.schema_only
+        if self.mode == QueryMode::Execute
             && q.order.is_empty()
             && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
-            && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
+            && let Some(name) = Query::direct_table(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
         {
             if stored.batch.is_some() {
@@ -2681,7 +2767,7 @@ impl Catalog {
             });
         }
         if q.sort_exprs.is_empty()
-            && !self.schema_only
+            && self.mode == QueryMode::Execute
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
             && let Some(page) = self.projected_page(&q, offset, n)
@@ -2693,10 +2779,10 @@ impl Catalog {
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
         if q.sort_exprs.is_empty()
-            && !self.schema_only
+            && self.mode == QueryMode::Execute
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
-            && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
+            && let Some(name) = Query::direct_table(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
             // Unlike physical tables, CTEs can retain incompatible VALUES.
             && !stored.table.types.contains(&Type::Mixed)
@@ -2729,11 +2815,12 @@ impl Catalog {
         let mut branches: Vec<Vec<String>> = vec![];
         let mut grouped_aliases = vec![];
         let union = q.terms.len() > 1;
-        let unordered = q.settings.as_ref().is_some_and(|s| {
-            !s.get()
-                .expect("statement initialized")
-                .preserve_insertion_order
-        });
+        let unordered = self.mode == QueryMode::Execute
+            && q.settings.as_ref().is_some_and(|s| {
+                !s.get()
+                    .expect("statement initialized")
+                    .preserve_insertion_order
+            });
         let mut has_distinct = false;
         let standalone = !inserting && !union && !q.membership;
         for (index, term) in q.terms.into_iter().enumerate() {
@@ -2768,7 +2855,11 @@ impl Catalog {
                         }
                         for (i, expr) in row.iter_mut().enumerate() {
                             expr.bind(&[], &[])?;
-                            let inferred = super::InferredType::of(expr, &[]);
+                            let inferred = super::InferredType::of(
+                                expr,
+                                &[],
+                                self.mode == QueryMode::PreparedMetadata,
+                            );
                             let next = inferred.resolve();
                             if standalone {
                                 has_text[i] |= next == Type::Text;
@@ -2787,7 +2878,7 @@ impl Catalog {
                         numeric_strings[i] &= has_text[i];
                         // A NULL stand-in cannot establish the type before a string literal.
                         if (q.membership || numeric_strings[i])
-                            && self.schema_only
+                            && self.mode == QueryMode::BindOnly
                             && rows.iter().any(|row| row[i].untyped_parameter())
                         {
                             types[i] = Type::Null;
@@ -2796,7 +2887,9 @@ impl Catalog {
                         if numeric_strings[i] && ordered[i] == Type::Mixed {
                             return Err("incompatible VALUES input types".into());
                         }
-                        if q.membership || numeric_strings[i] {
+                        if (q.membership && self.mode != QueryMode::PreparedMetadata)
+                            || numeric_strings[i]
+                        {
                             types[i] = ordered[i];
                         }
                     }
@@ -2804,7 +2897,7 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    if !self.schema_only && (!standalone || limit != Some(0)) {
+                    if self.mode == QueryMode::Execute && (!standalone || limit != Some(0)) {
                         for row in rows {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
@@ -2968,11 +3061,22 @@ impl Catalog {
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
+            Relation::Prepared(snapshot, kind) => match kind {
+                MetadataSource::Function => Cow::Owned(prepared_table(snapshot, false)),
+                MetadataSource::PgView if self.mode == QueryMode::PreparedMetadata => {
+                    return Err("unqualified view requires catalog binding".into());
+                }
+                MetadataSource::PgView if self.tables.contains_key("pg_prepared_statements") => {
+                    self.tables["pg_prepared_statements"]
+                        .scan_table(self.mode != QueryMode::Execute)?
+                }
+                _ => Cow::Owned(prepared_table(snapshot, true)),
+            },
             Relation::Table(n) => self
                 .tables
                 .get(&n)
                 .ok_or_else(|| format!("unknown table {n}"))?
-                .scan_table(self.schema_only)?,
+                .scan_table(self.mode != QueryMode::Execute)?,
             Relation::Derived(q) => {
                 let mut table = self.scoped_query(q, catalog, destination, None)?;
                 table.promote_wide_doubles()?;
@@ -2982,7 +3086,7 @@ impl Catalog {
             Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
             Relation::Csv(scan) => Cow::Owned(scan.read(self)?),
-            Relation::Range(kind, args, _) if self.schema_only => {
+            Relation::Range(kind, args, _) if self.mode != QueryMode::Execute => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
                     let ty = arg.ty(&[]);
@@ -2999,7 +3103,7 @@ impl Catalog {
         if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
         }
-        if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
+        if self.mode == QueryMode::Execute && table.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
         let names: Vec<_> = table
@@ -3016,7 +3120,7 @@ impl Catalog {
             })
             .collect();
         self.bind_filter(catalog, filter, deferred, &names, &table.types)?;
-        if self.schema_only {
+        if self.mode != QueryMode::Execute {
             return Ok(Input {
                 names,
                 columns: table.types.clone(),
@@ -3231,7 +3335,22 @@ impl Catalog {
                             bind_input(&mut args.1)?;
                         }
                     }
-                    types.push(agg.bind_type(agg.arg.ty(&columns))?);
+                    let preserves_width = match agg.kind {
+                        AggregateKind::Min | AggregateKind::Max => true,
+                        AggregateKind::Reduce(ref kind) => !matches!(
+                            kind,
+                            Reduction::Avg { .. }
+                                | Reduction::WeightedAvg { .. }
+                                | Reduction::BoolAnd
+                                | Reduction::BoolOr
+                                | Reduction::StringAgg { .. }
+                        ),
+                        _ => false,
+                    };
+                    types.push(agg.bind_type(agg.arg.infer_type(
+                        &columns,
+                        self.mode == QueryMode::PreparedMetadata && preserves_width,
+                    ))?);
                     exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
                         Value::BigInt(0)
                     } else {
@@ -3272,7 +3391,7 @@ impl Catalog {
                                 }),
                         );
                     x.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
-                    types.push(x.ty(&columns));
+                    types.push(x.infer_type(&columns, self.mode == QueryMode::PreparedMetadata));
                     exprs.push(x);
                 }
             }
@@ -3385,7 +3504,7 @@ impl Catalog {
         {
             return Err("ungrouped column in projection".into());
         }
-        if self.schema_only {
+        if self.mode != QueryMode::Execute {
             return Ok(Table { types, data: out });
         }
         let global = group.is_none() && !aggregates.is_empty();
@@ -3637,4 +3756,106 @@ fn check_union_size(prior: usize, additional: usize) -> Result<()> {
         return Err("UNION ALL row limit".into());
     }
     Ok(())
+}
+
+fn prepared_table(snapshot: super::prepared::Snapshot, pg: bool) -> Table {
+    let mut names = vec!["name", "statement", "parameter_types", "result_types"];
+    let mut types = vec![Type::Text, Type::Text, Type::TextList, Type::TextList];
+    let mut rows = snapshot.get().cloned().unwrap_or_default();
+    if pg {
+        names.insert(2, "prepare_time");
+        names.extend(["from_sql", "generic_plans", "custom_plans"]);
+        types.insert(2, Type::Int);
+        types.extend([Type::Int, Type::Int, Type::Int]);
+        for row in &mut rows {
+            row.insert(2, Value::Null);
+            row.extend([Value::Null, Value::Null, Value::Null]);
+        }
+    }
+    Table {
+        types,
+        data: Output {
+            names: names.into_iter().map(String::from).collect(),
+            rows,
+        },
+    }
+}
+
+// UNION resolves each column separately. Inspect literal precision before
+// binding erases the distinction between DECIMAL and runtime DOUBLE.
+#[derive(Default)]
+struct UnionPrecision {
+    decimal: bool,
+    float: bool,
+    double: bool,
+}
+
+impl Query {
+    fn union_precision(&self, columns: &mut Vec<UnionPrecision>) {
+        for term in &self.terms {
+            let mut observe = |i: usize, expr: &Expr| {
+                if i >= columns.len() {
+                    columns.resize_with(i + 1, UnionPrecision::default);
+                }
+                match InputType::of(expr, Type::Mixed) {
+                    InputType::Decimal(..) => columns[i].decimal = true,
+                    InputType::Native(Type::Float) => columns[i].float = true,
+                    InputType::Native(Type::Double) => columns[i].double = true,
+                    _ => {}
+                }
+            };
+            match term {
+                Term::Select { items, .. } => {
+                    for (i, item) in items.iter().enumerate() {
+                        if let Item::Expression(expr, _) = item {
+                            observe(i, expr);
+                        }
+                    }
+                }
+                Term::Values(rows) => {
+                    for row in rows {
+                        for (i, expr) in row.iter().enumerate() {
+                            observe(i, expr);
+                        }
+                    }
+                }
+                Term::Grouped(query) => query.union_precision(columns),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Catalog {
+    pub(super) fn prepared_types(&self, query: Query) -> Option<Value> {
+        let mut precision = Vec::new();
+        if query.terms.len() > 1 {
+            query.union_precision(&mut precision);
+        }
+        let table = self.query(query).ok()?;
+        let mut names = Vec::with_capacity(table.types.len());
+        for (i, mut ty) in table.types.into_iter().enumerate() {
+            if ty == Type::Double
+                && let Some(column) = precision.get(i)
+                && column.decimal
+                && !column.double
+            {
+                if !column.float {
+                    return None;
+                }
+                ty = Type::Float;
+            }
+            names.push(Some(ty.prepared_name()?));
+        }
+        Some(Value::TextList(names))
+    }
+}
+
+impl Type {
+    fn prepared_name(self) -> Option<String> {
+        match self {
+            Type::Null => Some(r#""NULL""#.into()),
+            _ => self.sql_name().ok(),
+        }
+    }
 }

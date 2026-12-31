@@ -293,7 +293,7 @@ impl Scan {
     pub(super) fn read(&self, catalog: &Catalog) -> Result<Table> {
         let reader = catalog.csv.as_ref().ok_or("CSV fixtures disabled")?;
         let input = reader(&self.path)?;
-        if catalog.schema_only && !self.auto_detect {
+        if catalog.mode != super::QueryMode::Execute && !self.auto_detect {
             return Ok(self.declared_schema());
         }
         let input = input.strip_prefix('\u{feff}').unwrap_or(&input);
@@ -376,7 +376,7 @@ impl Scan {
             }
             (names, types)
         };
-        if catalog.schema_only {
+        if catalog.mode != super::QueryMode::Execute {
             return Ok(Table {
                 types,
                 data: Output {

@@ -73,7 +73,7 @@ impl Catalog {
             return Ok(None);
         };
         let rows = &source.table.data.rows;
-        if self.schema_only
+        if self.mode != super::QueryMode::Execute
             || !q.order.is_empty()
             || q.limit.is_some()
             || q.offset.is_some()

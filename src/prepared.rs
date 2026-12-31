@@ -40,9 +40,22 @@ impl Binding {
 }
 
 #[derive(Default)]
+pub(super) struct DisplayTokens {
+    occurrences: Vec<String>,
+    words: Vec<(usize, &'static str)>,
+    starts: Vec<(usize, &'static str)>,
+    binary_ends: Vec<usize>,
+    cast_types: Vec<(usize, Type)>,
+}
+
+#[derive(Default)]
 pub(super) struct Parameters {
+    pub(super) display: DisplayTokens,
+    pub(super) omitted_alias: std::ops::Range<usize>,
+    pub(super) insert_source: Option<(usize, usize)>,
     pub(super) returning_lookup_start: usize,
     pub(super) source_division_lookup: bool,
+    pub(super) reads_setting: bool,
     pub(super) returning_parameter: bool,
     pub(super) source_membership: bool,
     pub(super) highest_position: usize,
@@ -65,7 +78,7 @@ pub(super) struct InsertReturning {
 }
 
 pub(super) enum Action {
-    Prepare(String, Template, Option<Box<InsertReturning>>),
+    Prepare(String, Entry, Option<Box<InsertReturning>>),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -196,7 +209,7 @@ struct BoundReturning {
     saved: Lookups,
 }
 
-pub(super) struct Template {
+struct Template {
     tokens: Vec<Token>,
     integer_division: Option<bool>,
     returning: Option<Arc<BoundReturning>>,
@@ -210,62 +223,71 @@ impl Parameters {
 
 impl Template {
     fn insert_returning(
+        &self,
         command: Command,
-        params: Parameters,
+        params: &Parameters,
+        result_types: &mut Value,
     ) -> Result<Option<Box<InsertReturning>>> {
         Ok(match command {
             Command::BindError(message) => return Err(message.into()),
-            Command::Sql(action, settings, _, mut lookups) => {
-                let SqlAction::Statement(Statement::Insert(
+            Command::Sql(action, settings, _, mut lookups, _) => match *action {
+                SqlAction::Statement(Statement::Insert(
                     table,
                     columns,
                     source,
                     alias,
                     conflict,
                     items,
-                )) = *action
-                else {
-                    return Ok(None);
-                };
-                if items.is_empty() && !params.source_membership {
-                    return Ok(None);
-                }
-                let can_reuse = conflict.is_none()
-                    && !source.reads_table()
-                    && params.returning_lookup_start == 0
-                    && !params.source_division_lookup;
-                let returning = if items.is_empty() {
-                    vec![]
-                } else {
-                    lookups.variables.split_off(params.returning_lookup_start)
-                };
-                if params.source_membership {
-                    // These slots belong only to the PREPARE binder, never EXECUTE.
-                    for slot in params.slots.values() {
-                        slot.bind((Type::Null, Value::Null));
+                )) if !items.is_empty() || params.source_membership => {
+                    let can_reuse = conflict.is_none()
+                        && params.returning_lookup_start == 0
+                        && !params.source_division_lookup;
+                    let returning = if items.is_empty() {
+                        vec![]
+                    } else {
+                        lookups.variables.split_off(params.returning_lookup_start)
+                    };
+                    if params.source_membership {
+                        // These slots belong only to the PREPARE binder, never EXECUTE.
+                        for slot in params.slots.values() {
+                            slot.bind((Type::Null, Value::Null));
+                        }
+                        for lookup in &lookups.variables {
+                            lookup.value.bind((Type::Null, Value::Null));
+                        }
                     }
-                    for lookup in &lookups.variables {
-                        lookup.value.bind((Type::Null, Value::Null));
-                    }
+                    Some(Box::new(InsertReturning {
+                        columns,
+                        source,
+                        membership: params.source_membership,
+                        slots: params.slots.len(),
+                        can_reuse,
+                        settings,
+                        // Source and conflict lookups can still depend on EXECUTE arguments.
+                        lookups: Lookups {
+                            variables: returning,
+                            division: lookups.division,
+                        },
+                        table,
+                        alias,
+                        items,
+                        has_parameter: params.returning_parameter,
+                    }))
                 }
-                Some(Box::new(InsertReturning {
-                    columns,
-                    source,
-                    membership: params.source_membership,
-                    slots: params.slots.len(),
-                    can_reuse,
-                    settings,
-                    // Source and conflict lookups can still depend on EXECUTE arguments.
-                    lookups: Lookups {
-                        variables: returning,
-                        division: lookups.division,
-                    },
-                    table,
-                    alias,
-                    items,
-                    has_parameter: params.returning_parameter,
-                }))
-            }
+                SqlAction::Statement(stmt) => {
+                    *result_types = Entry::result_types(
+                        stmt,
+                        params,
+                        &self.tokens,
+                        params.reads_setting
+                            || !lookups.variables.is_empty()
+                            || lookups.division.is_some(),
+                    )
+                    .unwrap_or(Value::Null);
+                    None
+                }
+                _ => None,
+            },
             _ => None,
         })
     }
@@ -298,6 +320,41 @@ impl Template {
 }
 
 impl Parser {
+    pub(super) fn display_word(&mut self, text: &'static str) {
+        if let Some(params) = &mut self.parameters {
+            params.display.words.push((self.tokens.len(), text));
+        }
+    }
+
+    pub(super) fn display_binary(&mut self, start: usize) {
+        if let Some(params) = &mut self.parameters {
+            params.display.starts.push((start, "("));
+            params.display.binary_ends.push(self.tokens.len());
+        }
+    }
+
+    pub(super) fn display_parenthesized(&mut self, start: usize) {
+        // The original parentheses already group this binary expression.
+        if let Some(params) = &mut self.parameters
+            && params.display.starts.last() == Some(&(start, "("))
+            && params.display.binary_ends.last() == Some(&self.tokens.len())
+        {
+            params.display.starts.pop();
+            params.display.binary_ends.pop();
+        }
+    }
+
+    pub(super) fn cast_type(&mut self, postfix_start: Option<usize>) -> Result<Type> {
+        let ty = self.ty()?;
+        if let Some(params) = &mut self.parameters {
+            if let Some(start) = postfix_start {
+                params.display.starts.push((start, "CAST("));
+            }
+            params.display.cast_types.push((self.tokens.len(), ty));
+        }
+        Ok(ty)
+    }
+
     pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
         let suffix = &key[1..];
         let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
@@ -329,6 +386,7 @@ impl Parser {
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
+        params.display.occurrences.push(name.clone());
         if let Some(slot) = params.slots.get(&name) {
             return Ok(Expr::Parameter(slot.clone()));
         }
@@ -362,15 +420,17 @@ impl Parser {
             };
             // Binding may initialize random streams. Only EXECUTE consumes the session seed.
             let (command, params) = template.instantiate(None, Default::default())?;
+            let mut result_types = Value::Null;
             let returning = if let Command::BindError(message) = command {
                 self.bind_error = Some(message);
                 None
             } else if template.tokens.contains(&Token::Div) {
                 None
             } else {
-                Template::insert_returning(command, params)?
+                template.insert_returning(command, &params, &mut result_types)?
             };
-            return Ok(Some(Action::Prepare(name, template, returning)));
+            let entry = Entry::new(template, params, result_types);
+            return Ok(Some(Action::Prepare(name, entry, returning)));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -411,6 +471,7 @@ impl Session {
         &mut self,
         insert: InsertReturning,
         tokens: &[Token],
+        result_types: &mut Value,
     ) -> Result<Option<Arc<BoundReturning>>> {
         if insert.has_parameter {
             return Err(
@@ -426,29 +487,33 @@ impl Session {
                 .tables
                 .get(&insert.table)
                 .ok_or_else(|| format!("unknown table {}", insert.table))?;
+            // An unqualified metadata view can resolve to a user table.
+            let reusable = insert.can_reuse && !insert.source.reads_table(catalog);
             let signature = if insert.membership {
                 insert
                     .source
                     .bind_membership_source(catalog, insert.slots)?
-            } else if insert.can_reuse {
-                insert.source.insert_parameter_types(insert.slots)
             } else {
-                None
+                insert.source.insert_parameter_types(insert.slots)
             };
             if insert.items.is_empty() {
+                if signature.is_some() {
+                    *result_types = count_types();
+                }
                 return Ok(None);
             }
-            table.bind_returning(
+            let projection_types = table.bind_returning(
                 insert.alias.as_deref().unwrap_or(&insert.table),
                 insert.items,
             )?;
             let Some(mut types) = signature else {
                 return Ok(None);
             };
-            if !insert.can_reuse
-                || (saved.variables.is_empty() && saved.division.is_none())
-                || !types.reusable(tokens)
-            {
+            if !reusable || !types.reusable(tokens) {
+                return Ok(None);
+            }
+            *result_types = projection_types;
+            if saved.variables.is_empty() && saved.division.is_none() {
                 return Ok(None);
             }
             types.resolve(table, insert.columns.as_deref())?;
@@ -462,33 +527,43 @@ impl Session {
 
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, mut template, mut returning) => {
+            Action::Prepare(name, mut entry, mut returning) => {
                 // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
-                template.integer_division = Some(matches!(
+                entry.template.integer_division = Some(matches!(
                     self.division_mode(),
                     super::variables::DivisionMode::Integer
                 ));
-                if template.tokens.contains(&Token::Div) {
-                    let (command, params) = template.instantiate(None, Default::default())?;
-                    returning = Template::insert_returning(command, params)?;
+                if entry.template.tokens.contains(&Token::Div) {
+                    let (command, params) = entry.template.instantiate(None, Default::default())?;
+                    returning = entry.template.insert_returning(
+                        command,
+                        &params,
+                        &mut entry.result_types,
+                    )?;
+                    entry.statement = render(&entry.template, params);
                 }
                 if let Some(insert) = returning {
                     let insert = *insert;
-                    template.returning = self.bind_insert_returning(insert, &template.tokens)?;
+                    entry.template.returning = self.bind_insert_returning(
+                        insert,
+                        &entry.template.tokens,
+                        &mut entry.result_types,
+                    )?;
                 }
-                self.prepared.insert(name, template);
+                self.prepared.insert(name, entry);
             }
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
             Action::Execute(name, args, settings, lookups) => {
-                let template = self
+                let entry = self
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (mut command, mut params) =
-                    template.instantiate(settings.clone(), self.random.clone())?;
-                let mut bound = template.returning.clone();
+                let (mut command, mut params) = entry
+                    .template
+                    .instantiate(settings.clone(), self.random.clone())?;
+                let mut bound = entry.template.returning.clone();
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
@@ -521,7 +596,7 @@ impl Session {
                 }
                 // A changed argument type or target schema forces a fresh bind.
                 if let Some(bound) = bound
-                    && let Command::Sql(action, _, _, lookups) = &mut command
+                    && let Command::Sql(action, _, _, lookups, _) = &mut command
                     && let SqlAction::Statement(Statement::Insert(name, ..)) = action.as_ref()
                     && lookups.variables.len() == bound.saved.variables.len()
                     && self.with_catalog(true, |catalog, _| {
@@ -545,4 +620,241 @@ impl Session {
         }
         Ok(Output::default())
     }
+}
+
+pub(super) type Snapshot = Arc<OnceLock<Vec<super::Row>>>;
+
+pub(super) struct Entry {
+    template: Template,
+    statement: String,
+    parameter_types: Value,
+    result_types: Value,
+}
+
+fn count_types() -> Value {
+    Value::TextList(vec![Some("BIGINT".into())])
+}
+
+impl Entry {
+    fn new(template: Template, params: Parameters, result_types: Value) -> Self {
+        let count = params.slots.len();
+        let statement = if template.tokens.contains(&Token::Div) {
+            String::new()
+        } else {
+            render(&template, params)
+        };
+        Entry {
+            template,
+            statement,
+            result_types,
+            parameter_types: if count == 0 {
+                Value::Null
+            } else {
+                Value::TextList(vec![Some("UNKNOWN".into()); count])
+            },
+        }
+    }
+
+    fn result_types(
+        stmt: super::query::Statement,
+        params: &Parameters,
+        tokens: &[Token],
+        depends_on_session: bool,
+    ) -> Option<Value> {
+        use super::query::{Mutation, Statement};
+        match stmt {
+            Statement::Insert(_, _, source, ..)
+                if source.insert_parameter_types(params.slots.len()).is_none() =>
+            {
+                None
+            }
+            Statement::Insert(..) => Some(count_types()),
+            Statement::Mutate(
+                _,
+                Mutation::Update { returning, .. } | Mutation::Delete { returning, .. },
+                ..,
+            ) if returning.is_empty() => Some(count_types()),
+            Statement::Read(query) if !depends_on_session => {
+                if !params.slots.is_empty() {
+                    query.bind_metadata_parameters(&params.slots, tokens)?;
+                }
+                // A scan of mutable database state must rebind on EXECUTE.
+                // Bind against an empty catalog: no stored rows or external readers.
+                let schema = super::Catalog {
+                    mode: super::query::QueryMode::PreparedMetadata,
+                    ..Default::default()
+                };
+                schema.prepared_types(query)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Session {
+    pub(super) fn fill_prepared_snapshot(&self, snapshot: Option<Snapshot>) {
+        if let Some(snapshot) = snapshot {
+            snapshot.get_or_init(|| {
+                let mut rows = Vec::with_capacity(self.prepared.len());
+                for (name, entry) in &self.prepared {
+                    rows.push(vec![
+                        Value::Text(name.clone()),
+                        Value::Text(entry.statement.clone()),
+                        entry.parameter_types.clone(),
+                        entry.result_types.clone(),
+                    ]);
+                }
+                rows
+            });
+        }
+    }
+}
+
+// Reuse the pilot's validated tokens. Linking a second SQL parser for
+// formatting alone consumes several MiB of every worker's address space.
+fn render(template: &Template, mut params: Parameters) -> String {
+    let tokens = &template.tokens;
+    use std::fmt::Write;
+    const CALLS: &[&str] = &[
+        "weighted_avg",
+        "random",
+        "abs",
+        "getvariable",
+        "current_setting",
+        "row_number",
+        "concat",
+        "coalesce",
+        "cast",
+        "nullif",
+        "if",
+        "ifnull",
+    ];
+    const KEYWORDS: &[&str] = &[
+        "select",
+        "insert",
+        "into",
+        "values",
+        "on",
+        "conflict",
+        "do",
+        "update",
+        "set",
+        "delete",
+        "nothing",
+        "returning",
+        "from",
+        "where",
+        "as",
+        "over",
+        "order",
+        "by",
+        "limit",
+        "and",
+        "or",
+        "is",
+        "not",
+        "null",
+        "true",
+        "false",
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
+    ];
+    let insert_source = params.insert_source.filter(|&(start, _)| {
+        matches!(&tokens[tokens.len()-start], Token::Word(w) if w.value.eq_ignore_ascii_case("values"))
+    });
+    let mut words = params.display.words.into_iter().peekable();
+    let mut names = params.display.occurrences.into_iter();
+    // Link prefixes by token in one pass. Outer expressions finish last
+    // and must print first when several begin at the same token.
+    let mut heads = Vec::new();
+    if !params.display.starts.is_empty() {
+        heads.resize(tokens.len() + 1, 0);
+    }
+    for (i, (start, _)) in params.display.starts.iter_mut().enumerate() {
+        *start = std::mem::replace(&mut heads[*start], i + 1);
+    }
+    let mut binary_ends = params.display.binary_ends.into_iter().peekable();
+    let mut cast_types = params.display.cast_types.into_iter().peekable();
+    let mut sql = String::new();
+    let mut space = false;
+    for (i, token) in tokens.iter().enumerate() {
+        let remaining = tokens.len() - i;
+        if params.omitted_alias.contains(&(remaining - 1)) {
+            continue;
+        }
+        let display = words.next_if(|(end, _)| *end == remaining - 1);
+        if space
+            && !display.is_some_and(|(_, text)| text.starts_with(')'))
+            && !matches!(
+                token,
+                Token::Comma | Token::RParen | Token::Period | Token::DoubleColon
+            )
+        {
+            sql.push(' ');
+        }
+        // The INSERT parser records the remaining token counts around its query.
+        if insert_source.is_some_and(|(start, _)| start == remaining) {
+            sql.push('(');
+        }
+        let mut head = heads.get(remaining).copied().unwrap_or_default();
+        while head != 0 {
+            let (next, text) = params.display.starts[head - 1];
+            sql.push_str(text);
+            head = next;
+        }
+        if let Some((_, text)) = display {
+            sql.push_str(text);
+        } else if let Some((_, ty)) = cast_types.next_if(|(end, _)| *end == remaining - 1) {
+            sql.push_str(&ty.sql_name().expect("parsed cast target"));
+            if i > 0 && tokens[i - 1] == Token::DoubleColon {
+                sql.push(')');
+            }
+        } else {
+            match token {
+                Token::DoubleColon => sql.push_str(" AS "),
+                Token::Div if template.integer_division == Some(true) => sql.push_str("//"),
+                Token::Neq => sql.push_str("!="),
+                Token::Placeholder(_) => write!(sql, "${}", names.next().unwrap()).unwrap(),
+                Token::SingleQuotedString(s) => write!(sql, "'{}'", s.replace('\'', "''")).unwrap(),
+                Token::Word(w) if w.quote_style == Some('"') => {
+                    write!(sql, "\"{}\"", w.value.replace('"', "\"\"")).unwrap()
+                }
+                Token::Word(w) if w.quote_style.is_none() => {
+                    // The tokenizer also flags valid identifiers (e.g. date) as keywords.
+                    let word = w.value.to_ascii_lowercase();
+                    if matches!(tokens.get(i + 1), Some(Token::LParen))
+                        && CALLS.contains(&word.as_str())
+                    {
+                        sql.push_str(match word.as_str() {
+                            "cast" => "CAST",
+                            "coalesce" => "COALESCE",
+                            _ => &word,
+                        });
+                        space = false;
+                        continue;
+                    }
+                    let alias = matches!(tokens[..i].last(), Some(Token::Word(w))
+                        if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("as"));
+                    if !alias && KEYWORDS.contains(&word.as_str()) {
+                        sql.push_str(&word.to_ascii_uppercase());
+                    } else {
+                        sql.push_str(&w.value);
+                    }
+                }
+                _ => write!(sql, "{token}").unwrap(),
+            }
+        }
+        while binary_ends.next_if_eq(&(remaining - 1)).is_some() {
+            sql.push(')');
+        }
+        if insert_source.is_some_and(|(_, end)| end == remaining - 1) {
+            sql.push(')');
+        }
+        space = !display.is_some_and(|(_, text)| text.ends_with('('))
+            && !matches!(token, Token::LParen | Token::Period | Token::DoubleColon);
+    }
+    sql
 }

@@ -267,7 +267,7 @@ impl Catalog {
         arg.bind(&[], &[])?;
         // DuckDB evaluates table-function arguments at bind time, even for skipped CTAS.
         let rows = match arg.eval(&[])? {
-            Value::Text(_) if self.schema_only => vec![],
+            Value::Text(_) if self.mode != super::super::QueryMode::Execute => vec![],
             Value::Text(sql) => highlight(&sql)?,
             Value::Null => {
                 return Err("sql_auto_complete first parameter cannot be NULL".into());

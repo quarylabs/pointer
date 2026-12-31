@@ -39,7 +39,7 @@ pub struct Session {
     default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, prepared::Slot>,
-    prepared: HashMap<String, prepared::Template>,
+    prepared: HashMap<String, prepared::Entry>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
 }
@@ -66,7 +66,7 @@ impl Session {
 struct Catalog {
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
-    schema_only: bool,
+    mode: query::QueryMode,
     threads: Arc<threads::Threads>,
     tables: HashMap<String, Arc<StoredTable>>,
 }
@@ -85,6 +85,7 @@ struct Parser {
     prepared_division: Option<bool>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
+    prepared_snapshot: Option<prepared::Snapshot>,
     settings: Option<Settings>,
     tokens: std::vec::IntoIter<Token>,
 }
@@ -143,6 +144,7 @@ impl Parser {
         if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
+        let start = self.tokens.len();
         let mut left = if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
         } else if self.keyword("not") {
@@ -154,6 +156,7 @@ impl Parser {
             self.scalar_input(depth, false)?
         } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
+            self.display_parenthesized(start - 1);
             self.expect(Token::RParen)?;
             x
         } else if self.eat(Token::Minus) {
@@ -208,6 +211,9 @@ impl Parser {
                 Expr::Variable(self.lookups.division_slot())
             } else {
                 let setting = threads::Setting::parse(&name)?;
+                if let Some(params) = &mut self.parameters {
+                    params.reads_setting = true;
+                }
                 Expr::Setting(setting, self.settings.get_or_insert_default().clone())
             }
         } else if self.function("fdiv") {
@@ -233,12 +239,14 @@ impl Parser {
             if !self.keyword("as") {
                 return Err("expected AS".into());
             }
-            let ty = self.ty()?;
+            let ty = self.cast_type(None)?;
             self.expect(Token::RParen)?;
             Expr::Cast(Box::new(x), ty)
         } else if self.keyword("true") {
+            self.display_word("true");
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
+            self.display_word("false");
             Expr::Literal(Value::Bool(false))
         } else if self.keyword("null") {
             Expr::Literal(Value::Null)
@@ -265,7 +273,7 @@ impl Parser {
         let mut predicate_ended = false;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                left = Expr::Cast(Box::new(left), self.cast_type(Some(start))?);
             } else if min == 0 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(1, depth + 1)?));
             } else if min <= 1 && self.keyword("and") {
@@ -335,6 +343,7 @@ impl Parser {
                 }
                 let op = self.tokens.next().unwrap();
                 let right = self.expr(prec + 1, depth + 1)?;
+                self.display_binary(start);
                 left = match (op, self.prepared_division) {
                     (Token::Div, None) => Expr::Slash(
                         Box::new(left),
@@ -455,10 +464,10 @@ enum InferredType {
 }
 
 impl InferredType {
-    fn of(expr: &Expr, columns: &[Type]) -> Self {
+    fn of(expr: &Expr, columns: &[Type], metadata: bool) -> Self {
         match expr {
             Expr::Literal(Value::Int(n)) => Self::Literal(*n),
-            _ => Self::Typed(expr.ty(columns)),
+            _ => Self::Typed(expr.infer_type(columns, metadata)),
         }
     }
 
@@ -627,7 +636,7 @@ impl Expr {
                 for arg in args.iter_mut() {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
-                *ty = conditional::result_type(args.iter(), columns)?;
+                *ty = conditional::result_type(args.iter(), columns, false)?;
             }
             Self::Regex(call) => {
                 for arg in &mut call.args {
@@ -742,14 +751,25 @@ impl Expr {
         }
     }
     fn ty(&self, columns: &[Type]) -> Type {
+        self.infer_type(columns, false)
+    }
+
+    fn infer_type(&self, columns: &[Type], metadata: bool) -> Type {
         match self {
             Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
+            Self::Case(case) if metadata => case.result_type(columns, true).unwrap_or(Type::Mixed),
+            Self::Coalesce(args, _) if metadata => {
+                conditional::result_type(args.iter(), columns, true).unwrap_or(Type::Mixed)
+            }
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
-            Self::NullIf(x, _) => x.ty(columns),
+            Self::NullIf(x, _) => x.infer_type(columns, metadata),
             Self::Slot(i) => columns[*i],
-            Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Variable(slot) | Self::Parameter(slot) => {
+                slot.get().map_or(Type::Mixed, |bound| bound.0)
+            }
             Self::Literal(v) => v.ty(),
+            Self::Setting(threads::Setting::Threads, _) if metadata => Type::BigInt,
             Self::Setting(threads::Setting::Threads, _) => Type::Int,
             Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::Random(_) => Type::Double,
@@ -765,15 +785,30 @@ impl Expr {
             Self::Concat(_) => Type::Text,
             Self::Decimal(..) => Type::Double,
             Self::Between(_)
-            | Self::Not(_)
-            | Self::IsNull(..)
             | Self::IsTruth(..)
             | Self::Distinct(..)
+            | Self::Not(_)
+            | Self::IsNull(..)
             | Self::And(..)
             | Self::Or(..) => Type::Bool,
+            Self::Neg(x) | Self::Abs(x) if metadata => x.infer_type(columns, true),
+            Self::Binary(l, op, r) if metadata => {
+                let left = l.infer_type(columns, true);
+                let right = r.infer_type(columns, true);
+                match (Self::binary_type(left, op, right), left, right) {
+                    (Type::Double, Type::Float, t) | (Type::Double, t, Type::Float)
+                        if t.integer() =>
+                    {
+                        Type::Float
+                    }
+                    (Type::Double, Type::Mixed, Type::Mixed | Type::Float)
+                    | (Type::Double, Type::Float, Type::Mixed) => Type::Mixed,
+                    (ty, ..) => ty,
+                }
+            }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
-            Self::Floor(x) => x.ty(columns),
+            Self::Floor(x) => x.infer_type(columns, metadata),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
         }

@@ -81,6 +81,7 @@ impl Parser {
 
     pub(super) fn case_expr(&mut self, depth: u8) -> Result<Expr> {
         let operand = if self.keyword("when") {
+            self.display_word(" WHEN (");
             None
         } else {
             let value = self.expr(0, depth)?;
@@ -116,6 +117,9 @@ impl Parser {
                 }
             }
             self.require("then")?;
+            if operand.is_none() {
+                self.display_word(") THEN (");
+            }
             let mut conditions = tests
                 .iter()
                 .map(|(op, test)| constant_condition(operand.as_ref(), op, test));
@@ -128,13 +132,23 @@ impl Parser {
             if !self.keyword("when") {
                 break;
             }
+            if operand.is_none() {
+                self.display_word(") WHEN (");
+            }
         }
-        let fallback = if self.keyword("else") {
+        let has_else = self.keyword("else");
+        let fallback = if has_else {
+            if operand.is_none() {
+                self.display_word(") ELSE");
+            }
             self.branch(depth, done)?
         } else {
             Expr::Literal(Value::Null)
         };
         self.require("end")?;
+        if operand.is_none() && !has_else {
+            self.display_word(") ELSE NULL END");
+        }
         Ok(Expr::Case(Box::new(Case {
             operand,
             arms,
@@ -204,9 +218,10 @@ impl Parser {
 pub(super) fn result_type<'a>(
     args: impl Iterator<Item = &'a Expr>,
     columns: &[Type],
+    metadata: bool,
 ) -> Result<Type> {
     let ty = args
-        .map(|x| super::InferredType::of(x, columns))
+        .map(|x| super::InferredType::of(x, columns, metadata))
         .reduce(super::InferredType::combine)
         .unwrap_or(super::InferredType::Typed(Type::Null))
         .resolve();
@@ -298,9 +313,12 @@ impl Case {
             bind(&mut arm.result)?;
         }
         bind(&mut self.fallback)?;
-        let ty = result_type(self.results(), columns)?;
-        self.ty = ty;
+        self.ty = self.result_type(columns, false)?;
         Ok(())
+    }
+
+    pub(super) fn result_type(&self, columns: &[Type], metadata: bool) -> Result<Type> {
+        result_type(self.results(), columns, metadata)
     }
 
     pub(super) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {

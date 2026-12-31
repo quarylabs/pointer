@@ -209,9 +209,17 @@ impl Parser {
             if let (Some(params), Some(position)) = (&mut self.parameters, position) {
                 params.highest_position = position;
             }
+            // The macro's second argument copy has no source SQL of its own.
+            let display = self
+                .parameters
+                .as_mut()
+                .map(|p| std::mem::take(&mut p.display));
             let rest = std::mem::replace(&mut self.tokens, tokens.into_iter());
             let args = self.weighted_args()?;
             self.tokens = rest;
+            if let (Some(params), Some(display)) = (&mut self.parameters, display) {
+                params.display = display;
+            }
             // DuckDB executes the outermost scalar input before the innermost.
             let inputs = &mut self.inputs[start..];
             if inputs.len() > 1 {

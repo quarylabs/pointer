@@ -134,8 +134,8 @@ impl Fallback {
 }
 
 impl Input {
-    pub(super) fn reads_table(&self) -> bool {
-        self.query.reads_table()
+    pub(super) fn reads_table(&self, catalog: &Catalog) -> bool {
+        self.query.reads_table(catalog)
     }
 
     pub(super) fn is_scalar(&self) -> bool {
@@ -306,7 +306,7 @@ impl Input {
     pub(crate) fn materialize(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
         // A sibling UNION branch must not determine an unresolved input's
         // comparison type. Still bind every branch and validate its width.
-        let unresolved = scope.schema_only && self.query.untyped_input();
+        let unresolved = scope.mode != super::QueryMode::Execute && self.query.untyped_input();
         let signature = match self.target {
             Target::Scalar(_) => self.query.scalar_input(),
             _ => None,

@@ -66,6 +66,10 @@ impl Query {
                             Relation::Table(name) => {
                                 names.insert(name.clone());
                             }
+                            Relation::Prepared(_, super::MetadataSource::PgView) => {
+                                names.insert("pg_prepared_statements".into());
+                            }
+                            Relation::Prepared(..) => {}
                             Relation::Derived(q) => names.extend(q.dependencies().0),
                             Relation::Range(..)
                             | Relation::Tokenize(_)

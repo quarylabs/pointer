@@ -15,6 +15,7 @@ pub(super) enum Command {
         Option<super::Settings>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Lookups,
+        Option<super::prepared::Snapshot>,
     ),
 }
 
@@ -56,6 +57,7 @@ impl Parser {
             self.settings.take(),
             self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
+            self.prepared_snapshot.take(),
         ))
     }
 }
@@ -153,7 +155,7 @@ impl Session {
                     ..Default::default()
                 };
                 let command = parser.sql_command().inspect_err(|_| self.abort())?;
-                if let Command::Sql(_, _, _, lookups) = &command {
+                if let Command::Sql(_, _, _, lookups, _) = &command {
                     // A concurrent SET GLOBAL cannot split / and current_setting.
                     lookups.bind_division(|| mode);
                 }
@@ -198,10 +200,11 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(action, settings, current_null_order, lookups) => {
+            Command::Sql(action, settings, current_null_order, lookups, snapshot) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
                 }
+                self.fill_prepared_snapshot(snapshot);
                 // Batches parse up front, but settings are stable only within a statement.
                 if let Some(value) = current_null_order {
                     value.get_or_init(|| self.default_null_order);

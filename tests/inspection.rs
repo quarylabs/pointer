@@ -6,6 +6,22 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
+fn describe_preserves_prepared_metadata_list_types() {
+    let mut db = Session::default();
+    db.execute(
+        "prepare p as select ?;
+         create table metadata as
+         select parameter_types, result_types from duckdb_prepared_statements()",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("describe metadata").unwrap().rows,
+        ["parameter_types", "result_types"]
+            .map(|name| { vec![text(name), text("VARCHAR[]"), text("YES"), Null, Null, Null] })
+    );
+}
+
+#[test]
 fn described_defaults_preserve_integer_casts_before_folding() {
     let mut db = Session::default();
     db.execute_one("create table a(i bigint default 2147483647::bigint + 1)")
