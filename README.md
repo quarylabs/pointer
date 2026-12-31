@@ -219,6 +219,12 @@ The target/source product is limited to one million pairs. For duplicate
 matches, all assignments are evaluated but only the last matching source
 row supplies values. Do not rely on a particular order in DuckDB.
 
+DELETE ... USING accepts the same sources. Each matching target row is
+deleted, counted or returned once, even for duplicate source matches.
+Without WHERE, any nonempty source matches all target rows. Single integer
+column equalities use a set of non-NULL keys; other predicates use the
+same bounded product as UPDATE FROM.
+
 INSERT, UPDATE and DELETE accept RETURNING with
 scalar expressions, aliases and wildcards. Results use cast, default-filled
 inserted rows, final updated rows or the original deleted rows. A failed
