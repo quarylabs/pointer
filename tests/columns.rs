@@ -437,3 +437,52 @@ fn exists_ignores_expanded_scalars_unrelated_to_sort_keys() {
         );
     }
 }
+
+#[test]
+fn exists_keeps_scalars_for_qualified_generated_aliases() {
+    let mut db = Session::default();
+    for key in ["alias.a", "-alias.a"] {
+        let sql = format!(
+            "select exists(select columns(*)+(select 1 union all select 2) from (select 1 a) order by {key} limit 1)"
+        );
+        let err = db.execute_one(&sql).unwrap_err();
+        assert!(err.contains("More than one row"), "{err}");
+    }
+}
+
+#[test]
+fn scoped_ctes_preserve_selector_names_and_expand_recursive_steps() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("with t as (select 1 Col1,2 Col2) select columns('^C') from t")
+        .unwrap();
+    assert_eq!(out.names, ["Col1", "Col2"]);
+    let out = db
+        .execute_one("with t(Jan,jan) as (select 1,2) select columns('^jan_1$') from t")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(2)]]);
+    let out = db.execute_one("with recursive t(a) as (select 1 union all select columns(*)+1 from t where a<3) select * from t").unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)]
+        ]
+    );
+}
+
+#[test]
+fn selectors_in_later_ctes_retain_source_spelling() {
+    let mut db = Session::default();
+    for sql in [
+        "with t as (select 1 Col1,2 Col2), u as (select columns('^C') from t) select * from u",
+        "with t as (select 1 Col1,2 Col2), v as (select * from t), u as (select columns('^C') from v) select * from u",
+        "with t as (select 1 Col1,2 Col2) select * from (select columns('^C') from t)",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            [vec![Value::Int(1), Value::Int(2)]]
+        );
+    }
+}
