@@ -199,6 +199,13 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Extremum(kind, args, _) => {
+                let args = args
+                    .iter()
+                    .map(Self::default_sql)
+                    .collect::<Result<Vec<_>>>()?;
+                format!("{}({})", kind.name(), args.join(", "))
+            }
             Self::Floor(x) => format!("floor({})", x.default_sql()?),
             Self::Random(_) | Self::SetSeed(..) => {
                 return Err("volatile defaults unsupported".into());
@@ -224,12 +231,29 @@ impl Expr {
                 )
             }
             Self::Not(x) => format!("(NOT {})", x.default_sql()?),
+            Self::IsTruth(x, expected, not) => format!(
+                "({} IS {}{})",
+                x.default_sql()?,
+                if *not { "NOT " } else { "" },
+                if *expected { "TRUE" } else { "FALSE" }
+            ),
+            Self::Distinct(l, r, not) => format!(
+                "({} IS {}DISTINCT FROM {})",
+                l.default_sql()?,
+                if *not { "NOT " } else { "" },
+                r.default_sql()?
+            ),
             Self::IsNull(x, not) => format!(
                 "({} IS {}NULL)",
                 x.default_sql()?,
                 if *not { "NOT " } else { "" }
             ),
-            Self::Threads(_) => "current_setting('threads')".into(),
+            Self::Setting(crate::threads::Setting::Threads, _) => {
+                "current_setting('threads')".into()
+            }
+            Self::Setting(crate::threads::Setting::PreserveInsertionOrder, _) => {
+                "current_setting('preserve_insertion_order')".into()
+            }
             Self::Variable(slot) => {
                 let (_, value) = slot.get().ok_or("invalid column default")?;
                 match value {
