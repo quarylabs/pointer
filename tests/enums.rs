@@ -188,6 +188,18 @@ fn try_cast_checks_declared_types_before_evaluating_nulls() {
 }
 
 #[test]
+fn deferred_enum_condition_uses_the_prepared_connections_seed() {
+    let mut db = Session::default();
+    db.execute(
+        "set threads=1; create type e as enum ('z','a'); select setseed(0.42);
+         prepare p as select if('z'::e < 'a'::e, random(), (select i from range(2) t(i)))",
+    )
+    .unwrap();
+    assert_eq!(cells(&mut db, "execute p"), ["0.747204143391125"]);
+    assert_eq!(cells(&mut db, "select random()"), ["0.44176862017860546"]);
+}
+
+#[test]
 fn named_types_survive_checkpoints_and_bind_in_prepared_arguments() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(

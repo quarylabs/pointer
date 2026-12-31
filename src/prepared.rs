@@ -36,9 +36,14 @@ impl Parameters {
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self, enum_refs: super::enums::References) -> Result<(Command, Parameters)> {
+    fn instantiate(
+        &self,
+        random: super::random::Connection,
+        enum_refs: super::enums::References,
+    ) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             enum_refs,
+            random,
             tokens: self.0.clone().into_iter(),
             parameters: Some(Parameters::default()),
             ..Default::default()
@@ -104,7 +109,9 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            if let (Command::BindError(message), _) = template.instantiate(Default::default())? {
+            if let (Command::BindError(message), _) =
+                template.instantiate(self.random.clone(), Default::default())?
+            {
                 self.bind_error = Some(message);
             }
             return Ok(Some(Action::Prepare(name, template)));
@@ -160,7 +167,7 @@ impl Session {
                     .ok_or("unknown prepared statement")?;
                 // Share named type slots with the arguments. The statement checks
                 // their identities again under the catalog used for execution.
-                let (command, params) = template.instantiate(refs.clone())?;
+                let (command, params) = template.instantiate(self.random.clone(), refs.clone())?;
                 let (command, params) = self.bind_deferred(command, Some(params))?;
                 let mut params = params.unwrap();
                 if !params.named() && args.len() != params.slots.len() {
@@ -210,7 +217,9 @@ mod tests {
         .unwrap();
         let mut refs = crate::enums::References::new();
         refs.insert("e".into(), Default::default());
-        let (command, _) = db.prepared["p"].instantiate(refs.clone()).unwrap();
+        let (command, _) = db.prepared["p"]
+            .instantiate(db.random.clone(), refs.clone())
+            .unwrap();
         db.resolve_arguments(refs, vec![]).unwrap();
         db.connect()
             .execute("drop type e; create type e as enum ('a','z')")
