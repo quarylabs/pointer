@@ -2752,16 +2752,17 @@ impl Catalog {
         } else {
             vec![]
         };
+        use grouping::SharedInput;
         let mut volatile_inputs = vec![];
-        let mut initialize = |expr: &mut Expr, predicate: bool| {
+        let mut initialize = |expr: &mut Expr, input: SharedInput| {
             expr.initialize_random();
             // Every set must consume the same value for a given input row.
             if !shared {
                 return;
             }
-            if expr.is_volatile() {
+            if expr.is_volatile() || input == SharedInput::Measure {
                 let slot = Expr::Slot(columns.len() + volatile_inputs.len());
-                volatile_inputs.push((std::mem::replace(expr, slot), predicate));
+                volatile_inputs.push((std::mem::replace(expr, slot), input));
             } else {
                 let live = std::cell::Cell::from_mut(retained.as_mut_slice()).as_slice_of_cells();
                 expr.all_nodes(&|node| {
@@ -2773,26 +2774,33 @@ impl Catalog {
             }
         };
         for (_, agg, _) in &mut aggregates {
-            initialize(&mut agg.arg, false);
+            initialize(&mut agg.arg, SharedInput::Value);
             match &mut agg.kind {
                 AggregateKind::Reduce(Reduction::Positional(position)) => {
                     if let Some(predicate) = &mut position.filter {
-                        initialize(predicate, true);
+                        initialize(predicate, SharedInput::Predicate);
                     }
                     for key in &mut position.keys {
-                        initialize(&mut key.column.0, false);
+                        initialize(&mut key.column.0, SharedInput::Value);
                     }
                 }
-                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => initialize(key, false),
+                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => {
+                    initialize(key, SharedInput::Value)
+                }
                 AggregateKind::Reduce(Reduction::WeightedAvg {
                     weight,
                     denominator,
                     ..
                 }) => {
-                    initialize(weight, false);
+                    initialize(weight, SharedInput::Value);
                     if let Some(args) = denominator {
-                        initialize(&mut args.0, false);
-                        initialize(&mut args.1, false);
+                        if shared && args.1.is_volatile() {
+                            initialize(&mut args.0, SharedInput::Measure);
+                            initialize(&mut args.1, SharedInput::Weight);
+                        } else {
+                            initialize(&mut args.0, SharedInput::Value);
+                            initialize(&mut args.1, SharedInput::Value);
+                        }
                     }
                 }
                 _ => {}
