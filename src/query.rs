@@ -3116,20 +3116,24 @@ impl Catalog {
             Ok(())
         };
         if !windows.is_empty() {
-            // Unordered ranks can stream; keyed windows need the entire filtered input.
-            let streaming = sequences && windows.iter().all(|(_, window)| window.keys.is_empty());
+            // Buffer a potentially oversized branch until WHERE and QUALIFY establish
+            // its full size, before any sequence projection can run.
+            let unordered = sequences && windows.iter().all(|(_, window)| window.keys.is_empty());
+            let buffer = unordered && check_union_size(prior_rows, rows.len()).is_err();
             let ranks: Vec<_> = windows
                 .iter()
                 .map(|(i, _)| *i)
                 .filter(|i| *i < exprs.len())
                 .collect();
             let mut ranked = 0;
-            let batches = branches()
+            let mut batches = branches()
                 .flat_map(|branch| branch.chunks(VECTOR_SIZE))
-                .take_while(|_| streaming)
-                .chain((!streaming).then_some(rows.as_ref()));
-            for batch in batches {
-                let mut selected = Vec::new();
+                .take_while(|_| unordered)
+                .chain((!unordered).then_some(rows.as_ref()))
+                .peekable();
+            let mut selected = Vec::new();
+            let mut ends = Vec::new();
+            while let Some(batch) = batches.next() {
                 for row in batch {
                     if let Some(x) = &filter
                         && !x.matches_filter(row, true)?
@@ -3137,6 +3141,12 @@ impl Catalog {
                         continue;
                     }
                     selected.push(row);
+                }
+                if unordered {
+                    ends.push(selected.len());
+                    if buffer && batches.peek().is_some() {
+                        continue;
+                    }
                 }
                 let mut values = Vec::new();
                 if qualify.is_some() || sequences {
@@ -3151,8 +3161,7 @@ impl Catalog {
                     window.apply(&selected, &mut values, *slot, &columns, ranked)?;
                 }
                 ranked += selected.len();
-                let mut ends = Vec::new();
-                if sequences {
+                if sequences && !unordered {
                     ends.extend(
                         (0..selected.len())
                             .step_by(VECTOR_SIZE)
@@ -3168,14 +3177,14 @@ impl Catalog {
                         (!sequences).then_some(project),
                         &mut ends,
                     )?;
-                    check_union_size(prior_rows, out.rows.len() + values.len())?;
                 }
+                check_union_size(prior_rows, out.rows.len() + values.len())?;
                 if !sequences {
                     out.rows = values;
                     break;
                 }
                 let mut start = 0;
-                for end in ends {
+                for end in ends.drain(..) {
                     if start == end {
                         continue;
                     }
@@ -3183,7 +3192,6 @@ impl Catalog {
                     let count = pushed.map_or(end - start, |n| {
                         (end - start).min(n.saturating_sub(produced))
                     });
-                    check_union_size(prior_rows, produced + count)?;
                     project_vector(&selected[start..start + count], &mut out.rows)?;
                     for (row, ranks_row) in out.rows[produced..].iter_mut().zip(&values[start..end])
                     {
@@ -3196,6 +3204,7 @@ impl Catalog {
                         return Ok(Table { types, data: out });
                     }
                 }
+                selected.clear();
             }
             return Ok(Table { types, data: out });
         }

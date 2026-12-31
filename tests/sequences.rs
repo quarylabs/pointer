@@ -767,6 +767,22 @@ fn separate_nextvals_are_projected_by_column_and_sorted_once() {
 }
 
 #[test]
+fn oversized_window_branch_rejects_before_sequence_projection() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    for window in ["order by i", ""] {
+        let error = s
+            .execute_one(&format!(
+                "select i,i from range(997952) t(i) union all
+             select nextval('s'),row_number() over({window}) from range(2049) t(i) where i>=0"
+            ))
+            .unwrap_err();
+        assert_eq!(error, "UNION ALL row limit");
+    }
+    scalar(&mut s, "select nextval('s')", 1);
+}
+
+#[test]
 fn union_branches_keep_separate_sequence_vectors() {
     let mut s = Session::default();
     s.execute("create sequence s").unwrap();
