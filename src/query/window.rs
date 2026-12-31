@@ -2,12 +2,14 @@ use super::{Expr, Parser, Result, SortKey, Token, Value};
 use crate::Row;
 use std::cmp::Ordering;
 
+#[derive(Clone)]
 pub(crate) struct Qualify {
     predicate: Predicate,
     pub(super) windows: Vec<Window>,
 }
 
 // Keep alias evaluation behind the same short-circuit as matches_filter.
+#[derive(Clone)]
 enum Predicate {
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -38,6 +40,7 @@ impl Predicate {
             }
             Self::Leaf(expr, slots) => {
                 expr.bind_scope(names, aliases, offset, input_width, columns)?;
+                expr.initialize_random();
                 for alias in aliases {
                     if std::mem::take(&mut alias.used) {
                         slots.push(alias.slot);
@@ -90,7 +93,7 @@ fn independent_output(expr: &Expr) -> bool {
         Expr::Scalar(_) => true,
         Expr::Cast(x, _) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
         Expr::Binary(l, _, r) => independent_output(l) && independent_output(r),
-        _ => expr.depends_only_on(None, &[]),
+        _ => expr.depends_only_on(crate::Dependency::Constant),
     }
 }
 
@@ -213,12 +216,14 @@ impl Qualify {
     }
 }
 
+#[derive(Clone)]
 enum Function {
     RowNumber,
     Rank,
     DenseRank,
 }
 
+#[derive(Clone)]
 pub(crate) struct Window {
     function: Function,
     pub(super) keys: Vec<SortKey<Expr>>,
@@ -273,6 +278,20 @@ impl Parser {
     }
 }
 
+enum WindowKey {
+    Slot(usize),
+    Computed(Vec<Value>),
+}
+
+impl WindowKey {
+    fn at<'a>(&'a self, rows: &[&'a Row], i: usize) -> &'a Value {
+        match self {
+            Self::Slot(slot) => &rows[i][*slot],
+            Self::Computed(values) => &values[i],
+        }
+    }
+}
+
 impl Window {
     pub(super) fn apply(
         self,
@@ -284,28 +303,46 @@ impl Window {
         // Evaluate keys once, after WHERE. Validate before infallible sorting.
         let mut keys = Vec::new();
         for key in self.keys {
-            let values = rows
-                .iter()
-                .map(|row| key.column.eval(row))
-                .collect::<Result<Vec<_>>>()?;
-            let mut sample = None;
-            for value in values.iter().filter(|v| **v != Value::Null) {
-                value.compare(sample.get_or_insert(value))?;
-            }
             let ty = key.column.ty(columns);
+            let values = if let Expr::Slot(i) = &key.column {
+                // The scan already owns these values for the lifetime of the window.
+                WindowKey::Slot(*i)
+            } else {
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(rows.len())
+                    .map_err(|_| "not enough memory for window keys")?;
+                for row in rows {
+                    values.push(key.column.eval(row)?);
+                }
+                WindowKey::Computed(values)
+            };
+            let mut sample = None;
+            for i in 0..rows.len() {
+                let value = values.at(rows, i);
+                if *value != Value::Null {
+                    value.compare(sample.get_or_insert(value))?;
+                }
+            }
             keys.push((key, values, ty));
         }
 
         let compare = |a: usize, b: usize, count: usize| {
             keys.iter()
                 .take(count)
-                .map(|(key, values, ty)| key.compare_as(&values[a], &values[b], *ty))
+                .map(|(key, values, ty)| {
+                    key.compare_as(values.at(rows, a), values.at(rows, b), *ty)
+                })
                 .find(|ord| !ord.is_eq())
                 .unwrap_or(Ordering::Equal)
         };
         // Stable ties use input order for ROW_NUMBER, never for peer equality.
-        let mut indices: Vec<_> = (0..rows.len()).collect();
-        indices.sort_by(|&a, &b| compare(a, b, keys.len()));
+        let mut indices = Vec::new();
+        indices
+            .try_reserve_exact(rows.len())
+            .map_err(|_| "not enough memory for window order")?;
+        indices.extend(0..rows.len());
+        indices.sort_unstable_by(|&a, &b| compare(a, b, keys.len()).then_with(|| a.cmp(&b)));
         let mut start = 0;
         let mut rank = 1;
         let mut dense = 1;

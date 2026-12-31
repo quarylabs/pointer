@@ -302,3 +302,35 @@ fn narrow_lateral_bounds_and_steps_generate_bigints() {
         ]
     );
 }
+
+#[test]
+fn scalar_subqueries_do_not_make_series_joins_lateral() {
+    let mut db = Session::default();
+    for join in ["right", "full", "semi", "anti"] {
+        for (prefix, bound, offset) in [
+            ("", "(select 2)", "0"),
+            ("range(1) t(k),", "2", "(select 0)"),
+        ] {
+            let query = |bound: &str, offset: &str| {
+                format!(
+                    "from {prefix} range(1) a(n) {join} join range({bound}) r(i) on n=i+{offset} order by all"
+                )
+            };
+            let expected = db.execute_one(&query("2", "0")).unwrap();
+            assert_eq!(
+                db.execute_one(&query(bound, offset)).unwrap().rows,
+                expected.rows
+            );
+        }
+    }
+}
+
+#[test]
+fn earlier_range_bounds_can_seed_later_bounds() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0)").unwrap();
+    let out = db.execute_one(
+        "from range(coalesce(setseed(0.42), 0), case when random()<0.5 then 1 else 2 end) order by all",
+    ).unwrap();
+    assert_eq!(out.rows, [vec![BigInt(0)], vec![BigInt(1)]]);
+}
