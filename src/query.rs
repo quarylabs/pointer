@@ -2912,6 +2912,7 @@ impl Catalog {
                         // A projection always has at least one column.
                         *row = Vec::new();
                     } else if required.is_none()
+                        && sort_exprs.is_empty()
                         && row.len() == 1
                         && let [expr] = exprs.as_slice()
                     {
