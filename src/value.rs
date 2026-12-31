@@ -68,6 +68,16 @@ pub enum Value {
     Text(String),
     TextList(Vec<Option<String>>),
 }
+
+fn write_float(f: &mut fmt::Formatter, value: impl fmt::Debug) -> fmt::Result {
+    let text = format!("{value:?}");
+    let Some((mantissa, exponent)) = text.split_once('e') else {
+        return f.write_str(&text);
+    };
+    let exponent: i32 = exponent.parse().map_err(|_| fmt::Error)?;
+    write!(f, "{mantissa}e{exponent:+03}")
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -78,8 +88,8 @@ impl fmt::Display for Value {
             Self::Int(n) => write!(f, "{n}"),
             Self::BigInt(n) => write!(f, "{n}"),
             Self::HugeInt(n) => write!(f, "{n}"),
-            Self::Float(n) => write!(f, "{n:?}"),
-            Self::Real(n) => write!(f, "{n:?}"),
+            Self::Float(n) => write_float(f, n),
+            Self::Real(n) => write_float(f, n),
             Self::Text(s) => write!(f, "{s}"),
             Self::TextList(items) => {
                 write!(f, "[")?;
@@ -132,6 +142,19 @@ impl Value {
                 .map_err(|_| "invalid or out of range integer".into())
         }
     }
+    pub(crate) fn truth(&self) -> Result<Option<bool>> {
+        Ok(Some(match self {
+            Self::Null => return Ok(None),
+            Self::Bool(value) => *value,
+            Self::Text(s) => match s.to_ascii_lowercase().as_str() {
+                "true" | "t" | "yes" | "y" | "on" | "1" => true,
+                "false" | "f" | "no" | "n" | "off" | "0" => false,
+                _ => return Err("invalid boolean cast".into()),
+            },
+            _ => self.real()? != 0.0,
+        }))
+    }
+
     pub(crate) fn implicit_int(&self) -> Option<i32> {
         match self {
             Self::TinyInt(n) => Some((*n).into()),
@@ -300,21 +323,31 @@ impl Value {
                 Plus => a.checked_add(b),
                 Minus => a.checked_sub(b),
                 Mul => a.checked_mul(b),
-                Mod if b == 0 => return Ok(Self::Null),
+                Mod | DuckIntDiv if b == 0 => return Err("Division by zero".into()),
                 Mod => Some(a.wrapping_rem(b)),
-                DuckIntDiv if b == 0 => return Err("Division by zero".into()),
                 DuckIntDiv => a.checked_div(b),
                 _ => unreachable!(),
             }
             .and_then(|n| Self::from_integer(n, self.ty().max(r.ty())))
             .ok_or_else(|| "integer overflow".into());
         }
+        // Convert integers directly to f32: rounding through f64 can change the remainder.
+        if *op == Mod {
+            match (self, r) {
+                (Self::Float(a), b) if let Some(n) = b.integer() => {
+                    return Ok(Self::Float(a % n as f32));
+                }
+                (a, Self::Float(b)) if let Some(n) = a.integer() => {
+                    return Ok(Self::Float(n as f32 % b));
+                }
+                _ => {}
+            }
+        }
         if let (Self::Float(a), Self::Float(b)) = (self, r) {
             return Ok(Self::Float(match op {
                 Plus => a + b,
                 Minus => a - b,
                 Mul => a * b,
-                Mod if *b == 0. => return Ok(Self::Null),
                 Mod => a % b,
                 DuckIntDiv if *b == 0. => return Err("Division by zero".into()),
                 Div | DuckIntDiv => a / b,
@@ -326,7 +359,6 @@ impl Value {
             Plus => a + b,
             Minus => a - b,
             Mul => a * b,
-            Mod if b == 0. => return Ok(Self::Null),
             Mod => a % b,
             Div => a / b,
             DuckIntDiv if b == 0. => return Err("Division by zero".into()),

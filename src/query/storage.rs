@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 struct Snapshot {
     macros: crate::macros::Definitions,
     file: File,
-    threads: i32,
+    settings: crate::threads::Snapshot,
     csv: Option<Arc<crate::CsvReader>>,
 }
 
@@ -319,7 +319,7 @@ impl Session {
             .map_err(|_| "disconnect other sessions before restart")?
             .into_inner()
             .map_err(storage_error)?;
-        let threads = catalog.threads.count();
+        let settings = catalog.threads.snapshot(None);
         let snapshot = catalog
             .checkpoint
             .take()
@@ -333,7 +333,7 @@ impl Session {
         catalog.write_snapshot(&mut file)?;
         Ok(Snapshot {
             file,
-            threads,
+            settings,
             macros: catalog.macros,
             csv: catalog.csv,
         })
@@ -351,7 +351,10 @@ impl Snapshot {
         };
         catalog
             .threads
-            .set(Some(Expr::Literal(Value::Int(self.threads))))?;
+            .set(Some(Expr::Literal(Value::Int(self.settings.threads))))?;
+        catalog
+            .threads
+            .set_order(Some(self.settings.preserve_insertion_order));
         for _ in 0..tables {
             let Schema {
                 name,
@@ -381,6 +384,7 @@ impl Snapshot {
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
         catalog.csv = self.csv;
         Ok(Session {
+            session_order: None,
             temporary_owner: true,
             global_integer_division: Default::default(),
             integer_division: None,
@@ -646,6 +650,8 @@ mod tests {
         let mut db = Session::default().load_temporary().unwrap();
         db.execute(
             "set threads=1;
+                    set global preserve_insertion_order=false;
+                    set session preserve_insertion_order=true;
                     create table t(i int, f float, d double, b boolean, s varchar);
                     insert into t values (1, 1.25, -4.5, true, 'λ'), (null,null,null,null,null);
                     create table empty_table(x int);
@@ -672,7 +678,15 @@ mod tests {
         let actual = reopened.execute_one("select * from t").unwrap();
         assert_eq!(actual.names, expected.names);
         assert_eq!(actual.rows, expected.rows);
-        assert_eq!(reopened.committed.lock().unwrap().threads.count(), 1);
+        assert_eq!(
+            reopened
+                .execute_one(
+                    "select current_setting('threads'), current_setting('preserve_insertion_order')"
+                )
+                .unwrap()
+                .rows,
+            [[Value::Int(1), Value::Bool(false)]]
+        );
         reopened
             .execute("insert into empty_table values (7)")
             .unwrap();
