@@ -671,6 +671,18 @@ impl PendingAppend {
 
 impl Catalog {
     pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
+        if self.views.contains_key(&name) {
+            if let Mutation::RenameTable(new) = change {
+                self.rename_view(name, new)?;
+                return Ok(Output::default());
+            }
+            return Err(match change {
+                Mutation::Update { .. } => "Binder Error: Can only update base tables",
+                Mutation::Delete(..) => "Binder Error: Can only delete from base tables",
+                _ => "expected a table, not a view",
+            }
+            .into());
+        }
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
@@ -680,7 +692,7 @@ impl Catalog {
         }
         if let Mutation::RenameTable(display_name) = change {
             let new = display_name.to_ascii_lowercase();
-            if new != name && self.tables.contains_key(&new) {
+            if new != name && self.relation_exists(&new) {
                 return Err(format!("table {new} already exists"));
             }
             let mut table = self.tables.remove(&name).ok_or_else(missing)?;

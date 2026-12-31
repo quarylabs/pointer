@@ -8,6 +8,7 @@ pub(super) mod membership;
 mod mutation;
 mod reduction;
 mod storage;
+mod view;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -16,6 +17,7 @@ use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, TryReserveError, hash_map::Entry};
 use std::sync::Arc;
+pub(super) use view::View;
 use window::Qualify;
 pub(super) use window::Window;
 
@@ -181,6 +183,9 @@ pub(super) enum CreateMode {
 }
 
 pub(super) enum Statement {
+    CreateView(String, View, bool, bool),
+    RenameView(String, String),
+    DropView(String, bool),
     Threads(Option<Expr>),
     Create(
         String,
@@ -224,6 +229,7 @@ struct SelectProjection<'a> {
     catalog: &'a Catalog,
     sort_exprs: &'a mut [Expr],
     mode: Projection<'a>,
+    order: &'a mut [SortKey],
     deferred: Vec<membership::Input>,
 }
 
@@ -232,7 +238,8 @@ enum Projection<'a> {
         prior_rows: usize,
     },
     Exists {
-        order: &'a [&'a SortKey],
+        outer_order: &'a [&'a SortKey],
+        local_order: bool,
         distinct: bool,
     },
 }
@@ -336,6 +343,40 @@ enum SortColumn {
 }
 
 impl SortKey {
+    // In one SELECT the last explicit alias wins. UNION still resolves
+    // names across branches, and unaliased columns can be ambiguous.
+    fn bind_alias(&mut self, items: &[Item], input: &Input<'_>) {
+        let SortColumn::Name(name) = &self.column else {
+            return;
+        };
+        let mut slot = 0;
+        let mut matched = None;
+        for item in items {
+            match item {
+                Item::Star | Item::QualifiedStar(_) => {
+                    let qualifier = match item {
+                        Item::QualifiedStar(table) => Some(table.clone()),
+                        _ => None,
+                    };
+                    slot += input
+                        .names
+                        .iter()
+                        .filter(|b| b.resolve(&qualifier).is_some())
+                        .count();
+                }
+                Item::Window(_, alias) | Item::Expression(_, alias) | Item::Aggregate(_, alias) => {
+                    slot += 1;
+                    if alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(name)) {
+                        matched = Some(slot);
+                    }
+                }
+            }
+        }
+        if let Some(index) = matched {
+            self.column = SortColumn::Position(index);
+        }
+    }
+
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
@@ -395,7 +436,7 @@ impl<C> SortKey<C> {
 pub(super) enum Term {
     Grouped(Box<Query>),
     ShowTables,
-    Describe(String),
+    Describe(String, u8),
     Values(Vec<Vec<Expr>>),
     Select {
         distinct: bool,
@@ -935,7 +976,7 @@ impl Source {
 
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
-            Relation::Table(name) => Some(name),
+            Relation::Table(name, _) => Some(name),
             Relation::Range(kind, ..) => Some(kind.name()),
             Relation::Tokenize(_) => Some("sql_tokenize"),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
@@ -946,7 +987,7 @@ impl Source {
 }
 #[derive(Clone)]
 enum Relation {
-    Table(String),
+    Table(String, u8),
     Derived(Query),
     DatabaseSize,
     Tokenize(Box<Expr>),
@@ -970,15 +1011,10 @@ impl RangeKind {
     }
 }
 
-fn range(
-    kind: RangeKind,
-    args: Vec<Expr>,
-    threads: &super::threads::Threads,
-    append_spare: Option<usize>,
-) -> Result<Table> {
+fn range_bounds(kind: RangeKind, args: &mut [Expr]) -> Result<(i128, i128, i128)> {
     let mut bounds = vec![];
     let mut empty = false;
-    for mut arg in args {
+    for arg in args {
         arg.bind(&[], &[])?;
         match arg.eval(&[])? {
             Value::TinyInt(n) => bounds.push(i128::from(n)),
@@ -990,7 +1026,7 @@ fn range(
         }
     }
     if empty {
-        return Ok(Table::range(kind, vec![]));
+        return Ok((0, 1, 0));
     }
     let (start, end, step) = match *bounds.as_slice() {
         [end] => (0, end, 1),
@@ -1008,6 +1044,27 @@ fn range(
         RangeKind::GenerateSeries if distance < 0 => 0,
         RangeKind::GenerateSeries => distance / step.abs() + 1,
     };
+    Ok((start, step, len))
+}
+
+fn range(
+    kind: RangeKind,
+    mut args: Vec<Expr>,
+    threads: &super::threads::Threads,
+    append_spare: Option<usize>,
+) -> Result<Table> {
+    let (start, step, len) = range_bounds(kind, &mut args)?;
+    range_rows(kind, start, step, len, threads, append_spare)
+}
+
+fn range_rows(
+    kind: RangeKind,
+    start: i128,
+    step: i128,
+    len: i128,
+    threads: &super::threads::Threads,
+    append_spare: Option<usize>,
+) -> Result<Table> {
     if len > MAX_PRODUCT_ROWS as i128 {
         return Err("range limit".into());
     }
@@ -1184,6 +1241,9 @@ impl Parser {
             if replace {
                 self.require("replace")?;
             }
+            if self.keyword("view") {
+                return self.create_view(replace);
+            }
             self.require("table")?;
             let if_missing = matches!(self.tokens.as_slice().get(1), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("not"))
                 && self.keyword("if");
@@ -1323,16 +1383,27 @@ impl Parser {
                 std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("alter") {
+            if self.keyword("view") {
+                let name = self.ident()?;
+                self.require("rename")?;
+                self.require("to")?;
+                return Ok(Statement::RenameView(name, self.declared_name()?));
+            }
             self.require("table")?;
             Ok(Statement::Mutate(self.ident()?, self.alter()?, vec![]))
         } else if self.keyword("drop") {
-            self.require("table")?;
+            let view = self.keyword("view");
+            if !view {
+                self.require("table")?;
+            }
             let if_exists = self.keyword("if");
             if if_exists {
                 self.require("exists")?;
             }
+            if view {
+                return Ok(Statement::DropView(self.ident()?, if_exists));
+            }
             let name = self.ident()?;
-            // All supported constraints belong to the table; there are no external dependents.
             self.keyword("cascade");
             Ok(Statement::Mutate(
                 name,
@@ -1379,7 +1450,7 @@ impl Parser {
         }
         if self.keyword("show") || self.keyword("describe") || self.keyword("desc") {
             return Ok(Query {
-                terms: vec![self.inspection()?],
+                terms: vec![self.inspection(depth)?],
                 ..Query::default()
             });
         }
@@ -1793,7 +1864,7 @@ impl Parser {
                 ..Query::default()
             })
         } else {
-            Relation::Table(self.ident()?)
+            Relation::Table(self.ident()?, depth)
         };
         let alias = self.table_alias()?;
         let columns = if alias.is_some() {
@@ -1808,10 +1879,17 @@ impl Parser {
         })
     }
     fn column_aliases(&mut self) -> Result<Vec<String>> {
+        let mut columns = self.declared_columns()?;
+        for column in &mut columns {
+            column.make_ascii_lowercase();
+        }
+        Ok(columns)
+    }
+    fn declared_columns(&mut self) -> Result<Vec<String>> {
         let mut columns = vec![];
         if self.eat(Token::LParen) {
             loop {
-                columns.push(self.ident()?);
+                columns.push(self.declared_name()?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -1928,7 +2006,7 @@ impl Query {
                 && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
     }
 
-    fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
+    fn direct_source(terms: &mut [Term]) -> Option<&mut Source> {
         if let [
             Term::Select {
                 distinct: false,
@@ -1942,12 +2020,16 @@ impl Query {
             && matches!(items.as_slice(), [Item::Star])
             && let [from] = sources.as_mut_slice()
             && from.joins.is_empty()
-            && from.first.columns.is_empty()
         {
-            Some(&mut from.first.relation)
+            Some(&mut from.first)
         } else {
             None
         }
+    }
+
+    fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
+        let source = Self::direct_source(terms)?;
+        source.columns.is_empty().then_some(&mut source.relation)
     }
 }
 
@@ -1988,10 +2070,11 @@ impl Catalog {
         let [from] = sources.as_slice() else {
             return None;
         };
-        let Relation::Table(name) = &from.first.relation else {
+        let Relation::Table(name, _) = &from.first.relation else {
             return None;
         };
-        if !from.joins.is_empty() || !from.first.columns.is_empty() {
+        if self.ctes.contains_key(name) || !from.joins.is_empty() || !from.first.columns.is_empty()
+        {
             return None;
         }
         let stored = self.tables.get(name)?;
@@ -2087,6 +2170,11 @@ impl Catalog {
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
+            Statement::CreateView(name, view, replace, if_missing) => {
+                self.define_view(name, view, replace, if_missing)?
+            }
+            Statement::RenameView(name, new) => self.rename_view(name, new)?,
+            Statement::DropView(name, if_exists) => self.drop_view(name, if_exists)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, mode) => {
                 let mut result = Output {
@@ -2094,7 +2182,9 @@ impl Catalog {
                     rows: vec![],
                 };
                 let name = display_name.to_ascii_lowercase();
-                if mode != CreateMode::Replace && self.tables.contains_key(&name) {
+                if self.views.contains_key(&name)
+                    || (mode != CreateMode::Replace && self.tables.contains_key(&name))
+                {
                     if mode == CreateMode::Ignore {
                         // DuckDB binds a skipped CTAS but does not execute its source.
                         let mut scope = self.clone();
@@ -2137,7 +2227,9 @@ impl Catalog {
             }
             Statement::Create(display_name, mode, names, types, defaults, constraints) => {
                 let name = display_name.to_ascii_lowercase();
-                if mode != CreateMode::Replace && self.tables.contains_key(&name) {
+                if self.views.contains_key(&name)
+                    || (mode != CreateMode::Replace && self.tables.contains_key(&name))
+                {
                     return Err(format!("table {name} already exists"));
                 }
                 let defaults = defaults
@@ -2165,6 +2257,9 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
+                if self.views.contains_key(&name) {
+                    return Err("Catalog Error: cannot insert into a view".into());
+                }
                 if q.ctes.is_empty()
                     && columns.is_none()
                     && conflict.is_none()
@@ -2240,6 +2335,7 @@ impl Catalog {
             );
         }
         let inserting = matches!(destination, Destination::Insert);
+        let mut exists_order = Vec::new();
         let (required, needs_order) = match destination {
             Destination::Exists {
                 mut keys,
@@ -2249,7 +2345,8 @@ impl Catalog {
                 // The inner ORDER BY still binds even if its keys are not evaluated.
                 let needs_order = needs_order || q.limit.is_some() || q.offset.is_some();
                 if needs_order {
-                    keys.extend(&q.order);
+                    exists_order.clone_from(&q.order);
+                    keys.extend(&exists_order);
                 }
                 (Some(keys), needs_order && q.order.is_empty())
             }
@@ -2308,7 +2405,16 @@ impl Catalog {
         if !self.schema_only
             && q.order.is_empty()
             && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
-            && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
+            && let Some(source) = Query::direct_source(&mut q.terms)
+            && let Some(page) = self.range_view_page(source, offset, n)?
+        {
+            return Ok(page);
+        }
+        if !self.schema_only
+            && q.order.is_empty()
+            && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
+            && let Some(Relation::Table(name, _)) = Query::direct_scan(&mut q.terms)
+            && !self.ctes.contains_key(name)
             && let Some(stored) = self.tables.get(name)
         {
             if stored.batch.is_some() {
@@ -2341,9 +2447,9 @@ impl Catalog {
             && !self.schema_only
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
-            && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
+            && let Some(Relation::Table(name, _)) = Query::direct_scan(&mut q.terms)
+            && !self.ctes.contains_key(name)
             && let Some(stored) = self.tables.get(name)
-            // Unlike physical tables, CTEs can retain incompatible VALUES.
             && !stored.table.types.contains(&Type::Mixed)
         {
             let table = stored.scan_table(false)?;
@@ -2397,7 +2503,7 @@ impl Catalog {
                     self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables => catalog.show_tables(),
-                Term::Describe(name) => catalog.describe(&name)?,
+                Term::Describe(name, depth) => catalog.describe(&name, depth)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
@@ -2445,7 +2551,8 @@ impl Catalog {
                         && (!distinct || !q.sort_exprs.is_empty())
                     {
                         Projection::Exists {
-                            order: keys,
+                            outer_order: &keys[..keys.len() - exists_order.len()],
+                            local_order: !exists_order.is_empty(),
                             distinct,
                         }
                     } else {
@@ -2463,6 +2570,7 @@ impl Catalog {
                         SelectProjection {
                             catalog,
                             mode: projection,
+                            order: if union { &mut [] } else { &mut q.order },
                             sort_exprs: &mut q.sort_exprs,
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
@@ -2584,11 +2692,17 @@ impl Catalog {
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
-            Relation::Table(n) => self
-                .tables
-                .get(&n)
-                .ok_or_else(|| format!("unknown table {n}"))?
-                .scan_table(self.schema_only)?,
+            Relation::Table(n, depth) => {
+                if let Some(table) = self.ctes.get(&n) {
+                    Cow::Borrowed(table.as_ref())
+                } else if let Some(stored) = self.tables.get(&n) {
+                    stored.scan_table(self.schema_only)?
+                } else if let Some(view) = self.views.get(&n) {
+                    Cow::Owned(self.expand_view(&n, view, depth + 1)?)
+                } else {
+                    return Err(format!("unknown table {n}"));
+                }
+            }
             Relation::Derived(q) => {
                 let mut table = self.scoped_query(q, catalog, destination, None)?;
                 table.promote_wide_doubles()?;
@@ -2708,6 +2822,7 @@ impl Catalog {
         SelectProjection {
             catalog,
             mode: projection,
+            order,
             sort_exprs,
             deferred,
         }: SelectProjection,
@@ -2733,11 +2848,7 @@ impl Catalog {
             }
         }
         let single = sources.len() == 1 && sources[0].joins.is_empty();
-        let Input {
-            names,
-            columns,
-            rows,
-        } = if single {
+        let input = if single {
             // A single derived source can discard values when the outer
             // EXISTS needs only its row count, not any input columns.
             let source = sources.pop().unwrap().first;
@@ -2747,7 +2858,8 @@ impl Catalog {
             let destination = if matches!(
                 projection,
                 Projection::Exists {
-                    order: [],
+                    outer_order: [],
+                    local_order: false,
                     distinct: false
                 }
             ) && filter
@@ -2768,6 +2880,14 @@ impl Catalog {
             self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
             input
         };
+        for key in order.iter_mut() {
+            key.bind_alias(&items, &input);
+        }
+        let Input {
+            names,
+            columns,
+            rows,
+        } = input;
         let group = if let Some(mut key) = group {
             key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
@@ -2920,12 +3040,18 @@ impl Catalog {
         // projection can omit values, and ORDER BY must keep its keys.
         let (prior_rows, required) = match projection {
             Projection::All { prior_rows } => (prior_rows, None),
-            Projection::Exists { order, distinct } => {
+            Projection::Exists {
+                outer_order,
+                local_order,
+                distinct,
+            } => {
                 let mut keep = vec![false; types.len()];
                 if distinct {
                     keep[..exprs.len()].fill(true);
                 }
-                for key in order {
+                // Local keys now have their explicit aliases bound, unlike the saved copies.
+                let local = if local_order { &order[..] } else { &[] };
+                for key in outer_order.iter().copied().chain(local) {
                     for slot in key.resolve(std::slice::from_ref(&out.names))? {
                         keep[slot] = true;
                     }

@@ -38,7 +38,7 @@ pub struct Session {
     random: random::Connection,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
-    variables: HashMap<String, (Type, Value)>,
+    variables: Arc<variables::Variables>,
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
@@ -64,6 +64,15 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    views: HashMap<String, Arc<query::View>>,
+    ctes: HashMap<String, Arc<query::Table>>,
+    active_views: Vec<String>,
+    view_settings: Option<Settings>,
+    view_random: Option<random::Connection>,
+    view_division: variables::DivisionMode,
+    view_null_order: query::NullOrder,
+    view_variables: Option<Arc<variables::Variables>>,
+    view_expansions: Arc<std::sync::atomic::AtomicUsize>,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,

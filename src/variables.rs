@@ -232,17 +232,13 @@ impl Parser {
     }
 }
 
-impl Session {
-    pub(super) fn division_mode(&self) -> DivisionMode {
-        self.integer_division
-            .unwrap_or_else(|| *self.global_integer_division.lock().unwrap())
-    }
+pub(super) type Variables = std::collections::HashMap<String, (Type, Value)>;
 
-    pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
-        lookups.bind_division(|| self.division_mode());
-        for mut lookup in lookups.variables {
+impl Lookups {
+    pub(super) fn resolve(self, variables: &Variables) -> Result<()> {
+        for mut lookup in self.variables {
             let value = match lookup.name.eval_constant()? {
-                Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
+                Value::Text(name) => match variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
                     None if lookup.required => {
                         return Err(format!("Values were not provided for parameter {name}"));
@@ -256,9 +252,34 @@ impl Session {
         }
         Ok(())
     }
+}
 
-    pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
-        self.resolve_variables(lookups)?;
+impl Session {
+    pub(super) fn division_mode(&self) -> DivisionMode {
+        self.integer_division
+            .unwrap_or_else(|| *self.global_integer_division.lock().unwrap())
+    }
+
+    pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<DivisionMode> {
+        // A deferred slash may already have captured the statement's global setting.
+        let division = match lookups.division.as_ref().and_then(|slot| slot.get()) {
+            Some((_, Value::Bool(true))) => DivisionMode::Integer,
+            Some((_, Value::Bool(false))) => DivisionMode::Floating,
+            Some(_) => DivisionMode::Null,
+            None => self.division_mode(),
+        };
+        lookups.bind_division(|| division);
+        lookups.resolve(&self.variables)?;
+        Ok(division)
+    }
+
+    pub(super) fn execute_action(
+        &mut self,
+        action: Action,
+        lookups: Lookups,
+        settings: Option<super::Settings>,
+    ) -> Result<Output> {
+        let division = self.resolve_variables(lookups)?;
         match action {
             Action::PreserveInsertionOrder(session, value) => {
                 let order = value.map(super::threads::boolean).transpose()?;
@@ -282,20 +303,23 @@ impl Session {
             }
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
-                    });
+                return self.with_catalog(
+                    division,
+                    settings,
+                    matches!(stmt, Statement::Read(_)),
+                    |catalog, pending| catalog.run(stmt, pending),
+                );
             }
             Action::Reset(name) => {
-                self.variables.remove(&name);
+                Arc::make_mut(&mut self.variables).remove(&name);
             }
             Action::Set(name, mut expr) => {
                 let value = expr.eval_constant()?;
-                self.variables.insert(name, (expr.ty(&[]), value));
+                Arc::make_mut(&mut self.variables).insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
+                let mut table =
+                    self.with_catalog(division, settings, true, |catalog, _| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());
@@ -305,7 +329,7 @@ impl Session {
                     .pop()
                     .and_then(|mut row| row.pop())
                     .unwrap_or(Value::Null);
-                self.variables.insert(name, (table.types.remove(0), value));
+                Arc::make_mut(&mut self.variables).insert(name, (table.types.remove(0), value));
             }
         }
         Ok(Output::default())

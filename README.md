@@ -49,6 +49,17 @@ They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
 … WITH. Only referenced definitions run; both MATERIALIZED and NOT MATERIALIZED
 use the same materializing executor.
 
+CREATE VIEW stores a read-only query, not its results. Creation checks names
+and column aliases without running projections. Each read binds against the
+current catalog snapshot, including changes to underlying tables. A WITH
+binding can shadow a view, but cannot change the sources inside that view.
+View definitions can have their own WITH clauses. Nested views and derived
+queries share the 24-level query depth limit. Each statement can expand up
+to 1,024 view references, including those inside other views or WITH clauses.
+Exceeding this budget fails the statement. CREATE OR REPLACE VIEW,
+CREATE VIEW IF NOT EXISTS, ALTER VIEW ... RENAME TO and DROP VIEW [IF EXISTS]
+participate in transactions. No temporary views, schemas or dependency tracking.
+
 WITH RECURSIVE supports one anchor and one recursive member joined by UNION ALL.
 Each iteration reads the preceding iteration's rows and casts its output to the
 anchor types. The result must finish within 10,000 steps and one million rows;
@@ -199,10 +210,10 @@ CREATE OR REPLACE TABLE accepts either a typed definition or AS SELECT.
 The query can read the old table. Only a fully validated replacement
 overwrites its schema, defaults and rows, subject to transaction rollback.
 
-SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
+SHOW TABLES lists the current transaction's tables and views in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,
 default and extra in declaration order. Use a parenthesized inspection as a
-source, e.g. SELECT column_name FROM (DESCRIBE items). Only named tables in
+source, e.g. SELECT column_name FROM (DESCRIBE items). Only named tables and views in
 the default schema are supported, not DESCRIBE SELECT or file paths.
 
 ALTER TABLE can rename tables or columns, add or drop columns, change a
@@ -380,7 +391,8 @@ are accepted. Storage is a private anonymous temporary file.
 `restart` requires such a load. It disconnects named sessions, clears variables
 and prepared statements, discards open transactions and writes committed tables (including
 declared names, types, default values and expressions, constraints and rows).
-It rebuilds a new catalog from the file and restores the thread limit. Clean
+It rebuilds tables from the file and restores view definitions and the thread limit
+from the in-process snapshot. Clean
 completion also flushes before disposal. This is a private paged snapshot
 (MessagePack metadata and typed values, packed INT, non-null BIGINT and all-NULL pages),
 not a DuckDB file, WAL or crash recovery. No existing files, modes, storage

@@ -97,6 +97,49 @@ impl Transaction {
                 return Err("transaction conflict: table created".into());
             }
         }
+        for (name, base) in &self.base.views {
+            if self
+                .working
+                .views
+                .get(name)
+                .is_some_and(|v| Arc::ptr_eq(v, base))
+            {
+                continue;
+            }
+            if !next
+                .views
+                .remove(name)
+                .is_some_and(|v| Arc::ptr_eq(&v, base))
+            {
+                return Err("transaction conflict: view changed".into());
+            }
+        }
+        for (name, view) in self.working.views {
+            if self
+                .base
+                .views
+                .get(&name)
+                .is_some_and(|v| Arc::ptr_eq(v, &view))
+            {
+                continue;
+            }
+            if next.views.insert(name, view).is_some() {
+                return Err("transaction conflict: view created".into());
+            }
+        }
+        if next.views.keys().any(|name| next.tables.contains_key(name)) {
+            return Err("transaction conflict: relation created".into());
+        }
+        // Disjoint replacements can each bind in isolation but form a cycle together.
+        for (name, view) in &next.views {
+            if !committed
+                .views
+                .get(name)
+                .is_some_and(|old| Arc::ptr_eq(old, view))
+            {
+                next.check_view_cycle(name, view)?;
+            }
+        }
         *committed = next;
         Ok(())
     }
@@ -206,11 +249,11 @@ impl Session {
                 if let Some(value) = current_null_order {
                     value.get_or_init(|| self.default_null_order);
                 }
-                if let Some(value) = settings {
-                    self.init_settings(&value);
+                if let Some(value) = &settings {
+                    self.init_settings(value);
                 }
                 return self
-                    .execute_action(*action, lookups)
+                    .execute_action(*action, lookups, settings)
                     .inspect_err(|_| self.abort());
             }
         }
@@ -219,9 +262,33 @@ impl Session {
 
     pub(super) fn with_catalog<T>(
         &mut self,
+        division: super::variables::DivisionMode,
+        settings: Option<super::Settings>,
         read_only: bool,
         run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
     ) -> Result<T> {
+        let session_order = self.session_order;
+        let random = self.random.clone();
+        let variables = self.variables.clone();
+        let null_order = self.default_null_order;
+        let run = |catalog: &mut Catalog,
+                   pending: Option<&mut Option<super::query::PendingAppend>>| {
+            // View definitions reparse in the reader's session, never the creator's.
+            catalog.view_expansions = Arc::default();
+            catalog.view_settings = Some(
+                settings
+                    .unwrap_or_else(|| Arc::new(catalog.threads.snapshot(session_order).into())),
+            );
+            catalog.view_division = division;
+            catalog.view_null_order = null_order;
+            catalog.view_random = Some(random);
+            catalog.view_variables = Some(variables);
+            let result = run(catalog, pending);
+            catalog.view_settings = None;
+            catalog.view_random = None;
+            catalog.view_variables = None;
+            result
+        };
         let Some(tx) = &mut self.transaction else {
             if read_only && Arc::strong_count(&self.committed) > 1 {
                 // Keep a consistent view without locking out other connections during evaluation.

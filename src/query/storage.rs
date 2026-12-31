@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 // through our own anonymous descriptor, never input supplied by a test.
 struct Snapshot {
     file: File,
+    views: std::collections::HashMap<String, Arc<super::View>>,
     settings: crate::threads::Snapshot,
     csv: Option<Arc<crate::CsvReader>>,
 }
@@ -332,6 +333,7 @@ impl Session {
         catalog.write_snapshot(&mut file)?;
         Ok(Snapshot {
             file,
+            views: catalog.views,
             settings,
             csv: catalog.csv,
         })
@@ -343,7 +345,10 @@ impl Snapshot {
         self.file.rewind().map_err(storage_error)?;
         let mut reader = BufReader::new(&self.file);
         let tables: usize = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
-        let mut catalog = Catalog::default();
+        let mut catalog = Catalog {
+            views: self.views,
+            ..Catalog::default()
+        };
         catalog
             .threads
             .set(Some(Expr::Literal(Value::Int(self.settings.threads))))?;
