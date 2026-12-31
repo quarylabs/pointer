@@ -200,6 +200,34 @@ fn ordered_averages_skip_null_values_not_null_keys() {
 }
 
 #[test]
+fn filtered_averages_evaluate_order_keys_before_filters() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select avg(v order by k) filter (where keep), avg(v order by k desc) filter (keep),
+                avg(v order by k) filter (false)
+         from (values (1e16,1,true),(1e0,3,true),(-1e16,2,true),(8e0,4,false)) t(v,k,keep)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Real(1. / 3.), Real(0.), Null]]);
+    assert_eq!(
+        db.execute_one(
+            "select avg(i order by cast(s as int)) filter (where keep)
+         from (values (1,'bad',false),(2,'3',true)) t(i,s,keep)",
+        )
+        .unwrap_err(),
+        "invalid numeric cast"
+    );
+    db.execute_one("select setseed(0.42)").unwrap();
+    let result = db
+        .execute_one(
+            "select avg(i order by random()) filter (where random()<0.5) from range(10) t(i)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Real(3.5)]]);
+}
+
+#[test]
 fn ordered_and_weighted_averages_keep_floating_division() {
     let mut db = Session::default();
     db.execute_one("set integer_division=true").unwrap();

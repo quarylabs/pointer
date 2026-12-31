@@ -46,6 +46,7 @@ impl Aggregate {
             arg,
             kind: super::AggregateKind::Reduce(kind),
             distinct: false,
+            filter: None,
         }
     }
 }
@@ -73,6 +74,12 @@ impl AggregateKeys {
         Ok(())
     }
 
+    fn initialize_random(&self) {
+        for key in &self.0 {
+            key.column.0.initialize_random();
+        }
+    }
+
     fn evaluate(&self, row: &[Value]) -> Result<Vec<Value>> {
         self.0
             .iter()
@@ -92,6 +99,7 @@ impl AggregateKeys {
 
 #[derive(Clone)]
 pub(crate) struct AverageOrder {
+    pub(super) filter: Option<Expr>,
     keys: AggregateKeys,
     groups: Vec<Vec<(Vec<Value>, Value)>>,
 }
@@ -114,7 +122,7 @@ impl AverageOrder {
 pub(crate) struct Position {
     endpoint: Endpoint,
     keys: AggregateKeys,
-    filter: Option<Expr>,
+    pub(super) filter: Option<Expr>,
     best: Vec<Option<Vec<Value>>>,
 }
 
@@ -177,20 +185,12 @@ impl Parser {
     fn positional(&mut self, endpoint: Endpoint) -> Result<Option<Aggregate>> {
         let arg = self.expr(0, 0)?;
         let keys = self.aggregate_keys()?;
-        let filter = if self.function("filter") {
-            self.keyword("where");
-            let predicate = self.expr(0, 0)?;
-            self.expect(Token::RParen)?;
-            Some(predicate)
-        } else {
-            None
-        };
         Ok(Some(Aggregate::reduction(
             arg,
             Reduction::Positional(Box::new(Position {
                 endpoint,
                 keys,
-                filter,
+                filter: None,
                 best: vec![],
             })),
         )))
@@ -272,6 +272,7 @@ impl Parser {
             let keys = self.aggregate_keys()?;
             let order = (!keys.0.is_empty()).then(|| {
                 Box::new(AverageOrder {
+                    filter: None,
                     keys,
                     groups: vec![],
                 })
@@ -344,17 +345,22 @@ impl Parser {
 
 impl Reduction {
     pub(super) fn initialize_random(&self) {
-        let keys = match self {
+        match self {
             Self::Positional(position) => {
                 if let Some(predicate) = &position.filter {
                     predicate.initialize_random();
                 }
-                &position.keys
+                position.keys.initialize_random();
             }
             Self::Avg {
                 order: Some(order), ..
-            } => &order.keys,
-            Self::ArgExtreme { key, .. } => return key.initialize_random(),
+            } => {
+                order.keys.initialize_random();
+                if let Some(predicate) = &order.filter {
+                    predicate.initialize_random();
+                }
+            }
+            Self::ArgExtreme { key, .. } => key.initialize_random(),
             Self::WeightedAvg {
                 weight,
                 denominator,
@@ -365,12 +371,8 @@ impl Reduction {
                     args.0.initialize_random();
                     args.1.initialize_random();
                 }
-                return;
             }
-            _ => return,
-        };
-        for key in &keys.0 {
-            key.column.0.initialize_random();
+            _ => (),
         }
     }
 
@@ -400,6 +402,9 @@ impl Reduction {
                 order: Some(order), ..
             } => {
                 order.keys.bind(names, columns)?;
+                if let Some(predicate) = &mut order.filter {
+                    bind_input(predicate)?;
+                }
                 for key in &order.keys.0 {
                     let (expr, ty) = &key.column;
                     if *ty == Type::TextList {
@@ -449,8 +454,8 @@ impl Reduction {
             Self::Positional(position) => position.update(state, value, row, group)?,
             Self::ArgExtreme { key, max, best } => {
                 let candidate = key.eval(row)?;
-                if best.len() == group {
-                    best.push(Value::Null);
+                if group >= best.len() {
+                    best.resize(group + 1, Value::Null);
                 }
                 let current = &mut best[group];
                 let better = if *max {
@@ -500,22 +505,29 @@ impl Reduction {
                 integer,
                 order,
             } => {
-                let keys = order.as_ref().map(|o| o.keys.evaluate(row)).transpose()?;
-                if value == Value::Null {
+                if let Some(order) = order {
+                    let keys = order.keys.evaluate(row)?;
+                    if let Some(predicate) = &order.filter
+                        && !predicate.matches_filter(row, true)?
+                    {
+                        return Ok(());
+                    }
+                    if value == Value::Null {
+                        return Ok(());
+                    }
+                    if group >= order.groups.len() {
+                        order.groups.resize_with(group + 1, Vec::new);
+                    }
+                    order.groups[group].push((keys, value));
+                } else if value == Value::Null {
                     return Ok(());
+                } else {
+                    accumulate(state, *integer, value)?;
                 }
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);
                 }
                 counts[group] += 1;
-                if let (Some(order), Some(keys)) = (order, keys) {
-                    if group >= order.groups.len() {
-                        order.groups.resize_with(group + 1, Vec::new);
-                    }
-                    order.groups[group].push((keys, value));
-                } else {
-                    accumulate(state, *integer, value)?;
-                }
             }
             _ if value == Value::Null => (),
             Self::BoolAnd | Self::BoolOr => {
