@@ -357,7 +357,7 @@ impl StoredTable {
                 deleted.push(index);
             }
         }
-        self.delete(deleted, None);
+        self.delete(deleted);
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
         if local.batch.is_some() {
@@ -372,10 +372,11 @@ impl StoredTable {
         Ok(())
     }
 
-    fn delete(&mut self, indices: Vec<usize>, survivors: Option<Vec<(u64, u64)>>) {
+    fn delete(&mut self, indices: Vec<usize>) {
         if indices.is_empty() {
             return;
         }
+        self.versions();
         let retain = || {
             let mut deleted = indices.iter().copied().peekable();
             let mut index = 0;
@@ -388,13 +389,7 @@ impl StoredTable {
         let mut keep = retain();
         self.table.data.rows.retain(|_| keep());
         let mut keep = retain();
-        if let Some(mut ids) = survivors {
-            ids.extend((0..self.next_id).filter(|_| keep()).map(|id| (id, 0)));
-            self.versions = OnceLock::from(ids);
-        } else {
-            self.versions();
-            self.versions.get_mut().unwrap().retain(|_| keep());
-        }
+        self.versions.get_mut().unwrap().retain(|_| keep());
     }
 
     pub(super) fn add_constraint(&mut self, def: Definition) -> Result<()> {
@@ -558,16 +553,23 @@ impl StoredTable {
         Ok(match change {
             Mutation::Delete(filter, _) => {
                 let indices = self.matching_rows(name, filter, tail)?;
-                // Reserve surviving IDs before flush joins the two row buffers.
-                let survivors = if self.dense() && !indices.is_empty() {
-                    let mut ids = Vec::new();
-                    ids.try_reserve_exact(self.table.data.rows.len() + tail.len() - indices.len())
-                        .map_err(|_| "not enough memory for row versions")?;
-                    Some(ids)
+                if !self.dense() || indices.is_empty() {
+                    Edit::Delete(indices)
                 } else {
-                    None
-                };
-                Edit::Delete { indices, survivors }
+                    // Keep only surviving IDs while flush joins the two row buffers.
+                    let end = self.next_id + tail.len() as u64;
+                    let mut versions = Vec::new();
+                    versions
+                        .try_reserve_exact(end as usize - indices.len())
+                        .map_err(|_| "not enough memory for row versions")?;
+                    let mut deleted = indices.into_iter().peekable();
+                    versions.extend(
+                        (0..end)
+                            .filter(|&id| deleted.next_if_eq(&(id as usize)).is_none())
+                            .map(|id| (id, 0)),
+                    );
+                    Edit::Retain(versions)
+                }
             }
             Mutation::Update {
                 assignments,
@@ -616,7 +618,17 @@ impl StoredTable {
 
     fn apply_edit(&mut self, edit: Edit) {
         match edit {
-            Edit::Delete { indices, survivors } => self.delete(indices, survivors),
+            Edit::Delete(indices) => self.delete(indices),
+            Edit::Retain(versions) => {
+                let mut keep = versions.iter().map(|v| v.0).peekable();
+                let mut id = 0;
+                self.table.data.rows.retain(|_| {
+                    let retained = keep.next_if_eq(&id).is_some();
+                    id += 1;
+                    retained
+                });
+                self.versions = OnceLock::from(versions);
+            }
             Edit::Update {
                 indices,
                 slots,
@@ -649,10 +661,8 @@ impl StoredTable {
 }
 
 enum Edit {
-    Delete {
-        indices: Vec<usize>,
-        survivors: Option<Vec<(u64, u64)>>,
-    },
+    Retain(Vec<(u64, u64)>),
+    Delete(Vec<usize>),
     Update {
         indices: Vec<usize>,
         slots: Vec<usize>,
@@ -697,9 +707,11 @@ impl PendingAppend {
         let edit = table.prepare_edit(&self.name, change, &self.rows)?;
         let mut projection = Projection::bind(table, &self.name, vec![])?;
         match &edit {
-            Edit::Delete { indices, .. } | Edit::Update { indices, .. } => {
+            Edit::Delete(indices) | Edit::Update { indices, .. } => {
                 projection.set_count(indices.len())?
             }
+            Edit::Retain(versions) => projection
+                .set_count(table.table.data.rows.len() + self.rows.len() - versions.len())?,
             Edit::DropColumn(_) => {}
         }
         self.edit = Some(edit);
@@ -782,7 +794,7 @@ impl Catalog {
                         projection.push(&stored.table.data.rows[i])?;
                     }
                 }
-                stored.delete(indices, None);
+                stored.delete(indices);
                 return Ok(projection.result);
             }
             Mutation::Update {
