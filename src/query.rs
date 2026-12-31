@@ -2594,6 +2594,19 @@ impl Catalog {
                     {
                         bind_input(key)?;
                     }
+                    if let AggregateKind::Reduce(Reduction::WeightedAvg {
+                        weight,
+                        denominator,
+                        ..
+                    }) = &mut agg.kind
+                    {
+                        bind_input(weight)?;
+                        reduction::check_numeric(weight.ty(&columns))?;
+                        if let Some(args) = denominator {
+                            bind_input(&mut args.0)?;
+                            bind_input(&mut args.1)?;
+                        }
+                    }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(agg.initial()));
                     // Extrema are duplicate-insensitive, so don't retain their inputs.
@@ -2732,36 +2745,24 @@ impl Catalog {
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
             return Err("windows over grouped results require a derived table".into());
         }
-        if let Some(slot) = group {
-            if columns[slot] == Type::Mixed {
-                return Err("unsupported mixed GROUP BY types".into());
-            }
-            if !exprs.iter().all(|x| x.depends_only_on(Some(slot))) {
-                return Err("ungrouped column in projection".into());
-            }
-        } else if !aggregates.is_empty() {
-            if aggregates.len() != exprs.len() {
-                return Err("mixed aggregate and scalar projections not supported".into());
-            }
-            if !self.schema_only {
-                out.rows.push(project(&[])?);
-            }
+        if let Some(slot) = group
+            && columns[slot] == Type::Mixed
+        {
+            return Err("unsupported mixed GROUP BY types".into());
+        }
+        if (group.is_some() || !aggregates.is_empty())
+            && !exprs
+                .iter()
+                .all(|x| x.depends_only_on(crate::Dependency::Group(group)))
+        {
+            return Err("ungrouped column in projection".into());
         }
         if self.schema_only {
             return Ok(Table { types, data: out });
         }
+        let global = group.is_none() && !aggregates.is_empty();
         if let Some(keep) = &required {
-            // Preserve the global aggregate row even with no live arguments.
-            let global = group.is_none() && !aggregates.is_empty();
             aggregates.retain(|(slot, _, _)| keep[*slot]);
-            if global && aggregates.is_empty() {
-                for row in rows.iter() {
-                    if let Some(x) = &filter {
-                        x.matches_filter(row, true)?;
-                    }
-                }
-                return Ok(Table { types, data: out });
-            }
         }
         // Pruned aggregate inputs must not consume seeded streams.
         for (_, agg, _) in &aggregates {
@@ -2776,6 +2777,17 @@ impl Catalog {
                     }
                 }
                 AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => key.initialize_random(),
+                AggregateKind::Reduce(Reduction::WeightedAvg {
+                    weight,
+                    denominator,
+                    ..
+                }) => {
+                    weight.initialize_random();
+                    if let Some(args) = denominator {
+                        args.0.initialize_random();
+                        args.1.initialize_random();
+                    }
+                }
                 _ => {}
             }
         }
@@ -2783,6 +2795,18 @@ impl Catalog {
         for (i, expr) in exprs.iter().chain(sort_exprs.iter()).enumerate() {
             if required.as_ref().is_none_or(|keep| keep[i]) {
                 expr.initialize_random();
+            }
+        }
+        if global {
+            out.rows.push(project(&[])?);
+            // Preserve the global aggregate row even with no live arguments.
+            if aggregates.is_empty() {
+                for row in rows.iter() {
+                    if let Some(x) = &filter {
+                        x.matches_filter(row, true)?;
+                    }
+                }
+                return Ok(Table { types, data: out });
             }
         }
         // Reject a known oversized UNION before widening its next branch.
@@ -2854,6 +2878,11 @@ impl Catalog {
                     {
                         // A projection always has at least one column.
                         *row = Vec::new();
+                    } else if required.is_none()
+                        && row.len() == 1
+                        && let [expr] = exprs.as_slice()
+                    {
+                        row[0] = expr.eval(row)?;
                     } else {
                         *row = project(row)?;
                     }
@@ -2925,6 +2954,13 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::WeightedAvg { totals, .. }) = &agg.kind {
+                // Built-in macros always use floating division, even under integer_division.
+                for (row, total) in out.rows.iter_mut().zip(totals) {
+                    row[i] = row[i].binary(&Token::Div, total)?;
+                }
+                continue;
+            }
             if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
                 for (group, row) in out.rows.iter_mut().enumerate() {
                     row[i] = reduction::average(row[i].clone(), counts, group);
