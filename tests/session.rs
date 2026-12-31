@@ -113,6 +113,26 @@ fn exists_keeps_only_live_sort_keys_and_their_aliases() {
 #[test]
 fn exists_keeps_the_winner_sort_for_non_key_ordering() {
     let mut db = Session::default();
+    let guarded = "select distinct on (k) k,v from (values (1,'bad'),(1,'2')) t(k,v)
+                   order by if((select 1) is null, v::int, 0)";
+    assert_eq!(
+        db.execute_one(&format!("select exists(({guarded}) order by v)"))
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    let scalar = "select distinct on (k) k,v from (values (1,2)) t(k,v)
+                  order by (select 'bad'::int)";
+    assert!(
+        db.execute_one(&format!("select exists(({scalar}) order by v)"))
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one(&format!("select exists(({scalar}) order by k)"))
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
     let inner = "select distinct on (k) k, v from (values (1,'bad'),(1,'2')) t(k,v)
                  order by v::int";
     for order in ["v", "2,1"] {

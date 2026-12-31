@@ -211,6 +211,7 @@ impl Destination<'_> {
 
 struct SelectProjection<'a> {
     sort_exprs: &'a mut [Expr],
+    sort_inputs: Vec<membership::Input>,
     mode: Projection<'a>,
     on: Vec<Expr>,
     slots: &'a mut Vec<usize>,
@@ -2050,11 +2051,24 @@ impl Catalog {
             _ => (None, false),
         };
         let mut deferred = HashMap::<usize, Vec<_>>::new();
+        let mut sort_inputs = vec![];
         for mut input in std::mem::take(&mut q.inputs) {
-            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
-                (&required, input.projected, q.terms.as_slice())
+            if let (
+                Some(keys),
+                Some(index),
+                [
+                    Term::Select {
+                        items, distinct, ..
+                    },
+                ],
+            ) = (&required, input.projected, q.terms.as_slice())
             {
                 if index == items.len() {
+                    // DISTINCT ON may still need this sort to select a representative.
+                    if distinct.as_ref().is_some_and(|on| !on.is_empty()) {
+                        sort_inputs.push(input);
+                        continue;
+                    }
                     input.unused |= !keys
                         .iter()
                         .any(|key| matches!(key.column, SortColumn::Expression(_)));
@@ -2247,6 +2261,7 @@ impl Catalog {
                             on,
                             slots: &mut slots,
                             sort_exprs: &mut q.sort_exprs,
+                            sort_inputs: std::mem::take(&mut sort_inputs),
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
                     )?;
@@ -2513,6 +2528,7 @@ impl Catalog {
         SelectProjection {
             mode: projection,
             sort_exprs,
+            sort_inputs,
             deferred,
             on,
             slots,
@@ -2728,6 +2744,40 @@ impl Catalog {
             };
             slots.push(slot);
         }
+        // QUALIFY still evaluates referenced aliases itself. Only the final
+        // projection can omit values, and ORDER BY must keep its keys.
+        let (prior_rows, mut required) = match projection {
+            Projection::All { prior_rows } => (prior_rows, None),
+            // DuckDB retains the inner sort when DISTINCT ON adds a hidden projection.
+            Projection::Exists { .. } if exprs.len() > out.names.len() => (0, None),
+            Projection::Exists { order, distinct } => {
+                let mut keep = vec![false; exprs.len() + sort_exprs.len()];
+                if distinct {
+                    keep[..exprs.len()].fill(true);
+                }
+                let mut remaining: HashSet<_> = slots.iter().copied().collect();
+                for key in order {
+                    for slot in key.resolve(std::slice::from_ref(&out.names), exprs.len())? {
+                        // Until the outer ordering uniquely identifies a group, a
+                        // non-key value depends on which representative won.
+                        if !remaining.is_empty() {
+                            if !slots.contains(&slot) {
+                                keep[exprs.len()..].fill(true);
+                            }
+                            remaining.remove(&slot);
+                        }
+                        keep[slot] = true;
+                    }
+                }
+                (0, Some(keep))
+            }
+        };
+        for mut input in sort_inputs {
+            input.unused |= required
+                .as_ref()
+                .is_some_and(|keep| !keep[exprs.len()..].contains(&true));
+            input.materialize(self)?;
+        }
         // Inside an expression, input names take precedence over SELECT aliases.
         // Bare ORDER BY names still resolve against the visible output.
         if !sort_exprs.is_empty() {
@@ -2751,46 +2801,20 @@ impl Catalog {
             }
         }
         let needs_aliases = aliases.iter().any(|alias| alias.used);
-        // QUALIFY still evaluates referenced aliases itself. Only the final
-        // projection can omit values, and ORDER BY must keep its keys.
-        let (prior_rows, required) = match projection {
-            Projection::All { prior_rows } => (prior_rows, None),
-            // DuckDB retains the inner sort when DISTINCT ON adds a hidden projection.
-            Projection::Exists { .. } if exprs.len() > out.names.len() => (0, None),
-            Projection::Exists { order, distinct } => {
-                let mut keep = vec![false; types.len()];
-                if distinct {
-                    keep[..exprs.len()].fill(true);
-                }
-                let mut remaining: HashSet<_> = slots.iter().copied().collect();
-                for key in order {
-                    for slot in key.resolve(std::slice::from_ref(&out.names), exprs.len())? {
-                        // Until the outer ordering uniquely identifies a group, a
-                        // non-key value depends on which representative won.
-                        if !remaining.is_empty() {
-                            if !slots.contains(&slot) {
-                                keep[exprs.len()..].fill(true);
-                            }
-                            remaining.remove(&slot);
-                        }
-                        keep[slot] = true;
-                    }
-                }
-                if keep[exprs.len()..].contains(&true) {
-                    for alias in aliases.iter().filter(|a| a.used) {
-                        keep[alias.slot] = true;
-                    }
-                    for expr in sort_exprs.iter() {
-                        if let Expr::Slot(i) = expr
-                            && *i >= columns.len()
-                        {
-                            keep[*i - columns.len()] = true;
-                        }
-                    }
-                }
-                (0, Some(keep))
+        if let Some(keep) = &mut required
+            && keep[exprs.len()..].contains(&true)
+        {
+            for alias in aliases.iter().filter(|a| a.used) {
+                keep[alias.slot] = true;
             }
-        };
+            for expr in sort_exprs.iter() {
+                if let Expr::Slot(i) = expr
+                    && *i >= columns.len()
+                {
+                    keep[*i - columns.len()] = true;
+                }
+            }
+        }
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
