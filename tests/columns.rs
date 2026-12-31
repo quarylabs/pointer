@@ -414,3 +414,12 @@ fn scalar_order_keys_can_reference_expanded_aliases() {
         ]
     );
 }
+
+#[test]
+fn fdiv_expands_under_floor() {
+    let out = Session::default()
+        .execute_one("select fdiv(columns(*),2) from (select 7 a,9 b)")
+        .unwrap();
+    assert_eq!(out.names, ["a", "b"]);
+    assert_eq!(out.rows, [vec![Value::Real(3.0), Value::Real(4.0)]]);
+}
