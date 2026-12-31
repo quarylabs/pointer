@@ -352,3 +352,22 @@ fn generated_division_retains_the_create_time_operator() {
         [vec![Int(1)], vec![Int(2)]]
     );
 }
+
+#[test]
+fn expanded_volatile_aliases_are_rejected_before_evaluation() {
+    let mut db = Session::default();
+    db.execute("set threads=1; create table t(i int,g as(random()),h as(g+1)); insert into t values(1); select setseed(0.42)").unwrap();
+    for sql in [
+        "select g as a, row_number() over() as n from t qualify a>0.5",
+        "select h as a, row_number() over() as n from t qualify a>1 limit 0",
+        "select g as a from t order by a+1",
+    ] {
+        assert!(db.execute_one(sql).unwrap_err().contains("side effects"));
+    }
+    assert_eq!(
+        db.execute_one("select g as a from t order by a")
+            .unwrap()
+            .rows,
+        [vec![Real(0.747204143391125)]]
+    );
+}

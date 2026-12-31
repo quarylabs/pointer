@@ -2733,7 +2733,7 @@ impl Catalog {
                     slot: exprs.len(),
                     name: alias.to_ascii_lowercase(),
                     used: false,
-                    volatile: matches!(&item, Item::Expression(x, _) if x.is_volatile()),
+                    volatile: false,
                 });
             }
             match item {
@@ -2832,6 +2832,10 @@ impl Catalog {
                     exprs.push(x);
                 }
             }
+        }
+        // Binding expands virtual references, which may themselves be volatile.
+        for alias in &mut aliases {
+            alias.volatile = exprs[alias.slot].is_volatile();
         }
         // Inside an expression, input names take precedence over SELECT aliases.
         // Bare ORDER BY names still resolve against the visible output.
