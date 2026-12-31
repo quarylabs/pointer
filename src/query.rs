@@ -195,6 +195,7 @@ pub(super) enum Statement {
 enum Destination<'a> {
     Read,
     Insert,
+    DirectInsert(&'a Table, Option<&'a [usize]>),
     Exists {
         keys: Vec<&'a SortKey>,
         needs_order: bool,
@@ -1989,7 +1990,13 @@ impl Catalog {
                 {
                     return Ok(output);
                 }
-                let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
+                let target = self
+                    .tables
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                let destination = Destination::DirectInsert(&target.table, slots.as_deref());
+                let data = self.scoped_query(q, self, destination, None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -2000,7 +2007,7 @@ impl Catalog {
                     output,
                 } = table.prepare_insert(
                     alias.as_deref().unwrap_or(&name),
-                    columns,
+                    slots,
                     data,
                     conflict,
                     returning,
@@ -2048,6 +2055,11 @@ impl Catalog {
             return scope.scoped_query(q, catalog, destination, outer_aliases);
         }
         if !q.ctes.is_empty() {
+            // WITH binds VALUES as a query before converting rows for INSERT.
+            let destination = match destination {
+                Destination::DirectInsert(..) => Destination::Insert,
+                other => other,
+            };
             return self.with_scope(&mut q, catalog)?.scoped_query(
                 q,
                 catalog,
@@ -2055,7 +2067,14 @@ impl Catalog {
                 outer_aliases,
             );
         }
-        let inserting = matches!(destination, Destination::Insert);
+        let inserting = matches!(
+            destination,
+            Destination::Insert | Destination::DirectInsert(..)
+        );
+        let insert = match destination {
+            Destination::DirectInsert(table, slots) => Some((table, slots)),
+            _ => None,
+        };
         let (required, needs_order) = match destination {
             Destination::Exists {
                 mut keys,
@@ -2192,7 +2211,12 @@ impl Catalog {
                             keys: keys.clone(),
                             needs_order,
                         },
-                        None => Destination::Read,
+                        None => match insert {
+                            Some((table, slots)) if !union => {
+                                Destination::DirectInsert(table, slots)
+                            }
+                            _ => Destination::Read,
+                        },
                     };
                     self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
                 }
@@ -2313,7 +2337,25 @@ impl Catalog {
         }
         // Parentheses preserve branch aliases for an enclosing ORDER BY.
         branches.extend(grouped_aliases);
-        if union || (has_values && !q.membership) {
+        // Direct INSERT VALUES sorts and pages destination values, not the literals.
+        if has_values
+            && !union
+            && let Some((target, slots)) = insert
+        {
+            if slots.map_or(target.types.len(), <[usize]>::len) != types.len() {
+                return Err("wrong insert width".into());
+            }
+            for (i, ty) in types.iter_mut().enumerate() {
+                let slot = slots.map_or(i, |slots| slots[i]);
+                *ty = target.types[slot];
+                branches[0][i].clone_from(&target.data.names[slot]);
+            }
+            if limit == Some(0) {
+                result.rows.clear();
+            } else {
+                Table::cast_rows(&types, &mut result.rows)?;
+            }
+        } else if union || (has_values && !q.membership) {
             coerce_input_rows(&types, &mut result.rows, q.membership)?;
         }
         if !q.order.is_empty() {

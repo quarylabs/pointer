@@ -176,6 +176,11 @@ impl Value {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
         }
+        if t == Type::Bool
+            && (self.ty().integer() || matches!(self, Self::Float(_) | Self::Real(_)))
+        {
+            return Ok(Self::Bool(self.real()? != 0.0));
+        }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
