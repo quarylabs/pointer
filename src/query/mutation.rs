@@ -343,11 +343,16 @@ impl StoredTable {
     pub(crate) fn same_rows_and_schema(&self, base: &Self) -> bool {
         std::ptr::eq(self, base)
             || (Arc::ptr_eq(&self.schema, &base.schema)
-                && if self.versions.get().is_none() && base.versions.get().is_none() {
-                    self.next_id == base.next_id
-                } else {
-                    self.versions() == base.versions()
+                && match (self.versions.get(), base.versions.get()) {
+                    (None, None) => self.next_id == base.next_id,
+                    (Some(a), Some(b)) => a == b,
+                    (Some(rows), None) => Self::matches_dense(rows, base.next_id),
+                    (None, Some(rows)) => Self::matches_dense(rows, self.next_id),
                 })
+    }
+
+    fn matches_dense(rows: &[(u64, u64)], count: u64) -> bool {
+        rows.len() as u64 == count && rows.iter().copied().eq((0..count).map(|id| (id, 0)))
     }
 
     // Committed IDs, however, must not be reused across overlapping snapshots.
@@ -1019,6 +1024,24 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparing_private_deletes_keeps_the_base_dense() {
+        let mut db = crate::Session::default();
+        db.execute("create table t(i int); insert into t values (1), (2)")
+            .unwrap();
+        let catalog = db.committed.lock().unwrap();
+        let base = &catalog.tables["t"];
+        let mut local = StoredTable::clone(base);
+        local.append(vec![vec![Value::Int(3)]]).unwrap();
+        local.delete(vec![2]);
+        assert!(local.same_rows_and_schema(base));
+        assert!(base.dense());
+        local.append(vec![vec![Value::Int(4)]]).unwrap();
+        local.delete(vec![0]);
+        assert!(!local.same_rows_and_schema(base));
+        assert!(base.dense());
+    }
 
     #[test]
     fn bulk_growth_and_failed_reservations_preserve_row_ids() {
