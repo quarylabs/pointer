@@ -339,7 +339,7 @@ impl Window {
         ranked: usize,
         emit_order: bool,
     ) -> Result<()> {
-        if self.keys.is_empty() {
+        if self.keys.is_empty() && !matches!(self.function, Function::PercentRank) {
             for (i, row) in output.iter_mut().enumerate() {
                 let rank = if matches!(self.function, Function::RowNumber) {
                     ranked + i + 1
