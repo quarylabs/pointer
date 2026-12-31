@@ -1,4 +1,4 @@
-use super::query::{Returning, Statement};
+use super::query::{ConflictClause, Returning, Statement};
 use super::variables::{Action as SqlAction, Lookups};
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
@@ -50,13 +50,15 @@ pub(super) struct Parameters {
     slots: HashMap<String, Slot>,
 }
 
-pub(super) struct InsertReturning {
+pub(super) struct InsertBinding {
     table: String,
     alias: Option<String>,
     items: Vec<Returning>,
     has_parameter: bool,
     columns: Option<Vec<String>>,
     source: super::query::Query,
+    conflict: Option<Box<ConflictClause>>,
+    check_values: bool,
     membership: bool,
     slots: usize,
     can_reuse: bool,
@@ -65,7 +67,7 @@ pub(super) struct InsertReturning {
 }
 
 pub(super) enum Action {
-    Prepare(String, Template, Option<Box<InsertReturning>>),
+    Prepare(String, Template, Option<Box<InsertBinding>>),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -212,7 +214,7 @@ impl Template {
     fn insert_returning(
         command: Command,
         params: Parameters,
-    ) -> Result<Option<Box<InsertReturning>>> {
+    ) -> Result<Option<Box<InsertBinding>>> {
         Ok(match command {
             Command::BindError(message) => return Err(message.into()),
             Command::Sql(action, settings, _, mut lookups) => {
@@ -227,10 +229,8 @@ impl Template {
                 else {
                     return Ok(None);
                 };
-                if items.is_empty() && !params.source_membership {
-                    return Ok(None);
-                }
-                let can_reuse = conflict.is_none()
+                let can_reuse = !items.is_empty()
+                    && conflict.is_none()
                     && !source.reads_table()
                     && params.returning_lookup_start == 0
                     && !params.source_division_lookup;
@@ -239,7 +239,12 @@ impl Template {
                 } else {
                     lookups.variables.split_off(params.returning_lookup_start)
                 };
-                if params.source_membership {
+                let check_values = params.slots.is_empty()
+                    && lookups.variables.is_empty()
+                    && conflict.is_none()
+                    && source.is_plain_values();
+                let membership = params.source_membership && !check_values;
+                if membership {
                     // These slots belong only to the PREPARE binder, never EXECUTE.
                     for slot in params.slots.values() {
                         slot.bind((Type::Null, Value::Null));
@@ -248,10 +253,12 @@ impl Template {
                         lookup.value.bind((Type::Null, Value::Null));
                     }
                 }
-                Some(Box::new(InsertReturning {
+                Some(Box::new(InsertBinding {
                     columns,
                     source,
-                    membership: params.source_membership,
+                    membership,
+                    conflict,
+                    check_values,
                     slots: params.slots.len(),
                     can_reuse,
                     settings,
@@ -409,7 +416,7 @@ impl Parser {
 impl Session {
     fn bind_insert_returning(
         &mut self,
-        insert: InsertReturning,
+        insert: InsertBinding,
         tokens: &[Token],
     ) -> Result<Option<Arc<BoundReturning>>> {
         if insert.has_parameter {
@@ -426,15 +433,43 @@ impl Session {
                 .tables
                 .get(&insert.table)
                 .ok_or_else(|| format!("unknown table {}", insert.table))?;
-            let signature = if insert.membership {
-                insert
-                    .source
-                    .bind_membership_source(catalog, insert.slots)?
-            } else if insert.can_reuse {
-                insert.source.insert_parameter_types(insert.slots)
+            let mut source = insert.source;
+            let (signature, width, plain_values) = if insert.membership {
+                let (signature, width) = source.bind_membership_source(catalog, insert.slots)?;
+                (signature, width, None)
             } else {
-                None
+                let signature = source.insert_parameter_types(insert.slots);
+                let width = source.insert_width(signature.is_some())?;
+                let rows = if insert.check_values {
+                    source.take_plain_values()
+                } else {
+                    None
+                };
+                (signature, width, rows)
             };
+            let slots = table.insert_slots(insert.columns.as_deref(), width)?;
+            if let Some(clause) = insert.conflict {
+                table.conflict_target(&clause)?;
+            }
+            if let Some(rows) = plain_values {
+                let bind_only = rows.iter().flatten().any(|expr| {
+                    expr.is_volatile()
+                        || !expr.all_nodes(&|node| {
+                            !matches!(node, Expr::Setting(..) | Expr::Variable(_))
+                        })
+                });
+                for row in rows {
+                    for (index, mut expr) in row.into_iter().enumerate() {
+                        if bind_only {
+                            expr.bind(&[], &[])?;
+                            continue;
+                        }
+                        let slot = slots.as_ref().map_or(index, |slots| slots[index]);
+                        let ty = table.column_type(slot).ok_or("wrong insert width")?;
+                        expr.eval_constant()?.cast(ty)?;
+                    }
+                }
+            }
             if insert.items.is_empty() {
                 return Ok(None);
             }
@@ -451,7 +486,7 @@ impl Session {
             {
                 return Ok(None);
             }
-            types.resolve(table, insert.columns.as_deref())?;
+            types.resolve(table, slots.as_deref())?;
             Ok(Some(Arc::new(BoundReturning {
                 schema: table.schema.clone(),
                 saved,

@@ -206,13 +206,14 @@ impl Constraint {
 pub(super) fn conflict_target<'a>(
     constraints: &'a [Constraint],
     slots: &[usize],
+    allow_multiple: bool,
 ) -> Result<&'a Constraint> {
     let mut keys = constraints.iter().filter(|key| key.kind != Kind::NotNull);
     if slots.is_empty() {
         let key = keys
             .next()
             .ok_or("ON CONFLICT requires a PRIMARY KEY or UNIQUE constraint")?;
-        if keys.next().is_some() {
+        if !allow_multiple && keys.next().is_some() {
             return Err("Binder Error: Conflict target has to be provided for a DO UPDATE operation when the table has multiple UNIQUE/PRIMARY KEY constraints".into());
         }
         return Ok(key);

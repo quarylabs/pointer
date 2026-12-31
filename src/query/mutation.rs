@@ -392,13 +392,36 @@ impl StoredTable {
         Ok(())
     }
 
-    pub(crate) fn slot(&self, column: &str) -> Result<usize> {
+    fn slot(&self, column: &str) -> Result<usize> {
         self.table
             .data
             .names
             .iter()
             .position(|n| n == column)
             .ok_or_else(|| format!("unknown column {column}"))
+    }
+
+    pub(crate) fn insert_slots(
+        &self,
+        columns: Option<&[String]>,
+        width: Option<usize>,
+    ) -> Result<Option<Vec<usize>>> {
+        let expected = columns.map_or(self.table.types.len(), <[String]>::len);
+        if width.is_some_and(|n| n != expected) {
+            return Err("wrong insert width".into());
+        }
+        let Some(columns) = columns else {
+            return Ok(None);
+        };
+        let mut slots = Vec::with_capacity(columns.len());
+        for column in columns {
+            let slot = self.slot(column)?;
+            if slots.contains(&slot) {
+                return Err(format!("duplicate column {column}"));
+            }
+            slots.push(slot);
+        }
+        Ok(Some(slots))
     }
 
     pub(super) fn can_buffer_append(&self) -> bool {
@@ -422,26 +445,13 @@ impl StoredTable {
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
     ) -> Result<PreparedInsert> {
-        if let Some(columns) = columns {
-            if columns.len() != data.names.len() {
-                return Err("wrong insert width".into());
-            }
-            let mut slots = vec![];
-            for column in columns {
-                let slot = self.slot(&column)?;
-                if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}"));
-                }
-                slots.push(slot);
-            }
+        if let Some(slots) = self.insert_slots(columns.as_deref(), Some(data.names.len()))? {
             for row in &mut data.rows {
                 let values = std::mem::replace(row, self.defaults.clone());
                 for (&slot, value) in slots.iter().zip(values) {
                     row[slot] = value;
                 }
             }
-        } else if self.table.types.len() != data.names.len() {
-            return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
         if let Some(clause) = conflict {

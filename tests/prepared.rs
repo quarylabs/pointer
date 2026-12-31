@@ -367,6 +367,275 @@ fn anonymous_positions_follow_the_highest_explicit_position() {
 }
 
 #[test]
+fn invalid_insert_destinations_do_not_replace_a_prepared_statement() {
+    let mut db = Session::default();
+    db.execute("create table t(i int, j int default 12); prepare p as insert into t(i) values (?)")
+        .unwrap();
+    for (sql, error) in [
+        (
+            "prepare p as insert into t(missing) values (?)",
+            "unknown column missing",
+        ),
+        (
+            "prepare p as insert into t(i, I) values (?, ?)",
+            "duplicate column i",
+        ),
+        (
+            "prepare p as insert into t(j, missing) select ?, 1",
+            "unknown column missing",
+        ),
+        (
+            "prepare p as insert into t(missing) values (?) returning i",
+            "unknown column missing",
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap_err(), error, "{sql}");
+    }
+    db.execute("execute p(10); prepare p as insert into t(j) values (?); execute p(70)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by j").unwrap().rows,
+        [vec![Int(10), Int(12)], vec![Null, Int(70)]]
+    );
+}
+
+#[test]
+fn invalid_insert_targets_preserve_the_original_returning_binding() {
+    for body in [
+        "t(i,j) values (?)",
+        "t(i) values (?,?)",
+        "t values (?)",
+        "t(i) values (?), (?,?)",
+        "t(i) select 1, ?::int",
+        "t(i,j) select $1::int + $1::int",
+        "t(i,j) select nullif(2,?)",
+        "t(i,j) select ? in (select 1)",
+        "t(i) values (random() + missing)",
+        "t(i) values (current_setting('threads') + missing)",
+        "t(i) values (case when current_setting('integer_division') then missing else 1 end)",
+        "t(i,j) select (select 1) where ?::boolean",
+        "t(i,j) select 1 where ? is true",
+        "t(i,j) select (select ? is true)",
+        "t(i,j) select 1 where ? is not false",
+        "t(i,j) select (select ?::int)",
+        "t(i,j) select ?=1",
+        "t(i) values (?) on conflict do nothing",
+        "t(i) values (?) on conflict (i) do nothing",
+        "missing values (?)",
+    ] {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(i int, j int default 12); set variable x=1;
+             prepare p as insert into t(i) values (?) returning getvariable('x')::bigint;
+             set variable x=2",
+        )
+        .unwrap();
+        assert!(
+            db.execute_one(&format!("prepare p as insert into {body}"))
+                .is_err(),
+            "{body}"
+        );
+        assert_eq!(
+            db.execute_one("execute p(3)").unwrap().rows,
+            [[BigInt(1)]],
+            "{body}"
+        );
+        assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(3), Int(12)]]);
+    }
+}
+
+#[test]
+fn constant_values_cast_before_replacement_but_do_not_write_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(j varchar, i int);
+                prepare p as insert into t(i) values (?) returning i + 100",
+    )
+    .unwrap();
+    for values in [
+        "('bad')",
+        "('bad'::int)",
+        "('bad'::int+1)",
+        "('bad'::int in (1,2))",
+        "(1), ('bad')",
+        "('bad') returning current_setting('threads')",
+        "('bad') returning current_setting('integer_division')",
+    ] {
+        let sql = format!("prepare p as insert into t(i) values {values}");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
+    assert_eq!(db.execute_one("execute p(3)").unwrap().rows, [[Int(103)]]);
+    db.execute(
+        "prepare p as insert into t(i) values
+                (case when true then 1 else 'bad'::int end), (coalesce(2,'bad'::int))",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Null, Int(3)]]);
+    db.execute_one("execute p").unwrap();
+    assert_eq!(
+        db.execute_one("select i from t order by i").unwrap().rows,
+        [[Int(1)], [Int(2)], [Int(3)]]
+    );
+}
+
+#[test]
+fn division_setting_does_not_defer_values_width_validation() {
+    let mut db = Session::default();
+    db.execute("create table t(b bool); prepare p as insert into t values(true) returning b")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "prepare p as insert into t values(current_setting('integer_division'),?) returning b",
+        )
+        .unwrap_err(),
+        "wrong insert width"
+    );
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Bool(true)]]);
+
+    db.execute("create table flags(b bool); prepare p as select ?")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "prepare p as insert into flags values (current_setting('integer_division'), ?)
+             returning b, current_setting('integer_division')",
+        )
+        .unwrap_err(),
+        "wrong insert width"
+    );
+    assert_eq!(db.execute_one("execute p(42)").unwrap().rows, [[Int(42)]]);
+}
+
+#[test]
+fn insert_values_read_division_setting_at_execute() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int);
+         set integer_division=false;
+         prepare p as insert into t values
+             (case when current_setting('integer_division') then 1 else 'bad'::int end);
+         set integer_division=true;
+         execute p",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(1)]]);
+}
+
+#[test]
+fn deferred_insert_casts_fail_only_at_execute() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int primary key)").unwrap();
+    for (source, execute) in [
+        ("select 'bad'::int", "execute p"),
+        ("values ('bad'::int in (select 1))", "execute p"),
+        ("values ('bad'::int),($1)", "execute p(1)"),
+        ("values (random() + 'bad'::int)", "execute p"),
+        ("values ('bad'::int), (random())", "execute p"),
+        ("values (setseed(2))", "execute p"),
+        ("values ('bad') on conflict do nothing", "execute p"),
+        (
+            "values (current_setting('threads') + 'bad'::int)",
+            "execute p",
+        ),
+        ("values (?) returning 'bad'::int", "execute p(1)"),
+    ] {
+        db.execute_one(&format!("prepare p as insert into t {source}"))
+            .unwrap();
+        assert!(db.execute_one(execute).is_err(), "{source}");
+        assert!(db.execute_one("from t").unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn prepared_width_errors_do_not_discard_prior_statements() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    for values in ["(?, ?)", "(?), (?, ?)"] {
+        let sql = format!("insert into t values (1); prepare p as insert into t values {values}");
+        assert!(db.execute(&sql).is_err());
+    }
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(1)], [Int(1)]]);
+}
+
+#[test]
+fn unresolved_select_width_and_returning_conversion_wait_for_execute() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int, j int);
+                prepare p as insert into t select ?;
+                prepare q as insert into t(i) values (?) returning 'bad'::int",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p(3)").unwrap_err(),
+        "wrong insert width"
+    );
+    assert!(db.execute_one("execute q(3)").is_err());
+    for expr in [
+        "? + 1",
+        "nullif(?, 2)",
+        "? is null",
+        "(select ?)",
+        "(select ? is null)",
+    ] {
+        db.execute_one(&format!("prepare p as insert into t select {expr}"))
+            .unwrap();
+        assert_eq!(
+            db.execute_one("execute p(3)").unwrap_err(),
+            "wrong insert width"
+        );
+    }
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
+    db.execute("prepare p as insert into t(i) select ?; execute p(3)")
+        .unwrap();
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(3), Null]]);
+}
+
+#[test]
+fn prepared_conflict_targets_require_a_matching_key() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int primary key, j int unique, k int not null);
+                prepare p as insert into t values (?,2,3) on conflict do nothing",
+    )
+    .unwrap();
+    for clause in [
+        "(k) do nothing",
+        "(missing) do nothing",
+        "do update set k=4",
+    ] {
+        let sql = format!("prepare p as insert into t values (?,2,3) on conflict {clause}");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+    db.execute(
+        "execute p(1); execute p(2);
+                prepare p as insert into t values (?,4,5) on conflict(i,i) do nothing;
+                execute p(1)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from t").unwrap().rows,
+        [[Int(1), Int(2), Int(3)]]
+    );
+}
+
+#[test]
+fn insert_destinations_use_the_visible_schema_without_freezing_slots_or_source() {
+    let mut db = Session::default();
+    db.execute(
+        "begin; create table t(i int, j int);
+         prepare p as insert into t(j) values (getvariable($key));
+         rollback; create table t(j int, i int);
+         set variable x = 42; execute p(key := 'x')",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(42), Null]]
+    );
+}
+
+#[test]
 fn insert_returning_binds_before_registration_without_running_the_insert() {
     let mut db = Session::default();
     db.execute(
@@ -849,6 +1118,30 @@ fn membership_union_defers_only_untyped_input_comparisons() {
     for input in ["values (NULL)", "values (?::bool)", "values (?, 1)"] {
         assert!(db.execute_one(&prepare(input)).is_err());
     }
+}
+
+#[test]
+fn direct_and_derived_values_replace_statements_at_different_times() {
+    let mut db = Session::default();
+    db.execute("create table t(i int,b bool); prepare p as select ?")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("prepare p as insert into t values ('bad',1 in (1)),(2,true) returning i")
+            .unwrap_err(),
+        "invalid numeric cast"
+    );
+    assert_eq!(db.execute_one("execute p(42)").unwrap().rows, [[Int(42)]]);
+
+    db.execute_one(
+        "prepare p as insert into t select x, x in (1)
+         from (values (?), ('bad'), (2)) v(x) returning i",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p(3)").unwrap_err(),
+        "invalid numeric cast"
+    );
+    assert!(db.execute_one("from t").unwrap().rows.is_empty());
 }
 
 #[test]

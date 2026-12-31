@@ -12,7 +12,7 @@ mod window;
 use super::prepared::InputType;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::{PendingAppend, Returning, StoredTable};
+pub(super) use mutation::{ConflictClause, PendingAppend, Returning, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, TryReserveError, hash_map::Entry};
@@ -252,7 +252,98 @@ pub(super) struct Query {
     offset: Option<RowCount>,
 }
 
+impl Expr {
+    // A comparison can bind a bare argument without knowing its value.
+    // NULLIF returns its first argument, so only the second gets that context.
+    fn resolves_for_insert(&self, contextual: bool) -> bool {
+        match self {
+            Self::Parameter(_) => contextual,
+            Self::Scalar(_) => true,
+            Self::Literal(_) | Self::Column(..) | Self::Setting(..) => true,
+            Self::Cast(arg, _) | Self::Not(arg) | Self::IsTruth(arg, ..) => {
+                arg.resolves_for_insert(true)
+            }
+            Self::Neg(arg) | Self::Abs(arg) | Self::IsNull(arg, _) => {
+                arg.resolves_for_insert(false)
+            }
+            Self::NullIf(a, b) => a.resolves_for_insert(false) && b.resolves_for_insert(true),
+            Self::Binary(a, op, b) => {
+                let comparison = matches!(
+                    op,
+                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
+                );
+                a.resolves_for_insert(comparison) && b.resolves_for_insert(comparison)
+            }
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.resolves_for_insert(true) && b.resolves_for_insert(true)
+            }
+            Self::Between(args) => args.iter().all(|arg| arg.resolves_for_insert(true)),
+            Self::Like(_, args) => args.iter().all(|arg| arg.resolves_for_insert(true)),
+            _ => false,
+        }
+    }
+}
+
 impl Query {
+    pub(super) fn is_plain_values(&self) -> bool {
+        self.inputs.is_empty()
+            && self.terms.len() == 1
+            && self.order.is_empty()
+            && self.limit.is_none()
+            && self.offset.is_none()
+            && matches!(self.terms.first(), Some(Term::Values(_)))
+    }
+
+    pub(super) fn take_plain_values(&mut self) -> Option<Vec<Vec<Expr>>> {
+        if let Term::Values(rows) = self.terms.first_mut()? {
+            return Some(std::mem::take(rows));
+        }
+        None
+    }
+
+    // VALUES has a fixed arity even with untyped parameters. DuckDB defers
+    // unresolved SELECT projections until the arguments are available.
+    pub(super) fn insert_width(&self, known_signature: bool) -> Result<Option<usize>> {
+        match self.terms.as_slice() {
+            [Term::Values(rows)] => {
+                let width = rows[0].len();
+                if rows.iter().any(|row| row.len() != width) {
+                    return Err("inconsistent VALUES width".into());
+                }
+                Ok(Some(width))
+            }
+            [
+                Term::Select {
+                    items,
+                    sources,
+                    filter,
+                    ..
+                },
+            ] => {
+                // A boolean context can resolve a scalar projection even
+                // when the source has no concrete parameter signature.
+                let scalar = !known_signature
+                    && sources.is_empty()
+                    && self
+                        .inputs
+                        .iter()
+                        .all(membership::Input::resolves_for_insert)
+                    && filter
+                        .as_ref()
+                        .is_none_or(|expr| expr.resolves_for_insert(true));
+                let resolved = items.iter().all(|item| match item {
+                    Item::Star | Item::QualifiedStar(_) => false,
+                    Item::Expression(expr, _) if !known_signature => {
+                        scalar && expr.resolves_for_insert(false)
+                    }
+                    _ => known_signature,
+                });
+                Ok(resolved.then_some(items.len()))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn scalar_input(&self) -> Option<InputType> {
         let expr = match self.terms.as_slice() {
             [Term::Grouped(query)] => return query.scalar_input(),
@@ -300,7 +391,9 @@ impl Query {
         mut self,
         catalog: &Catalog,
         slots: usize,
-    ) -> Result<Option<SourceParameters>> {
+    ) -> Result<(Option<SourceParameters>, Option<usize>)> {
+        // A scalar result type alone cannot resolve its parameters (e.g. ? IS NULL).
+        let fallback_width = self.insert_width(false)?;
         let mut schema = catalog.clone();
         schema.schema_only = true;
         let local;
@@ -314,8 +407,13 @@ impl Query {
             input.materialize(scope, &schema)?;
         }
         let signature = self.insert_parameter_types(slots);
+        let width = if signature.is_some() {
+            self.insert_width(true)?
+        } else {
+            fallback_width
+        };
         scope.scoped_query(self, &schema, Destination::Insert, None)?;
-        Ok(signature)
+        Ok((signature, width))
     }
 
     pub(super) fn insert_parameter_types(&self, slots: usize) -> Option<SourceParameters> {
@@ -380,15 +478,11 @@ impl SourceParameters {
         !self.rebind && total == self.occurrences
     }
 
-    pub(super) fn resolve(
-        &mut self,
-        table: &StoredTable,
-        columns: Option<&[String]>,
-    ) -> Result<()> {
+    pub(super) fn resolve(&mut self, table: &StoredTable, slots: Option<&[usize]>) -> Result<()> {
         for ty in &mut self.types {
             let (index, cast) = ty.as_mut().expect("inferred parameter");
-            let slot = match columns {
-                Some(columns) => table.slot(columns.get(*index).ok_or("wrong insert width")?)?,
+            let slot = match slots {
+                Some(slots) => *slots.get(*index).ok_or("wrong insert width")?,
                 None => *index,
             };
             if cast.is_none() {
@@ -1587,6 +1681,7 @@ impl Parser {
             let query = self.insert_source()?;
             if let Some(params) = &mut self.parameters {
                 params.source_membership = self.has_query_input;
+                params.source_division_lookup = self.lookups.division.is_some();
             }
             let conflict = self.conflict_clause()?;
             // Only ON CONFLICT introduces the target alias into DuckDB's binder.
@@ -1595,7 +1690,6 @@ impl Parser {
                 && let Some(params) = &mut self.parameters
             {
                 params.returning_lookup_start = self.lookups.variables.len();
-                params.source_division_lookup = self.lookups.division.is_some();
                 // RETURNING ends the single-statement template. Count repeated slots too.
                 params.returning_parameter = self
                     .tokens
