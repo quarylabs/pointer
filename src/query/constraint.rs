@@ -256,17 +256,85 @@ impl Constraint {
         &self,
         table: &str,
         names: &[String],
-        rows: impl Iterator<Item = &'a Row>,
-        mut check: Check<'_>,
+        rows: impl Iterator<Item = &'a Row> + Clone,
+        check: Check<'_>,
     ) -> Result<()> {
-        // Every primary key needs an entry; avoid rehashing large appends.
+        if self.primary()
+            && let &[slot] = self.columns.as_slice()
+        {
+            // Keep strictly ordered writes allocation free. A late collision
+            // shouldn't force every preceding key into a heap-allocated tuple.
+            let mut previous = None;
+            let mut prefix_len = None;
+            let mut sorted_tail = true;
+            if rows.clone().enumerate().all(|(index, row)| {
+                match row[slot] {
+                    Value::Int(n) => {
+                        if previous.replace(n).is_some_and(|last| last >= n) {
+                            if prefix_len.is_some() {
+                                sorted_tail = false;
+                            } else {
+                                prefix_len = Some(index);
+                            }
+                        }
+                    }
+                    Value::Null => {
+                        prefix_len.get_or_insert(index);
+                    }
+                    _ => return false,
+                }
+                true
+            }) {
+                let Some(prefix_len) = prefix_len else {
+                    return Ok(());
+                };
+                let mut rows = rows.enumerate();
+                let prefix: Vec<_> = rows
+                    .by_ref()
+                    .take(prefix_len)
+                    .map(|(_, row)| {
+                        let Value::Int(n) = row[slot] else {
+                            unreachable!()
+                        };
+                        n
+                    })
+                    .collect();
+                // Two ordered runs need only cross-run probes. For a disordered
+                // tail, remember just its new keys with their original indices.
+                let mut tail =
+                    HashMap::with_capacity(if sorted_tail { 0 } else { rows.size_hint().0 });
+                return self.check_keys(table, names, rows, check, |row, index| {
+                    let Value::Int(n) = row[slot] else {
+                        unreachable!()
+                    };
+                    match prefix.binary_search(&n) {
+                        Ok(i) => Some(i),
+                        Err(_) if sorted_tail => None,
+                        Err(_) => tail.insert(n, index),
+                    }
+                });
+            }
+        }
         let mut seen = HashMap::with_capacity(if self.primary() {
             rows.size_hint().0
         } else {
             0
         });
+        self.check_keys(table, names, rows.enumerate(), check, |row, index| {
+            seen.insert(self.key(row), index)
+        })
+    }
+
+    fn check_keys<'a>(
+        &self,
+        table: &str,
+        names: &[String],
+        rows: impl Iterator<Item = (usize, &'a Row)>,
+        mut check: Check<'_>,
+        mut previous_index: impl FnMut(&Row, usize) -> Option<usize>,
+    ) -> Result<()> {
         let mut batch_duplicate = None;
-        for (index, row) in rows.enumerate() {
+        for (index, row) in rows {
             if let Some(&slot) = self
                 .columns
                 .iter()
@@ -296,8 +364,7 @@ impl Constraint {
             if self.kind == Kind::NotNull {
                 continue;
             }
-            let key = self.key(row);
-            if let Some(previous) = seen.insert(key, index) {
+            if let Some(previous) = previous_index(row, index) {
                 // Duplicates within a single write fail while building the new keys,
                 // unlike a lookup that collides with an existing row.
                 let conflict = match &mut check {
