@@ -2675,6 +2675,13 @@ impl Catalog {
                 return Ok(Table { types, data: out });
             }
         }
+        // Compact reductions never evaluate expressions, even when rejected.
+        if let Some((_, range)) = range {
+            for (slot, agg, _) in &aggregates {
+                out.rows[0][*slot] = range.reduce(agg)?;
+            }
+            return Ok(Table { types, data: out });
+        }
         // Pruned aggregate inputs must not consume seeded streams.
         for (_, agg, _) in &aggregates {
             agg.arg.initialize_random();
@@ -2696,12 +2703,6 @@ impl Catalog {
             if required.as_ref().is_none_or(|keep| keep[i]) {
                 expr.initialize_random();
             }
-        }
-        if let Some((_, range)) = range {
-            for (slot, agg, _) in &aggregates {
-                out.rows[0][*slot] = range.reduce(agg)?;
-            }
-            return Ok(Table { types, data: out });
         }
         // Reject a known oversized UNION before widening its next branch.
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {

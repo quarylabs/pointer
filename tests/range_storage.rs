@@ -175,3 +175,17 @@ fn scalar_projection_pruning_and_range_counts_coexist() {
         [vec![BigInt(1_000_001), Bool(true), Int(1)]]
     );
 }
+
+#[test]
+fn rejected_range_aggregate_does_not_advance_seed() {
+    let mut db = Session::default();
+    db.execute("create table t as select * from range(1000001); select setseed(0.42)")
+        .unwrap();
+    let first = db.execute_one("select random()").unwrap().rows;
+    db.execute_one("select setseed(0.42)").unwrap();
+    assert_eq!(
+        db.execute_one("select count(random()) from t").unwrap_err(),
+        "cross product limit"
+    );
+    assert_eq!(db.execute_one("select random()").unwrap().rows, first);
+}
