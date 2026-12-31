@@ -942,6 +942,12 @@ fn order_by_repeated_columns_uses_bound_input_slots() {
         assert_eq!(page.rows, [vec![Int(2), Int(20), Int(2)]]);
     }
     assert_eq!(
+        db.execute_one("select jan, t.jan from t order by jan limit 1")
+            .unwrap()
+            .rows,
+        [vec![Int(1); 2]]
+    );
+    assert_eq!(
         db.execute_one("select jan, jan from t order by jan limit 1 offset 1")
             .unwrap()
             .rows,
@@ -963,8 +969,7 @@ fn order_by_repeated_columns_uses_bound_input_slots() {
     );
     for sql in [
         "select a.jan, b.jan from t a, t b order by jan limit 1",
-        "select jan, jan, id as jan from t where id < 0 order by jan",
-        "select jan, jan + 1 as jan from t order by jan",
+        "select a.*, b.* from t a, t b where a.id < 0 order by jan",
         "select jan, jan from t union all select jan, id from t order by jan",
     ] {
         assert!(
@@ -974,6 +979,50 @@ fn order_by_repeated_columns_uses_bound_input_slots() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn order_by_prefers_the_last_explicit_alias_in_a_select() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int, y int);
+         insert into t values (1,30),(2,10),(3,20)",
+    )
+    .unwrap();
+    db.execute_one("select exists(select x as k, y as K from t order by k)")
+        .unwrap();
+    for sql in [
+        "select x as k, y as K from t order by k",
+        "select x, y as x from t order by x",
+        "select distinct x as k, y + 0 k from t order by k",
+        "select x as k, min(y) as K from t group by x order by k",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            [
+                vec![Int(2), Int(10)],
+                vec![Int(3), Int(20)],
+                vec![Int(1), Int(30)]
+            ],
+            "{sql}"
+        );
+    }
+    for sql in [
+        "select y as x, x from t order by x desc limit 1 offset 1",
+        "select y as x, t.x from t where y > 10 order by x limit 1",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            [vec![Int(20), Int(3)]],
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("select *, y as x, t.* from t order by x limit 1")
+            .unwrap()
+            .rows,
+        [vec![Int(2), Int(10), Int(10), Int(2), Int(10)]]
+    );
 }
 
 #[test]
