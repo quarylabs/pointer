@@ -147,8 +147,12 @@ add a unique final key to break ties. ARG_MIN and ARG_MAX ignore
 rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
 values and accepts a literal separator (default comma, NULL yields NULL);
 output is limited to 64 MiB per aggregate across groups. Only FIRST, LAST
-and ANY_VALUE accept aggregate-local ORDER BY and FILTER. None of these
-additional functions accept DISTINCT.
+and ANY_VALUE accept aggregate-local ORDER BY. None of these additional
+functions accept DISTINCT.
+
+All aggregates accept FILTER (WHERE predicate) or FILTER (predicate)
+after evaluating their arguments but before checking DISTINCT. False and NULL
+skip that aggregate only; groups remain even if no rows match.
 
 Range and generate_series values and counts use BIGINT. Integer and boolean
 sums use checked HUGEINT. Floating sums and all products use DOUBLE.
