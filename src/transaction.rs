@@ -141,6 +141,8 @@ impl Session {
                     )),
                     ..Default::default()
                 };
+                // A stored default may read current_setting even if the SQL doesn't.
+                parser.lookups.division_slot();
                 let command = parser.sql_command().inspect_err(|_| self.abort())?;
                 if let Command::Sql(_, _, _, lookups) = &command {
                     // A concurrent SET GLOBAL cannot split / and current_setting.

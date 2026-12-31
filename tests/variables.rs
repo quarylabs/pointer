@@ -512,3 +512,36 @@ fn stored_division_uses_create_mode_but_settings_use_the_writer() {
         vec![vec![Real(2.0), Bool(false)], vec![Real(2.5), Bool(true)]]
     );
 }
+
+#[test]
+fn division_and_implicit_defaults_share_the_statement_snapshot() {
+    use pointer::Value::Real;
+    let mut db = Session::default();
+    db.execute_one(
+        "create table t(q double, mode boolean default current_setting('integer_division'))",
+    )
+    .unwrap();
+    let mut other = db.connect();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for _ in 0..500 {
+                other
+                    .execute("set global integer_division=true; reset global integer_division")
+                    .unwrap();
+            }
+        });
+        for _ in 0..100 {
+            let result = db
+                .execute_one("insert into t(q) values (3/2) returning q, mode")
+                .unwrap();
+            assert!(
+                matches!(
+                    result.rows[0].as_slice(),
+                    [Real(1.0), Bool(true)] | [Real(1.5), Bool(false)]
+                ),
+                "{:?}",
+                result.rows
+            );
+        }
+    });
+}
