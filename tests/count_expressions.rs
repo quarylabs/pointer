@@ -176,3 +176,15 @@ fn like_binds_the_group_key_in_the_completed_projection() {
         .unwrap();
     assert_eq!(result.rows, [vec![Bool(true)]]);
 }
+
+#[test]
+fn global_scalar_seed_runs_after_filter() {
+    let batch = Session::default()
+        .execute(
+            "select setseed(0.42), count(*) from range(2) where setseed(0.1) is null;
+                  select random()",
+        )
+        .unwrap();
+    assert_eq!(batch[0].rows, [vec![Null, BigInt(2)]]);
+    assert_eq!(batch[1].rows, [vec![Real(0.747204143391125)]]);
+}
