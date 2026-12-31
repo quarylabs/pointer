@@ -471,29 +471,7 @@ impl Expr {
     }
 
     pub(super) fn any_sequence(&self, test: &dyn Fn(&Call) -> bool) -> bool {
-        match self {
-            Self::Sequence(call, args) => test(call) || args.iter().any(|x| x.any_sequence(test)),
-            Self::Case(case) => case.any_sequence(test),
-            Self::In(p) => p.any_sequence(test),
-            Self::Coalesce(args, _) | Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().any(|x| x.any_sequence(test))
-            }
-            Self::Between(args) => args.iter().any(|x| x.any_sequence(test)),
-            Self::Regex(call) => call.args.iter().any(|x| x.any_sequence(test)),
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, ..) => {
-                x.any_sequence(test)
-            }
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.any_sequence(test) || r.any_sequence(test)
-            }
-            Self::Scalar(_)
-            | Self::Variable(_)
-            | Self::Parameter(_)
-            | Self::Column(..)
-            | Self::Slot(_)
-            | Self::Threads(_)
-            | Self::Literal(_) => false,
-        }
+        !self.all_nodes(&|node| !matches!(node, Self::Sequence(call, _) if test(call)))
     }
 }
 
