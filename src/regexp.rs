@@ -92,7 +92,10 @@ impl Parser {
             if needs_division_mode(&args[2])? {
                 group = None;
             } else {
-                group = capture_index(&args[2])?;
+                let mut index = args[2]
+                    .literal_tree()
+                    .ok_or("Group index must be a constant integer")?;
+                group = capture_index(index.eval_constant()?)?;
             }
         }
         let call = Call {
@@ -119,8 +122,8 @@ fn needs_division_mode(expr: &Expr) -> Result<bool> {
     }
 }
 
-fn capture_index(arg: &Expr) -> Result<Option<usize>> {
-    match arg.eval(&[])? {
+fn capture_index(arg: Value) -> Result<Option<usize>> {
+    match arg {
         Value::Null => Ok(None),
         value => match value.implicit_int() {
             Some(n @ 0..=9) => Ok(Some(n as usize)),
@@ -144,7 +147,7 @@ impl Call {
 
     pub(super) fn bind_pattern(&mut self) -> Result<()> {
         if self.group.is_none() {
-            self.group = capture_index(&self.args[2])?;
+            self.group = capture_index(self.args[2].eval(&[])?)?;
         }
         self.compiled = self.literal_pattern()?;
         Ok(())

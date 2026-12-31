@@ -17,7 +17,7 @@ struct Arm {
 impl Expr {
     // Bind a copy of the whole constant tree: arithmetic can narrow, and
     // binding the original would erase casts needed by DESCRIBE.
-    fn literal_tree(&self) -> Option<Self> {
+    pub(super) fn literal_tree(&self) -> Option<Self> {
         let child = |x: &Self| x.literal_tree().map(Box::new);
         Some(match self {
             Self::Literal(v) => Self::Literal(v.clone()),

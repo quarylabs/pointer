@@ -194,3 +194,12 @@ fn bitwise_precedence_and_binding() {
         );
     }
 }
+
+#[test]
+fn regex_capture_index_uses_bound_shift_width() {
+    let sql = "select regexp_extract('ab','(a)(b)',((-1)::tinyint >> 8)+1)";
+    assert_eq!(
+        Session::default().execute_one(sql).unwrap().rows,
+        [vec![Text("a".into())]]
+    );
+}
