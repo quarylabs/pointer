@@ -32,8 +32,12 @@ fn nextval_sort_after_wildcard_distinguishes_arguments() {
             format!("select *, nextval('s') from range(3) t(i) order by nextval({key}) desc");
         let rows = s.execute_one(&query).unwrap().rows;
         assert_eq!(
-            rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
-            [BigInt(2), BigInt(1), BigInt(0)]
+            rows,
+            [
+                vec![BigInt(2), BigInt(3)],
+                vec![BigInt(1), BigInt(2)],
+                vec![BigInt(0), BigInt(1)],
+            ]
         );
         scalar(&mut s, "select currval('s')", current);
         scalar(&mut s, "select nextval('t')", next_t);
@@ -691,4 +695,88 @@ fn grouped_offset_does_not_reserve_random_before_earlier_branch() {
         .unwrap();
     assert_eq!(output.rows, [vec![pointer::Value::Real(0.747204143391125)]]);
     scalar(&mut s, "select currval('s')", 44);
+}
+
+#[test]
+fn separate_nextvals_are_projected_by_column_and_sorted_once() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let output = s
+        .execute_one("select nextval('s'), nextval('s') from range(3) order by nextval('s') desc")
+        .unwrap();
+    assert_eq!(
+        output.rows,
+        [
+            vec![BigInt(3), BigInt(6)],
+            vec![BigInt(2), BigInt(5)],
+            vec![BigInt(1), BigInt(4)],
+        ]
+    );
+    scalar(&mut s, "select currval('s')", 6);
+    scalar(&mut s, "select nextval('s')", 7);
+}
+
+#[test]
+fn sequence_columns_restart_at_vector_boundaries() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let output = s
+        .execute_one("select nextval('s'), nextval('s'), currval('s') from range(2051)")
+        .unwrap();
+    assert_eq!(output.rows[0], [BigInt(1), BigInt(2049), BigInt(4096)]);
+    assert_eq!(
+        output.rows[2047],
+        [BigInt(2048), BigInt(4096), BigInt(4096)]
+    );
+    assert_eq!(
+        output.rows[2048],
+        [BigInt(4097), BigInt(4100), BigInt(4102)]
+    );
+    scalar(&mut s, "select currval('s')", 4102);
+}
+
+#[test]
+fn sequence_columns_use_the_surviving_vector() {
+    for (clause, first, second, current) in [
+        ("where nextval('s') > 0 limit 2", 2049, 2051, 2052),
+        ("limit 2", 1, 3, 4),
+        ("limit 2 offset 1", 2, 2050, 4096),
+        ("limit (select 2)", 1, 2049, 4096),
+    ] {
+        let mut s = Session::default();
+        s.execute("create sequence s").unwrap();
+        let output = s
+            .execute_one(&format!(
+                "select nextval('s'), nextval('s') from range(6000) {clause}"
+            ))
+            .unwrap();
+        assert_eq!(
+            output.rows,
+            [
+                vec![BigInt(first), BigInt(second)],
+                vec![BigInt(first + 1), BigInt(second + 1)]
+            ],
+            "{clause}"
+        );
+        scalar(&mut s, "select currval('s')", current);
+    }
+}
+
+#[test]
+fn sequence_columns_follow_qualify_and_preserve_ranks() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let output = s
+        .execute_one(
+            "select nextval('s'),nextval('s'),row_number() over() r from range(3) qualify r>1",
+        )
+        .unwrap();
+    assert_eq!(
+        output.rows,
+        [
+            vec![BigInt(1), BigInt(3), pointer::Value::Int(2)],
+            vec![BigInt(2), BigInt(4), pointer::Value::Int(3)],
+        ]
+    );
+    scalar(&mut s, "select currval('s')", 4);
 }

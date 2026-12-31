@@ -179,16 +179,17 @@ impl Qualify {
 
     pub(super) fn filter(
         self,
-        input: &[&Row],
+        input: &mut Vec<&Row>,
         output: &mut Vec<Row>,
         exprs: &[Expr],
         ranks: &[usize],
-        project: impl Fn(&[Value]) -> Result<Row>,
+        project: Option<impl Fn(&[Value]) -> Result<Row>>,
     ) -> Result<()> {
         // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
         let mut scope = Vec::new();
         let mut kept = 0;
-        for (i, row) in input.iter().enumerate() {
+        for i in 0..input.len() {
+            let row = input[i];
             scope.clear();
             scope.extend(output[i].drain(exprs.len()..));
             scope.extend_from_slice(row);
@@ -204,13 +205,19 @@ impl Qualify {
             })? {
                 continue;
             }
-            let mut values = project(row)?;
-            for &slot in ranks {
-                values[slot] = output[i][slot].clone();
+            if let Some(project) = &project {
+                let mut values = project(row)?;
+                for &slot in ranks {
+                    values[slot] = output[i][slot].clone();
+                }
+                output[kept] = values;
+            } else {
+                input[kept] = row;
+                output.swap(kept, i);
             }
-            output[kept] = values;
             kept += 1;
         }
+        input.truncate(kept);
         output.truncate(kept);
         Ok(())
     }

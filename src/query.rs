@@ -211,6 +211,7 @@ impl Destination<'_> {
 }
 
 struct SelectProjection<'a, 'b> {
+    sequence_page: Option<(usize, usize)>,
     runtime_end: Option<&'b mut dyn FnMut() -> Result<usize>>,
     sort_exprs: &'a mut [Expr],
     mode: Projection<'a>,
@@ -2300,6 +2301,9 @@ impl Catalog {
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         let streaming = !union && q.order.is_empty() && (q.limit.is_some() || q.offset.is_some());
+        let sequence_page = limit
+            .filter(|_| !union && q.order.is_empty() && !streaming)
+            .map(|n| (n, offset));
         let mut resolve_page = || -> Result<usize> {
             if let Some(count) = q.limit.take() {
                 limit = Some(count.count(usize::MAX, self)?);
@@ -2403,6 +2407,7 @@ impl Catalog {
                         qualify,
                         SelectProjection {
                             mode: projection,
+                            sequence_page: sequence_page.filter(|_| !distinct),
                             runtime_end: if streaming && !distinct {
                                 Some(&mut resolve_page)
                             } else {
@@ -2650,7 +2655,8 @@ impl Catalog {
         mut qualify: Option<Box<Qualify>>,
         SelectProjection {
             mode: projection,
-            runtime_end,
+            sequence_page,
+            mut runtime_end,
             sort_exprs,
             deferred,
         }: SelectProjection,
@@ -2907,34 +2913,35 @@ impl Catalog {
                 (0, Some(keep))
             }
         };
-        let project = |row: &[Value]| -> Result<super::Row> {
+        let new_output = || -> Result<super::Row> {
             let mut values = Vec::new();
             values
                 .try_reserve_exact(exprs.len() + sort_exprs.len())
                 .map_err(|_| "not enough memory for projection")?;
-            let evaluate = |i: usize, expr: &Expr, scope: &[Value]| {
-                if required.as_ref().is_some_and(|keep| !keep[i]) {
-                    Ok(Value::Null)
-                } else {
-                    expr.eval(scope)
-                }
-            };
-            for expr in &exprs {
-                values.push(evaluate(values.len(), expr, row)?);
-            }
-            let scope = needs_aliases.then(|| [row, &values].concat());
-            for expr in sort_exprs.iter() {
-                if let Expr::Slot(i) = expr
-                    && *i >= columns.len()
+            Ok(values)
+        };
+        let project_column =
+            |i: usize, expr: &Expr, row: &[Value], values: &mut super::Row| -> Result<()> {
+                let value = if required.as_ref().is_some_and(|keep| !keep[i]) {
+                    Value::Null
+                } else if i < exprs.len() {
+                    expr.eval(row)?
+                } else if let Expr::Slot(slot) = expr
+                    && *slot >= columns.len()
                 {
-                    values.push(values[*i - columns.len()].clone());
-                    continue;
-                }
-                values.push(evaluate(
-                    values.len(),
-                    expr,
-                    scope.as_deref().unwrap_or(row),
-                )?);
+                    values[*slot - columns.len()].clone()
+                } else if needs_aliases {
+                    expr.eval(&[row, &values[..exprs.len()]].concat())?
+                } else {
+                    expr.eval(row)?
+                };
+                values.push(value);
+                Ok(())
+            };
+        let project = |row: &[Value]| -> Result<super::Row> {
+            let mut values = new_output()?;
+            for (i, expr) in exprs.iter().chain(sort_exprs.iter()).enumerate() {
+                project_column(i, expr, row, &mut values)?;
             }
             Ok(values)
         };
@@ -3038,6 +3045,24 @@ impl Catalog {
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
         }
+        const VECTOR_SIZE: usize = 2048;
+        let sequences = exprs
+            .iter()
+            .chain(sort_exprs.iter())
+            .any(Expr::has_sequence);
+        // A projected expression consumes its entire vector before the next expression runs.
+        let project_vector = |input: &[&super::Row], output: &mut Vec<super::Row>| -> Result<()> {
+            let start = output.len();
+            for _ in input {
+                output.push(new_output()?);
+            }
+            for (i, expr) in exprs.iter().chain(sort_exprs.iter()).enumerate() {
+                for (row, values) in input.iter().zip(&mut output[start..]) {
+                    project_column(i, expr, row, values)?;
+                }
+            }
+            Ok(())
+        };
         if !windows.is_empty() {
             let mut selected = Vec::new();
             for row in rows.iter() {
@@ -3049,7 +3074,7 @@ impl Catalog {
                 selected.push(row);
             }
             let mut ranks = vec![];
-            if qualify.is_some() {
+            if qualify.is_some() || sequences {
                 ranks.extend(windows.iter().map(|(i, _)| *i).filter(|i| *i < exprs.len()));
                 out.rows
                     .resize_with(selected.len(), || vec![Value::Null; exprs.len() + hidden]);
@@ -3063,8 +3088,30 @@ impl Catalog {
                 window.apply(&selected, &mut out.rows, slot, &columns)?;
             }
             if let Some(q) = qualify {
-                q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
+                q.filter(
+                    &mut selected,
+                    &mut out.rows,
+                    &exprs,
+                    &ranks,
+                    (!sequences).then_some(project),
+                )?;
                 check_union_size(prior_rows, out.rows.len())?;
+            }
+            if sequences {
+                check_union_size(prior_rows, out.rows.len())?;
+                let mut values = Vec::with_capacity(VECTOR_SIZE);
+                for (input, output) in selected
+                    .chunks(VECTOR_SIZE)
+                    .zip(out.rows.chunks_mut(VECTOR_SIZE))
+                {
+                    project_vector(input, &mut values)?;
+                    for (row, mut projected) in output.iter_mut().zip(values.drain(..)) {
+                        for &slot in &ranks {
+                            projected[slot] = row[slot].clone();
+                        }
+                        *row = projected;
+                    }
+                }
             }
             return Ok(Table { types, data: out });
         }
@@ -3086,6 +3133,39 @@ impl Catalog {
             return Ok(Table { types, data: out });
         }
         if group.is_none() && aggregates.is_empty() {
+            if sequences {
+                // DuckDB pushes small constant limits below a volatile projection only without offset.
+                let pushed =
+                    sequence_page.and_then(|(n, offset)| (n < 8192 && offset == 0).then_some(n));
+                let mut selected = Vec::with_capacity(rows.len().min(VECTOR_SIZE));
+                for vector in rows.chunks(VECTOR_SIZE) {
+                    selected.clear();
+                    for row in vector {
+                        if let Some(x) = &filter
+                            && !x.matches_filter(row, true)?
+                        {
+                            continue;
+                        }
+                        selected.push(row);
+                    }
+                    let start = out.rows.len();
+                    if let Some(n) = pushed {
+                        selected.truncate(n.saturating_sub(start));
+                    }
+                    project_vector(&selected, &mut out.rows)?;
+                    if !out.rows.is_empty() {
+                        let end = match &mut runtime_end {
+                            Some(resolve) => resolve()?,
+                            None => sequence_page
+                                .map_or(usize::MAX, |(n, offset)| n.saturating_add(offset)),
+                        };
+                        if out.rows.len() >= end {
+                            break;
+                        }
+                    }
+                }
+                return Ok(Table { types, data: out });
+            }
             out.rows = rows.into_owned();
             let project_rows = |_: usize, chunk: &mut [super::Row]| -> Result<()> {
                 for row in chunk {
@@ -3108,7 +3188,6 @@ impl Catalog {
             if let Some(resolve_end) = runtime_end {
                 // DuckDB's streaming limit sees the first nonempty vector
                 // after projection, then stops requesting vectors at the page end.
-                const VECTOR_SIZE: usize = 2048;
                 let mut produced = 0;
                 let mut scanned = 0;
 
@@ -3121,12 +3200,7 @@ impl Catalog {
                     }
                 }
                 out.rows.truncate(scanned);
-            } else if exprs
-                .iter()
-                .chain(sort_exprs.iter())
-                .any(Expr::has_sequence)
-                || filter.as_ref().is_some_and(Expr::has_sequence)
-            {
+            } else if filter.as_ref().is_some_and(Expr::has_sequence) {
                 project_rows(0, &mut out.rows)?;
             } else {
                 self.threads.for_rows(&mut out.rows, project_rows)?;
