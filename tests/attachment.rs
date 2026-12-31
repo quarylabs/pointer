@@ -4,6 +4,57 @@ use pointer::{
 };
 
 #[test]
+fn selected_schema_shadows_main_and_resets_per_connection() {
+    let mut db = Session::default();
+    db.execute(
+        "attach ':memory:' as d; create schema d.S; create schema d.other;
+         create table d.other.hidden(i int); create table d.t as select 1 i;
+         use D.s; update t set i=2; prepare p as select i from t",
+    )
+    .unwrap();
+    assert!(db.execute_one("from d.t").is_err());
+    db.execute("create table t as select 3 i; create table a(i int)")
+        .unwrap();
+    assert!(db.execute_one("use memory.missing").is_err());
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(3)]]);
+    assert_eq!(db.execute_one("from d.t").unwrap().rows, [[Int(3)]]);
+    assert_eq!(db.execute_one("from main.t").unwrap().rows, [[Int(2)]]);
+    assert_eq!(
+        db.execute_one("show tables").unwrap().rows,
+        ["a", "t", "t"].map(|n| [Text(n.into())])
+    );
+    let mut peer = db.connect();
+    peer.execute_one("use d").unwrap();
+    assert_eq!(peer.execute_one("from t").unwrap().rows, [[Int(2)]]);
+    db.execute_one("use d").unwrap();
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(2)]]);
+    assert_eq!(
+        db.execute_one("show tables").unwrap().rows,
+        [[Text("t".into())]]
+    );
+}
+
+#[test]
+fn selected_schema_binds_sources_independently_of_write_target() {
+    let mut db = Session::default();
+    db.execute(
+        r#"attach ':memory:' as d; create schema d."A.B";
+        use D."a.b"; create table t as select 4 i;
+        begin; insert into t values (5); commit;
+        create table memory.copy_t as select i from t"#,
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from memory.copy_t order by i")
+            .unwrap()
+            .rows,
+        [[Int(4)], [Int(5)]]
+    );
+    assert!(db.execute_one("from main.t").is_err());
+    assert!(db.execute_one("use d.a.b").is_err());
+}
+
+#[test]
 fn attached_writes_complete_names_from_both_catalogs() {
     let mut db = Session::default();
     db.execute(

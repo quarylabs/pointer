@@ -313,7 +313,11 @@ impl Session {
         }
         let mut dest = schema_db.map_or_else(|| selected.clone(), |db| db.to_ascii_lowercase());
         if let Some(name) = target {
-            let (db, key) = name.resolve(|prefix| catalogs.contains_key(prefix));
+            let (db, key) = name.resolve(
+                |prefix| catalogs.contains_key(prefix),
+                &selected,
+                self.selected_schema(),
+            );
             if let Some(db) = db {
                 dest = db.to_owned();
                 *name = key.into_owned();
@@ -349,6 +353,7 @@ impl Session {
             Scope {
                 target: dest,
                 selected,
+                schema: self.selected_schema().to_owned(),
                 others,
             },
         )))
@@ -364,6 +369,20 @@ impl Session {
             Some((target, scope)) => (target, Some(Box::new(scope))),
             None => (self.active_catalog().clone(), None),
         };
+        // A schema selection alone must not route local statements through
+        // the path for explicitly qualified databases.
+        let scope = scope.or_else(|| {
+            let schema = self.selected_schema();
+            (schema != "main").then(|| {
+                let selected = self.current_database().to_ascii_lowercase();
+                Box::new(Scope {
+                    target: selected.clone(),
+                    selected,
+                    schema: schema.to_owned(),
+                    others: HashMap::new(),
+                })
+            })
+        });
         let other = scope
             .as_ref()
             .filter(|s| s.target != s.selected)

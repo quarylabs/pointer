@@ -63,7 +63,10 @@ impl Catalog {
             self.selected_catalog()
                 .tables
                 .iter()
-                .filter(|(name, _)| name.schema.as_ref() == "main")
+                .filter(|(name, _)| {
+                    name.schema.as_deref() == Some("main")
+                        || name.schema.as_deref() == Some(self.selected_schema())
+                })
                 .map(|(_, t)| t.display_name.clone())
                 .collect()
         };
