@@ -1956,13 +1956,17 @@ impl Catalog {
                     }
                     return Err(format!("table {name} already exists"));
                 }
-                if let Some(stored) = self.range_ctas(&display_name, &mut q)? {
+                let scope = (!q.ctes.is_empty())
+                    .then(|| self.with_scope(&mut q, self))
+                    .transpose()?;
+                let source = scope.as_ref().unwrap_or(self);
+                if let Some(stored) = source.range_ctas(self, &display_name, &mut q)? {
                     result.rows.push(vec![Value::BigInt(stored.len() as i64)]);
                     self.tables.insert(name, Arc::new(stored));
                     return Ok(result);
                 }
-                let aliases = q.declared_aliases(self);
-                let mut table = self.query(q)?;
+                let aliases = q.declared_aliases(source);
+                let mut table = source.scoped_query(q, self, Destination::Read, None)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
                     if !seen.insert(col) {

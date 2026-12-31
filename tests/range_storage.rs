@@ -208,3 +208,18 @@ fn replacing_a_range_reads_the_old_snapshot_and_respects_cte_scope() {
         [[Int(7)]]
     );
 }
+
+#[test]
+fn range_ctas_uses_statement_ctes() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as with unused as (select 1) select * from range(1000001) r(i);
+                create table masked as with skipped as (select 1 as n)
+                select case when i in (select n from skipped) then null else i end as i from t",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select count(i) from masked").unwrap().rows,
+        [[BigInt(1_000_000)]]
+    );
+}
