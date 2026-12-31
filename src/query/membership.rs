@@ -313,11 +313,12 @@ impl Input {
         Ok(())
     }
 
-    pub(crate) fn materialize(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
-        self.prepare(scope, catalog, false)
-    }
-
-    pub(super) fn prepare(self, scope: &Catalog, catalog: &Catalog, update: bool) -> Result<()> {
+    pub(super) fn prepare(
+        self,
+        scope: &Catalog,
+        catalog: &Catalog,
+        allow_scalar: bool,
+    ) -> Result<()> {
         let column = match self.target {
             Target::Subquery(cell, kind, remaining) => {
                 let prepared = Prepared::new(
@@ -325,7 +326,7 @@ impl Input {
                     catalog,
                     self.query,
                     kind,
-                    update,
+                    allow_scalar,
                     self.unused,
                     remaining,
                 )?;
@@ -693,7 +694,7 @@ const TOO_MANY: &str = "More than one row returned by a subquery used as an expr
 // A COALESCE fallback can depend on a column in an enclosing probe.
 // Keep its inputs intact until all their widths can be resolved together.
 pub(crate) struct Pending {
-    update: bool,
+    allow_scalar: bool,
     source: Catalog,
     catalog: Catalog,
     inputs: Vec<Input>,
@@ -713,7 +714,7 @@ fn check_fallbacks(inputs: &[Input], names: &[crate::Binding]) -> Result<()> {
 }
 
 fn resolve_inputs(
-    update: bool,
+    allow_scalar: bool,
     inputs: &mut Vec<Input>,
     source: &Catalog,
     catalog: &Catalog,
@@ -722,7 +723,7 @@ fn resolve_inputs(
 ) -> Result<()> {
     for mut input in inputs.drain(..) {
         input.resolve_fallback(names, types)?;
-        input.prepare(source, catalog, update)?;
+        input.prepare(source, catalog, allow_scalar)?;
     }
     Ok(())
 }
@@ -755,7 +756,7 @@ impl Prepared {
         catalog: &Catalog,
         mut query: Query,
         kind: Kind,
-        update: bool,
+        allow_scalar: bool,
         unused: bool,
         remaining: Arc<AtomicUsize>,
     ) -> Result<Self> {
@@ -770,12 +771,12 @@ impl Prepared {
                 scope = std::borrow::Cow::Owned(scope.with_scope(&mut query, catalog)?);
             }
             if query.order.is_empty()
-                && (query.limit.is_none() || (update && kind == Kind::Scalar))
+                && (query.limit.is_none() || (allow_scalar && kind == Kind::Scalar))
                 && query.offset.is_none()
                 && let [Term::Grouped(inner)] = query.terms.as_mut_slice()
             {
                 for input in query.inputs.into_vec() {
-                    input.prepare(&scope, catalog, update)?;
+                    input.prepare(&scope, catalog, allow_scalar)?;
                 }
                 if let Some(limit) = query.limit {
                     outer_limit = outer_limit.min(limit.count(usize::MAX, scope.schema_only)?);
@@ -798,7 +799,7 @@ impl Prepared {
                     ..
                 },
             ] => match kind {
-                Kind::Scalar => update && matches!(items.as_slice(), [Item::Expression(..)]),
+                Kind::Scalar => allow_scalar && matches!(items.as_slice(), [Item::Expression(..)]),
                 Kind::Exists => items.iter().all(|item| {
                     matches!(
                         item,
@@ -842,7 +843,7 @@ impl Prepared {
             if input.fallback_scope().is_some() {
                 deferred.push(input);
             } else {
-                input.prepare(source, catalog, update)?;
+                input.prepare(source, catalog, allow_scalar)?;
             }
         }
         let Some(Term::Select {
@@ -911,7 +912,14 @@ impl Prepared {
         // A failed local bind is retried with the enclosing scope at bind time.
         let skip_scan = probe.limit == 0;
         if check_fallbacks(&deferred, &names).is_ok() {
-            resolve_inputs(update, &mut deferred, source, catalog, &names, &columns)?;
+            resolve_inputs(
+                allow_scalar,
+                &mut deferred,
+                source,
+                catalog,
+                &names,
+                &columns,
+            )?;
         }
         if deferred.is_empty()
             && let Ok(local) = probe.bound(&names, &columns)
@@ -938,7 +946,7 @@ impl Prepared {
             probe,
             pending: (!deferred.is_empty()).then(|| {
                 Box::new(Pending {
-                    update,
+                    allow_scalar,
                     source: source.clone(),
                     catalog: catalog.clone(),
                     inputs: deferred,
@@ -996,7 +1004,7 @@ impl Prepared {
         columns.extend_from_slice(types);
         if let Some(pending) = pending {
             let Pending {
-                update,
+                allow_scalar,
                 source,
                 catalog,
                 inputs,
@@ -1004,7 +1012,8 @@ impl Prepared {
             } = pending.as_mut();
             check_fallbacks(inputs, &scope)?;
             if !inputs.is_empty() {
-                *error = resolve_inputs(*update, inputs, source, catalog, &scope, &columns).err();
+                *error =
+                    resolve_inputs(*allow_scalar, inputs, source, catalog, &scope, &columns).err();
             }
             if let Some(err) = error {
                 return Err(err.clone());

@@ -26,6 +26,12 @@ fn scalar_preserves_type_and_nulls() {
 #[test]
 fn check_width_even_when_empty_and_cardinality_after_limit() {
     let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select ((select cast('bad' as integer) order by 1) limit 0)")
+            .unwrap()
+            .rows,
+        [vec![Null]]
+    );
     for sql in ["select (select 1, 2 where false)", "select (values (1, 2))"] {
         assert!(
             db.execute_one(sql)
@@ -65,12 +71,65 @@ fn nested_inputs_bind_in_their_own_scope() {
         .rows,
         [vec![Int(2), Int(0)]]
     );
-    assert!(
+    assert_eq!(
         db.execute_one("select (select t.i) from range(2) t(i)")
+            .unwrap()
+            .rows,
+        [vec![BigInt(0)], vec![BigInt(1)]]
+    );
+    assert!(
+        db.execute_one("select (select t.missing) from range(0) t(i)")
             .is_err()
     );
     let sql = format!("select {}1{}", "(select ".repeat(26), ")".repeat(26));
     assert!(db.execute_one(&sql).is_err());
+}
+
+#[test]
+fn scalar_select_binds_local_names_before_outer_slots() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select o.x, (select x + o.x from (values (2)) s(x) where x = o.x)
+         from (values (1),(2),(2),(NULL)) o(x) order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![Int(1), Null],
+            vec![Int(2), Int(4)],
+            vec![Int(2), Int(4)],
+            vec![Null, Null],
+        ]
+    );
+}
+
+#[test]
+fn scalar_select_checks_cardinality_after_each_outer_filter() {
+    let mut db = Session::default();
+    db.execute("create table t(x int, y int); insert into t values (1,1),(2,2)")
+        .unwrap();
+    let scalar = "(select y from t b where a.x = 5)";
+    let rows = db
+        .execute_one(&format!(
+            "select {scalar}, {scalar} is null, {scalar} is not null from t a"
+        ))
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Null, Bool(true), Bool(false)]; 2]);
+    db.execute_one(&format!(
+        "create table empty_results as select {scalar} as v from t a"
+    ))
+    .unwrap();
+    db.execute_one("insert into empty_results values (42)")
+        .unwrap();
+    db.execute_one("insert into t values (5,NULL)").unwrap();
+    let error = db
+        .execute_one(&format!("select {scalar} from t a"))
+        .unwrap_err();
+    assert!(error.to_string().contains("More than one row returned"));
 }
 
 #[test]
