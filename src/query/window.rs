@@ -2,12 +2,14 @@ use super::{Expr, Parser, Result, SortKey, Token, Type, Value};
 use crate::Row;
 use std::cmp::Ordering;
 
+#[derive(Clone)]
 pub(crate) struct Qualify {
     predicate: Predicate,
     pub(super) windows: Vec<Window>,
 }
 
 // Keep alias evaluation behind the same short-circuit as matches_filter.
+#[derive(Clone)]
 enum Predicate {
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -91,7 +93,7 @@ fn independent_output(expr: &Expr) -> bool {
         Expr::Scalar(_) => true,
         Expr::Cast(x, _) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
         Expr::Binary(l, _, r) => independent_output(l) && independent_output(r),
-        _ => expr.depends_only_on(None),
+        _ => expr.depends_only_on(crate::Dependency::Constant),
     }
 }
 
@@ -214,6 +216,7 @@ impl Qualify {
     }
 }
 
+#[derive(Clone)]
 enum Function {
     RowNumber,
     Rank,
@@ -221,6 +224,7 @@ enum Function {
     PercentRank,
 }
 
+#[derive(Clone)]
 pub(crate) struct Window {
     function: Function,
     pub(super) keys: Vec<SortKey<Expr>>,
