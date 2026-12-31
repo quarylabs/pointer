@@ -34,8 +34,41 @@ override the setting per key. This also applies to window ORDER BY.
 Pointer has only a session default, so unlike DuckDB, unqualified assignments
 and resets affect the same setting as SET SESSION and RESET SESSION.
 Quote "all" to sort by a column of that name.
+Single, ungrouped SELECTs without aggregates or windows also accept scalar
+sort expressions such as `ORDER BY CAST(a AS INTEGER)`. Inside expressions,
+input columns take precedence over SELECT aliases. Bare names still refer to
+output columns. Computed keys are not output columns or ordinal targets.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
+
+WITH definitions are local to their query and can reference earlier definitions.
+They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
+… WITH. Only referenced definitions run; both MATERIALIZED and NOT MATERIALIZED
+use the same materializing executor.
+
+WITH RECURSIVE supports one anchor and one recursive member joined by UNION ALL.
+Each iteration reads the preceding iteration's rows and casts its output to the
+anchor types. The result must finish within 10,000 steps and one million rows;
+an outer LIMIT does not stop recursion early. No recursive UNION DISTINCT,
+USING KEY, mutual recursion or ORDER BY/LIMIT on the recursive union itself.
+
+`SET integer_division=true` binds `/` like `//`: integer operands truncate
+toward zero, while decimal literals still divide as floating-point values.
+PREPARE keeps the mode from preparation; EXECUTE arguments use the current mode.
+SET and SET SESSION override the shared SET GLOBAL value (initially false);
+RESET removes the override. Built-in FDIV and WEIGHTED_AVG (WAVG) always
+use floating division internally.
+
+`sql_auto_complete('select strp')` is a table function returning ranked
+`suggestion`, byte offset `suggestion_start`, `suggestion_type`, edit score
+`suggestion_score` (BIGINT here), and nullable `extra_char`. It recognizes
+partial SQL without executing it. User tables and columns reflect the current
+transaction; built-in suggestions use [pinned DuckDB metadata](src/query/autocomplete/README.md)
+and do not imply Pointer implements those functions. The optional
+`max_suggestion_count` and `max_exact_suggestion_count` take nonnegative
+integer literals. No filesystem completion or extension loading. Very long
+or deeply nested inputs, unusual literals and malformed SQL may produce
+incomplete or different suggestions.
 
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
@@ -68,6 +101,13 @@ in the candidates. Otherwise a NULL makes the result unknown, except that
 bracketed lists ignore NULL elements and an empty list or subquery never matches,
 even for a NULL probe. Subqueries are materialized once per enclosing query
 or UPDATE/DELETE. Correlated and multi-column membership are unsupported.
+Parenthesized SELECT, FROM and VALUES expressions require one column. Zero rows
+produce a typed NULL, one returns its value, and more than one raises an error
+after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.
+Both are uncorrelated. EXISTS skips unused SELECT expressions but retains
+predicates, sort keys, DISTINCT and UNION ALL projections. Simple constant
+CASE and IF conditions can discard scalar results in unreachable branches
+without skipping binding or predicate checks.
 CONCAT accepts one or more arguments and skips NULLs, returning an empty string if all are NULL.
 Text (VARCHAR, TEXT or STRING) supports LIKE and ILIKE, their NOT forms,
 and optional ESCAPE. Patterns match the entire value: `_` consumes one
@@ -94,12 +134,13 @@ or general list operations.
 
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
-project alongside expressions of the group key or constants when grouped.
+project alongside expressions of the group key. Constants can accompany
+aggregates with or without GROUP BY.
 Each of these single-expression aggregates accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
 
-Grouped and ungrouped queries also support numeric AVG (DOUBLE),
+Grouped and ungrouped queries also support numeric AVG and WEIGHTED_AVG (DOUBLE),
 BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
 These return NULL on empty input. FIRST and LAST include NULLs; ANY_VALUE
 takes the first non-NULL value. These three accept independent input orderings
@@ -152,6 +193,10 @@ with the number of rows stored (zero for an empty result). With CREATE TABLE
 IF NOT EXISTS ... AS, an existing table skips execution after binding and
 returns the Count column with no rows. Plain column definitions emit no rows.
 
+CREATE OR REPLACE TABLE accepts either a typed definition or AS SELECT.
+The query can read the old table. Only a fully validated replacement
+overwrites its schema, defaults and rows, subject to transaction rollback.
+
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,
 default and extra in declaration order. Use a parenthesized inspection as a
@@ -163,7 +208,9 @@ column type (optionally USING an expression), and set or drop constant
 defaults. Added columns backfill existing rows. INSERT with a column list
 uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
-do not leave partial changes. DROP TABLE accepts IF EXISTS.
+do not leave partial changes. DROP TABLE [IF EXISTS] name [CASCADE] removes
+the table and its constraints. CASCADE has the same effect as plain DROP
+for these tables; foreign keys and other cross-table dependencies are unsupported.
 UPDATE ... FROM uses the same sources and joins as SELECT. Alias the source
 for a self join. SET and WHERE see the original target and source rows.
 The target/source product is limited to one million pairs. For duplicate
@@ -258,9 +305,37 @@ On Linux with stable Rust (edition 2024, 1.88+), GNU timeout and util-linux prli
 cargo test --locked
 rev=0a7e8df597f639b8e9d582962b9ae329a76e38e9
 curl -fsSL "https://codeload.github.com/duckdb/duckdb/tar.gz/$rev" |
-  tar xz "duckdb-$rev/test/sql"
-cargo run --locked --bin score -- "duckdb-$rev/test/sql" > score.tsv
+  tar xz "duckdb-$rev/test/sql" "duckdb-$rev/data/csv"
+cargo run --locked --bin score -- "duckdb-$rev/test/sql" --fixture-root "duckdb-$rev/data/csv" > score.tsv
 ```
+
+Only the scorer with an explicit fixture root enables local CSV reads (Linux
+5.6+ with openat2). Point it at the trusted pin's data/csv directory. The
+CLI and default sessions have no file reader. Only single quoted literal
+paths starting with `{DATA_DIR}/csv/` or `data/csv/` and ending in `.csv`
+are supported. No URLs, globs, traversal, links, mount crossings, or writes.
+Inputs must be regular UTF-8 files up to 4 MiB, 200,000 fields and 2,048
+columns. Invalid input and unsupported options are errors, not skipped rows.
+
+`SELECT * FROM read_csv('data/csv/people.csv')`, `read_csv_auto` and their
+`FROM` shorthand use the same native reader. Set `quote` and `escape` to
+one byte each or an empty string to disable. Both default to double quotes;
+with detection, an omitted escape follows the quote. Equal markers allow
+doubled quotes; a distinct escape consumes the next character only inside
+quotes. Embedded line breaks are preserved. To require one record ending
+set `new_line` to `\n`, `\r` or `\r\n`. Other options are `header`, `delim`
+(`sep`, `delimiter`), `skip` (physical lines), `nullstr`, `allow_quoted_nulls`,
+`all_varchar`, `columns={'id':'int','name':'varchar'}` and `auto_detect`.
+Detection starts with the first unquoted comma, semicolon, pipe or tab
+in the first nonempty record. At most one space can precede an opening
+quote. If scanning fails without a specified delimiter, detection retries
+other separators before skipping any records. Without a schema, positive
+skip or forced header, it can recognize a single-field preamble
+followed by at least two consistent multi-column records. This is not
+DuckDB's full dialect search. Header inference treats an all-text/null
+first row as a header, followed by whole-column INT, DOUBLE, BOOLEAN
+or VARCHAR inference. Wider integers
+and dates remain text. Use explicit options for ambiguous inputs.
 
 The scorer inventories every .test and .test_slow recursively and checks the
 two totals. Use the pinned tree, not just any directory with matching counts.
