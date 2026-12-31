@@ -229,3 +229,25 @@ fn constant_arithmetic_prunes_unused_scalar_branches() {
     let mut db = Session::default();
     assert_eq!(row(&mut db, "select if(4/2=2,7,(select 1%0))"), [Int(7)]);
 }
+
+#[test]
+fn integer_division_and_macro_divisors() {
+    let mut db = Session::default();
+    db.execute("set integer_division=true; set error_on_division_by_zero=false")
+        .unwrap();
+    assert_eq!(
+        row(&mut db, "select 3/2,4/0,fdiv(4,0)"),
+        [Int(1), Null, Real(f64::INFINITY)]
+    );
+    db.execute("set ieee_floating_point_ops=false").unwrap();
+    assert_eq!(
+        row(&mut db, "select fdiv(4,0),4/0,4//0"),
+        [Null, Null, Null]
+    );
+    assert_eq!(row(&mut db, "select weighted_avg(1,0)"), [Null]);
+    db.execute("reset error_on_division_by_zero").unwrap();
+    assert_eq!(
+        db.execute_one("select wavg(1,0)").unwrap_err(),
+        "Division by zero"
+    );
+}

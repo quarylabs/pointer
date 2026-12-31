@@ -143,7 +143,7 @@ impl Parser {
             Token::Caret => !nonzero(&left),
             _ => false,
         };
-        let policy = needs_policy.then(|| self.policy.get_or_insert_default().clone());
+        let policy = needs_policy.then(|| self.lookups.policy_slot());
         Expr::Binary(Box::new(left), op, Box::new(right), policy)
     }
 
