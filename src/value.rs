@@ -68,6 +68,16 @@ pub enum Value {
     Text(String),
     TextList(Vec<Option<String>>),
 }
+
+fn write_float(f: &mut fmt::Formatter, value: impl fmt::Debug) -> fmt::Result {
+    let text = format!("{value:?}");
+    let Some((mantissa, exponent)) = text.split_once('e') else {
+        return f.write_str(&text);
+    };
+    let exponent: i32 = exponent.parse().map_err(|_| fmt::Error)?;
+    write!(f, "{mantissa}e{exponent:+03}")
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -78,8 +88,8 @@ impl fmt::Display for Value {
             Self::Int(n) => write!(f, "{n}"),
             Self::BigInt(n) => write!(f, "{n}"),
             Self::HugeInt(n) => write!(f, "{n}"),
-            Self::Float(n) => write!(f, "{n:?}"),
-            Self::Real(n) => write!(f, "{n:?}"),
+            Self::Float(n) => write_float(f, n),
+            Self::Real(n) => write_float(f, n),
             Self::Text(s) => write!(f, "{s}"),
             Self::TextList(items) => {
                 write!(f, "[")?;
@@ -191,6 +201,12 @@ impl Value {
         }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
+        }
+        // Rounding through f64 can move a wide integer onto an f32 midpoint.
+        if t == Type::Float
+            && let Some(n) = self.integer()
+        {
+            return Ok(Self::Float(n as f32));
         }
         if let Self::Text(s) = self {
             return Self::cast_numeric_text(s, t);
