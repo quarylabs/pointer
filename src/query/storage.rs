@@ -314,7 +314,8 @@ impl Snapshot {
         let mut catalog = Catalog::default();
         catalog
             .threads
-            .set(Some(Expr::Literal(Value::Int(self.threads))))?;
+            .set(Some(Expr::Literal(Value::Int(self.threads))))
+            .map_err(storage_error)?;
         for _ in 0..tables {
             let Schema {
                 name,
@@ -337,7 +338,9 @@ impl Snapshot {
                 stored.install_batch(Arc::new(batch));
             }
             for constraint in constraints {
-                stored.add_constraint(constraint).map_err(storage_error)?;
+                stored
+                    .add_constraint(constraint)
+                    .map_err(|err| storage_error(err.message()))?;
             }
             catalog.tables.insert(name, Arc::new(stored));
         }

@@ -149,6 +149,11 @@ impl Catalog {
             len,
         });
         let dest = Arc::get_mut(self.tables.get_mut(target).unwrap()).unwrap();
+        if let Some(local) = &mut self.local_keys {
+            local
+                .entry(target.to_owned())
+                .or_insert_with(|| super::LocalKeys::new(dest));
+        }
         dest.install_batch(batch);
         Ok(Some(result))
     }

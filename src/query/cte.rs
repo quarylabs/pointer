@@ -23,7 +23,7 @@ impl Parser {
         loop {
             let name = self.ident()?;
             if !names.insert(name.clone()) {
-                return Err(format!("Duplicate CTE name {name}"));
+                return Err(format!("Duplicate CTE name {name}").into());
             }
             let columns = self.column_aliases()?;
             self.require("as")?;
@@ -175,7 +175,8 @@ impl Cte {
         } else {
             None
         };
-        let mut result = scope.scoped_query(self.query, catalog, super::Destination::Read, None)?;
+        let mut result =
+            scope.scoped_query(self.query, catalog, super::Destination::Read, None, None)?;
         let names = &mut result.data.names;
         if self.columns.len() > names.len() {
             return Err("too many column aliases".into());
@@ -198,8 +199,13 @@ impl Cte {
             // Each reference reads only the preceding iteration, never the
             // accumulated output. An anti join can emit rows even on an empty anchor.
             local.bind_cte(self.name.clone(), frontier);
-            let mut next =
-                local.scoped_query(step.clone(), catalog, super::Destination::Insert, None)?;
+            let mut next = local.scoped_query(
+                step.clone(),
+                catalog,
+                super::Destination::Insert,
+                None,
+                None,
+            )?;
             if next.types.len() != result.types.len() {
                 return Err("UNION width mismatch".into());
             }

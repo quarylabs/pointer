@@ -305,9 +305,9 @@ impl Input {
 
     pub(crate) fn materialize(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
         let table = if self.unused || matches!(self.target, Target::Exists(_)) {
-            scope.scoped_query(self.query, catalog, Destination::exists(), None)?
+            scope.scoped_query(self.query, catalog, Destination::exists(), None, None)?
         } else {
-            scope.scoped_query(self.query, catalog, Destination::Read, None)?
+            scope.scoped_query(self.query, catalog, Destination::Read, None, None)?
         };
         let column = match self.target {
             Target::Exists(cell) => {

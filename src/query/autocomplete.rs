@@ -24,7 +24,7 @@ impl Parser {
         while self.eat(Token::Comma) {
             let key = self.ident()?;
             if !seen.insert(key.clone()) {
-                return Err(format!("duplicate parameter {key}"));
+                return Err(format!("duplicate parameter {key}").into());
             }
             if !self.eat(Token::Eq) && !self.eat(Token::Assignment) {
                 self.expect(Token::RArrow)?
@@ -35,7 +35,7 @@ impl Parser {
                 "max_exact_suggestion_count" => args.exact = count,
                 // Pointer never enumerates the filesystem.
                 "max_file_suggestion_count" => {}
-                _ => return Err(format!("unknown sql_auto_complete parameter {key}")),
+                _ => return Err(format!("unknown sql_auto_complete parameter {key}").into()),
             }
         }
         self.expect(Token::RParen)?;

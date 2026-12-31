@@ -50,7 +50,7 @@ impl Type {
             "real" | "float" => Ok(Self::Float),
             "double" => Ok(Self::Double),
             "varchar" | "text" | "string" => Ok(Self::Text),
-            _ => Err(format!("unsupported type {s}")),
+            _ => Err(format!("unsupported type {s}").into()),
         }
     }
 }
@@ -214,14 +214,14 @@ impl Value {
             } else {
                 let digits = &s.trim_start_matches(numeric_space)[2..];
                 if digits.starts_with(['+', '-']) {
-                    return Err("invalid numeric cast".into());
+                    return Err(crate::Error::InvalidNumericText);
                 }
-                i128::from_str_radix(digits, radix).map_err(|_| "invalid numeric cast")?
+                i128::from_str_radix(digits, radix).map_err(|_| crate::Error::InvalidNumericText)?
             };
             return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
         }
         if !matches!(t, Type::Float | Type::Double) {
-            return Err("invalid numeric cast".into());
+            return Err(crate::Error::InvalidNumericText);
         }
         let separator = s.trim_start_matches(numeric_space).find('_');
         if separator.is_some() {
@@ -240,7 +240,7 @@ impl Value {
         } else {
             parse_float_text(s, separator).map(Self::Real)
         }
-        .map_err(|_| "invalid numeric cast".into())
+        .map_err(|_| crate::Error::InvalidNumericText)
     }
     pub(crate) fn unary(self, abs: bool) -> Result<Self> {
         if let Some(n) = self.integer() {
@@ -250,7 +250,7 @@ impl Value {
                 n.checked_neg()
             }
             .and_then(|n| Self::from_integer(n, self.ty()))
-            .ok_or_else(|| "integer overflow".into());
+            .ok_or(crate::Error::Overflow);
         }
         match self {
             Self::Null => Ok(self),
@@ -307,7 +307,7 @@ impl Value {
                 _ => unreachable!(),
             }
             .and_then(|n| Self::from_integer(n, self.ty().max(r.ty())))
-            .ok_or_else(|| "integer overflow".into());
+            .ok_or(crate::Error::Overflow);
         }
         if let (Self::Float(a), Self::Float(b)) = (self, r) {
             return Ok(Self::Float(match op {
@@ -403,7 +403,7 @@ fn remove_digit_separators(s: &mut String, radix: u32) -> Result<()> {
     let digit = |b: &u8| char::from(*b).is_digit(radix);
     for (i, _) in s.match_indices('_') {
         if i == 0 || !digit(&bytes[i - 1]) || !bytes.get(i + 1).is_some_and(digit) {
-            return Err("invalid numeric cast".into());
+            return Err(crate::Error::InvalidNumericText);
         }
     }
     s.retain(|c| c != '_');
@@ -413,10 +413,10 @@ fn remove_digit_separators(s: &mut String, radix: u32) -> Result<()> {
 // Text rounds half away from zero. Shift the decimal point before rounding
 // so BIGINT and HUGEINT never lose significant digits to binary floating point.
 fn parse_integer(s: &str) -> Result<i128> {
-    const INVALID: &str = "invalid numeric cast";
+    const INVALID: crate::Error = crate::Error::InvalidNumericText;
     const RANGE: &str = "integer out of range";
     if !s.contains(['.', 'e', 'E']) {
-        return s.parse().map_err(|_| INVALID.into());
+        return s.parse().map_err(|_| INVALID);
     }
     let sign = if s.starts_with('-') { -1 } else { 1 };
     let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
@@ -427,7 +427,7 @@ fn parse_integer(s: &str) -> Result<i128> {
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let mut digits = whole.bytes().chain(fraction.bytes());
     if mantissa.is_empty() || mantissa == "." || !digits.clone().all(|d| d.is_ascii_digit()) {
-        return Err(INVALID.into());
+        return Err(INVALID);
     }
     let point = whole.len() as i64 + i64::from(exponent);
     if point < 0 {

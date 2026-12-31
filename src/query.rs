@@ -10,7 +10,7 @@ mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::{PendingAppend, StoredTable};
+pub(super) use mutation::{LocalKeys, PendingAppend, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -70,6 +70,8 @@ impl GroupKey {
         })
     }
 }
+
+const VECTOR_SIZE: usize = 2048;
 
 // Grouping only needs a total order compatible with equality. Compare string
 // lengths first to avoid inspecting bytes for differently sized keys.
@@ -223,6 +225,7 @@ struct SelectProjection<'a> {
     catalog: &'a Catalog,
     sort_exprs: &'a mut [Expr],
     mode: Projection<'a>,
+    chunks: Option<&'a mut Vec<usize>>,
     deferred: Vec<membership::Input>,
 }
 
@@ -309,9 +312,7 @@ impl NullOrder {
             "nulls_last" | "nulls last" | "null last" | "last" => Ok(Self::Last),
             "nulls_first_on_asc_last_on_desc" | "sqlite" | "mysql" => Ok(Self::FirstOnAsc),
             "nulls_last_on_asc_first_on_desc" | "postgres" => Ok(Self::FirstOnDesc),
-            _ => Err(format!(
-                "Unrecognized parameter for option NULL_ORDER \"{value}\""
-            )),
+            _ => Err(format!("Unrecognized parameter for option NULL_ORDER \"{value}\"").into()),
         }
     }
 
@@ -345,7 +346,7 @@ impl SortKey {
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
                         if n == name && slot.replace(i).is_some_and(|old| old != i) {
-                            return Err(format!("ambiguous ORDER BY column {name}"));
+                            return Err(format!("ambiguous ORDER BY column {name}").into());
                         }
                     }
                 }
@@ -594,7 +595,7 @@ impl Aggregate {
                 let Value::BigInt(n) = state else {
                     unreachable!()
                 };
-                *n = n.checked_add(1).ok_or("integer overflow")?;
+                *n = n.checked_add(1).ok_or(crate::Error::Overflow)?;
             }
             Sum if result_type == Type::HugeInt => {
                 let n = match value {
@@ -603,7 +604,7 @@ impl Aggregate {
                 };
                 let total = match state {
                     Value::Null => n,
-                    Value::HugeInt(total) => total.checked_add(n).ok_or("integer overflow")?,
+                    Value::HugeInt(total) => total.checked_add(n).ok_or(crate::Error::Overflow)?,
                     _ => unreachable!(),
                 };
                 *state = Value::HugeInt(total);
@@ -702,7 +703,7 @@ impl Input<'_> {
                     } else if kind == Join::Full {
                         let ty = self.columns[l].common(self.columns[r]);
                         if ty == Type::Mixed {
-                            return Err(format!("incompatible USING types for {key}"));
+                            return Err(format!("incompatible USING types for {key}").into());
                         }
                         self.names[li].visible = Some(self.columns.len());
                         coalesce.push((l, r));
@@ -1065,7 +1066,7 @@ impl Parser {
         if self.keyword(k) {
             Ok(())
         } else {
-            Err(format!("expected {k}"))
+            Err(format!("expected {k}").into())
         }
     }
     pub(super) fn ident(&mut self) -> Result<String> {
@@ -1158,7 +1159,7 @@ impl Parser {
                 } else {
                     let col = self.declared_name()?;
                     if names.iter().any(|n: &String| n.eq_ignore_ascii_case(&col)) {
-                        return Err(format!("duplicate column {col}"));
+                        return Err(format!("duplicate column {col}").into());
                     }
                     types.push(self.ty()?);
                     defaults.push(
@@ -1240,7 +1241,7 @@ impl Parser {
                         if let Some(q) = source.qualifier()
                             && !names.insert(q)
                         {
-                            return Err(format!("duplicate table alias {q}"));
+                            return Err(format!("duplicate table alias {q}").into());
                         }
                     }
                 }
@@ -1867,6 +1868,14 @@ fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) 
 }
 
 impl Catalog {
+    fn install_created_table(&mut self, name: String, table: StoredTable) {
+        if let Some(local) = &mut self.local_keys {
+            // A new table starts at row ID zero, including any CTAS rows.
+            local.insert(name.clone(), LocalKeys::default());
+        }
+        self.tables.insert(name, Arc::new(table));
+    }
+
     // Page a simple column projection by row index, cloning only the winners.
     fn projected_page(&self, q: &Query, offset: usize, limit: usize) -> Option<Table> {
         let [
@@ -1999,14 +2008,14 @@ impl Catalog {
                         scope.query(q)?;
                         return Ok(result);
                     }
-                    return Err(format!("table {name} already exists"));
+                    return Err(format!("table {name} already exists").into());
                 }
                 let aliases = q.declared_aliases(self);
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
                     if !seen.insert(col) {
-                        return Err(format!("duplicate column {col}"));
+                        return Err(format!("duplicate column {col}").into());
                     }
                 }
                 for ty in &mut table.types {
@@ -2026,16 +2035,13 @@ impl Catalog {
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
                 let defaults = vec![(Value::Null, None); table.types.len()];
-                self.tables.insert(
-                    name,
-                    Arc::new(StoredTable::new(display_name, table, defaults)),
-                );
+                self.install_created_table(name, StoredTable::new(display_name, table, defaults));
                 return Ok(result);
             }
             Statement::Create(display_name, mode, names, types, defaults, constraints) => {
                 let name = display_name.to_ascii_lowercase();
                 if mode != CreateMode::Replace && self.tables.contains_key(&name) {
-                    return Err(format!("table {name} already exists"));
+                    return Err(format!("table {name} already exists").into());
                 }
                 let defaults = defaults
                     .into_iter()
@@ -2053,7 +2059,7 @@ impl Catalog {
                 for def in constraints {
                     stored.add_constraint(def)?;
                 }
-                self.tables.insert(name, Arc::new(stored));
+                self.install_created_table(name, stored);
             }
             Statement::Mutate(name, change, inputs) => {
                 for input in inputs {
@@ -2070,11 +2076,19 @@ impl Catalog {
                 {
                     return Ok(output);
                 }
-                let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
+                let mut ends = vec![];
+                let data = self
+                    .scoped_query(q, self, Destination::Insert, Some(&mut ends), None)?
+                    .data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
+                let local = self.local_keys.as_mut().map(|tables| {
+                    tables
+                        .entry(name.clone())
+                        .or_insert_with(|| LocalKeys::new(table))
+                });
                 let mutation::PreparedInsert {
                     rows,
                     updates,
@@ -2085,6 +2099,7 @@ impl Catalog {
                     data,
                     conflict,
                     returning,
+                    (&ends, local),
                 )?;
                 if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
@@ -2113,7 +2128,7 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.scoped_query(q, self, Destination::Read, None)
+        self.scoped_query(q, self, Destination::Read, None, None)
     }
 
     fn scoped_query(
@@ -2121,18 +2136,29 @@ impl Catalog {
         mut q: Query,
         catalog: &Catalog,
         destination: Destination<'_>,
+        mut chunks: Option<&mut Vec<usize>>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
+        if (!q.order.is_empty() || q.offset.is_some())
+            && let Some(ends) = chunks
+        {
+            let table = self.scoped_query(q, catalog, destination, None, outer_aliases)?;
+            let len = table.data.rows.len();
+            ends.extend((VECTOR_SIZE..len).step_by(VECTOR_SIZE));
+            ends.push(len);
+            return Ok(table);
+        }
         if !self.schema_only && q.membership && q.guaranteed_empty() {
             let mut scope = self.clone();
             scope.schema_only = true;
-            return scope.scoped_query(q, catalog, destination, outer_aliases);
+            return scope.scoped_query(q, catalog, destination, chunks, outer_aliases);
         }
         if !q.ctes.is_empty() {
             return self.with_scope(&mut q, catalog)?.scoped_query(
                 q,
                 catalog,
                 destination,
+                chunks,
                 outer_aliases,
             );
         }
@@ -2263,6 +2289,7 @@ impl Catalog {
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
         for (index, term) in q.terms.into_iter().enumerate() {
+            let mut source_ends = vec![];
             let Table {
                 types: branch_types,
                 data,
@@ -2275,7 +2302,13 @@ impl Catalog {
                         },
                         None => Destination::Read,
                     };
-                    self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
+                    self.scoped_query(
+                        *query,
+                        catalog,
+                        inner,
+                        chunks.as_ref().map(|_| &mut source_ends),
+                        Some(&mut grouped_aliases),
+                    )?
                 }
                 Term::ShowTables => catalog.show_tables(),
                 Term::Describe(name) => catalog.describe(&name)?,
@@ -2344,6 +2377,11 @@ impl Catalog {
                         SelectProjection {
                             catalog,
                             mode: projection,
+                            chunks: if distinct {
+                                None
+                            } else {
+                                chunks.as_ref().map(|_| &mut source_ends)
+                            },
                             sort_exprs: &mut q.sort_exprs,
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
@@ -2365,6 +2403,22 @@ impl Catalog {
                     table
                 }
             };
+            if let Some(ends) = chunks.as_deref_mut() {
+                // Each UNION ALL arm starts a new stream.
+                let start = result.rows.len();
+                let end = start + data.rows.len();
+                if source_ends.is_empty() {
+                    ends.extend((start + VECTOR_SIZE..end).step_by(VECTOR_SIZE));
+                } else {
+                    ends.extend(
+                        source_ends
+                            .into_iter()
+                            .filter(|&n| n < data.rows.len())
+                            .map(|n| start + n),
+                    );
+                }
+                ends.push(end);
+            }
             if union {
                 check_union_size(result.rows.len(), data.rows.len())?;
             }
@@ -2461,6 +2515,7 @@ impl Catalog {
         filter: &mut Option<Expr>,
         destination: Destination<'_>,
         deferred: Vec<membership::Input>,
+        chunks: Option<&mut Vec<usize>>,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
@@ -2470,7 +2525,7 @@ impl Catalog {
                 .ok_or_else(|| format!("unknown table {n}"))?
                 .scan_table(self.schema_only)?,
             Relation::Derived(q) => {
-                let mut table = self.scoped_query(q, catalog, destination, None)?;
+                let mut table = self.scoped_query(q, catalog, destination, chunks, None)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
@@ -2556,12 +2611,18 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain =
-                self.scan(catalog, source.first, &mut None, Destination::Read, vec![])?;
+            let mut chain = self.scan(
+                catalog,
+                source.first,
+                &mut None,
+                Destination::Read,
+                vec![],
+                None,
+            )?;
             for (kind, right, condition) in source.joins {
                 chain.join(
                     kind,
-                    self.scan(catalog, right, &mut None, Destination::Read, vec![])?,
+                    self.scan(catalog, right, &mut None, Destination::Read, vec![], None)?,
                     condition,
                 )?;
             }
@@ -2587,6 +2648,7 @@ impl Catalog {
         SelectProjection {
             catalog,
             mode: projection,
+            mut chunks,
             sort_exprs,
             deferred,
         }: SelectProjection,
@@ -2607,7 +2669,7 @@ impl Catalog {
                     })
                     .filter(|source| source.qualifier() == Some(table));
                 if matches.nth(1).is_some() {
-                    return Err(format!("ambiguous table {table}"));
+                    return Err(format!("ambiguous table {table}").into());
                 }
             }
         }
@@ -2641,7 +2703,18 @@ impl Catalog {
             } else {
                 Destination::Read
             };
-            self.scan(catalog, source, &mut filter, destination, deferred)?
+            self.scan(
+                catalog,
+                source,
+                &mut filter,
+                destination,
+                deferred,
+                if group.is_none() {
+                    chunks.as_deref_mut()
+                } else {
+                    None
+                },
+            )?
         } else {
             let input = self.scan_sources(sources, catalog)?;
             self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
@@ -2880,6 +2953,11 @@ impl Catalog {
         if self.schema_only {
             return Ok(Table { types, data: out });
         }
+        if (!aggregates.is_empty() || !windows.is_empty())
+            && let Some(ends) = chunks.as_deref_mut()
+        {
+            ends.clear();
+        }
         let global = group.is_none() && !aggregates.is_empty();
         if let Some(keep) = &required {
             aggregates.retain(|(slot, _, _)| keep[*slot]);
@@ -3002,6 +3080,19 @@ impl Catalog {
                 Ok(())
             })?;
             if filter.is_some() {
+                if let Some(ends) = chunks {
+                    let mut start = 0;
+                    let mut kept = 0;
+                    for end in ends {
+                        let stop = (*end).min(out.rows.len());
+                        kept += out.rows[start..stop]
+                            .iter()
+                            .filter(|row| !row.is_empty())
+                            .count();
+                        start = stop;
+                        *end = kept;
+                    }
+                }
                 out.rows.retain(|row| !row.is_empty());
             }
             return Ok(Table { types, data: out });

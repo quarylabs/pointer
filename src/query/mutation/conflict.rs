@@ -75,18 +75,19 @@ impl StoredTable {
         clause: ConflictClause,
         rows: Vec<Row>,
         mut projection: Projection,
+        local: Option<&mut super::LocalKeys>,
     ) -> Result<PreparedInsert> {
         let mut slots = vec![];
         for col in clause.target {
             let slot = self.slot(&col)?;
             if slots.contains(&slot) {
-                return Err(format!("duplicate conflict column {col}"));
+                return Err(format!("duplicate conflict column {col}").into());
             }
             slots.push(slot);
         }
         let target = crate::query::constraint::conflict_target(&self.constraints, &slots)?;
         if clause.update.is_none() {
-            crate::query::constraint::check_required(&self.constraints, &rows)?;
+            crate::query::constraint::check_required(self, &rows)?;
         }
         let mut assignments = vec![];
         let mut filter = None;
@@ -102,7 +103,7 @@ impl StoredTable {
             for (col, expr) in update.assignments {
                 let slot = self.slot(&col)?;
                 if assignments.iter().any(|(i, _)| *i == slot) {
-                    return Err(format!("duplicate assignment to {col}"));
+                    return Err(format!("duplicate assignment to {col}").into());
                 }
                 let mut expr = expr.unwrap_or_else(|| Expr::Literal(self.defaults[slot].clone()));
                 bind(&mut expr)?;
@@ -164,8 +165,18 @@ impl StoredTable {
             .enumerate()
             .map(|(i, row)| updates.get(&i).unwrap_or(row))
             .chain(&inserts);
+        let is_local = |i| {
+            i >= stored.len()
+                || updates.contains_key(&i)
+                || local.as_ref().is_some_and(|keys| keys.contains(self, i))
+        };
         for key in &self.constraints {
-            key.check(result.clone())?;
+            key.check(
+                &self.display_name,
+                &self.column_names,
+                result.clone(),
+                super::Check::Update(&is_local),
+            )?;
         }
         if !projection.exprs.is_empty() {
             for row in updates.values().chain(&inserts) {
@@ -173,6 +184,15 @@ impl StoredTable {
             }
         }
         projection.set_count(updates.len() + inserts.len())?;
+        if let Some(local) = local
+            && assignments
+                .iter()
+                .any(|(slot, _)| self.constraints.iter().any(|key| key.indexes(*slot)))
+        {
+            local
+                .updated
+                .extend(updates.keys().map(|&i| self.versions()[i].0));
+        }
         Ok(PreparedInsert {
             rows: inserts,
             updates,

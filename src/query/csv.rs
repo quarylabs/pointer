@@ -104,7 +104,7 @@ impl Parser {
                     }
                     self.expect(Token::RBrace)?;
                 }
-                _ => return Err(format!("unsupported CSV option {key}")),
+                _ => return Err(format!("unsupported CSV option {key}").into()),
             }
         }
         self.expect(Token::RParen)?;

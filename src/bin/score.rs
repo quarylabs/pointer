@@ -1,7 +1,9 @@
 //! Run each file in a fresh, resource-limited copy of this executable.
+#[path = "score/constraint.rs"]
+mod constraint;
 #[path = "score/fixtures.rs"]
 mod fixtures;
-use pointer::{Output, Session, Value};
+use pointer::{Error, Output, Session, Value};
 use std::{
     collections::HashMap,
     env, fs, io,
@@ -263,6 +265,15 @@ impl Connections {
     }
 }
 
+fn verified_error(error: &Error, expected: &str) -> bool {
+    match error {
+        Error::Constraint(v) => constraint::verified(v, expected),
+        Error::Overflow => expected == "integer overflow",
+        Error::InvalidNumericText => expected == "invalid numeric cast",
+        _ => false,
+    }
+}
+
 fn record(
     connections: &mut Connections,
     header: &[&str],
@@ -288,9 +299,12 @@ fn record(
         ["statement", "ok"] if expected.is_none() => db.execute_one(&sql).map(|_| ()),
         ["statement", "error"] => {
             // Only accept explicitly checked execution errors, never parse/feature failures.
-            let err = db.execute_one(&sql).err().ok_or("expected error")?;
-            if matches!(err.as_str(), "integer overflow" | "invalid numeric cast")
-                && expected == Some(&[err.as_str()][..])
+            let err = db
+                .execute_one_detailed(&sql)
+                .err()
+                .ok_or("expected error")?;
+            if let Some([wanted]) = expected
+                && verified_error(&err, wanted)
             {
                 Ok(())
             } else {

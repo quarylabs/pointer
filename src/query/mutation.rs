@@ -1,6 +1,7 @@
 mod conflict;
-use super::constraint::{Constraint, Definition};
+use super::constraint::{Check, Constraint, Definition, InsertFailure};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
+use crate::{Error, Violation};
 pub(crate) use conflict::ConflictClause;
 
 use std::sync::{Arc, OnceLock};
@@ -112,6 +113,35 @@ impl Projection {
                 .collect::<Result<_>>()?,
         );
         Ok(())
+    }
+}
+
+// Inserts allocate increasing row IDs. Index-changing updates also move
+// their keys to transaction-local storage, even for a same-value assignment.
+#[derive(Clone, Default)]
+pub(crate) struct LocalKeys {
+    first_insert: u64,
+    updated: std::collections::HashSet<u64>,
+}
+
+impl LocalKeys {
+    pub(super) fn new(table: &StoredTable) -> Self {
+        Self {
+            first_insert: table.next_id,
+            updated: Default::default(),
+        }
+    }
+
+    fn contains(&self, table: &StoredTable, index: usize) -> bool {
+        let id = table
+            .versions
+            .get()
+            .map_or(index as u64, |rows| rows[index].0);
+        self.contains_id(id)
+    }
+
+    fn contains_id(&self, id: u64) -> bool {
+        id >= self.first_insert || self.updated.contains(&id)
     }
 }
 
@@ -340,7 +370,12 @@ impl StoredTable {
         self.append(rows)?;
         // This is still the staged catalog: disjoint edits can collide on a key.
         for key in &self.constraints {
-            key.check(self.table.data.rows.iter())?;
+            key.check(
+                &self.display_name,
+                &self.column_names,
+                self.table.data.rows.iter(),
+                Check::Commit,
+            )?;
         }
         Ok(())
     }
@@ -370,7 +405,12 @@ impl StoredTable {
             return Err("multiple primary keys".into());
         }
         let key = def.bind(&self.table.data.names)?;
-        key.check(self.table.data.rows.iter())?;
+        key.check(
+            &self.display_name,
+            &self.column_names,
+            self.table.data.rows.iter(),
+            Check::Build,
+        )?;
         self.constraints.push(key);
         Ok(())
     }
@@ -381,7 +421,14 @@ impl StoredTable {
             .names
             .iter()
             .position(|n| n == column)
-            .ok_or_else(|| format!("unknown column {column}"))
+            .ok_or_else(|| format!("unknown column {column}").into())
+    }
+
+    pub(super) fn not_null(&self, slot: usize) -> Error {
+        Error::Constraint(Violation::NotNull {
+            table: self.display_name.clone(),
+            column: self.column_names[slot].clone(),
+        })
     }
 
     pub(super) fn can_buffer_append(&self) -> bool {
@@ -396,6 +443,7 @@ impl StoredTable {
         mut data: Output,
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
+        stream: (&[usize], Option<&mut LocalKeys>),
     ) -> Result<PreparedInsert> {
         if let Some(columns) = columns {
             if columns.len() != data.names.len() {
@@ -405,7 +453,7 @@ impl StoredTable {
             for column in columns {
                 let slot = self.slot(&column)?;
                 if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}"));
+                    return Err(format!("duplicate column {column}").into());
                 }
                 slots.push(slot);
             }
@@ -419,20 +467,23 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
+        let (ends, local) = stream;
         if let Some(clause) = conflict {
             if !clause.ignore_all_keys() {
                 let projection = Projection::bind(self, name, returning)?;
-                return self.upsert(name, *clause, data.rows, projection);
+                return self.upsert(name, *clause, data.rows, projection, local);
             }
-            super::constraint::skip_conflicts(
-                &self.constraints,
-                &self.table.data.rows,
-                &mut data.rows,
-            )?;
+            super::constraint::skip_conflicts(self, &mut data.rows)?;
         } else {
+            let mut failure = InsertFailure::default();
+            let is_local = |i| {
+                i >= self.table.data.rows.len()
+                    || local.as_ref().is_some_and(|keys| keys.contains(self, i))
+            };
             for key in &self.constraints {
-                key.check_insert(&self.table.data.rows, &data.rows)?;
+                key.check_insert(self, &data.rows, ends, &is_local, &mut failure)?;
             }
+            failure.finish()?;
         }
         let mut projection = Projection::bind(self, name, returning)?;
         if !projection.exprs.is_empty() {
@@ -491,7 +542,7 @@ impl StoredTable {
                     if matches!(value, Value::Null)
                         && self.constraints.iter().any(|key| key.requires_value(*slot))
                     {
-                        return Err("Constraint Error: NOT NULL constraint failed".into());
+                        return Err(self.not_null(*slot));
                     }
                     values.push(value);
                 }
@@ -537,7 +588,7 @@ impl StoredTable {
                 for (col, mut expr) in assignments {
                     let slot = self.slot(&col)?;
                     if updates.iter().any(|(i, _)| *i == slot) {
-                        return Err(format!("duplicate assignment to {col}"));
+                        return Err(format!("duplicate assignment to {col}").into());
                     }
                     expr.bind(&bindings, &self.table.types)?;
                     updates.push((slot, expr));
@@ -673,20 +724,28 @@ impl Catalog {
     pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
+            if let Some(local) = &mut self.local_keys {
+                local.remove(&name);
+            }
             if self.tables.remove(&name).is_none() && !if_exists {
-                return Err(missing());
+                return Err(missing().into());
             }
             return Ok(Output::default());
         }
         if let Mutation::RenameTable(display_name) = change {
             let new = display_name.to_ascii_lowercase();
             if new != name && self.tables.contains_key(&new) {
-                return Err(format!("table {new} already exists"));
+                return Err(format!("table {new} already exists").into());
             }
             let mut table = self.tables.remove(&name).ok_or_else(missing)?;
             let stored = Arc::make_mut(&mut table);
             stored.display_name = display_name;
             stored.schema = Arc::new(());
+            if let Some(local) = &mut self.local_keys
+                && let Some(keys) = local.remove(&name)
+            {
+                local.insert(new.clone(), keys);
+            }
             self.tables.insert(new, table);
             return Ok(Output::default());
         }
@@ -702,13 +761,15 @@ impl Catalog {
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
-        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
-            // Edit validation rolls back row changes. Restore the storage layout too.
-            if batch.is_some() {
-                stored.table.data.rows.truncate(base_len);
-                stored.batch = batch;
-            }
-        })
+        Self::mutate_rows(stored, name, change, source, self.local_keys.as_mut()).inspect_err(
+            |_| {
+                // Edit validation rolls back row changes. Restore the storage layout too.
+                if batch.is_some() {
+                    stored.table.data.rows.truncate(base_len);
+                    stored.batch = batch;
+                }
+            },
+        )
     }
 
     fn mutate_rows(
@@ -716,6 +777,7 @@ impl Catalog {
         name: String,
         change: Mutation,
         source: Option<super::Input<'_>>,
+        local_keys: Option<&mut std::collections::HashMap<String, LocalKeys>>,
     ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
@@ -751,7 +813,7 @@ impl Catalog {
                 for (col, mut expr) in assignments {
                     let slot = stored.slot(&col)?;
                     if updates.iter().any(|(i, _)| *i == slot) {
-                        return Err(format!("duplicate assignment to {col}"));
+                        return Err(format!("duplicate assignment to {col}").into());
                     }
                     expr.bind(&bindings, &columns)?;
                     updates.push((slot, expr));
@@ -788,12 +850,24 @@ impl Catalog {
                         }
                     }
                 };
+                let local = local_keys.as_ref().and_then(|tables| tables.get(&name));
+                let is_local = |i: usize| {
+                    indices.binary_search(&i).is_ok()
+                        || local.is_some_and(|keys| {
+                            keys.contains_id(stored.versions.get().unwrap()[i].0)
+                        })
+                };
                 swap(rows, &mut values);
                 for key in &stored.constraints {
                     if !updates.iter().any(|(slot, _)| key.includes(*slot)) {
                         continue;
                     }
-                    if let Err(err) = key.check(rows.iter()) {
+                    if let Err(err) = key.check(
+                        &stored.display_name,
+                        &stored.column_names,
+                        rows.iter(),
+                        Check::Update(&is_local),
+                    ) {
                         swap(rows, &mut values);
                         return Err(err);
                     }
@@ -806,6 +880,15 @@ impl Catalog {
                         }
                     }
                 }
+                if let Some(local) = local_keys
+                    && updates
+                        .iter()
+                        .any(|(i, _)| stored.constraints.iter().any(|key| key.indexes(*i)))
+                {
+                    let keys = local.entry(name).or_insert_with(|| LocalKeys::new(stored));
+                    keys.updated
+                        .extend(indices.iter().map(|&i| stored.versions()[i].0));
+                }
                 for index in indices {
                     stored.versions.get_mut().unwrap()[index].1 += 1;
                 }
@@ -816,7 +899,7 @@ impl Catalog {
                 let new = display_name.to_ascii_lowercase();
                 let i = stored.slot(&old)?;
                 if new != old && stored.table.data.names.contains(&new) {
-                    return Err(format!("duplicate column {new}"));
+                    return Err(format!("duplicate column {new}").into());
                 }
                 stored.column_names[i] = display_name;
                 stored.table.data.names[i] = new;
@@ -833,7 +916,7 @@ impl Catalog {
                     if if_missing {
                         return Ok(Output::default());
                     }
-                    return Err(format!("duplicate column {column}"));
+                    return Err(format!("duplicate column {column}").into());
                 }
                 let (default, sql) = default_value(default, ty)?;
                 let value = default.clone().cast(ty)?;
@@ -888,7 +971,10 @@ impl Catalog {
                 if stored.constraints.iter().any(|key| key.requires_value(i))
                     && values.contains(&Value::Null)
                 {
-                    return Err("Constraint Error: NOT NULL constraint failed".into());
+                    return Err(Error::Constraint(Violation::NotNull {
+                        table: stored.display_name.clone(),
+                        column: stored.column_names[i].clone(),
+                    }));
                 }
                 for (row, value) in rows.iter_mut().zip(values) {
                     row[i] = value;

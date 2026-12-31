@@ -1,4 +1,5 @@
 mod conditional;
+mod error;
 use conditional::Case;
 mod like;
 mod prepared;
@@ -9,6 +10,7 @@ mod threads;
 mod transaction;
 mod value;
 mod variables;
+mod violation;
 use query::{StoredTable, membership};
 use sqlparser::{
     dialect::DuckDbDialect,
@@ -22,7 +24,9 @@ use transaction::{Command, Transaction};
 use value::Type;
 pub use value::Value;
 
-type Result<T> = std::result::Result<T, String>;
+pub use error::Error;
+pub use violation::{Conflict, KeyKind, Violation};
+type Result<T> = std::result::Result<T, Error>;
 pub type Row = Vec<Value>;
 
 #[derive(Debug, Clone, Default)]
@@ -64,6 +68,8 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    // Present only in a transaction's private working copy, never published.
+    local_keys: Option<HashMap<String, query::LocalKeys>>,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
@@ -114,7 +120,7 @@ impl Parser {
         if self.eat(t.clone()) {
             Ok(())
         } else {
-            Err(format!("expected {t}, got {}", self.peek()))
+            Err(format!("expected {t}, got {}", self.peek()).into())
         }
     }
     fn ty(&mut self) -> Result<Type> {
@@ -254,7 +260,7 @@ impl Parser {
                         Expr::Column(None, name)
                     }
                 }
-                t => return Err(format!("unsupported expression {t:?}")),
+                t => return Err(format!("unsupported expression {t:?}").into()),
             }
         };
         let mut chain = 0;
@@ -365,13 +371,13 @@ impl Binding {
             .filter_map(|(i, b)| b.resolve(qualifier).map(|slot| (i, slot)));
         let found = matches.next();
         if matches.next().is_some() {
-            return Err(format!("ambiguous column {name}"));
+            return Err(format!("ambiguous column {name}").into());
         }
         Ok(found)
     }
 
     fn using_key(names: &[Self], name: &str) -> Result<(usize, usize)> {
-        Self::lookup(names, &None, name)?.ok_or_else(|| format!("unknown column {name}"))
+        Self::lookup(names, &None, name)?.ok_or_else(|| format!("unknown column {name}").into())
     }
 
     fn resolve(&self, qualifier: &Option<String>) -> Option<usize> {
@@ -593,15 +599,15 @@ impl Expr {
                         .next()
                         .ok_or_else(|| format!("unknown column {name}"))?;
                     if matches.next().is_some() {
-                        return Err(format!("ambiguous alias {name}"));
+                        return Err(format!("ambiguous alias {name}").into());
                     }
                     if alias.volatile {
-                        return Err(format!("alias {name} has side effects"));
+                        return Err(format!("alias {name} has side effects").into());
                     }
                     alias.used = true;
                     input_width + alias.slot
                 } else {
-                    return Err(format!("unknown column {name}"));
+                    return Err(format!("unknown column {name}").into());
                 };
                 *self = Self::Slot(offset + slot);
             }
@@ -853,7 +859,7 @@ impl Expr {
                 }
             }
             Self::Slot(i) => Ok(row[*i].clone()),
-            Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::Column(_, name) => Err(format!("unbound column {name}").into()),
             Self::In(p) => p.eval(row, false),
             Self::Scalar(cell) => Ok(cell
                 .lock()
@@ -934,14 +940,18 @@ fn and(left: Value, right: Value) -> Result<Value> {
 }
 impl Session {
     /// Execute a semicolon-separated batch against this in-memory catalog.
-    pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
-        self.commands(sql)?
-            .into_iter()
-            .map(|s| self.run(s))
-            .collect()
+    pub fn execute(&mut self, sql: &str) -> std::result::Result<Vec<Output>, String> {
+        self.commands(sql)
+            .and_then(|stmts| stmts.into_iter().map(|s| self.run(s)).collect())
+            .map_err(Error::message)
     }
     /// Enforce the one-statement contract before evaluating a test record.
-    pub fn execute_one(&mut self, sql: &str) -> Result<Output> {
+    pub fn execute_one(&mut self, sql: &str) -> std::result::Result<Output, String> {
+        self.execute_one_detailed(sql).map_err(Error::message)
+    }
+
+    /// Like execute_one, retaining the origin of execution errors.
+    pub fn execute_one_detailed(&mut self, sql: &str) -> Result<Output> {
         let mut statements = self.commands(sql)?;
         if statements.len() != 1 {
             return Err("expected exactly one statement".into());
