@@ -1,11 +1,13 @@
 use super::{
     Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
 };
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
+// Recursive members reuse the parsed expressions but refresh their inputs each iteration.
+type Column = Arc<Mutex<Option<(Type, Vec<Value>)>>>;
 
-pub(crate) type Subquery = Arc<OnceLock<Prepared>>;
+pub(crate) type Subquery = Arc<Mutex<Option<Prepared>>>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -13,14 +15,16 @@ enum Kind {
     Scalar,
 }
 
+#[derive(Clone)]
 enum Target {
     Membership(Column),
-    Subquery(Subquery, Kind),
+    Subquery(Subquery, Kind, Arc<AtomicUsize>),
 }
 
 // Materialize sources once against the enclosing statement snapshot.
+#[derive(Clone)]
 pub(crate) struct Input {
-    query: Query,
+    pub(super) query: Query,
     target: Target,
     pub(super) projected: Option<usize>,
     pub(crate) unused: bool,
@@ -37,32 +41,55 @@ struct ProjectionScope<'a> {
 }
 
 impl ProjectionScope<'_> {
+    fn inferred_type(&self, expr: &Expr) -> Option<crate::InferredType> {
+        use crate::InferredType;
+        match expr {
+            Expr::Literal(Value::Int(n)) => Some(InferredType::Literal(*n)),
+            _ => self.projection_type(expr).map(InferredType::Typed),
+        }
+    }
+
     // Only infer types that are independent of source columns before binding.
     fn projection_type(&self, expr: &Expr) -> Option<Type> {
         use super::{Item, Term};
         match expr {
             Expr::Literal(v) => Some(v.ty()),
             Expr::Cast(_, ty) => Some(*ty),
-            Expr::Neg(x) if x.literal_expression() => x
-                .eval(&[])
-                .ok()
-                .as_ref()
-                .and_then(Expr::widened_negation)
-                .or_else(|| self.projection_type(x)),
-            Expr::Abs(x) | Expr::Neg(x) => self.projection_type(x),
-            Expr::Case(case) => case.results().try_fold(Type::Null, |ty, result| {
-                Some(ty.common(self.projection_type(result)?))
-            }),
-            Expr::Binary(l, op, r) => Some(Expr::binary_type(
-                self.projection_type(l)?,
-                op,
-                self.projection_type(r)?,
-            )),
+            Expr::Neg(x) if x.literal_expression() => {
+                // Evaluation before binding still uses INT for fitting literals.
+                let ty = self.projection_type(x)?;
+                let wider = x
+                    .eval(&[])
+                    .ok()
+                    .and_then(|value| value.cast(ty).ok())
+                    .as_ref()
+                    .and_then(Expr::widened_negation);
+                Some(wider.unwrap_or(ty))
+            }
+            Expr::Abs(x) | Expr::Neg(x) | Expr::NullIf(x, _) => self.projection_type(x),
+            Expr::Case(case) => {
+                let mut results = case.results();
+                let first = self.inferred_type(results.next()?)?;
+                results
+                    .try_fold(first, |ty, result| {
+                        Some(ty.combine(self.inferred_type(result)?))
+                    })
+                    .map(crate::InferredType::resolve)
+            }
+            Expr::Binary(l, op, r) => {
+                let (left, right) = (self.inferred_type(l)?, self.inferred_type(r)?);
+                let ty = Expr::binary_type(left.resolve(), op, right.resolve());
+                Some(if ty.integer() {
+                    left.combine(right).resolve()
+                } else {
+                    ty
+                })
+            }
             Expr::Subquery(cell) => {
                 let nested = self
                     .inputs
                     .iter()
-                    .find(|i| matches!(&i.target, Target::Subquery(c, Kind::Scalar) if Arc::ptr_eq(c, cell)))?;
+                    .find(|i| matches!(&i.target, Target::Subquery(c, Kind::Scalar, _) if Arc::ptr_eq(c, cell)))?;
                 let [Term::Select { items, .. }] = nested.query.terms.as_slice() else {
                     return None;
                 };
@@ -90,7 +117,7 @@ impl Fallback {
                 true
             }
             Expr::Subquery(cell) => scope.inputs.iter().any(|input| {
-                matches!(&input.target, Target::Subquery(c, Kind::Scalar) if Arc::ptr_eq(c, cell))
+                matches!(&input.target, Target::Subquery(c, Kind::Scalar, _) if Arc::ptr_eq(c, cell))
                     && input.inline_projection().is_some()
                     && scope
                         .projection_type(expr)
@@ -115,7 +142,7 @@ impl Fallback {
 
 impl Input {
     pub(super) fn is_scalar(&self) -> bool {
-        matches!(self.target, Target::Subquery(_, Kind::Scalar))
+        matches!(self.target, Target::Subquery(_, Kind::Scalar, _))
     }
 
     pub(super) fn is_membership(&self) -> bool {
@@ -134,7 +161,7 @@ impl Input {
             },
             Expr::Subquery(cell) => inputs
                 .iter()
-                .find(|i| matches!(&i.target, Target::Subquery(c, Kind::Scalar) if Arc::ptr_eq(c, cell)))?
+                .find(|i| matches!(&i.target, Target::Subquery(c, Kind::Scalar, _) if Arc::ptr_eq(c, cell)))?
                 .inline_projection()?
                 .constant_filter(),
             _ => expr.constant_filter(),
@@ -216,12 +243,16 @@ impl Input {
             Some(Expr::Neg(x)) if x.literal_expression() => (),
             _ => return,
         }
-        let Some(ty) = (ProjectionScope { inputs }).projection_type(arg) else {
+        let scope = ProjectionScope { inputs };
+        let Some(ty) = scope.projection_type(arg) else {
             return;
         };
         // Widening keeps the argument live. A lone leading integer literal
         // can instead adopt its width.
-        let fits = |x: &Expr| x.literal_expression() && ty.common(x.ty(&[])) == ty;
+        let fits = |x: &Expr| {
+            x.literal_expression()
+                && ty.common(scope.projection_type(x).unwrap_or_else(|| x.ty(&[]))) == ty
+        };
         let inline = match &args[..index] {
             [Expr::Literal(v)] if ty.integer() && v.integer().is_some() => {
                 v.clone().cast(ty).is_ok()
@@ -282,33 +313,39 @@ impl Input {
         Ok(())
     }
 
-    pub(super) fn prepare(self, catalog: &Catalog, allow_scalar: bool) -> Result<()> {
+    pub(super) fn prepare(
+        self,
+        scope: &Catalog,
+        catalog: &Catalog,
+        allow_scalar: bool,
+    ) -> Result<()> {
         let column = match self.target {
-            Target::Subquery(cell, kind) => {
-                return cell
-                    .set(Prepared::new(
-                        catalog,
-                        self.query,
-                        kind,
-                        allow_scalar,
-                        self.unused,
-                    )?)
-                    .map_err(|_| "repeated subquery input".into());
+            Target::Subquery(cell, kind, remaining) => {
+                let prepared = Prepared::new(
+                    scope,
+                    catalog,
+                    self.query,
+                    kind,
+                    allow_scalar,
+                    self.unused,
+                    remaining,
+                )?;
+                *cell.lock().unwrap() = Some(prepared);
+                return Ok(());
             }
             Target::Membership(column) => column,
         };
         let table = if self.unused {
-            catalog.query_for_destination(self.query, Destination::exists(), None)?
+            scope.scoped_query(self.query, catalog, Destination::exists(), None)?
         } else {
-            catalog.query(self.query)?
+            scope.scoped_query(self.query, catalog, Destination::Read, None)?
         };
         let [ty] = table.types.as_slice() else {
             return Err("IN query must return one column".into());
         };
         let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
-        column
-            .set((*ty, data))
-            .map_err(|_| "repeated IN input".into())
+        *column.lock().unwrap() = Some((*ty, data));
+        Ok(())
     }
 }
 
@@ -335,7 +372,7 @@ impl Parser {
         while tokens.get(first) == Some(&Token::LParen) {
             first += 1;
         }
-        if !["select", "from", "values"]
+        if !["select", "from", "values", "with"]
             .iter()
             .any(|k| self.at_keyword(first, k))
         {
@@ -384,7 +421,11 @@ impl Parser {
         let kind = if exists { Kind::Exists } else { Kind::Scalar };
         self.inputs.push(Input {
             query,
-            target: Target::Subquery(cell.clone(), kind),
+            target: Target::Subquery(
+                cell.clone(),
+                kind,
+                Arc::new(AtomicUsize::new(super::MAX_PRODUCT_ROWS)),
+            ),
             projected: None,
             unused: false,
             fallback: None,
@@ -446,6 +487,14 @@ pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
         && (left.integer() || matches!(left, Float | Double | Bool))
     {
         return left;
+    }
+    if left.integer()
+        && let Expr::Literal(Value::Int(n)) = expr
+    {
+        use crate::InferredType;
+        return InferredType::Typed(left)
+            .combine(InferredType::Literal(*n))
+            .resolve();
     }
     typed_input(left, expr.ty(&[]))
 }
@@ -526,12 +575,12 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
-        self.probe.slots_match(allowed)
+    pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.probe.all_nodes(check)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.slots_match(allowed))
+                    xs.iter().all(|x| x.all_nodes(check))
                 }
             }
     }
@@ -545,18 +594,18 @@ impl Predicate {
         let mut ty = self.probe.ty(columns);
         match &mut self.candidates {
             Candidates::Query(column) => {
-                let (other, values) = column.get().ok_or("unresolved IN query")?;
+                let (other, values) = column.lock().unwrap().take().ok_or("unresolved IN query")?;
                 if ty != Type::Null
-                    && *other != Type::Null
-                    && (ty == Type::Text) != (*other == Type::Text)
+                    && other != Type::Null
+                    && (ty == Type::Text) != (other == Type::Text)
                     && !matches!(self.probe, Expr::Literal(Value::Text(_)))
                 {
                     return Err("IN subquery requires an explicit cast".into());
                 }
-                ty = comparison_type(ty, *other)?;
+                ty = comparison_type(ty, other)?;
                 let mut keys = HashSet::new();
                 for value in values {
-                    keys.insert(GroupKey::new(&coerce(value.clone(), ty)?));
+                    keys.insert(GroupKey::new(&coerce(value, ty)?));
                 }
                 self.candidates = Candidates::Bound(keys);
             }
@@ -646,6 +695,7 @@ const TOO_MANY: &str = "More than one row returned by a subquery used as an expr
 // Keep its inputs intact until all their widths can be resolved together.
 pub(crate) struct Pending {
     allow_scalar: bool,
+    source: Catalog,
     catalog: Catalog,
     inputs: Vec<Input>,
     error: Option<String>,
@@ -666,13 +716,14 @@ fn check_fallbacks(inputs: &[Input], names: &[crate::Binding]) -> Result<()> {
 fn resolve_inputs(
     allow_scalar: bool,
     inputs: &mut Vec<Input>,
+    source: &Catalog,
     catalog: &Catalog,
     names: &[crate::Binding],
     types: &[Type],
 ) -> Result<()> {
     for mut input in inputs.drain(..) {
         input.resolve_fallback(names, types)?;
-        input.prepare(catalog, allow_scalar)?;
+        input.prepare(source, catalog, allow_scalar)?;
     }
     Ok(())
 }
@@ -683,43 +734,59 @@ pub(crate) enum Prepared {
         names: Vec<crate::Binding>,
         columns: Vec<Type>,
         probe: Probe,
-        pending: Option<Box<Mutex<Pending>>>,
+        pending: Option<Box<Pending>>,
     },
 }
 
 #[derive(Clone)]
 pub(crate) struct Probe {
     rows: Arc<Vec<crate::Row>>,
+    remaining: Option<Arc<AtomicUsize>>,
     width: usize,
     filter: Option<Expr>,
     projection: Vec<Expr>,
     limit: usize,
     scalar_type: Option<Type>,
+    skip_projection: bool,
 }
 
 impl Prepared {
     fn new(
+        source: &Catalog,
         catalog: &Catalog,
         mut query: Query,
         kind: Kind,
         allow_scalar: bool,
         unused: bool,
+        remaining: Arc<AtomicUsize>,
     ) -> Result<Self> {
         use super::{Item, Term};
         let mut outer_limit = usize::MAX;
-        while query.order.is_empty()
-            && (query.limit.is_none() || (allow_scalar && kind == Kind::Scalar))
-            && query.offset.is_none()
-            && let [Term::Grouped(inner)] = query.terms.as_mut_slice()
-        {
-            for input in query.inputs {
-                input.prepare(catalog, allow_scalar)?;
+        let mut scope = std::borrow::Cow::Borrowed(source);
+        loop {
+            if !scope.schema_only && (outer_limit == 0 || query.guaranteed_empty()) {
+                scope.to_mut().schema_only = true;
             }
-            if let Some(limit) = query.limit {
-                outer_limit = outer_limit.min(limit.count(usize::MAX, catalog.schema_only)?);
+            if !query.ctes.is_empty() {
+                scope = std::borrow::Cow::Owned(scope.with_scope(&mut query, catalog)?);
             }
-            query = std::mem::take(inner.as_mut());
+            if query.order.is_empty()
+                && (query.limit.is_none() || (allow_scalar && kind == Kind::Scalar))
+                && query.offset.is_none()
+                && let [Term::Grouped(inner)] = query.terms.as_mut_slice()
+            {
+                for input in query.inputs.into_vec() {
+                    input.prepare(&scope, catalog, allow_scalar)?;
+                }
+                if let Some(limit) = query.limit {
+                    outer_limit = outer_limit.min(limit.count(usize::MAX, scope.schema_only)?);
+                }
+                query = std::mem::take(inner.as_mut());
+            } else {
+                break;
+            }
         }
+        let source = scope.as_ref();
         // Keep the full executor for shapes where grouping or set operations
         // can change cardinality, or ORDER BY needs output-name resolution.
         let plain_select = match query.terms.as_slice() {
@@ -742,17 +809,12 @@ impl Prepared {
             },
             _ => false,
         };
-        if !catalog.schema_only && (outer_limit == 0 || query.guaranteed_empty()) {
-            let mut scope = catalog.clone();
-            scope.schema_only = true;
-            return Self::new(&scope, query, kind, allow_scalar, unused);
-        }
         let skip_projection = unused || kind == Kind::Exists;
         if !plain_select || !query.order.is_empty() || query.offset.is_some() {
             let mut table = if skip_projection {
-                catalog.query_for_destination(query, Destination::exists(), None)?
+                source.scoped_query(query, catalog, Destination::exists(), None)?
             } else {
-                catalog.query(query)?
+                source.scoped_query(query, catalog, Destination::Read, None)?
             };
             table.data.rows.truncate(outer_limit);
             if kind == Kind::Exists {
@@ -776,12 +838,12 @@ impl Prepared {
             return Self::scalar(*ty, value);
         }
         let mut deferred = vec![];
-        for mut input in query.inputs {
+        for mut input in query.inputs.into_vec() {
             input.unused |= skip_projection && input.projected.is_some();
             if input.fallback_scope().is_some() {
                 deferred.push(input);
             } else {
-                input.prepare(catalog, allow_scalar)?;
+                input.prepare(source, catalog, allow_scalar)?;
             }
         }
         let Some(Term::Select {
@@ -794,6 +856,8 @@ impl Prepared {
             unreachable!()
         };
         super::validate_star_sources(&items, &sources)?;
+        // A scalar SELECT without FROM evaluates directly on the target row.
+        let remaining = (kind == Kind::Exists || !sources.is_empty()).then_some(remaining);
         let super::Input {
             names,
             columns,
@@ -805,14 +869,15 @@ impl Prepared {
                 .as_ref()
                 .is_none_or(|x| x.constant_filter().is_some())
         {
-            catalog.scan(
+            source.scan(
+                catalog,
                 sources.pop().unwrap().first,
                 &mut None,
                 Destination::exists(),
                 vec![],
             )?
         } else {
-            catalog.scan_sources(sources)?
+            source.scan_sources(sources, catalog)?
         };
         let mut projection = vec![];
         for item in items {
@@ -830,27 +895,36 @@ impl Prepared {
         let width = columns.len();
         let mut probe = Probe {
             rows: Arc::default(),
+            remaining,
             width,
             filter,
             projection,
+            skip_projection,
             scalar_type: (kind == Kind::Scalar).then_some(Type::Null),
             limit: query
                 .limit
-                .map(|n| n.count(usize::MAX, catalog.schema_only))
+                .map(|n| n.count(usize::MAX, source.schema_only))
                 .transpose()?
                 .unwrap_or(usize::MAX)
-                .min(if catalog.schema_only { 0 } else { outer_limit }),
+                .min(if source.schema_only { 0 } else { outer_limit }),
         };
         // Release a self-contained scan before materializing sibling inputs.
         // A failed local bind is retried with the enclosing scope at bind time.
         let skip_scan = probe.limit == 0;
         if check_fallbacks(&deferred, &names).is_ok() {
-            resolve_inputs(allow_scalar, &mut deferred, catalog, &names, &columns)?;
+            resolve_inputs(
+                allow_scalar,
+                &mut deferred,
+                source,
+                catalog,
+                &names,
+                &columns,
+            )?;
         }
         if deferred.is_empty()
             && let Ok(local) = probe.bound(&names, &columns)
         {
-            return local.materialize(if skip_scan { &[] } else { &rows }, skip_projection);
+            return local.materialize(if skip_scan { &[] } else { &rows });
         }
         // A discarded scalar may reference the outer row only in its
         // projection. Its independent predicate still runs on the local scan.
@@ -871,12 +945,13 @@ impl Prepared {
             columns,
             probe,
             pending: (!deferred.is_empty()).then(|| {
-                Box::new(Mutex::new(Pending {
+                Box::new(Pending {
                     allow_scalar,
+                    source: source.clone(),
                     catalog: catalog.clone(),
                     inputs: deferred,
                     error: None,
-                }))
+                })
             }),
         })
     }
@@ -892,7 +967,7 @@ impl Prepared {
     }
 
     pub(crate) fn bind(
-        &self,
+        &mut self,
         outer: &[crate::Binding],
         types: &[Type],
         offset: usize,
@@ -928,16 +1003,17 @@ impl Prepared {
         let mut columns = columns.clone();
         columns.extend_from_slice(types);
         if let Some(pending) = pending {
-            let mut pending = pending.lock().map_err(|_| "poisoned subquery inputs")?;
             let Pending {
                 allow_scalar,
+                source,
                 catalog,
                 inputs,
                 error,
-            } = &mut *pending;
+            } = pending.as_mut();
             check_fallbacks(inputs, &scope)?;
             if !inputs.is_empty() {
-                *error = resolve_inputs(*allow_scalar, inputs, catalog, &scope, &columns).err();
+                *error =
+                    resolve_inputs(*allow_scalar, inputs, source, catalog, &scope, &columns).err();
             }
             if let Some(err) = error {
                 return Err(err.clone());
@@ -951,7 +1027,7 @@ impl Probe {
     fn bound(&self, names: &[crate::Binding], columns: &[Type]) -> Result<Self> {
         let mut probe = self.clone();
         for expr in probe.filter.iter_mut().chain(&mut probe.projection) {
-            expr.bind(names, columns)?;
+            expr.bind_scope(names, &mut [], 0, columns.len(), columns)?;
         }
         if probe.scalar_type.is_some() {
             let ty = probe.projection[0].ty(columns);
@@ -963,15 +1039,47 @@ impl Probe {
         Ok(probe)
     }
 
+    pub(crate) fn is_volatile(&self) -> bool {
+        self.filter
+            .iter()
+            .chain(&self.projection)
+            .any(Expr::is_volatile)
+    }
+
+    // Check volatility across the whole probe, but reserve streams only
+    // for expressions that survive binding and projection pruning.
+    pub(crate) fn initialize_random(&self) {
+        if self.limit != 0 {
+            if let Some(filter) = &self.filter {
+                filter.initialize_random();
+            }
+            if !self.skip_projection {
+                self.projection[0].initialize_random();
+            }
+        }
+    }
+
     pub(crate) fn ty(&self) -> Type {
         self.scalar_type.unwrap_or(Type::Bool)
     }
 
-    pub(crate) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
-        self.filter
-            .iter()
-            .chain(&self.projection)
-            .all(|x| x.slots_match(Some(&|i| i < self.width || allowed(i - self.width))))
+    pub(crate) fn slots_match(&self, check: crate::SlotCheck<'_>) -> bool {
+        use crate::SlotUsage;
+        let inner = Some(crate::SlotCheck {
+            accept: &|i| i < self.width || (check.accept)(i - self.width),
+            usage: check.usage,
+        });
+        // Validate all references, but EXISTS never reads its projection.
+        // DuckDB still supplies row-dependent correlations to an empty scan.
+        match check.usage {
+            SlotUsage::LiteralPredicate if self.rows.is_empty() => return true,
+            SlotUsage::Predicate | SlotUsage::LiteralPredicate if self.limit == 0 => return true,
+            _ => {}
+        }
+        let projection_required =
+            self.scalar_type.is_some() || matches!(check.usage, SlotUsage::Bound);
+        (!projection_required || self.projection.iter().all(|x| x.slots_match(inner)))
+            && self.filter.as_ref().is_none_or(|x| x.slots_match(inner))
     }
 
     fn matches(&self, row: &[Value]) -> Result<bool> {
@@ -981,12 +1089,13 @@ impl Probe {
         }
     }
 
-    fn materialize(&self, rows: &[crate::Row], skip_projection: bool) -> Result<Prepared> {
+    fn materialize(&self, rows: &[crate::Row]) -> Result<Prepared> {
+        self.initialize_random();
         let mut count: usize = 0;
         let mut value = Value::Null;
         for row in rows {
             if self.matches(row)? {
-                if !skip_projection {
+                if !self.skip_projection {
                     let projected = self.projection[0].eval(row)?;
                     if count == 0 {
                         value = projected;
@@ -997,7 +1106,7 @@ impl Probe {
         }
         let count = count.min(self.limit);
         if let Some(ty) = self.scalar_type {
-            if !skip_projection && count > 1 {
+            if !self.skip_projection && count > 1 {
                 return Err(TOO_MANY.into());
             }
             Prepared::scalar(ty, if count == 0 { Value::Null } else { value })
@@ -1018,6 +1127,12 @@ impl Probe {
         let mut result = None;
         let mut joined = Vec::new();
         for inner in self.rows.iter() {
+            // Bound actual comparisons across outer rows and clones of this probe.
+            if let Some(remaining) = &self.remaining {
+                remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .map_err(|_| "cross product limit")?;
+            }
             let row = if self.width == 0 {
                 outer
             } else {
@@ -1055,6 +1170,7 @@ fn uncorrelated_exists_releases_scan_before_outer_binding() {
                     relation: Relation::Range(
                         super::RangeKind::Range,
                         vec![Expr::Literal(Value::Int(2))],
+                        None,
                     ),
                     alias: Some("t".into()),
                     columns: vec!["i".into()],
@@ -1069,7 +1185,15 @@ fn uncorrelated_exists_releases_scan_before_outer_binding() {
         ..Query::default()
     };
     assert!(matches!(
-        Prepared::new(&Catalog::default(), query, Kind::Exists, false, false),
+        Prepared::new(
+            &Catalog::default(),
+            &Catalog::default(),
+            query,
+            Kind::Exists,
+            false,
+            false,
+            Arc::default()
+        ),
         Ok(Prepared::Constant(Expr::Literal(Value::Bool(true))))
     ));
 }
