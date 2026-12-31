@@ -731,7 +731,7 @@ impl Input<'_> {
             let mut matched = false;
             let series = lateral
                 .as_ref()
-                .map(|(kind, args)| range_bounds(*kind, args, &left))
+                .map(|(kind, args)| range_bounds(*kind, args.iter().map(|arg| arg.eval(&left))))
                 .transpose()?;
             let count = series.as_ref().map_or(right.rows.len(), |s| s.len);
             remaining = remaining.checked_sub(count).ok_or("cross product limit")?;
@@ -969,14 +969,18 @@ impl RangeKind {
 
 fn range(
     kind: RangeKind,
-    mut args: Vec<Expr>,
+    args: Vec<Expr>,
     threads: &super::threads::Threads,
     append_spare: Option<usize>,
 ) -> Result<Table> {
-    for arg in &mut args {
-        arg.bind(&[], &[])?;
-    }
-    let series = range_bounds(kind, &args, &[])?;
+    // Evaluate each bound before binding the next: setseed can affect later streams.
+    let series = range_bounds(
+        kind,
+        args.into_iter().map(|mut arg| {
+            arg.bind(&[], &[])?;
+            arg.eval(&[])
+        }),
+    )?;
     let len = series.len;
     let mut rows = Vec::new();
     rows.try_reserve_exact(len)
@@ -1020,11 +1024,11 @@ impl Series {
     }
 }
 
-fn range_bounds(kind: RangeKind, args: &[Expr], row: &[Value]) -> Result<Series> {
+fn range_bounds(kind: RangeKind, args: impl Iterator<Item = Result<Value>>) -> Result<Series> {
     let mut bounds = vec![];
     let mut empty = false;
     for arg in args {
-        match arg.eval(row)? {
+        match arg? {
             Value::TinyInt(n) => bounds.push(i128::from(n)),
             Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),
