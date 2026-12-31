@@ -43,6 +43,7 @@ impl Aggregate {
         Self {
             arg,
             kind: super::AggregateKind::Reduce(kind),
+            export: None,
             distinct: false,
         }
     }

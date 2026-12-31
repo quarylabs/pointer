@@ -539,7 +539,7 @@ fn comparison_with(left: Type, right: Type, common: fn(Type, Type) -> Type) -> R
     Ok(ty)
 }
 
-pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
+pub(crate) fn coerce(value: Value, ty: Type) -> Result<Value> {
     match value {
         Value::Bool(b) if ty.integer() || matches!(ty, Type::Float | Type::Double) => {
             Value::Int(i32::from(b)).cast(ty)

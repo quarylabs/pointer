@@ -44,6 +44,7 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
+            Value::State(s) => return Self::new(&s.finalize()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::TinyInt(_)
             | Value::SmallInt(_)
@@ -403,6 +404,7 @@ impl Item {
 }
 
 enum AggregateKind {
+    Combine,
     Reduce(Reduction),
     Count,
     Min,
@@ -412,6 +414,7 @@ enum AggregateKind {
 }
 
 pub(super) struct Aggregate {
+    export: Option<crate::state::StateKind>,
     kind: AggregateKind,
     arg: Expr,
     distinct: bool,
@@ -545,6 +548,8 @@ impl Aggregate {
             return Err("unsupported mixed DISTINCT types".into());
         }
         match &mut self.kind {
+            Combine if matches!(input, Type::State(_)) => Ok(input),
+            Combine => Err("COMBINE_AGGR requires an aggregate state".into()),
             Reduce(kind) => kind.bind_type(input),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
@@ -568,6 +573,7 @@ impl Aggregate {
     ) -> Result<()> {
         use AggregateKind::*;
         match &mut self.kind {
+            Combine => *state = crate::state::State::combine(state.clone(), value)?,
             Reduce(kind) => kind.update(state, value, row, group)?,
             Count => {
                 let Value::BigInt(n) = state else {
@@ -1000,7 +1006,22 @@ impl Parser {
         let Some(mut aggregates) = self.projection.take() else {
             return Ok(None);
         };
-        let slot = self.aggregate(depth)?.map(|agg| {
+        let mut call = self.aggregate(depth)?;
+        if let Some(agg) = &mut call
+            && self.keyword("export_state")
+        {
+            use crate::state::StateKind;
+            if agg.distinct {
+                return Err("EXPORT_STATE is not supported for DISTINCT aggregates".into());
+            }
+            agg.export = Some(match agg.kind {
+                AggregateKind::Product => StateKind::Product,
+                AggregateKind::Reduce(Reduction::BoolAnd) => StateKind::BoolAnd,
+                AggregateKind::Reduce(Reduction::BoolOr) => StateKind::BoolOr,
+                _ => return Err("unsupported EXPORT_STATE aggregate".into()),
+            });
+        }
+        let slot = call.map(|agg| {
             let slot = aggregates.len();
             aggregates.push(agg);
             slot
@@ -1019,6 +1040,8 @@ impl Parser {
             Max
         } else if self.function("sum") {
             Sum
+        } else if self.function("combine_aggr") {
+            Combine
         } else if self.function("product") {
             Product
         } else {
@@ -1035,6 +1058,7 @@ impl Parser {
         };
         self.expect(Token::RParen)?;
         Ok(Some(Aggregate {
+            export: None,
             kind,
             arg,
             distinct,
@@ -1760,12 +1784,17 @@ impl Query {
 
 // Ordinary queries defer floating casts to their destination. Subqueries
 // used by predicates need a common type before sorting or projecting.
-fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
+fn coerce_input_rows(
+    types: &[Type],
+    rows: &mut [super::Row],
+    membership: bool,
+    state_columns: &HashSet<usize>,
+) -> Result<()> {
     for (i, &ty) in types.iter().enumerate() {
         if membership && ty == Type::Mixed {
             return Err("incompatible IN input types".into());
         }
-        if membership || ty.integer() {
+        if membership || ty.integer() || state_columns.contains(&i) {
             for row in rows.iter_mut() {
                 if row[i].ty() != ty {
                     row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
@@ -1979,9 +2008,7 @@ impl Catalog {
                 {
                     return Ok(output);
                 }
-                let data = self
-                    .query_for_destination(q, Destination::Insert, None)?
-                    .data;
+                let data = self.query_for_destination(q, Destination::Insert, None)?;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -2157,6 +2184,7 @@ impl Catalog {
         }
         let mut result = Output::default();
         let mut types: Vec<Type> = vec![];
+        let mut state_columns = HashSet::new();
         let mut branches: Vec<Vec<String>> = vec![];
         let mut grouped_aliases = vec![];
         let union = q.terms.len() > 1;
@@ -2210,7 +2238,7 @@ impl Catalog {
                     }
                     // Resolve VALUES before UNION can widen the branch to VARCHAR.
                     if q.membership {
-                        coerce_input_rows(&types, &mut data.rows, true)?;
+                        coerce_input_rows(&types, &mut data.rows, true, &state_columns)?;
                     }
                     Table { types, data }
                 }
@@ -2276,8 +2304,11 @@ impl Catalog {
             if branches.is_empty() {
                 types = branch_types;
             } else {
-                for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = if q.membership {
+                for (i, (ty, other)) in types.iter_mut().zip(branch_types).enumerate() {
+                    *ty = if matches!((*ty, other), (Type::State(_), _) | (_, Type::State(_))) {
+                        state_columns.insert(i);
+                        crate::state::union_type(*ty, other)?
+                    } else if q.membership {
                         membership::union_type(*ty, other)
                     } else {
                         ty.common(other)
@@ -2294,7 +2325,7 @@ impl Catalog {
         // Parentheses preserve branch aliases for an enclosing ORDER BY.
         branches.extend(grouped_aliases);
         if union || (has_values && !q.membership) {
-            coerce_input_rows(&types, &mut result.rows, q.membership)?;
+            coerce_input_rows(&types, &mut result.rows, q.membership, &state_columns)?;
         }
         if !q.order.is_empty() {
             let compare = order_by(&q.order, &branches, &result.rows, &types)?;
@@ -2716,6 +2747,7 @@ impl Catalog {
                     }
                 }
                 let ty = agg.bind_type(agg.arg.ty(&columns))?;
+                let ty = agg.export.map(Type::State).unwrap_or(ty);
                 let initial = Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
                     Value::BigInt(0)
                 } else {
@@ -3030,7 +3062,8 @@ impl Catalog {
                         continue;
                     }
                 }
-                agg.update(&mut out.rows[index][*i], value, types[*i], row, index)?;
+                let accumulator = agg.export.map(|k| k.result()).unwrap_or(types[*i]);
+                agg.update(&mut out.rows[index][*i], value, accumulator, row, index)?;
             }
             Ok(())
         };
@@ -3039,6 +3072,12 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let Some(kind) = agg.export {
+                for row in &mut out.rows {
+                    row[i] = kind.export(row[i].clone())?;
+                }
+                continue;
+            }
             if let AggregateKind::Reduce(Reduction::WeightedAvg { totals, .. }) = &agg.kind {
                 // Built-in macros always use floating division, even under integer_division.
                 for (row, total) in out.rows.iter_mut().zip(totals) {

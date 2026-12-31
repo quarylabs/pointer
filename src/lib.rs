@@ -5,6 +5,7 @@ mod prepared;
 mod query;
 mod random;
 mod regexp;
+mod state;
 mod threads;
 mod transaction;
 mod value;
@@ -186,6 +187,16 @@ impl Parser {
             let y = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Floor(Box::new(Expr::Binary(Box::new(x), Token::Div, Box::new(y))))
+        } else if self.function("finalize") {
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Finalize(Box::new(x))
+        } else if self.function("combine") {
+            let left = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let right = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Combine(Box::new(left), Box::new(right))
         } else if self.function("random") {
             self.expect(Token::RParen)?;
             Expr::Random(Box::new(random::Stream::new(self.random.clone())))
@@ -373,6 +384,8 @@ enum Expr {
     Literal(Value),
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
+    Finalize(Box<Expr>),
+    Combine(Box<Expr>, Box<Expr>),
     Abs(Box<Expr>),
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
@@ -473,6 +486,7 @@ impl Expr {
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
+            | Self::Finalize(x)
             | Self::Not(x)
             | Self::IsNull(x, _)
             | Self::Neg(x)
@@ -481,6 +495,7 @@ impl Expr {
             Self::In(p) => p.all_nodes(check),
             Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
             Self::Slash(l, _, r)
+            | Self::Combine(l, r)
             | Self::Binary(l, _, r)
             | Self::And(l, r)
             | Self::Or(l, r)
@@ -521,6 +536,20 @@ impl Expr {
             *self = Self::Binary(l, op, r);
         }
         match self {
+            Self::Finalize(x) => {
+                x.bind_scope(names, aliases, map, input_width, columns)?;
+                if !matches!(x.ty(columns), Type::State(_)) {
+                    return Err("FINALIZE requires an aggregate state".into());
+                }
+            }
+            Self::Combine(l, r) => {
+                l.bind_scope(names, aliases, map, input_width, columns)?;
+                r.bind_scope(names, aliases, map, input_width, columns)?;
+                let ty = l.ty(columns);
+                if !matches!(ty, Type::State(_)) || ty != r.ty(columns) {
+                    return Err("COMBINE requires matching aggregate states".into());
+                }
+            }
             Self::SetSeed(_, seed) => {
                 seed.bind_scope(names, aliases, map, input_width, columns)?;
                 let ty = seed.ty(columns);
@@ -659,6 +688,11 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
+            Self::Combine(l, _) => l.ty(columns),
+            Self::Finalize(x) => match x.ty(columns) {
+                Type::State(kind) => kind.result(),
+                _ => Type::Mixed,
+            },
             Self::Floor(x) => x.ty(columns),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
@@ -829,6 +863,12 @@ impl Expr {
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
+            Self::Combine(l, r) => state::State::combine(l.eval(row)?, r.eval(row)?),
+            Self::Finalize(x) => match x.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::State(s) => Ok(s.finalize()),
+                _ => Err("expected aggregate state".into()),
+            },
             Self::Floor(x) => match x.eval(row)? {
                 Value::Float(n) => Ok(Value::Float(n.floor())),
                 Value::Null => Ok(Value::Null),
@@ -895,7 +935,7 @@ impl Session {
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
         self.commands(sql)?
             .into_iter()
-            .map(|s| self.run(s))
+            .map(|s| self.run_client(s))
             .collect()
     }
     /// Enforce the one-statement contract before evaluating a test record.
@@ -904,7 +944,18 @@ impl Session {
         if statements.len() != 1 {
             return Err("expected exactly one statement".into());
         }
-        self.run(statements.remove(0))
+        self.run_client(statements.remove(0))
+    }
+    // Output has no logical type metadata. Expose physical values only at
+    // the client boundary, after storage and internal projections finish.
+    fn run_client(&mut self, command: Command) -> Result<Output> {
+        let mut output = self.run(command)?;
+        for value in output.rows.iter_mut().flatten() {
+            if let Value::State(state) = value {
+                *value = state.finalize();
+            }
+        }
+        Ok(output)
     }
     fn parse(&self, sql: &str) -> Result<Vec<Command>> {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
