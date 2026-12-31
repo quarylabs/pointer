@@ -1405,19 +1405,32 @@ impl Parser {
                 [
                     Term::Select {
                         items,
+                        sources,
                         group: None,
                         qualify: None,
                         ..
                     },
-                ] => items.iter().any(|item| match item {
-                    Item::Star | Item::Window(..) | Item::Aggregate(..) => true,
-                    Item::Expression(Expr::Column(_, column), None) => {
-                        column.eq_ignore_ascii_case(name)
+                ] => {
+                    if items
+                        .iter()
+                        .any(|item| matches!(item, Item::Window(..) | Item::Aggregate(..)))
+                    {
+                        return true;
                     }
-                    _ => item
-                        .alias()
-                        .is_some_and(|alias| alias.eq_ignore_ascii_case(name)),
-                }),
+                    // Joined names may need the merged USING binding after expansion.
+                    if sources.iter().any(|source| !source.joins.is_empty()) {
+                        return false;
+                    }
+                    items.iter().any(|item| match item {
+                        Item::Star => true,
+                        Item::Expression(Expr::Column(_, column), None) => {
+                            column.eq_ignore_ascii_case(name)
+                        }
+                        _ => item
+                            .alias()
+                            .is_some_and(|alias| alias.eq_ignore_ascii_case(name)),
+                    })
+                }
                 _ => true,
             };
             loop {
@@ -2723,7 +2736,16 @@ impl Catalog {
                 let output = match expr {
                     // Qualified stars and generated names are known only after projection binding.
                     Expr::Column(None, name) => {
-                        SortKey::output_slot(std::slice::from_ref(&out.names), name)?
+                        match SortKey::output_slot(std::slice::from_ref(&out.names), name) {
+                            // Qualified projections can repeat a USING key. Its bare
+                            // binding can be a separate coalesced slot on a full join.
+                            Err(_)
+                                if names.iter().any(|b| b.name == *name && b.visible.is_none()) =>
+                            {
+                                None
+                            }
+                            result => result?,
+                        }
                     }
                     // DuckDB reuses the last identical projection, not a new RNG stream.
                     Expr::Random(_) => exprs.iter().rposition(|x| matches!(x, Expr::Random(_))),

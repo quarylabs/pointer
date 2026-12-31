@@ -341,3 +341,26 @@ fn collated_sort_resolves_qualified_star_before_input_names() {
         assert_eq!(rows(&mut db, sql), [["a"], ["Z"]]);
     }
 }
+
+#[test]
+fn repeated_using_keys_sort_by_the_merged_value() {
+    let mut db = Session::default();
+    db.execute(
+        "CREATE TABLE t(label VARCHAR); INSERT INTO t VALUES ('Z'), ('a');
+                CREATE TABLE u(label VARCHAR); INSERT INTO u VALUES ('b')",
+    )
+    .unwrap();
+    for projection in ["t.*, u.*", "t.label, u.label"] {
+        let sql = format!(
+            "SELECT {projection} FROM t FULL JOIN u USING(label) ORDER BY label COLLATE nocase"
+        );
+        assert_eq!(
+            rows(&mut db, &sql),
+            [["a", "NULL"], ["NULL", "b"], ["Z", "NULL"]]
+        );
+    }
+    assert!(
+        db.execute_one("SELECT t.*, u.* FROM t, u ORDER BY label COLLATE nocase")
+            .is_err()
+    );
+}
