@@ -554,6 +554,10 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
 }
 
 impl Predicate {
+    pub(super) fn has_query(&self) -> bool {
+        matches!(self.candidates, Candidates::Query(_))
+    }
+
     pub(super) fn default_sql(&self) -> Result<String> {
         let (items, open, close) = match &self.candidates {
             Candidates::Expressions(xs) => (xs, "(", ")"),
@@ -570,10 +574,6 @@ impl Predicate {
             "({} {op} {open}{args}{close})",
             self.probe.default_sql()?
         ))
-    }
-
-    pub(super) fn has_query(&self) -> bool {
-        matches!(self.candidates, Candidates::Query(_))
     }
 
     pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
