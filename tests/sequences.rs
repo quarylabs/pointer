@@ -767,6 +767,72 @@ fn separate_nextvals_are_projected_by_column_and_sorted_once() {
 }
 
 #[test]
+fn union_branches_keep_separate_sequence_vectors() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let result = s
+        .execute_one("select nextval('s'),nextval('s') from (select 1 union all select 2) t")
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![BigInt(1), BigInt(2)], vec![BigInt(3), BigInt(4)]]
+    );
+    scalar(&mut s, "select currval('s')", 4);
+}
+
+#[test]
+fn window_sequence_limits_distinguish_pushed_and_streaming_pages() {
+    for (n, clause, first, second, rank, current) in [
+        (3, "limit 1", 1, 2, 1, 2),
+        (3, "order by r desc limit 1", 3, 6, 3, 6),
+        (6000, "limit 1 offset 1", 2, 2050, 2, 4096),
+        (6000, "limit (select 1)", 1, 2049, 1, 4096),
+        (6000, "where nextval('s')>0 limit 1", 2049, 2050, 1, 2050),
+        (6000, "qualify nextval('s')>0 limit 1", 2049, 2050, 1, 2050),
+    ] {
+        let mut s = Session::default();
+        s.execute("create sequence s").unwrap();
+        let result = s
+            .execute_one(&format!(
+                "select nextval('s'),nextval('s'),row_number() over() r from range({n}) {clause}"
+            ))
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            [vec![
+                BigInt(first),
+                BigInt(second),
+                pointer::Value::Int(rank)
+            ]],
+            "{clause}"
+        );
+        scalar(&mut s, "select currval('s')", current);
+    }
+}
+
+#[test]
+fn qualify_preserves_vector_boundaries_and_global_ranks() {
+    for window in ["", "order by i"] {
+        let mut s = Session::default();
+        s.execute("create sequence s").unwrap();
+        let result = s
+            .execute_one(&format!(
+                "select nextval('s'),nextval('s'),row_number() over({window}) r
+             from range(6000) t(i) qualify r>2047 limit 2"
+            ))
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            [
+                vec![BigInt(1), BigInt(2), pointer::Value::Int(2048)],
+                vec![BigInt(3), BigInt(4), pointer::Value::Int(2049)]
+            ]
+        );
+        scalar(&mut s, "select currval('s')", 4);
+    }
+}
+
+#[test]
 fn sequence_columns_restart_at_vector_boundaries() {
     let mut s = Session::default();
     s.execute("create sequence s").unwrap();

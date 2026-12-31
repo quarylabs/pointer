@@ -178,17 +178,23 @@ impl Qualify {
     }
 
     pub(super) fn filter(
-        self,
+        &self,
         input: &mut Vec<&Row>,
         output: &mut Vec<Row>,
         exprs: &[Expr],
         ranks: &[usize],
         project: Option<impl Fn(&[Value]) -> Result<Row>>,
+        vector_ends: &mut [usize],
     ) -> Result<()> {
         // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
         let mut scope = Vec::new();
         let mut kept = 0;
+        // QUALIFY compacts each vector without combining it with the following one.
+        let mut ends = vector_ends.iter_mut().peekable();
         for i in 0..input.len() {
+            while let Some(end) = ends.next_if(|end| **end == i) {
+                *end = kept;
+            }
             let row = input[i];
             scope.clear();
             scope.extend(output[i].drain(exprs.len()..));
@@ -216,6 +222,9 @@ impl Qualify {
                 output.swap(kept, i);
             }
             kept += 1;
+        }
+        for end in ends {
+            *end = kept;
         }
         input.truncate(kept);
         output.truncate(kept);
@@ -301,15 +310,27 @@ impl WindowKey {
 
 impl Window {
     pub(super) fn apply(
-        self,
+        &self,
         rows: &[&Row],
         output: &mut [Row],
         slot: usize,
         columns: &[super::Type],
+        ranked: usize,
     ) -> Result<()> {
+        if self.keys.is_empty() {
+            for (i, row) in output.iter_mut().enumerate() {
+                let rank = if matches!(self.function, Function::RowNumber) {
+                    ranked + i + 1
+                } else {
+                    1
+                };
+                row[slot] = Value::Int(rank.try_into().map_err(|_| "window rank overflow")?);
+            }
+            return Ok(());
+        }
         // Evaluate keys once, after WHERE. Validate before infallible sorting.
         let mut keys = Vec::new();
-        for key in self.keys {
+        for key in &self.keys {
             let ty = key.column.ty(columns);
             let values = if let Expr::Slot(i) = &key.column {
                 // The scan already owns these values for the lifetime of the window.

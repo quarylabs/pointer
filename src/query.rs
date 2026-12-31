@@ -682,6 +682,7 @@ enum Join {
 }
 
 struct Input<'a> {
+    branch_ends: Vec<usize>,
     names: Vec<super::Binding>,
     columns: Vec<Type>,
     rows: Cow<'a, [super::Row]>,
@@ -690,6 +691,7 @@ struct Input<'a> {
 impl Input<'_> {
     fn into_owned(self) -> Input<'static> {
         Input {
+            branch_ends: self.branch_ends,
             names: self.names,
             columns: self.columns,
             rows: Cow::Owned(self.rows.into_owned()),
@@ -697,6 +699,7 @@ impl Input<'_> {
     }
 
     fn join(&mut self, kind: Join, mut right: Input<'_>, condition: Condition) -> Result<()> {
+        self.branch_ends.clear();
         let left_width = self.columns.len();
         let right_width = right.columns.len();
         let left_names = self.names.len();
@@ -2137,9 +2140,19 @@ impl Catalog {
 
     fn query_for_destination(
         &self,
+        q: Query,
+        destination: Destination<'_>,
+        outer_aliases: Option<&mut Vec<Vec<String>>>,
+    ) -> Result<Table> {
+        self.query_with_branches(q, destination, outer_aliases, &mut Vec::new())
+    }
+
+    fn query_with_branches(
+        &self,
         mut q: Query,
         destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
+        branch_ends: &mut Vec<usize>,
     ) -> Result<Table> {
         if !self.schema_only && q.guaranteed_empty() {
             let mut scope = self.clone();
@@ -2456,6 +2469,10 @@ impl Catalog {
                     };
                 }
             }
+            // UNION ALL concatenates streams, not their partial vectors.
+            if union && q.order.is_empty() && index > 0 {
+                branch_ends.push(result.rows.len());
+            }
             branches.push(data.names);
             if result.rows.is_empty() {
                 result.rows = data.rows;
@@ -2487,6 +2504,10 @@ impl Catalog {
         if let Some(limit) = limit {
             result.rows.truncate(limit);
         }
+        branch_ends.retain_mut(|end| {
+            *end = end.saturating_sub(offset);
+            *end > 0 && *end < result.rows.len()
+        });
         // A batch keeps each result alive, even after grouping or LIMIT drops most rows.
         if result.rows.len() < result.rows.capacity() / 2 {
             result.rows.shrink_to_fit();
@@ -2535,6 +2556,7 @@ impl Catalog {
         destination: Destination<'_>,
         deferred: Vec<membership::Input>,
     ) -> Result<Input<'_>> {
+        let mut branch_ends = Vec::new();
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
             Relation::Table(n) => self
@@ -2543,7 +2565,7 @@ impl Catalog {
                 .ok_or_else(|| format!("unknown table {n}"))?
                 .scan_table(self.schema_only)?,
             Relation::Derived(q) => {
-                let mut table = self.query_for_destination(q, destination, None)?;
+                let mut table = self.query_with_branches(q, destination, None, &mut branch_ends)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
@@ -2585,6 +2607,7 @@ impl Catalog {
         self.bind_filter(filter, deferred, &names, &table.types)?;
         if self.schema_only {
             return Ok(Input {
+                branch_ends,
                 names,
                 columns: table.types.clone(),
                 rows: Cow::Owned(vec![]),
@@ -2620,6 +2643,7 @@ impl Catalog {
             }
         };
         Ok(Input {
+            branch_ends,
             names,
             columns,
             rows,
@@ -2643,6 +2667,7 @@ impl Catalog {
             }
         }
         Ok(input.unwrap_or_else(|| Input {
+            branch_ends: vec![],
             names: vec![],
             columns: vec![],
             rows: Cow::Owned(vec![vec![]]),
@@ -2687,6 +2712,7 @@ impl Catalog {
         let mut deferred_source = None;
         let single = sources.len() == 1 && sources[0].joins.is_empty();
         let Input {
+            mut branch_ends,
             names,
             columns,
             mut rows,
@@ -2997,9 +3023,9 @@ impl Catalog {
                     }
                 }
             }
-            rows = self
-                .scan(source, &mut None, Destination::Read, vec![])?
-                .rows;
+            let input = self.scan(source, &mut None, Destination::Read, vec![])?;
+            rows = input.rows;
+            branch_ends = input.branch_ends;
         }
         let global = group.is_none() && !aggregates.is_empty();
         if let Some(keep) = &required {
@@ -3059,6 +3085,23 @@ impl Catalog {
             .iter()
             .chain(sort_exprs.iter())
             .any(Expr::has_sequence);
+        let branches = || {
+            branch_ends
+                .iter()
+                .copied()
+                .chain([rows.len()])
+                .scan(0, |start, end| {
+                    let branch = &rows[*start..end];
+                    *start = end;
+                    Some(branch)
+                })
+        };
+        // DuckDB pushes small constant limits below a volatile projection only without offset.
+        let pushed = sequence_page.and_then(|(n, offset)| (n < 8192 && offset == 0).then_some(n));
+        let mut page_end = || match &mut runtime_end {
+            Some(resolve) => resolve(),
+            None => Ok(sequence_page.map_or(usize::MAX, |(n, offset)| n.saturating_add(offset))),
+        };
         // A projected expression consumes its entire vector before the next expression runs.
         let project_vector = |input: &[&super::Row], output: &mut Vec<super::Row>| -> Result<()> {
             let start = output.len();
@@ -3073,52 +3116,84 @@ impl Catalog {
             Ok(())
         };
         if !windows.is_empty() {
-            let mut selected = Vec::new();
-            for row in rows.iter() {
-                if let Some(x) = &filter
-                    && !x.matches_filter(row, true)?
-                {
-                    continue;
+            // Unordered ranks can stream; keyed windows need the entire filtered input.
+            let streaming = sequences && windows.iter().all(|(_, window)| window.keys.is_empty());
+            let ranks: Vec<_> = windows
+                .iter()
+                .map(|(i, _)| *i)
+                .filter(|i| *i < exprs.len())
+                .collect();
+            let mut ranked = 0;
+            let batches = branches()
+                .flat_map(|branch| branch.chunks(VECTOR_SIZE))
+                .take_while(|_| streaming)
+                .chain((!streaming).then_some(rows.as_ref()));
+            for batch in batches {
+                let mut selected = Vec::new();
+                for row in batch {
+                    if let Some(x) = &filter
+                        && !x.matches_filter(row, true)?
+                    {
+                        continue;
+                    }
+                    selected.push(row);
                 }
-                selected.push(row);
-            }
-            let mut ranks = vec![];
-            if qualify.is_some() || sequences {
-                ranks.extend(windows.iter().map(|(i, _)| *i).filter(|i| *i < exprs.len()));
-                out.rows
-                    .resize_with(selected.len(), || vec![Value::Null; exprs.len() + hidden]);
-            } else {
-                check_union_size(prior_rows, selected.len())?;
-                for row in &selected {
-                    out.rows.push(project(row)?);
+                let mut values = Vec::new();
+                if qualify.is_some() || sequences {
+                    values.resize_with(selected.len(), || vec![Value::Null; exprs.len() + hidden]);
+                } else {
+                    check_union_size(prior_rows, selected.len())?;
+                    for row in &selected {
+                        values.push(project(row)?);
+                    }
                 }
-            }
-            for (slot, window) in windows {
-                window.apply(&selected, &mut out.rows, slot, &columns)?;
-            }
-            if let Some(q) = qualify {
-                q.filter(
-                    &mut selected,
-                    &mut out.rows,
-                    &exprs,
-                    &ranks,
-                    (!sequences).then_some(project),
-                )?;
-                check_union_size(prior_rows, out.rows.len())?;
-            }
-            if sequences {
-                check_union_size(prior_rows, out.rows.len())?;
-                let mut values = Vec::with_capacity(VECTOR_SIZE);
-                for (input, output) in selected
-                    .chunks(VECTOR_SIZE)
-                    .zip(out.rows.chunks_mut(VECTOR_SIZE))
-                {
-                    project_vector(input, &mut values)?;
-                    for (row, mut projected) in output.iter_mut().zip(values.drain(..)) {
+                for (slot, window) in &windows {
+                    window.apply(&selected, &mut values, *slot, &columns, ranked)?;
+                }
+                ranked += selected.len();
+                let mut ends = Vec::new();
+                if sequences {
+                    ends.extend(
+                        (0..selected.len())
+                            .step_by(VECTOR_SIZE)
+                            .map(|start| (start + VECTOR_SIZE).min(selected.len())),
+                    );
+                }
+                if let Some(q) = &qualify {
+                    q.filter(
+                        &mut selected,
+                        &mut values,
+                        &exprs,
+                        &ranks,
+                        (!sequences).then_some(project),
+                        &mut ends,
+                    )?;
+                    check_union_size(prior_rows, out.rows.len() + values.len())?;
+                }
+                if !sequences {
+                    out.rows = values;
+                    break;
+                }
+                let mut start = 0;
+                for end in ends {
+                    if start == end {
+                        continue;
+                    }
+                    let produced = out.rows.len();
+                    let count = pushed.map_or(end - start, |n| {
+                        (end - start).min(n.saturating_sub(produced))
+                    });
+                    check_union_size(prior_rows, produced + count)?;
+                    project_vector(&selected[start..start + count], &mut out.rows)?;
+                    for (row, ranks_row) in out.rows[produced..].iter_mut().zip(&values[start..end])
+                    {
                         for &slot in &ranks {
-                            projected[slot] = row[slot].clone();
+                            row[slot] = ranks_row[slot].clone();
                         }
-                        *row = projected;
+                    }
+                    start = end;
+                    if out.rows.len() >= page_end()? {
+                        return Ok(Table { types, data: out });
                     }
                 }
             }
@@ -3143,32 +3218,27 @@ impl Catalog {
         }
         if group.is_none() && aggregates.is_empty() {
             if sequences {
-                // DuckDB pushes small constant limits below a volatile projection only without offset.
-                let pushed =
-                    sequence_page.and_then(|(n, offset)| (n < 8192 && offset == 0).then_some(n));
                 let mut selected = Vec::with_capacity(rows.len().min(VECTOR_SIZE));
-                for vector in rows.chunks(VECTOR_SIZE) {
-                    selected.clear();
-                    for row in vector {
-                        if let Some(x) = &filter
-                            && !x.matches_filter(row, true)?
-                        {
-                            continue;
+                for branch in branches() {
+                    if pushed.is_some_and(|n| out.rows.len() >= n) {
+                        break;
+                    }
+                    for vector in branch.chunks(VECTOR_SIZE) {
+                        selected.clear();
+                        for row in vector {
+                            if let Some(x) = &filter
+                                && !x.matches_filter(row, true)?
+                            {
+                                continue;
+                            }
+                            selected.push(row);
                         }
-                        selected.push(row);
-                    }
-                    let start = out.rows.len();
-                    if let Some(n) = pushed {
-                        selected.truncate(n.saturating_sub(start));
-                    }
-                    project_vector(&selected, &mut out.rows)?;
-                    if !out.rows.is_empty() {
-                        let end = match &mut runtime_end {
-                            Some(resolve) => resolve()?,
-                            None => sequence_page
-                                .map_or(usize::MAX, |(n, offset)| n.saturating_add(offset)),
-                        };
-                        if out.rows.len() >= end {
+                        let start = out.rows.len();
+                        if let Some(n) = pushed {
+                            selected.truncate(n.saturating_sub(start));
+                        }
+                        project_vector(&selected, &mut out.rows)?;
+                        if !selected.is_empty() && out.rows.len() >= page_end()? {
                             break;
                         }
                     }
