@@ -682,6 +682,15 @@ impl Expr {
             }
             _ => {}
         }
+        // A DOUBLE derived column can still contain integer rows.
+        if let Self::Binary(l, Token::Mod, r) = self {
+            for operand in [l, r] {
+                if operand.ty(columns) == Type::Double {
+                    let inner = std::mem::replace(operand.as_mut(), Self::Literal(Value::Null));
+                    **operand = Self::Cast(Box::new(inner), Type::Double);
+                }
+            }
+        }
         Ok(())
     }
     fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
@@ -730,6 +739,9 @@ impl Expr {
             }
             _ => match (left, right) {
                 (Type::Float, Type::Float) => Type::Float,
+                (Type::Float, t) | (t, Type::Float) if *op == Token::Mod && t.integer() => {
+                    Type::Float
+                }
                 _ if *op == Token::Div => Type::Double,
                 (a, b) if a.integer() && b.integer() => a.common(b),
                 (Type::Null, t) | (t, Type::Null) => t,
