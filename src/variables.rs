@@ -95,13 +95,6 @@ struct Lookup {
     value: Arc<OnceLock<(Type, Value)>>,
 }
 
-impl Lookups {
-    pub(super) fn needs_snapshot(&self) -> bool {
-        // getvariable() resolves a catalog function; a $name parameter does not.
-        self.division.is_some() || self.variables.iter().any(|lookup| !lookup.required)
-    }
-}
-
 impl Parser {
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
         let value = Arc::new(OnceLock::new());
@@ -110,7 +103,10 @@ impl Parser {
             required,
             value: value.clone(),
         });
-        Expr::Variable(value)
+        Expr::Variable {
+            slot: value,
+            catalog_function: !required,
+        }
     }
 
     fn parameter(&mut self) -> Option<String> {

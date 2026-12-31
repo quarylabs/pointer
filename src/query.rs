@@ -247,7 +247,10 @@ impl Expr {
         !self.all_nodes(&|node| match node {
             Self::Literal(_)
             | Self::Parameter(_)
-            | Self::Variable(_)
+            | Self::Variable {
+                catalog_function: false,
+                ..
+            }
             | Self::Column(..)
             | Self::Cast(..)
             | Self::Not(_)
