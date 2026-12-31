@@ -86,6 +86,17 @@ fn zero_policy_matrix() {
 }
 
 #[test]
+fn negative_powers_compare_equal_to_literal_reciprocals() {
+    assert_eq!(
+        row(
+            &mut Session::default(),
+            "select 1 where power(10,-5)=0.00001 and pow(-10,-5)=-0.00001 and 5^(-3)=0.008",
+        ),
+        [Int(1)]
+    );
+}
+
+#[test]
 fn power_preserves_ieee_edges() {
     let values = row(
         &mut Session::default(),

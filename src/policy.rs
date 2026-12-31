@@ -67,6 +67,17 @@ impl Policy {
         if !self.ieee() && base == 0. && exponent < 0. {
             return Err(Fault::Range("zero raised to a negative power is undefined"));
         }
+        // Round only once for exact integer denominators. Approximating 10^-5
+        // via log/exp can otherwise miss equality with the literal 0.00001.
+        if exponent < 0.
+            && -exponent == (-exponent as u32) as f64
+            && base != 0.
+            && base == (base as i64) as f64
+            && let Some(n) = (base as i128).checked_pow(-exponent as u32)
+            && n as f64 as i128 == n
+        {
+            return Ok(Value::Real(1. / n as f64));
+        }
         // Avoid mapping system libm into every memory-limited worker just for pow.
         Ok(Value::Real(libm::pow(base, exponent)))
     }
