@@ -66,7 +66,7 @@ impl Parser {
         let arg = scope
             .get(name)
             .ok_or_else(|| format!("unknown macro parameter {name}"))?;
-        // Subqueries register result cells outside the expression tree. Reparse
+        // Subquery cells and window slots live outside the expression tree. Reparse
         // in the caller's scope so each occurrence registers its own input.
         if let Some(replay) = &arg.replay {
             let tokens = std::mem::replace(&mut self.tokens, replay.tokens.clone().into_iter());
@@ -209,10 +209,18 @@ impl Parser {
             let previous = std::mem::take(&mut self.expansion.deepest);
             let input_start = self.inputs.len();
             let lookup_start = self.lookups.len();
+            let window_start = self.qualify_windows.as_ref().map_or(0, Vec::len);
             let offset = remaining - self.tokens.len();
             let position = self.parameters.as_ref().map_or(0, |p| p.position);
             let expr = self.expr(0, depth + 1)?;
-            let replay = (self.inputs.len() != input_start).then(|| {
+            let has_windows = self
+                .qualify_windows
+                .as_ref()
+                .is_some_and(|windows| windows.len() != window_start);
+            let replay = (self.inputs.len() != input_start || has_windows).then(|| {
+                if let Some(windows) = &mut self.qualify_windows {
+                    windows.truncate(window_start);
+                }
                 self.inputs.truncate(input_start);
                 self.lookups.truncate(lookup_start);
                 Replay {

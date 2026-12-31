@@ -226,3 +226,19 @@ fn nested_macro_repeats_subqueries_but_not_parameter_numbers() {
     assert_eq!(out[4].rows, [vec![Bool(true), Int(42)]]);
     assert_eq!(out[4].rows, out[6].rows);
 }
+
+#[test]
+fn qualify_window_and_its_subquery_are_replayed_together() {
+    let mut db = Session::default();
+    db.execute_one("create macro twice(x) as x+x").unwrap();
+    let out = db
+        .execute_one(
+            "
+        select i from range(3) t(i)
+        qualify row_number() over(order by i desc) = 3
+            and twice(row_number() over(order by (select 1), i)) = 2
+    ",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![BigInt(0)]]);
+}
