@@ -6,6 +6,8 @@ use std::sync::Arc;
 pub(crate) struct Definition {
     slot: usize,
     sql: String,
+    #[serde(default)]
+    pub(crate) integer_division: Option<bool>,
 }
 
 struct Column {
@@ -34,6 +36,7 @@ impl Parser {
                     let definition = Definition {
                         slot,
                         sql: parts.join(" "),
+                        integer_division: self.prepared_division,
                     };
                     // Validate syntax before any statement in this batch runs.
                     definition.parse()?;
@@ -73,6 +76,7 @@ impl Definition {
         let mut parser = Parser {
             tokens: tokens.clone().into_iter(),
             generated_refs: Some(vec![]),
+            prepared_division: Some(self.integer_division.unwrap_or_default()),
             random,
             ..Default::default()
         };

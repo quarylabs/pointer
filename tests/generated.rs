@@ -336,3 +336,19 @@ fn virtual_references_use_independent_streams_on_the_reading_connection() {
         [vec![Real(0.7935885720545943)]]
     );
 }
+
+#[test]
+fn generated_division_retains_the_create_time_operator() {
+    let mut db = Session::default();
+    db.execute("set integer_division=true; create table t(i int, j as(i/2)); set integer_division=false; insert into t values (3),(5)").unwrap();
+    assert_eq!(
+        db.execute_one("select i from (select * from t) q order by j+1 desc")
+            .unwrap()
+            .rows,
+        [vec![Int(5)], vec![Int(3)]]
+    );
+    assert_eq!(
+        db.execute_one("select j from t").unwrap().rows,
+        [vec![Int(1)], vec![Int(2)]]
+    );
+}
