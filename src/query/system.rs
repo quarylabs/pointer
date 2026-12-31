@@ -32,13 +32,13 @@ pub(super) const TABLES: &[SystemTable] = &[
 ];
 
 impl SystemTable {
-    pub(super) fn scan(&self, catalog: &Catalog) -> Result<Table> {
+    pub(super) fn scan(&self, catalog: &Catalog, schema_only: bool) -> Result<Table> {
         let (names, types) = self
             .columns
             .iter()
             .map(|&(name, ty)| (name.to_owned(), ty))
             .unzip();
-        let rows = if catalog.schema_only {
+        let rows = if schema_only {
             Vec::new()
         } else {
             (self.rows)(catalog)?

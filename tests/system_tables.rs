@@ -70,3 +70,15 @@ fn binding_distinguishes_zero_arguments_from_a_bare_table() {
         .is_err()
     );
 }
+
+#[test]
+fn cte_name_only_shadows_bare_relations() {
+    let result = Session::default()
+        .execute_one(
+            "WITH duckdb_keywords AS (SELECT 'select' AS word)
+         SELECT k.keyword_category FROM duckdb_keywords() k
+         JOIN duckdb_keywords d ON k.keyword_name = d.word",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![text("reserved")]]);
+}

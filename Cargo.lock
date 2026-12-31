@@ -107,6 +107,7 @@ version = "0.1.0"
 dependencies = [
  "regex",
  "rmp-serde",
+ "rustix",
  "serde",
  "serde_json",
  "sqlparser",
