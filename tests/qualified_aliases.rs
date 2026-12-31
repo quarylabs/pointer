@@ -254,3 +254,22 @@ fn volatile_scalar_aliases_are_not_filter_inputs() {
     }
     assert_eq!(db.execute_one("select exists(select (select random()) as x from (select 1 as x) alias where alias.x>0)").unwrap().rows, [vec![Bool(true)]]);
 }
+
+#[test]
+fn scalar_sort_keys_and_hidden_inputs_have_separate_slots() {
+    let mut db = Session::default();
+    for (keys, expected) in [
+        ("b, -alias.x", [3, 1, 2]),
+        ("-alias.x, b", [3, 2, 1]),
+        ("b, a+1, alias.x", [1, 3, 2]),
+    ] {
+        let sql = format!(
+            "select a as x from (values (3,1),(2,2),(1,1)) t(a,b)
+            where alias.x>0 order by {keys}"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            expected.map(|x| vec![Int(x)])
+        );
+    }
+}
