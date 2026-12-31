@@ -11,6 +11,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 #[derive(Default)]
 pub(super) struct Parameters {
     pub(super) returning_lookup_start: usize,
+    pub(super) source_division_lookup: bool,
     pub(super) returning_parameter: bool,
     pub(super) source_membership: bool,
     pub(super) highest_position: usize,
@@ -197,7 +198,8 @@ impl Template {
             ) if !items.is_empty() || params.source_membership => {
                 let can_reuse = conflict.is_none()
                     && !source.reads_table()
-                    && params.returning_lookup_start == 0;
+                    && params.returning_lookup_start == 0
+                    && !params.source_division_lookup;
                 let returning = if items.is_empty() {
                     vec![]
                 } else {
