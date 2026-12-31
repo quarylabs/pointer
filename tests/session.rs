@@ -98,7 +98,7 @@ fn scalar_sort_keys_are_hidden_and_use_the_session_null_order() {
         order by cast(label as integer) desc nulls last, label limit 1 offset 1",
         )
         .unwrap();
-    assert_eq!(page.names, ["label"]);
+    assert_eq!(page.names, ["Label"]);
     assert_eq!(page.rows, [vec![Text("4".into())]]);
     for sql in [
         "select * from strings order by cast(a as int), 2 limit 1",
