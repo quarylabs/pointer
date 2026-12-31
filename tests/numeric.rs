@@ -238,3 +238,17 @@ fn exists_keeps_hidden_input_order_and_outer_aliases_without_evaluating_unused_c
             .is_err()
     );
 }
+
+#[test]
+fn typeof_does_not_reserve_a_random_stream_or_make_an_alias_volatile() {
+    let results = Session::default()
+        .execute(
+            "select setseed(0.5); select random(); select setseed(0.5);
+         select typeof(random()) as t from range(1)
+         qualify t='DOUBLE' and row_number() over ()=1;
+         select random()",
+        )
+        .unwrap();
+    assert_eq!(results[3].rows, [vec![Text("DOUBLE".into())]]);
+    assert_eq!(results[1].rows, results[4].rows);
+}
