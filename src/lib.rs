@@ -280,7 +280,8 @@ impl Parser {
                 } else {
                     json::Function::String
                 };
-                left = fun.expression(left, Some(Box::new(self.expr(5, depth + 1)?)))?;
+                left =
+                    fun.expression(left, Some(Box::new(json::parse_path(self, 5, depth + 1)?)))?;
             } else if min == 0 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(1, depth + 1)?));
             } else if min <= 1 && self.keyword("and") {
@@ -605,7 +606,9 @@ impl Expr {
                 input.bind_scope(names, aliases, offset, input_width, columns)?;
                 if let Some(path) = path {
                     path.bind_scope(names, aliases, offset, input_width, columns)?;
-                    fun.check_path(path.ty(columns))?;
+                    if !matches!(path.as_ref(), Expr::Literal(Value::TextList(_))) {
+                        fun.check_path(path.ty(columns))?;
+                    }
                 }
             }
             Self::SetSeed(_, seed) => {
@@ -757,7 +760,7 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
-            Self::Json(fun, ..) => fun.ty(),
+            Self::Json(fun, _, path) => fun.ty(path.as_deref()),
             Self::Random(_) => Type::Double,
             Self::SetSeed(..) => Type::Null,
             Self::Scalar(cell) => {
@@ -999,10 +1002,7 @@ impl Expr {
                 let le = value.binary(&Token::LtEq, &upper.eval(row)?)?;
                 and(ge, le)
             }
-            Self::Json(fun, x, path) => fun.eval(
-                x.eval(row)?,
-                path.as_ref().map(|p| p.eval(row)).transpose()?,
-            ),
+            Self::Json(fun, x, path) => fun.eval(x.eval(row)?, path.as_deref(), row),
             Self::Not(x) => match x.eval(row)? {
                 Value::Null => Ok(Value::Null),
                 Value::Bool(b) => Ok(Value::Bool(!b)),

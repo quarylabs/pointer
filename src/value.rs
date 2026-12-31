@@ -1,5 +1,5 @@
 use super::{Result, Token};
-use std::fmt;
+use std::{fmt, sync::Arc};
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -18,6 +18,9 @@ pub(crate) enum Type {
     Text,
     TextList,
     Json,
+    JsonList,
+    IntList,
+    BoolList,
 }
 impl Type {
     pub fn integer(self) -> bool {
@@ -68,9 +71,33 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
-    TextList(Vec<Option<String>>),
+    TextList(Arc<Vec<Option<String>>>),
     Json(String),
+    JsonList(Arc<Vec<Option<String>>>),
+    IntList(Arc<Vec<Option<i32>>>),
+    BoolList(Arc<Vec<Option<bool>>>),
 }
+fn display_list(f: &mut fmt::Formatter, items: &[Option<impl fmt::Display>]) -> fmt::Result {
+    write!(f, "[")?;
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        match item {
+            Some(v) => write!(f, "{v}")?,
+            None => write!(f, "NULL")?,
+        }
+    }
+    write!(f, "]")
+}
+
+fn compare_list<T: Ord>(a: &[Option<T>], b: &[Option<T>]) -> std::cmp::Ordering {
+    fn key<T>(v: &Option<T>) -> (bool, Option<&T>) {
+        (v.is_none(), v.as_ref())
+    }
+    a.iter().map(key).cmp(b.iter().map(key))
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -84,6 +111,9 @@ impl fmt::Display for Value {
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) | Self::Json(s) => write!(f, "{s}"),
+            Self::BoolList(items) => display_list(f, items),
+            Self::IntList(items) => display_list(f, items),
+            Self::JsonList(items) => display_list(f, items),
             Self::TextList(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -122,6 +152,9 @@ impl Value {
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
             Self::Json(_) => Type::Json,
+            Self::BoolList(_) => Type::BoolList,
+            Self::IntList(_) => Type::IntList,
+            Self::JsonList(_) => Type::JsonList,
             Self::TextList(_) => Type::TextList,
         }
     }
@@ -292,6 +325,11 @@ impl Value {
                 Self::Text(text.clone()).cast(Type::Json)?;
                 Ok(a.cmp(b))
             }
+            (Self::TextList(a), Self::TextList(b)) | (Self::JsonList(a), Self::JsonList(b)) => {
+                Ok(compare_list(a, b))
+            }
+            (Self::BoolList(a), Self::BoolList(b)) => Ok(compare_list(a, b)),
+            (Self::IntList(a), Self::IntList(b)) => Ok(compare_list(a, b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
                 let (a, b) = (self.real()?, other.real()?);

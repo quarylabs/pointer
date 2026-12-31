@@ -67,6 +67,9 @@ impl Node {
             Value::Text(s) => s.as_str(),
             _ => return Err("expected JSON key, path or index".into()),
         };
+        self.lookup_key(path)
+    }
+    pub fn lookup_key(&self, path: &str) -> Result<Option<&Node>> {
         if path.is_empty() {
             return Ok(Some(self));
         }

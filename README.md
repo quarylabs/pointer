@@ -131,7 +131,14 @@ Missing paths produce SQL NULL for extraction; JSON null remains JSON
 `null` with `->` and becomes SQL NULL with `->>`. The Rust parser uses
 serde_json for strings and numbers, preserves duplicate keys and accepts
 trailing commas and nonfinite numbers. Nesting is limited to 128 levels;
-wildcards, path lists, JSON file I/O and nested SQL types are unsupported.
+path-taking functions and arrows also accept constant lists of path strings,
+e.g. `json_array_length(j, ['$.items', '$.other'])`. Results are typed lists
+in path order, including duplicates. Missing paths give NULL elements (false
+for existence); SQL NULL input gives a NULL list. Wildcards, NULL elements
+in path lists, JSON file I/O and general nested SQL types are unsupported.
+Lists compare element by element, with missing entries last. Casting a JSON list to JSON
+produces valid compact JSON with lowercase `null` for missing entries,
+unlike the pinned DuckDB build's list display with uppercase `NULL`.
 Array lengths use INT and floating-point formatting can differ from DuckDB.
 
 String filters support NOT, regexp_matches (search) and regexp_full_match.

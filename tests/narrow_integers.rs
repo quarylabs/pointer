@@ -217,7 +217,7 @@ fn narrow_capture_indexes_widen_to_integer() {
     for ty in ["tinyint", "smallint"] {
         assert_eq!(
             db.execute_one(&format!("select regexp_extract('ab','(a)b',1::{ty}), regexp_extract_all('abab','(a)b',1::{ty})")).unwrap().rows,
-            [vec![Text("a".into()), TextList(vec![Some("a".into()), Some("a".into())])]]
+            [vec![Text("a".into()), TextList(vec![Some("a".into()), Some("a".into())].into())]]
         );
         assert!(
             db.execute_one(&format!("select regexp_extract('a','(a)',10::{ty})"))

@@ -30,7 +30,10 @@ enum GroupKey {
     Null,
     Bool(bool),
     Text(Box<str>),
-    TextList(Box<[Option<String>]>),
+    BoolList(Arc<Vec<Option<bool>>>),
+    IntList(Arc<Vec<Option<i32>>>),
+    JsonList(Arc<Vec<Option<String>>>),
+    TextList(Arc<Vec<Option<String>>>),
     Number(u64),
     Integer([u8; 16]),
 }
@@ -45,7 +48,10 @@ impl GroupKey {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) | Value::Json(s) => return Self::Text(s.as_str().into()),
-            Value::TextList(v) => return Self::TextList(v.as_slice().into()),
+            Value::BoolList(v) => return Self::BoolList(Arc::clone(v)),
+            Value::IntList(v) => return Self::IntList(Arc::clone(v)),
+            Value::JsonList(v) => return Self::JsonList(Arc::clone(v)),
+            Value::TextList(v) => return Self::TextList(Arc::clone(v)),
             Value::TinyInt(_)
             | Value::SmallInt(_)
             | Value::Int(_)
@@ -1973,9 +1979,6 @@ impl Catalog {
         let mut keys = vec![];
         for key in &q.order {
             for i in key.resolve(std::slice::from_ref(&names)).ok()? {
-                if table.types[slots[i]] == Type::TextList {
-                    return None;
-                }
                 keys.push((slots[i], key));
             }
         }

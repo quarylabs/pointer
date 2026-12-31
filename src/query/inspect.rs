@@ -143,6 +143,9 @@ impl Type {
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
             Self::Json => "JSON",
+            Self::BoolList => "BOOLEAN[]",
+            Self::IntList => "INTEGER[]",
+            Self::JsonList => "JSON[]",
             Self::TextList => "VARCHAR[]",
             Self::Null | Self::Mixed => return Err("invalid stored type".into()),
         }
@@ -176,6 +179,18 @@ impl Expr {
                 format!("{name}({})", args.join(", "))
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::Literal(Value::TextList(paths)) => {
+                let paths = paths
+                    .iter()
+                    .map(|p| {
+                        p.as_ref().map_or_else(
+                            || "NULL".into(),
+                            |p| format!("'{}'", p.replace('\'', "''")),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                format!("[{}]", paths.join(", "))
+            }
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Json(s)) => format!("CAST('{}' AS JSON)", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
