@@ -41,6 +41,17 @@ output columns. Computed keys are not output columns or ordinal targets.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
+WITH definitions are local to their query and can reference earlier definitions.
+They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
+… WITH. Only referenced definitions run; both MATERIALIZED and NOT MATERIALIZED
+use the same materializing executor.
+
+WITH RECURSIVE supports one anchor and one recursive member joined by UNION ALL.
+Each iteration reads the preceding iteration's rows and casts its output to the
+anchor types. The result must finish within 10,000 steps and one million rows;
+an outer LIMIT does not stop recursion early. No recursive UNION DISTINCT,
+USING KEY, mutual recursion or ORDER BY/LIMIT on the recursive union itself.
+
 `SET integer_division=true` binds `/` like `//`: integer operands truncate
 toward zero, while decimal literals still divide as floating-point values.
 PREPARE keeps the mode from preparation; EXECUTE arguments use the current mode.
@@ -293,8 +304,12 @@ Inputs must be regular UTF-8 files up to 4 MiB, 200,000 fields and 2,048
 columns. Invalid input and unsupported options are errors, not skipped rows.
 
 `SELECT * FROM read_csv('data/csv/people.csv')`, `read_csv_auto` and their
-`FROM` shorthand use the same native reader. It handles double quotes,
-doubled escapes, embedded newlines, and the options `header`, `delim`
+`FROM` shorthand use the same native reader. Set `quote` and `escape` to
+one byte each or an empty string to disable. Both default to double quotes;
+with detection, an omitted escape follows the quote. Equal markers allow
+doubled quotes; a distinct escape consumes the next character only inside
+quotes. Embedded line breaks are preserved. To require one record ending
+set `new_line` to `\n`, `\r` or `\r\n`. Other options are `header`, `delim`
 (`sep`, `delimiter`), `skip` (physical lines), `nullstr`, `allow_quoted_nulls`,
 `all_varchar`, `columns={'id':'int','name':'varchar'}` and `auto_detect`.
 Detection starts with the first unquoted comma, semicolon, pipe or tab

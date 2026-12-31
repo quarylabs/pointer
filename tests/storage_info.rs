@@ -62,6 +62,21 @@ fn live_column_extents_share_the_row_vector() {
 }
 
 #[test]
+fn cte_shadowing_does_not_replace_physical_storage() {
+    let mut db = Session::default();
+    db.execute("CREATE TABLE t AS SELECT * FROM range(5)")
+        .unwrap();
+    let result = db
+        .execute_one(
+            "WITH t AS (SELECT 7 AS n)
+         SELECT t.n, s.count FROM t, pragma_storage_info('t') s
+         WHERE s.segment_type = 'BIGINT'",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(7), BigInt(5)]]);
+}
+
+#[test]
 fn storage_info_tracks_the_visible_table() {
     let mut db = Session::default();
     let query = "SELECT count FROM pragma_storage_info('t')";
