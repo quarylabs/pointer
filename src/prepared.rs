@@ -1,5 +1,5 @@
 use super::query::{Query, Statement};
-use super::variables::{Action as SqlAction, Lookup};
+use super::variables::{Action as SqlAction, Lookups};
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
@@ -10,7 +10,8 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
-    highest_position: usize,
+    pub(super) highest_position: usize,
+    positional: bool,
     slots: HashMap<String, Slot>,
 }
 
@@ -20,16 +21,19 @@ pub(super) enum Action {
         String,
         Vec<(Option<String>, Expr)>,
         Option<Arc<OnceLock<i32>>>,
-        Vec<Lookup>,
+        Lookups,
     ),
     Deallocate(String),
 }
 
-pub(super) struct Template(Vec<Token>);
+pub(super) struct Template {
+    tokens: Vec<Token>,
+    integer_division: Option<bool>,
+}
 
 impl Parameters {
     fn named(&self) -> bool {
-        self.highest_position == 0
+        !self.positional
     }
 }
 
@@ -39,7 +43,8 @@ impl Template {
     fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             random,
-            tokens: self.0.clone().into_iter(),
+            tokens: self.tokens.clone().into_iter(),
+            prepared_division: self.integer_division,
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -80,6 +85,7 @@ impl Parser {
                     .map_err(|_| "invalid parameter index")?
                     .get()
             };
+            params.positional = true;
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
@@ -103,7 +109,10 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
-            let template = Template(self.tokens.by_ref().take(len).collect());
+            let template = Template {
+                tokens: self.tokens.by_ref().take(len).collect(),
+                integer_division: None,
+            };
             // Binding VALUES can reserve random streams. Only EXECUTE owns session draws.
             let (command, params) = template.instantiate(Default::default())?;
             // Leave runtime slots unbound until EXECUTE initializes them.
@@ -113,7 +122,7 @@ impl Parser {
                     None
                 }
                 Command::Sql(SqlAction::Statement(Statement::Read(query)), None, _, lookups)
-                    if params.slots.is_empty() && lookups.is_empty() =>
+                    if params.slots.is_empty() && !lookups.has_variables() =>
                 {
                     Some(Box::new(query))
                 }
@@ -158,7 +167,24 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template, query) => {
+            Action::Prepare(name, mut template, mut query) => {
+                // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
+                template.integer_division = Some(matches!(
+                    self.division_mode(),
+                    super::variables::DivisionMode::Integer
+                ));
+                if template.tokens.contains(&Token::Div) {
+                    let (command, _) = template.instantiate(Default::default())?;
+                    match command {
+                        Command::BindError(message) => return Err(message.into()),
+                        Command::Sql(SqlAction::Statement(Statement::Read(q)), ..)
+                            if query.is_some() =>
+                        {
+                            query = Some(Box::new(q));
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(query) = query {
                     self.with_catalog(true, |catalog, _| catalog.bind_query(*query))?;
                 }

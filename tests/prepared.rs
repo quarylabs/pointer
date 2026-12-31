@@ -11,6 +11,7 @@ fn prepare_binds_reads_before_replacing_a_statement() {
     .unwrap();
     for query in [
         "select sum('bad')",
+        "select sum(missing / 2) from t",
         "select sum(s) from t",
         "from t select sum(missing)",
         "select missing from (values (1)) t(i)",
@@ -32,6 +33,17 @@ fn prepare_binds_reads_before_replacing_a_statement() {
     );
     db.execute_one("drop table t").unwrap();
     assert!(db.execute_one("execute p").is_err());
+}
+
+#[test]
+fn prepared_aggregate_uses_the_captured_division_mode() {
+    let mut db = Session::default();
+    db.execute("set integer_division=true; prepare p as select sum(3/2); reset integer_division")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![HugeInt(1)]]
+    );
 }
 
 #[test]
