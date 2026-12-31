@@ -227,6 +227,7 @@ struct SelectProjection<'a> {
     sort_exprs: &'a mut Vec<Expr>,
     mode: Projection<'a>,
     deferred: Vec<membership::Input>,
+    group_inputs: Vec<membership::Input>,
 }
 
 enum Projection<'a> {
@@ -421,6 +422,28 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
+
+fn group_alias(key: &Expr, names: &[super::Binding], items: &[Item]) -> Result<Option<usize>> {
+    let Expr::Column(qualifier, name) = key else {
+        return Ok(None);
+    };
+    if qualifier.as_deref().is_some_and(|q| q != "alias")
+        || super::Binding::lookup(names, qualifier, name)?.is_some()
+    {
+        return Ok(None);
+    }
+    // DuckDB resolves duplicate output aliases from right to left.
+    for (i, item) in items.iter().enumerate().rev() {
+        if item.alias().is_some_and(|a| a.eq_ignore_ascii_case(name)) {
+            if !matches!(item, Item::Expression(..)) {
+                return Err("GROUP BY cannot contain aggregates or windows".into());
+            }
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
 impl Item {
     fn alias(&self) -> Option<&str> {
         match self {
@@ -2280,8 +2303,9 @@ impl Catalog {
             _ => (None, false),
         };
         let mut deferred = HashMap::<usize, Vec<_>>::new();
+        let mut group_inputs = Vec::new();
         for mut input in std::mem::take(&mut q.inputs) {
-            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+            if let (Some(keys), Some(index), [Term::Select { items, group, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
             {
                 if index == items.len() {
@@ -2306,6 +2330,15 @@ impl Catalog {
                             |a| a.eq_ignore_ascii_case(name),
                         ),
                     });
+                    // EXISTS can discard the projection, but not its grouping key.
+                    // Wait for source binding before deciding if an input shadows it.
+                    if !ordered
+                        && let Some(Expr::Column(_, name)) = group
+                        && alias.is_some_and(|a| a.eq_ignore_ascii_case(name))
+                    {
+                        group_inputs.push(input);
+                        continue;
+                    }
                     input.unused |= !ordered;
                 }
             }
@@ -2514,6 +2547,7 @@ impl Catalog {
                             mode: projection,
                             sort_exprs: &mut q.sort_exprs,
                             deferred: deferred.remove(&index).unwrap_or_default(),
+                            group_inputs: std::mem::take(&mut group_inputs),
                         },
                     )?;
                     if distinct {
@@ -2765,6 +2799,7 @@ impl Catalog {
             mode: projection,
             sort_exprs,
             deferred,
+            group_inputs,
             order,
             hidden_group,
         }: SelectProjection,
@@ -2825,21 +2860,32 @@ impl Catalog {
             self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
             input
         };
-        let group = if let Some(mut key) = group {
-            key.bind(&names, &columns)?;
-            let Expr::Slot(slot) = key else {
-                return Err("expected GROUP BY column".into());
-            };
-            Some(slot)
-        } else {
-            None
-        };
+        let mut group = group;
+        let mut group_output = None;
+        let mut alias_item = None;
+        if let Some(key) = &mut group {
+            alias_item = group_alias(key, &names, &items)?;
+            if alias_item.is_none() {
+                if matches!(key, Expr::Literal(v) if v.ty().integer()) {
+                    return Err("GROUP BY positions are unsupported".into());
+                }
+                key.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
+            }
+        }
+        for mut input in group_inputs {
+            input.unused |= input.projected != alias_item;
+            input.resolve_fallback(&names, &columns)?;
+            input.materialize(self, catalog)?;
+        }
         let mut out = Output::default();
         let mut exprs = vec![];
         let mut aggregates = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
-        for item in items {
+        for (i, item) in items.into_iter().enumerate() {
+            if alias_item == Some(i) {
+                group_output = Some(exprs.len());
+            }
             if (qualify.is_some() || !sort_exprs.is_empty())
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
             {
@@ -2950,8 +2996,22 @@ impl Catalog {
                 }
             }
         }
+        // Column aliases keep the input-slot fast path. A computed key supplies
+        // its own output value without making its operands available to siblings.
+        if let Some(i) = group_output {
+            if let Expr::Slot(slot) = exprs[i] {
+                group = Some(Expr::Slot(slot));
+                group_output = None;
+            } else {
+                group = Some(std::mem::replace(&mut exprs[i], Expr::Literal(Value::Null)));
+            }
+        }
+        let group_slot = match &group {
+            Some(Expr::Slot(slot)) => Some(*slot),
+            _ => None,
+        };
         // Output names take precedence. Keep a single extra slot outside the visible schema.
-        if let Some(slot) = group
+        if let Some(slot) = group_slot
             && sort_exprs.is_empty()
         {
             for key in order {
@@ -3068,15 +3128,14 @@ impl Catalog {
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
             return Err("ranking over grouped results requires a derived table".into());
         }
-        if let Some(slot) = group
-            && columns[slot] == Type::Mixed
-        {
+        let group_type = group.as_ref().map(|key| key.ty(&columns));
+        if group_type == Some(Type::Mixed) {
             return Err("unsupported mixed GROUP BY types".into());
         }
         if (group.is_some() || !aggregates.is_empty())
             && !exprs
                 .iter()
-                .all(|x| x.depends_only_on(crate::Dependency::Group(group)))
+                .all(|x| x.depends_only_on(crate::Dependency::Group(group_slot)))
         {
             return Err("ungrouped column in projection".into());
         }
@@ -3086,6 +3145,9 @@ impl Catalog {
         let global = group.is_none() && !aggregates.is_empty();
         if let Some(keep) = &required {
             aggregates.retain(|(slot, _, _)| keep[*slot]);
+        }
+        if let Some(key) = &group {
+            key.initialize_random();
         }
         // Pruned aggregate inputs must not consume seeded streams.
         for (_, agg, _) in &aggregates {
@@ -3177,9 +3239,9 @@ impl Catalog {
                 .iter()
                 .enumerate()
                 .all(|(i, expr)| matches!(expr, Expr::Slot(j) if *j == i))
-            && group.is_none_or(|slot| columns[slot] != Type::Double)
+            && (group.is_none() || group_slot.is_some_and(|slot| columns[slot] != Type::Double))
         {
-            out.rows = if let Some(slot) = group {
+            out.rows = if let Some(slot) = group_slot {
                 group_identity(rows, slot, columns[slot])?
             } else {
                 match rows {
@@ -3236,19 +3298,31 @@ impl Catalog {
             {
                 return Ok(());
             }
-            let index = if let Some(slot) = group {
-                match groups.entry(GroupKey::new(&row[slot])) {
+            let index = if let Some(key) = &group {
+                let value = if let Some(slot) = group_slot {
+                    &row[slot]
+                } else if group_type == Some(Type::Double) {
+                    &key.eval(row)?.cast(Type::Double)?
+                } else {
+                    &key.eval(row)?
+                };
+                match groups.entry(GroupKey::new(value)) {
                     Entry::Occupied(e) => *e.get(),
                     Entry::Vacant(e) => {
                         // Widen only the projected key, not filter or aggregate inputs.
-                        if columns[slot] == Type::Double
+                        if let Some(slot) = group_slot
+                            && columns[slot] == Type::Double
                             && !matches!(row[slot], Value::Real(_) | Value::Null)
                         {
                             let mut widened = row.clone();
                             widened[slot] = row[slot].clone().cast(Type::Double)?;
                             out.rows.push(project(&widened)?);
                         } else {
-                            out.rows.push(project(row)?);
+                            let mut output = project(row)?;
+                            if let Some(i) = group_output {
+                                output[i] = value.clone();
+                            }
+                            out.rows.push(output);
                         }
                         *e.insert(out.rows.len() - 1)
                     }
