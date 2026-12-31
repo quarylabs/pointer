@@ -246,12 +246,108 @@ enum Function {
     Aggregate(Aggregate),
 }
 
+#[derive(Clone, Copy)]
+enum Bound {
+    Preceding(usize),
+    Current,
+    Following(usize),
+}
+
+impl Bound {
+    fn shift(self, pos: usize, len: usize) -> usize {
+        match self {
+            Self::Preceding(n) => pos.saturating_sub(n),
+            Self::Current => pos,
+            Self::Following(n) => pos.saturating_add(n).min(len),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RowsFrame {
+    start: Bound,
+    end: Bound,
+}
+
+impl RowsFrame {
+    fn apply(
+        &self,
+        agg: &mut Aggregate,
+        result_type: Type,
+        group: usize,
+        rows: &[&Row],
+        partition: &[usize],
+        mut emit: impl FnMut(usize, Value),
+    ) -> Result<()> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(partition.len())
+            .map_err(|_| "not enough memory for window values")?;
+        for &i in partition {
+            let value = agg.arg.eval(rows[i])?;
+            if let Some(predicate) = &agg.filter
+                && !predicate.matches_filter(rows[i], true)?
+            {
+                values.push(Value::Null);
+            } else {
+                values.push(value);
+            }
+        }
+        let mut state = agg.initial();
+        let (mut left, mut right, mut count) = (0, 0, 0usize);
+        for (pos, &i) in partition.iter().enumerate() {
+            // Shift the exclusive endpoint before clipping to the partition.
+            let end = self.end.shift(pos + 1, partition.len());
+            let start = self.start.shift(pos, partition.len()).min(end);
+            for old in &values[left..start.min(right)] {
+                if *old == Value::Null {
+                    continue;
+                }
+                count -= 1;
+                // Only exact integer totals can safely drop a prefix by subtraction.
+                if count > 0
+                    && let Value::HugeInt(total) = &state
+                    && let Some(n) = (match old {
+                        Value::Bool(b) => Some(i128::from(*b)),
+                        _ => old.integer(),
+                    })
+                    && let Some(rest) = total.checked_sub(n)
+                {
+                    state = Value::HugeInt(rest);
+                } else {
+                    state = agg.initial();
+                    count = 0;
+                    right = start;
+                    break;
+                }
+            }
+            left = start;
+            for j in right.max(start)..end {
+                if values[j] != Value::Null {
+                    agg.update(
+                        &mut state,
+                        values[j].clone(),
+                        result_type,
+                        rows[partition[j]],
+                        group,
+                    )?;
+                    count += 1;
+                }
+            }
+            right = end;
+            emit(i, state.clone());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Window {
     function: Function,
     result_type: Type,
     keys: Vec<SortKey<Expr>>,
     partition_len: usize,
+    frame: Option<RowsFrame>,
 }
 
 impl Parser {
@@ -301,6 +397,47 @@ impl Parser {
         self.window_spec(function)
     }
 
+    fn rows_bound(&mut self, start: bool) -> Result<Bound> {
+        if self.keyword("current") {
+            self.require("row")?;
+            return Ok(Bound::Current);
+        }
+        if self.keyword("unbounded") {
+            self.require(if start { "preceding" } else { "following" })?;
+            return Ok(if start {
+                Bound::Preceding(usize::MAX)
+            } else {
+                Bound::Following(usize::MAX)
+            });
+        }
+        let n = self.nonnegative_integer()?;
+        if self.keyword("preceding") {
+            Ok(Bound::Preceding(n))
+        } else {
+            self.require("following")?;
+            Ok(Bound::Following(n))
+        }
+    }
+
+    fn rows_frame(&mut self) -> Result<RowsFrame> {
+        let between = self.keyword("between");
+        let start = self.rows_bound(true)?;
+        let end = if between {
+            self.require("and")?;
+            self.rows_bound(false)?
+        } else {
+            Bound::Current
+        };
+        if matches!(
+            (start, end),
+            (Bound::Following(_), Bound::Current | Bound::Preceding(_))
+                | (Bound::Current, Bound::Preceding(_))
+        ) {
+            return Err("invalid ROWS frame bounds".into());
+        }
+        Ok(RowsFrame { start, end })
+    }
+
     fn window_spec(&mut self, function: Function) -> Result<Window> {
         if let Function::Aggregate(agg) = &function
             && (agg.distinct
@@ -346,8 +483,18 @@ impl Parser {
                 }
             }
         }
+        let frame = if self.keyword("rows") {
+            if !matches!(&function, Function::Aggregate(agg) if matches!(agg.kind, AggregateKind::Sum))
+            {
+                return Err("ROWS frames require SUM".into());
+            }
+            Some(self.rows_frame()?)
+        } else {
+            None
+        };
         self.expect(Token::RParen)?;
         Ok(Window {
+            frame,
             result_type: Type::Null,
             function,
             keys,
@@ -455,6 +602,19 @@ impl Window {
         {
             match &mut self.function {
                 Function::Aggregate(agg) => {
+                    if let Some(frame) = &self.frame {
+                        frame.apply(
+                            agg,
+                            self.result_type,
+                            group,
+                            rows,
+                            partition,
+                            |i, value| {
+                                output[i][slot] = value;
+                            },
+                        )?;
+                        continue;
+                    }
                     let mut state = agg.initial();
                     // Default RANGE ends at the last peer. Without ORDER BY all rows are peers.
                     for peers in partition.chunk_by(|&a, &b| compare(a, b, keys.len()).is_eq()) {

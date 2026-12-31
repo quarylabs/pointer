@@ -179,8 +179,12 @@ COUNT(*) and COUNT() count rows; the other forms ignore NULL inputs. With
 no non-NULL inputs COUNT(expr) returns zero and the others return NULL.
 An empty input produces no window rows. AVG uses DOUBLE. SUM and MAX also
 accept ORDER BY inside OVER: each row includes all earlier keys and all rows
-with equal ordering keys in its partition (default RANGE). Explicit frames
-remain unsupported.
+with equal ordering keys in its partition (default RANGE). SUM also accepts
+physical ROWS frames, with or without ORDER BY. Ties retain input order.
+Use CURRENT ROW, a nonnegative integer PRECEDING or FOLLOWING, or an
+UNBOUNDED endpoint. A single bound ends at the current row; for example,
+ROWS 1 PRECEDING sums the previous and current rows. Explicit RANGE and
+GROUPS frames are not supported.
 
 QUALIFY filters window results before outer ordering and LIMIT. It can reference
 input columns, explicit SELECT aliases and inline windows not in the output.
