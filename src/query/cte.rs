@@ -71,6 +71,7 @@ impl Query {
                             }
                             Relation::Range(..)
                             | Relation::Autocomplete(_)
+                            | Relation::Csv(_)
                             | Relation::DatabaseSize => {}
                         }
                     }
