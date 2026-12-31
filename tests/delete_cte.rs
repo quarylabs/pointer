@@ -8,6 +8,24 @@ fn setup() -> Session {
 }
 
 #[test]
+fn empty_delete_does_not_conflict_with_concurrent_drop_of_compact_table() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t as select i, concat('a', i) as v from range(2) r(i);
+         insert into t select i+2, concat('b', i) from t",
+    )
+    .unwrap();
+    let mut other = db.connect();
+    db.execute("begin").unwrap();
+    let result = db
+        .execute_one("with d as (delete from t where i > 3 returning *) select * from d")
+        .unwrap();
+    assert!(result.rows.is_empty());
+    other.execute("drop table t").unwrap();
+    db.execute("commit").unwrap();
+}
+
+#[test]
 fn materializes_old_values_once_and_reads_survivors() {
     let mut db = setup();
     let mut observer = db.connect();

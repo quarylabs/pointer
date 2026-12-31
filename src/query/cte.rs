@@ -208,18 +208,20 @@ impl Catalog {
                         .as_deref_mut()
                         .ok_or("data-modifying statement must be at the top level")?;
                     let target = delete.target.clone();
-                    let stored = staged
+                    let mut stored = staged
                         .tables
-                        .get_mut(&target)
+                        .get(&target)
+                        .cloned()
                         .ok_or_else(|| format!("unknown table {target}"))?;
                     if stored.batch.is_some() {
-                        Arc::make_mut(stored).expand(0)?;
+                        Arc::make_mut(&mut stored).expand(0)?;
                     }
                     let (indices, mut table) = stored.delete_returning(delete, &[])?;
                     rename_columns(&mut table, &cte.columns)?;
                     if !indices.is_empty() {
-                        Arc::make_mut(stored).delete(indices)?;
-                        scope.tables.insert(target, stored.clone());
+                        Arc::make_mut(&mut stored).delete(indices)?;
+                        staged.tables.insert(target.clone(), stored.clone());
+                        scope.tables.insert(target, stored);
                     }
                     table
                 }
