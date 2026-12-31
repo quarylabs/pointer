@@ -3781,11 +3781,70 @@ fn prepared_table(snapshot: super::prepared::Snapshot, pg: bool) -> Table {
     }
 }
 
+// UNION resolves each column separately. Inspect literal precision before
+// binding erases the distinction between DECIMAL and runtime DOUBLE.
+#[derive(Default)]
+struct UnionPrecision {
+    decimal: bool,
+    float: bool,
+    double: bool,
+}
+
+impl Query {
+    fn union_precision(&self, columns: &mut Vec<UnionPrecision>) {
+        for term in &self.terms {
+            let mut observe = |i: usize, expr: &Expr| {
+                if i >= columns.len() {
+                    columns.resize_with(i + 1, UnionPrecision::default);
+                }
+                match InputType::of(expr, Type::Mixed) {
+                    InputType::Decimal(..) => columns[i].decimal = true,
+                    InputType::Native(Type::Float) => columns[i].float = true,
+                    InputType::Native(Type::Double) => columns[i].double = true,
+                    _ => {}
+                }
+            };
+            match term {
+                Term::Select { items, .. } => {
+                    for (i, item) in items.iter().enumerate() {
+                        if let Item::Expression(expr, _) = item {
+                            observe(i, expr);
+                        }
+                    }
+                }
+                Term::Values(rows) => {
+                    for row in rows {
+                        for (i, expr) in row.iter().enumerate() {
+                            observe(i, expr);
+                        }
+                    }
+                }
+                Term::Grouped(query) => query.union_precision(columns),
+                _ => {}
+            }
+        }
+    }
+}
+
 impl Catalog {
     pub(super) fn prepared_types(&self, query: Query) -> Option<Value> {
+        let mut precision = Vec::new();
+        if query.terms.len() > 1 {
+            query.union_precision(&mut precision);
+        }
         let table = self.query(query).ok()?;
         let mut names = Vec::with_capacity(table.types.len());
-        for ty in table.types {
+        for (i, mut ty) in table.types.into_iter().enumerate() {
+            if ty == Type::Double
+                && let Some(column) = precision.get(i)
+                && column.decimal
+                && !column.double
+            {
+                if !column.float {
+                    return None;
+                }
+                ty = Type::Float;
+            }
             names.push(Some(ty.prepared_name()?));
         }
         Some(Value::TextList(names))

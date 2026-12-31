@@ -2027,3 +2027,51 @@ fn union_order_settings_do_not_hide_prepared_types() {
         );
     }
 }
+
+#[test]
+fn union_metadata_distinguishes_decimals_from_floating_point() {
+    let mut db = Session::default();
+    db.execute(
+        "prepare a as select 1.25 union all select 2.25;
+        prepare b as select 1.25::double union all select 2.25;
+        prepare c as select 1.25 union all select 2.25::double;
+        prepare d as select 1.25 union all select 1;
+        prepare e as select 1.25e0 union all select 2.25e0;
+        prepare f as select 1.25::double, 2.25 union all select 3.25, 4.25;
+        prepare g as select 1.25 union all select 2.25 order by 1;
+        prepare h as select 1.25 union all select 2.25::float;
+        prepare i as values (1.25) union all values (2.25)",
+    )
+    .unwrap();
+    for view in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        let rows = db
+            .execute_one(&format!(
+                "select name,result_types from {view} order by name"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            [
+                [Text("a".into()), Null],
+                [Text("b".into()), types(&["DOUBLE"])],
+                [Text("c".into()), types(&["DOUBLE"])],
+                [Text("d".into()), Null],
+                [Text("e".into()), types(&["DOUBLE"])],
+                [Text("f".into()), Null],
+                [Text("g".into()), Null],
+                [Text("h".into()), types(&["FLOAT"])],
+                [Text("i".into()), Null],
+            ]
+        );
+    }
+    for name in ["a", "b", "c", "e", "g", "i"] {
+        assert_eq!(
+            db.execute_one(&format!("execute {name}")).unwrap().rows,
+            [[Real(1.25)], [Real(2.25)]]
+        );
+    }
+}
