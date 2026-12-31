@@ -252,12 +252,12 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
-        self.operand.as_ref().is_none_or(|x| x.slots_match(allowed))
-            && self.fallback.slots_match(allowed)
+    pub(super) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.operand.as_ref().is_none_or(|x| x.all_nodes(check))
             && self.arms.iter().all(|a| {
-                a.result.slots_match(allowed) && a.tests.iter().all(|(_, x)| x.slots_match(allowed))
+                a.tests.iter().all(|(_, x)| x.all_nodes(check)) && a.result.all_nodes(check)
             })
+            && self.fallback.all_nodes(check)
     }
 
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {

@@ -384,6 +384,75 @@ fn exists_preserves_outer_duplicates_but_not_inner_multiplicity() {
 }
 
 #[test]
+fn qualify_exists_only_evaluates_required_aliases() {
+    let mut db = Session::default();
+    let query = |inner: &str| {
+        format!(
+            "select cast(s as int) j,row_number() over(order by i) r
+        from (values(1,'1'),(2,'bad')) t(i,s) qualify exists({inner})"
+        )
+    };
+    for inner in [
+        "select j where i=1",
+        "select 1 where exists(select j where i=1)",
+    ] {
+        assert_eq!(
+            db.execute_one(&query(inner)).unwrap().rows,
+            [[Int(1), Int(1)]]
+        );
+    }
+    for inner in ["select j where false", "select 1 where j=1 limit 0"] {
+        assert!(db.execute_one(&query(inner)).unwrap().rows.is_empty());
+    }
+    let empty = query("select 1 from range(0) where j=2");
+    assert!(db.execute_one(&empty).is_err());
+    assert!(
+        db.execute_one(&empty.replace("cast(s", "cast('bad'"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert!(db.execute_one(&query("select r where false")).is_err());
+}
+
+#[test]
+fn qualify_reuses_correlated_alias_across_predicates_and_projection() {
+    let mut db = Session::default();
+    let sql = "select exists(select 1 from range(1000) b(j) where j=999 and i>=0) e,
+               row_number() over(order by i) r from range(1000) a(i) qualify e and e";
+    let result = db.execute_one(sql).unwrap();
+    assert_eq!(result.rows.len(), 1000);
+    assert!(result.rows.iter().all(|row| row[0] == Bool(true)));
+    assert_eq!(
+        db.execute_one(&sql.replace("range(1000) a", "range(1001) a"))
+            .unwrap_err(),
+        "cross product limit"
+    );
+}
+
+#[test]
+fn correlated_exists_charges_only_visited_pairs_per_execution() {
+    let mut db = Session::default();
+    let sql = "select count(*) from range(1001) t(i) where exists(
+        select 1 from range(1000) u(j) where j=0 and i>=0)";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(1001)]]);
+    let late = sql.replace("i>=0", "i=1000");
+    let exact = late.replace("range(1001)", "range(1000)");
+    db.execute_one(&format!("prepare p as {exact}")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [[BigInt(0)]]);
+    }
+    assert_eq!(db.execute_one(&late).unwrap_err(), "cross product limit");
+    let disjoint = sql
+        .replace("where exists", "where not exists")
+        .replace("j=0 and i>=0", "j=i+1000");
+    assert_eq!(
+        db.execute_one(&disjoint).unwrap_err(),
+        "cross product limit"
+    );
+}
+
+#[test]
 fn qualify_exists_resolves_expression_aliases_after_source_columns() {
     let mut db = Session::default();
     let sql = "select i+1 j,row_number() over(order by i) r from range(3) t(i)
