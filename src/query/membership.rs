@@ -757,7 +757,11 @@ pub(crate) struct Probe {
 
 fn supports_scalar_reduction(agg: &Aggregate) -> bool {
     matches!(agg.kind, AggregateKind::Min | AggregateKind::Max)
-        || (!agg.distinct && matches!(agg.kind, AggregateKind::Reduce(Reduction::Avg { .. })))
+        || (!agg.distinct
+            && matches!(
+                agg.kind,
+                AggregateKind::Count | AggregateKind::Reduce(Reduction::Avg { .. })
+            ))
 }
 
 impl Prepared {
@@ -1151,7 +1155,9 @@ impl Probe {
         self.initialize_random();
         let mut aggregate = self.reduction();
         let mut count: usize = 0;
-        let mut value = Value::Null;
+        let mut value = aggregate
+            .as_ref()
+            .map_or(Value::Null, |(agg, _)| agg.initial_value());
         for row in rows {
             if self.matches(row)? {
                 if !self.skip_projection {
@@ -1221,7 +1227,7 @@ impl Probe {
             }
             if let Some((agg, arg)) = &mut aggregate {
                 agg.update(
-                    result.get_or_insert(Value::Null),
+                    result.get_or_insert_with(|| agg.initial_value()),
                     arg.eval(row)?,
                     self.ty(),
                     row,
@@ -1239,7 +1245,10 @@ impl Probe {
             }
         }
         if let Some((agg, _)) = aggregate {
-            result = Some(Self::finish(&agg, result.unwrap_or(Value::Null)));
+            result = Some(Self::finish(
+                &agg,
+                result.unwrap_or_else(|| agg.initial_value()),
+            ));
         }
         match (result, self.scalar_type) {
             (Some(value), Some(ty)) => coerce(value, ty),
