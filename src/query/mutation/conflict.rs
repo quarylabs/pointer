@@ -8,18 +8,37 @@ pub(crate) struct ConflictClause {
 }
 
 impl ConflictClause {
+    pub(super) fn is_replace(&self) -> bool {
+        matches!(self.update, Some(ConflictUpdate::Replace))
+    }
+
     pub(super) fn ignore_all_keys(&self) -> bool {
         self.target.is_empty() && self.update.is_none()
     }
 }
 
-struct ConflictUpdate {
-    assignments: Vec<(String, Option<Expr>)>,
-    filter: Option<Expr>,
+enum ConflictUpdate {
+    Replace,
+    Set {
+        assignments: Vec<(String, Option<Expr>)>,
+        filter: Option<Expr>,
+    },
 }
 
 impl Parser {
-    pub(in crate::query) fn conflict_clause(&mut self) -> Result<Option<Box<ConflictClause>>> {
+    pub(in crate::query) fn conflict_clause(
+        &mut self,
+        replace: bool,
+    ) -> Result<Option<Box<ConflictClause>>> {
+        if replace {
+            if self.at_keyword(0, "on") {
+                return Err("Parser Error: Cannot combine OR REPLACE and ON CONFLICT".into());
+            }
+            return Ok(Some(Box::new(ConflictClause {
+                target: vec![],
+                update: Some(ConflictUpdate::Replace),
+            })));
+        }
         if !self.keyword("on") {
             return Ok(None);
         }
@@ -59,7 +78,7 @@ impl Parser {
                     break;
                 }
             }
-            Some(ConflictUpdate {
+            Some(ConflictUpdate::Set {
                 assignments,
                 filter: self.filter()?,
             })
@@ -73,9 +92,11 @@ impl StoredTable {
         &self,
         mut bindings: Vec<crate::Binding>,
         clause: ConflictClause,
+        destinations: Option<&[usize]>,
         rows: Vec<Row>,
         mut projection: Projection,
     ) -> Result<PreparedInsert> {
+        let replace = clause.is_replace();
         let mut slots = vec![];
         for col in clause.target {
             let slot = self.slot(&col)?;
@@ -85,12 +106,17 @@ impl StoredTable {
             slots.push(slot);
         }
         let target = crate::query::constraint::conflict_target(&self.constraints, &slots)?;
-        if clause.update.is_none() {
+        let do_nothing = clause.update.is_none();
+        if do_nothing {
             crate::query::constraint::check_required(&self.constraints, &rows)?;
         }
         let mut assignments = vec![];
         let mut filter = None;
-        if let Some(update) = clause.update {
+        if let Some(ConflictUpdate::Set {
+            assignments: values,
+            filter: predicate,
+        }) = clause.update
+        {
             let width = bindings.len();
             bindings.extend(
                 self.bindings("excluded")
@@ -103,7 +129,7 @@ impl StoredTable {
             );
             let columns = self.table.types.repeat(2);
             let bind = |expr: &mut Expr| expr.bind(&bindings, &columns);
-            for (col, expr) in update.assignments {
+            for (col, expr) in values {
                 let slot = self.update_slot(&col)?;
                 if assignments.iter().any(|(i, _)| *i == slot) {
                     return Err(format!("duplicate assignment to {col}"));
@@ -112,9 +138,22 @@ impl StoredTable {
                 bind(&mut expr)?;
                 assignments.push((slot, expr));
             }
-            filter = update.filter;
+            filter = predicate;
             if let Some(expr) = &mut filter {
                 bind(expr)?;
+            }
+        } else if replace {
+            // Only supplied non-key fields overwrite a match, not omitted defaults.
+            let width = self.table.types.len();
+            let replace = |slot| {
+                if !target.includes(slot) {
+                    assignments.push((slot, Expr::Slot(width + slot)));
+                }
+            };
+            if let Some(slots) = destinations {
+                slots.iter().copied().for_each(replace);
+            } else {
+                (0..width).for_each(replace);
             }
         }
 
@@ -145,7 +184,7 @@ impl StoredTable {
                     inserts.push(row);
                     continue;
                 };
-                if assignments.is_empty() {
+                if do_nothing {
                     continue;
                 }
                 let mut input = stored[i].clone();
@@ -162,12 +201,17 @@ impl StoredTable {
                 updates.insert(i, updated);
             }
         }
+        let returning_replacement = replace && !projection.exprs.is_empty();
         self.generated.validate(
             &bindings,
             &self.table.types,
             updates.values(),
-            Some(&assignments),
+            (!returning_replacement).then_some(assignments.as_slice()),
         )?;
+        if replace {
+            self.generated
+                .validate(&bindings, &self.table.types, inserts.iter(), None)?;
+        }
         // Validate all keys (including non-target keys) before publishing any writes.
         let result = stored
             .iter()
@@ -178,7 +222,18 @@ impl StoredTable {
             key.check(result.clone())?;
         }
         if !projection.exprs.is_empty() {
-            for row in updates.values().chain(&inserts) {
+            // DuckDB reserves distinct RETURNING streams for both actions, even
+            // when only one has rows. Generated constraints run before either.
+            if replace {
+                projection.initialize_random();
+            }
+            for row in updates.values() {
+                projection.push(row)?;
+            }
+            if replace {
+                projection.restart_random();
+            }
+            for row in &inserts {
                 projection.push(row)?;
             }
         }

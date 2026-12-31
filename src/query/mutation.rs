@@ -71,6 +71,34 @@ impl Projection {
         items: Vec<Returning>,
         bindings: &[crate::Binding],
     ) -> Result<Self> {
+        let projection = Self::bind_deferred(table, name, items, bindings)?;
+        projection.initialize_random();
+        Ok(projection)
+    }
+
+    fn initialize_random(&self) {
+        for expr in &self.exprs {
+            expr.initialize_random();
+        }
+    }
+
+    fn restart_random(&self) {
+        for expr in &self.exprs {
+            expr.all_nodes(&|node| {
+                if let Expr::Random(stream) = node {
+                    stream.restart();
+                }
+                true
+            });
+        }
+    }
+
+    fn bind_deferred(
+        table: &StoredTable,
+        name: &str,
+        items: Vec<Returning>,
+        bindings: &[crate::Binding],
+    ) -> Result<Self> {
         let mut result = Output::default();
         let mut exprs = vec![];
         for item in items {
@@ -83,7 +111,6 @@ impl Projection {
                     for slot in 0..table.table.types.len() {
                         let expr =
                             crate::Binding::expression(bindings, slot, 0, &table.table.types)?;
-                        expr.initialize_random();
                         exprs.push(expr);
                     }
                 }
@@ -92,7 +119,8 @@ impl Projection {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    expr.bind(bindings, &table.table.types)?;
+                    let types = &table.table.types;
+                    expr.bind_scope(bindings, &mut [], 0, types.len(), types)?;
                     exprs.push(expr);
                 }
             }
@@ -446,7 +474,7 @@ impl StoredTable {
         returning: Vec<Returning>,
         random: &crate::random::Connection,
     ) -> Result<PreparedInsert> {
-        if let Some(slots) = slots {
+        if let Some(slots) = &slots {
             if slots.len() != data.names.len() {
                 return Err("wrong insert width".into());
             }
@@ -465,12 +493,19 @@ impl StoredTable {
         } else {
             self.read_bindings(name, random)
         };
-        self.generated
-            .validate(&bindings, &self.table.types, data.rows.iter(), None)?;
+        // Replacement matches retain omitted fields, so validate only their final rows.
+        if !conflict.as_deref().is_some_and(ConflictClause::is_replace) {
+            self.generated
+                .validate(&bindings, &self.table.types, data.rows.iter(), None)?;
+        }
         if let Some(clause) = conflict {
             if !clause.ignore_all_keys() {
-                let projection = Projection::bind(self, name, returning, &bindings)?;
-                return self.upsert(bindings, *clause, data.rows, projection);
+                let projection = if clause.is_replace() {
+                    Projection::bind_deferred(self, name, returning, &bindings)?
+                } else {
+                    Projection::bind(self, name, returning, &bindings)?
+                };
+                return self.upsert(bindings, *clause, slots.as_deref(), data.rows, projection);
             }
             super::constraint::skip_conflicts(
                 &self.constraints,

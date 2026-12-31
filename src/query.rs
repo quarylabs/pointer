@@ -1190,6 +1190,10 @@ impl Parser {
                 generated,
             ))
         } else if self.keyword("insert") {
+            let replace = self.keyword("or");
+            if replace {
+                self.require("replace")?;
+            }
             self.require("into")?;
             let name = self.ident()?;
             let alias = self.keyword("as").then(|| self.ident()).transpose()?;
@@ -1204,7 +1208,7 @@ impl Parser {
                 None
             };
             let query = self.query(0)?;
-            let conflict = self.conflict_clause()?;
+            let conflict = self.conflict_clause(replace)?;
             Ok(Statement::Insert(
                 name,
                 columns,

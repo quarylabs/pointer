@@ -58,17 +58,24 @@ impl Stream {
         }
     }
 
+    fn next_engine(&self) -> Pcg {
+        let seed = self
+            .connection
+            .0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map_or_else(|| RandomState::new().hash_one(()), Pcg::word);
+        Pcg::new(seed)
+    }
+
     pub(super) fn initialize(&self) {
-        self.engine.get_or_init(|| {
-            let seed = self
-                .connection
-                .0
-                .lock()
-                .unwrap()
-                .as_mut()
-                .map_or_else(|| RandomState::new().hash_one(()), Pcg::word);
-            Mutex::new(Pcg::new(seed))
-        });
+        self.engine.get_or_init(|| Mutex::new(self.next_engine()));
+    }
+
+    pub(super) fn restart(&self) {
+        let engine = self.engine.get().expect("initialized random");
+        *engine.lock().unwrap() = self.next_engine();
     }
 
     pub(super) fn draw(&self) -> Value {
