@@ -269,16 +269,14 @@ fn highlight(sql: &str) -> Result<Vec<crate::Row>> {
 impl Catalog {
     pub(in crate::query) fn sql_tokenize(&self, mut arg: Expr) -> Result<Table> {
         arg.bind(&[], &[])?;
-        let rows = if self.schema_only {
-            vec![]
-        } else {
-            match arg.eval(&[])? {
-                Value::Text(sql) => highlight(&sql)?,
-                Value::Null => {
-                    return Err("sql_auto_complete first parameter cannot be NULL".into());
-                }
-                _ => return Err("sql_tokenize requires VARCHAR".into()),
+        // DuckDB evaluates table-function arguments at bind time, even for skipped CTAS.
+        let rows = match arg.eval(&[])? {
+            Value::Text(_) if self.schema_only => vec![],
+            Value::Text(sql) => highlight(&sql)?,
+            Value::Null => {
+                return Err("sql_auto_complete first parameter cannot be NULL".into());
             }
+            _ => return Err("sql_tokenize requires VARCHAR".into()),
         };
         Ok(Table {
             types: vec![Type::Int, Type::Text, Type::Text],
