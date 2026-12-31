@@ -248,6 +248,26 @@ fn carriage_return_ends_line_comment_before_nested_comment() {
 }
 
 #[test]
+fn skipped_ctas_checks_tokenizer_arguments_without_replacing_target() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (9)")
+        .unwrap();
+    let invalid = "cast(cast('bad' as int) as varchar)";
+    for arg in [invalid, "NULL", "42"] {
+        let sql = format!("create table if not exists t as select * from sql_tokenize({arg})");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+    let empty = format!("select 1 in (select start from sql_tokenize({invalid}) limit 0)");
+    assert!(db.execute_one(&empty).is_err());
+    db.execute_one("create table if not exists t as select * from sql_tokenize('select 1')")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(9)]]
+    );
+}
+
+#[test]
 fn backticks_end_words_and_shield_comment_markers() {
     let sql = "select 1 AS`a/*b*/`, 2 AS`c/*`";
     let out = Session::default().execute_one(sql).unwrap();

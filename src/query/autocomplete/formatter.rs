@@ -61,6 +61,7 @@ fn tight_call(word: &str) -> bool {
     )
 }
 
+#[derive(Clone)]
 pub(crate) struct FormatConfig {
     indent: usize,
     width: usize,

@@ -9,6 +9,7 @@ pub(crate) use highlight::execution_tokens;
 use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
 
+#[derive(Clone)]
 pub(super) struct Arguments {
     sql: Expr,
     fuzzy: usize,
