@@ -1,4 +1,6 @@
-use super::{Catalog, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, Table, Term, Token, Type};
+use super::{
+    Catalog, Expr, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, Table, Term, Token, Type,
+};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone)]
@@ -70,11 +72,19 @@ impl Query {
                                 names.extend(q.scoped_dependencies(inspected).0)
                             }
                             Relation::TableInfo(arg, _) => {
-                                // Reparsed views have no row slots and may still have
-                                // unresolved session variables. Only fold bound constants.
-                                if (matches!(arg, super::Expr::Column(..))
-                                    || arg.depends_only_on(None))
-                                    && let Ok(name) = super::inspect::table_info_name(arg.clone())
+                                // Dependency discovery must not execute volatile calls
+                                // or read statement-local bindings in a reparsed view.
+                                if arg.all_nodes(&|node| {
+                                    !matches!(
+                                        node,
+                                        Expr::Variable(_)
+                                            | Expr::Parameter(_)
+                                            | Expr::Threads(_)
+                                            | Expr::Random(_)
+                                            | Expr::SetSeed(..)
+                                            | Expr::Scalar(_)
+                                    )
+                                }) && let Ok(name) = super::inspect::table_info_name(arg.clone())
                                 {
                                     inspected.insert(name);
                                 }

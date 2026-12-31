@@ -108,9 +108,10 @@ impl Catalog {
         Ok(())
     }
 
-    fn parse_view(view: &View, depth: u8) -> Result<(super::Query, Parser)> {
+    fn parse_view(&self, view: &View, depth: u8) -> Result<(super::Query, Parser)> {
         // Reparse the stored tokens so statement-local settings aren't frozen at CREATE.
         let mut parser = Parser {
+            random: self.view_random.clone().unwrap_or_default(),
             tokens: view.tokens.clone().into_iter(),
             ..Default::default()
         };
@@ -119,7 +120,7 @@ impl Catalog {
     }
 
     fn view_query(&self, view: &View, depth: u8) -> Result<super::Query> {
-        let (query, parser) = Self::parse_view(view, depth)?;
+        let (query, parser) = self.parse_view(view, depth)?;
         if let Some(value) = parser.current_threads {
             value.get_or_init(|| self.threads.count());
         }
@@ -137,7 +138,7 @@ impl Catalog {
         let mut pending = vec![view];
         let mut seen = HashSet::new();
         while let Some(current) = pending.pop() {
-            for input in Self::parse_view(current, 0)?.0.dependencies().0 {
+            for input in self.parse_view(current, 0)?.0.dependencies().0 {
                 if input == name {
                     return Err("recursive view reference".into());
                 }
@@ -155,7 +156,7 @@ impl Catalog {
         let mut scope = self.clone();
         scope.schema_only = true;
         let mut table = scope.expand_view(name, view, depth)?;
-        let aliases = Self::parse_view(view, depth)?.0.declared_aliases(self);
+        let aliases = self.parse_view(view, depth)?.0.declared_aliases(self);
         for (i, column) in table.data.names.iter_mut().enumerate() {
             if let Some(alias) = view.aliases.get(i).or_else(|| aliases.get(column))
                 && alias.eq_ignore_ascii_case(column)
