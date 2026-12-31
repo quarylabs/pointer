@@ -17,9 +17,10 @@ impl Session {
     /// Supply a fresh sink and discard its contents on error. SQL never selects the sink.
     pub fn export_parquet(&mut self, sql: &str, sink: impl Write + Send) -> Result<()> {
         let command = self.single_command(sql)?;
-        let Command::Sql(Action::Statement(Statement::Read(query)), threads, order, lookups) =
-            self.bind_command(command)?
-        else {
+        let Command::Sql(action, threads, order, lookups) = self.bind_command(command)? else {
+            return Err("expected a query".into());
+        };
+        let Action::Statement(Statement::Read(query)) = *action else {
             return Err("expected a query".into());
         };
         let table = self.run_sql(threads, order, lookups, |session| {
