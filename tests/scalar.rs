@@ -1790,6 +1790,19 @@ fn parenthesized_limit_applies_after_correlated_reduction() {
 }
 
 #[test]
+fn correlated_reduction_keeps_in_query_across_binding_retry() {
+    let rows = Session::default()
+        .execute_one(
+            "select ((select min(k) from (values (1),(2)) v(k)
+                      where k in (select 2) and k>i) limit 1)
+             from range(3) t(i) order by 1",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [[Int(2)], [Int(2)], [Null]]);
+}
+
+#[test]
 fn correlated_average_resets_per_row_and_limits_the_result() {
     let mut db = Session::default();
     db.execute_one(
