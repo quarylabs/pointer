@@ -1,5 +1,5 @@
 use super::{Catalog, Command, Expr, Parser, Result, Token, Value};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 pub(super) type Definitions = Arc<HashMap<String, Arc<Definition>>>;
 
@@ -18,7 +18,16 @@ impl Catalog {
     }
 }
 
+type Scope = Option<Rc<HashMap<String, Argument>>>;
+
+struct Replay {
+    tokens: Vec<Token>,
+    scope: Scope,
+    position: usize,
+}
+
 struct Argument {
+    replay: Option<Replay>,
     expr: Expr,
     size: usize,
     depth: u8,
@@ -26,7 +35,7 @@ struct Argument {
 
 #[derive(Default)]
 pub(super) struct Expansion {
-    scope: Option<HashMap<String, Argument>>,
+    scope: Scope,
     size: usize,
     deepest: u8,
     nesting: u8,
@@ -47,24 +56,41 @@ impl Expansion {
         }
         Ok(())
     }
+}
 
-    pub(super) fn argument(&mut self, name: &str, depth: u8) -> Result<Option<Expr>> {
-        let Some(scope) = &self.scope else {
+impl Parser {
+    pub(super) fn macro_argument(&mut self, name: &str, depth: u8) -> Result<Option<Expr>> {
+        let Some(scope) = self.expansion.scope.clone() else {
             return Ok(None);
         };
         let arg = scope
             .get(name)
             .ok_or_else(|| format!("unknown macro parameter {name}"))?;
-        self.size += arg.size;
-        if self.size > 4096 || depth + arg.depth > 64 {
+        // Subqueries register result cells outside the expression tree. Reparse
+        // in the caller's scope so each occurrence registers its own input.
+        if let Some(replay) = &arg.replay {
+            let tokens = std::mem::replace(&mut self.tokens, replay.tokens.clone().into_iter());
+            let scope = std::mem::replace(&mut self.expansion.scope, replay.scope.clone());
+            let position = self
+                .parameters
+                .as_mut()
+                .map(|p| std::mem::replace(&mut p.position, replay.position));
+            let expr = self.expr(0, depth + 1)?;
+            self.tokens = tokens;
+            self.expansion.scope = scope;
+            if let Some(position) = position {
+                self.parameters.as_mut().unwrap().position = position;
+            }
+            return Ok(Some(expr));
+        }
+        self.expansion.size += arg.size;
+        if self.expansion.size > 4096 || depth + arg.depth > 64 {
             return Err("macro expansion limit".into());
         }
-        self.deepest = self.deepest.max(depth + arg.depth);
+        self.expansion.deepest = self.expansion.deepest.max(depth + arg.depth);
         Ok(Some(arg.expr.clone()))
     }
-}
 
-impl Parser {
     pub(super) fn create_macro(&mut self) -> Result<Command> {
         self.require("create")?;
         self.require("macro")?;
@@ -76,6 +102,7 @@ impl Parser {
             loop {
                 let param = self.ident()?;
                 let placeholder = Argument {
+                    replay: None,
                     expr: Expr::Literal(Value::Null),
                     size: 1,
                     depth: 0,
@@ -105,7 +132,7 @@ impl Parser {
             tokens: body.clone().into_iter(),
             ..Default::default()
         };
-        check.expansion.scope = Some(scope);
+        check.expansion.scope = Some(Rc::new(scope));
         check.expr(0, 0)?;
         if check.peek() != &Token::EOF || !check.inputs.is_empty() || !check.lookups.is_empty() {
             return Err("expected scalar macro body".into());
@@ -157,18 +184,49 @@ impl Parser {
         }
         self.expansion.nesting += 1;
         let mut args = HashMap::new();
+        let remaining = self.tokens.len();
+        let mut level = 0;
+        let len = self
+            .tokens
+            .as_slice()
+            .iter()
+            .take_while(|token| {
+                match token {
+                    Token::LParen => level += 1,
+                    Token::RParen if level == 0 => return false,
+                    Token::RParen => level -= 1,
+                    _ => {}
+                }
+                true
+            })
+            .count();
+        let source = self.tokens.as_slice()[..len].to_vec();
         for (index, param) in definition.params.iter().enumerate() {
             if index != 0 {
                 self.expect(Token::Comma)?;
             }
             let start = self.expansion.size;
             let previous = std::mem::take(&mut self.expansion.deepest);
+            let input_start = self.inputs.len();
+            let lookup_start = self.lookups.len();
+            let offset = remaining - self.tokens.len();
+            let position = self.parameters.as_ref().map_or(0, |p| p.position);
             let expr = self.expr(0, depth + 1)?;
+            let replay = (self.inputs.len() != input_start).then(|| {
+                self.inputs.truncate(input_start);
+                self.lookups.truncate(lookup_start);
+                Replay {
+                    tokens: source[offset..remaining - self.tokens.len()].to_vec(),
+                    scope: self.expansion.scope.clone(),
+                    position,
+                }
+            });
             let height = self.expansion.deepest.saturating_sub(depth + 1);
             self.expansion.deepest = previous.max(self.expansion.deepest);
             args.insert(
                 param.clone(),
                 Argument {
+                    replay,
                     expr,
                     size: self.expansion.size - start,
                     depth: height,
@@ -178,7 +236,7 @@ impl Parser {
         self.expect(Token::RParen)?;
 
         let caller = std::mem::replace(&mut self.tokens, definition.body.clone().into_iter());
-        let scope = self.expansion.scope.replace(args);
+        let scope = self.expansion.scope.replace(Rc::new(args));
         let expr = self.expr(0, depth + 1)?;
         if self.peek() != &Token::EOF {
             return Err("unexpected tokens in macro body".into());

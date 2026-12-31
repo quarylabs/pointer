@@ -206,3 +206,23 @@ fn prepared_macro_copies_get_independent_random_streams() {
         .unwrap();
     assert_eq!(out[3].rows, out[5].rows);
 }
+
+#[test]
+fn nested_macro_repeats_subqueries_but_not_parameter_numbers() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "
+        create macro difference(x) as x-x;
+        create macro nested(y) as difference(y);
+        prepare p as select nested((select random()) + ?) <> 0, ?;
+        select setseed(0.25);
+        execute p(1, 42);
+        select setseed(0.25);
+        select ((select random()) + 1) - ((select random()) + 1) <> 0, 42;
+    ",
+        )
+        .unwrap();
+    assert_eq!(out[4].rows, [vec![Bool(true), Int(42)]]);
+    assert_eq!(out[4].rows, out[6].rows);
+}

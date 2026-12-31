@@ -10,6 +10,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 #[derive(Default)]
 pub(super) struct Parameters {
     highest_position: usize,
+    pub(super) position: usize,
     slots: HashMap<String, Slot>,
 }
 
@@ -75,7 +76,7 @@ impl Parser {
         } else {
             let position = if key == "?" {
                 params
-                    .highest_position
+                    .position
                     .checked_add(1)
                     .ok_or("parameter index overflow")?
             } else {
@@ -84,6 +85,7 @@ impl Parser {
                     .map_err(|_| "invalid parameter index")?
                     .get()
             };
+            params.position = params.position.max(position);
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };

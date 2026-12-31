@@ -206,7 +206,7 @@ impl Parser {
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
-                    if let Some(argument) = self.expansion.argument(&name, depth)? {
+                    if let Some(argument) = self.macro_argument(&name, depth)? {
                         argument
                     } else if self.eat(Token::Period) {
                         Expr::Column(Some(name), self.ident()?)
