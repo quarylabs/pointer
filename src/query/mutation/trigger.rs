@@ -19,6 +19,7 @@ enum Action {
 pub(crate) struct Trigger {
     name: String,
     before: bool,
+    pub(crate) integer_division: bool,
     each_row: bool,
     destination: String,
     dependencies: HashMap<String, Arc<()>>,
@@ -80,6 +81,7 @@ impl Parser {
             Trigger {
                 name,
                 before,
+                integer_division: false,
                 each_row,
                 destination,
                 dependencies: HashMap::new(),
@@ -192,6 +194,7 @@ impl Catalog {
     fn select_action(
         &self,
         tokens: Vec<Token>,
+        integer_division: bool,
         source: &super::Table,
         row: Option<&Row>,
         null_order: NullOrder,
@@ -206,6 +209,7 @@ impl Catalog {
         }
         let mut parser = Parser {
             tokens: tokens.into_iter(),
+            prepared_division: Some(integer_division),
             trigger_scope: Some(Box::new(scope)),
             ..Default::default()
         };
@@ -256,8 +260,13 @@ impl Catalog {
                 let row = trigger
                     .each_row
                     .then(|| vec![Value::Null; source.table.types.len()]);
-                let (result, reads) =
-                    scope.select_action(tokens.clone(), &source.table, row.as_ref(), null_order)?;
+                let (result, reads) = scope.select_action(
+                    tokens.clone(),
+                    trigger.integer_division,
+                    &source.table,
+                    row.as_ref(),
+                    null_order,
+                )?;
                 for read in reads {
                     let table = self.tables.get(&read).ok_or("unknown trigger input")?;
                     trigger.dependencies.insert(read, table.schema.clone());
@@ -387,8 +396,13 @@ impl Catalog {
             let mut evaluate = |input: Option<&Row>| -> Result<()> {
                 let fields = match &t.action {
                     Action::Select(tokens) => {
-                        let (result, _) =
-                            catalog.select_action(tokens.clone(), source, input, null_order)?;
+                        let (result, _) = catalog.select_action(
+                            tokens.clone(),
+                            t.integer_division,
+                            source,
+                            input,
+                            null_order,
+                        )?;
                         if result.types.len() != dest.table.types.len() {
                             return Err("wrong trigger insert width".into());
                         }

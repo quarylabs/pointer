@@ -254,3 +254,24 @@ fn computed_rows_precede_triggered_appends_but_do_not_fire_again() {
         );
     }
 }
+
+#[test]
+fn trigger_division_uses_definition_mode() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int); create table l(x double);
+         create trigger a after insert on t for each row insert into l select new.x/2;
+         set integer_division=true;
+         create trigger b after insert on t for each row insert into l select new.x/2;
+         reset integer_division;
+         insert into t values(3)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from l order by x").unwrap().rows,
+        [
+            vec![pointer::Value::Real(1.0)],
+            vec![pointer::Value::Real(1.5)]
+        ]
+    );
+}
