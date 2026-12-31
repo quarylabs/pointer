@@ -88,8 +88,7 @@ struct Parser {
 }
 impl Parser {
     fn from_sql(sql: &str) -> Result<Self> {
-        let mut tokens = numeric::tokenize(sql)?;
-        tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+        let tokens = query::execution_tokens(sql)?;
         Ok(Self {
             tokens: tokens.into_iter(),
             ..Default::default()
@@ -156,7 +155,7 @@ impl Parser {
         let mut left = if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
         } else if self.keyword("not") {
-            Expr::Not(Box::new(self.expr(3, depth + 1)?))
+            Expr::Not(Box::new(self.expr(2, depth + 1)?))
         } else if self.function("exists") {
             self.scalar_input(depth, true)?
         } else if self.peek() == &Token::LParen && self.starts_query(1) {
@@ -261,6 +260,7 @@ impl Parser {
                 Some(Token::Placeholder(key)) => self.placeholder(&key)?,
                 Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
+                Some(Token::DollarQuotedString(s)) => Expr::Literal(Value::Text(s.value)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
@@ -273,16 +273,16 @@ impl Parser {
             }
         };
         let mut chain = 0;
-        // LIKE, BETWEEN and IS NULL close the predicate even across casts.
+        // LIKE, BETWEEN and IS close the predicate even across casts.
         // Parentheses and comparison RHSs get a fresh expr call.
         let mut predicate_ended = false;
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
-            } else if min <= 1 && self.keyword("or") {
-                left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
-            } else if min <= 2 && self.keyword("and") {
-                left = Expr::And(Box::new(left), Box::new(self.expr(3, depth + 1)?));
+            } else if min == 0 && self.keyword("or") {
+                left = Expr::Or(Box::new(left), Box::new(self.expr(1, depth + 1)?));
+            } else if min <= 1 && self.keyword("and") {
+                left = Expr::And(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 4
                 && (self.at_keyword(0, "in")
                     || self.at_keyword(0, "not") && self.at_keyword(1, "in"))
@@ -321,11 +321,21 @@ impl Parser {
                 if negated {
                     left = Expr::Not(Box::new(left));
                 }
-            } else if min <= 3 && self.keyword("is") {
+            } else if min <= 2 && self.keyword("is") {
                 predicate_ended = true;
                 let negated = self.keyword("not");
-                self.require("null")?;
-                left = Expr::IsNull(Box::new(left), negated);
+                left = if self.keyword("distinct") {
+                    self.require("from")?;
+                    Expr::Distinct(Box::new(left), Box::new(self.expr(3, depth + 1)?), negated)
+                } else if self.keyword("null") || self.keyword("unknown") {
+                    Expr::IsNull(Box::new(left), negated)
+                } else {
+                    let expected = self.keyword("true");
+                    if !expected && !self.keyword("false") {
+                        return Err("expected NULL, UNKNOWN, TRUE, FALSE or DISTINCT FROM".into());
+                    }
+                    Expr::IsTruth(Box::new(left), expected, negated)
+                };
             } else {
                 let prec = match self.peek() {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
@@ -391,7 +401,7 @@ impl Binding {
         let mut matches = names
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.name == name)
+            .filter(|(_, b)| b.name.eq_ignore_ascii_case(name))
             .filter_map(|(i, b)| b.resolve(qualifier).map(|slot| (i, slot)));
         let found = matches.next();
         if matches.next().is_some() {
@@ -429,6 +439,8 @@ enum Expr {
     Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
+    IsTruth(Box<Expr>, bool, bool),
+    Distinct(Box<Expr>, Box<Expr>, bool),
 
     Literal(Value),
     Neg(Box<Expr>),
@@ -535,6 +547,7 @@ impl Expr {
             Self::Floor(x)
             | Self::Not(x)
             | Self::IsNull(x, _)
+            | Self::IsTruth(x, ..)
             | Self::Neg(x)
             | Self::Abs(x)
             | Self::Cast(x, _) => x.all_nodes(check),
@@ -542,6 +555,7 @@ impl Expr {
             Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
             Self::Slash(l, _, r)
             | Self::Binary(l, _, r)
+            | Self::Distinct(l, r, _)
             | Self::And(l, r)
             | Self::Or(l, r)
             | Self::NullIf(l, r) => l.all_nodes(check) && r.all_nodes(check),
@@ -673,9 +687,11 @@ impl Expr {
                     *self = Self::Literal(value);
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Floor(x) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?
-            }
+            Self::Not(x)
+            | Self::IsNull(x, _)
+            | Self::IsTruth(x, ..)
+            | Self::Abs(x)
+            | Self::Floor(x) => x.bind_scope(names, aliases, offset, input_width, columns)?,
             Self::Between(args) => {
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
@@ -693,11 +709,20 @@ impl Expr {
                     r.bind_integer_literal(l, columns);
                 }
             }
-            Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+            Self::Distinct(l, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
             }
             _ => {}
+        }
+        // A DOUBLE derived column can still contain integer rows.
+        if let Self::Binary(l, Token::Mod, r) = self {
+            for operand in [l, r] {
+                if operand.ty(columns) == Type::Double {
+                    let inner = std::mem::replace(operand.as_mut(), Self::Literal(Value::Null));
+                    **operand = Self::Cast(Box::new(inner), Type::Double);
+                }
+            }
         }
         Ok(())
     }
@@ -732,9 +757,13 @@ impl Expr {
             }
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
-            Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
-                Type::Bool
-            }
+            Self::Between(_)
+            | Self::Not(_)
+            | Self::IsNull(..)
+            | Self::IsTruth(..)
+            | Self::Distinct(..)
+            | Self::And(..)
+            | Self::Or(..) => Type::Bool,
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
             Self::Floor(x) => x.ty(columns),
@@ -749,6 +778,9 @@ impl Expr {
             }
             _ => match (left, right) {
                 (Type::Float, Type::Float) => Type::Float,
+                (Type::Float, t) | (t, Type::Float) if *op == Token::Mod && t.integer() => {
+                    Type::Float
+                }
                 _ if *op == Token::Div => Type::Double,
                 (a, b) if a.integer() && b.integer() => a.common(b),
                 (Type::Null, t) | (t, Type::Null) => t,
@@ -896,6 +928,18 @@ impl Expr {
             }
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::IsTruth(x, expected, negated) => {
+                let matches = x.eval(row)?.truth()? == Some(*expected);
+                Ok(Value::Bool(matches != *negated))
+            }
+            Self::Distinct(l, r, negated) => {
+                let distinct = match (l.eval(row)?, r.eval(row)?) {
+                    (Value::Null, Value::Null) => false,
+                    (Value::Null, _) | (_, Value::Null) => true,
+                    (a, b) => a.compare(&b)?.is_ne(),
+                };
+                Ok(Value::Bool(distinct != *negated))
+            }
             Self::In(p) => p.eval(row, false),
             Self::Scalar(cell) => Ok(cell
                 .lock()
