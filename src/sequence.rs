@@ -91,6 +91,7 @@ enum Binding {
 
 pub(super) struct Call {
     name: Name,
+    name_sql: String,
     function: &'static str,
     entry: OnceLock<Binding>,
 }
@@ -114,6 +115,7 @@ impl Call {
     pub(super) fn rebind(&self, shared: &Registry, temporary: &Registry) -> Result<Arc<Self>> {
         let call = Arc::new(Self {
             name: self.name.clone(),
+            name_sql: self.name_sql.clone(),
             function: self.function,
             entry: OnceLock::new(),
         });
@@ -254,6 +256,8 @@ impl Parser {
         };
         let call = Arc::new(Call {
             name,
+            // ORDER BY matches the original argument, not the resolved catalog name.
+            name_sql: name_expr.default_sql()?,
             function,
             entry: OnceLock::new(),
         });
@@ -466,6 +470,13 @@ pub(super) fn publish(base: &Registry, working: Registry, next: &mut Registry) -
 }
 
 impl Expr {
+    pub(super) fn nextval_key(&self) -> Option<&str> {
+        match self {
+            Self::Sequence(call, _) if call.function == "nextval" => Some(&call.name_sql),
+            _ => None,
+        }
+    }
+
     pub(super) fn has_sequence(&self) -> bool {
         self.any_sequence(&|_| true)
     }

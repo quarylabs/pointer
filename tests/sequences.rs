@@ -8,6 +8,39 @@ fn scalar(s: &mut Session, sql: &str, n: i64) {
 }
 
 #[test]
+fn order_by_reuses_identical_nextval_projection() {
+    for name in ["'s'", "concat('s','')"] {
+        let mut s = Session::default();
+        s.execute("create sequence s").unwrap();
+        let query =
+            format!("select nextval({name}) as n from range(3) order by nextval({name}) desc");
+        assert_eq!(
+            s.execute_one(&query).unwrap().rows,
+            [vec![BigInt(3)], vec![BigInt(2)], vec![BigInt(1)]]
+        );
+        scalar(&mut s, "select currval('s')", 3);
+        scalar(&mut s, "select nextval('s')", 4);
+    }
+}
+
+#[test]
+fn nextval_sort_after_wildcard_distinguishes_arguments() {
+    for (key, current, next_t) in [("'s'", 3, 1), ("'t'", 3, 4), ("'main.s'", 6, 1)] {
+        let mut s = Session::default();
+        s.execute("create sequence s; create sequence t").unwrap();
+        let query =
+            format!("select *, nextval('s') from range(3) t(i) order by nextval({key}) desc");
+        let rows = s.execute_one(&query).unwrap().rows;
+        assert_eq!(
+            rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+            [BigInt(2), BigInt(1), BigInt(0)]
+        );
+        scalar(&mut s, "select currval('s')", current);
+        scalar(&mut s, "select nextval('t')", next_t);
+    }
+}
+
+#[test]
 fn identity_and_options() {
     let mut s = Session::default();
     s.execute("CREATE TABLE s(i int); CREATE SEQUENCE main.S START WITH 100 INCREMENT BY 2 NO MINVALUE NO MAXVALUE NO CYCLE; CREATE SEQUENCE IF NOT EXISTS s START 10").unwrap();
