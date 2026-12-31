@@ -1,6 +1,21 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn recursive_row_membership_refreshes_the_query_each_iteration() {
+    let out = Session::default()
+        .execute_one(
+            "with recursive r(i) as (
+                select 1 union all
+                select i+1 from r where i<3 and (i,1) in (
+                    with t as (select i from r) select i,1 from t
+                )
+            ) select * from r order by i",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1)], vec![Int(2)], vec![Int(3)]]);
+}
+
+#[test]
 fn only_in_can_continue_an_ungrouped_predicate_chain() {
     let mut db = Session::default();
     for expr in [
@@ -199,6 +214,136 @@ fn subqueries_distinguish_empty_inputs_from_nulls() {
             Bool(true)
         ]]
     );
+}
+
+#[test]
+fn row_subqueries_only_propagate_null_for_compatible_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table table1(x integer, y integer);
+         insert into table1 values (null, 2), (1, null);
+         create table table2(i integer);
+         insert into table2 values (1), (2), (3);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select (x, y) in (select i, i + 1 from table2) from table1")
+            .unwrap()
+            .rows,
+        [vec![Null], vec![Null]]
+    );
+    let result = db
+        .execute_one(
+            "select (x,y) in (values (9,null),(8,2)), row(x,y) not in (values (9,null),(8,2)),
+                (x,y) in (select 1,2 where false)
+         from (values (1,2),(null,2),(9,1),(null,null),(8,2),(8,null),(1,null)) t(x,y)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Bool(false), Bool(true), Bool(false)],
+            vec![Null, Null, Bool(false)],
+            vec![Null, Null, Bool(false)],
+            vec![Null, Null, Bool(false)],
+            vec![Bool(true), Bool(false), Bool(false)],
+            vec![Null, Null, Bool(false)],
+            vec![Bool(false), Bool(true), Bool(false)],
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select (1,2) in (values (1,null),(1,2)), (1,null) not in (select 2,2)")
+            .unwrap()
+            .rows,
+        [vec![Bool(true), Bool(true)]]
+    );
+}
+
+#[test]
+fn values_column_can_start_a_row_probe() {
+    let result = Session::default()
+        .execute_one(
+            r#"select (values,x) in (select 1,2), (values+1,x) in (values (2,2))
+               from (values (1,2)) t("values",x)"#,
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+}
+
+#[test]
+fn row_membership_can_nest_with_scalar_and_exists_inputs() {
+    let result = Session::default()
+        .execute_one(
+            "select ((select 1), (select 2)) in (select 1, (select 2)),
+                    row((select 1 where false), 2) not in (values (1, 2)),
+                    exists(select 1 where (1, 2) in (select 1, 2)),
+                    (select (1, 2) in (select 1, null))",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Null, Bool(true), Null]]);
+}
+
+#[test]
+fn nullable_probes_require_the_same_candidate_for_every_known_field() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select (a,b,c,d) in (values (1,2,3,4),(2,3,4,5),(1,3,5,null),(2,2,4,null))
+         from (values (1,null,4,4),(1,null,3,4),(1,null,5,9),
+                      (1,2,null,9),(1,3,5,9),(2,3,4,5)) t(a,b,c,d)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Bool(false)],
+            vec![Null],
+            vec![Null],
+            vec![Bool(false)],
+            vec![Null],
+            vec![Bool(true)]
+        ]
+    );
+}
+
+#[test]
+fn disjoint_nullable_rows_are_decisively_unequal() {
+    let mut db = Session::default();
+    for (probe, candidate) in [
+        ("i,1", "j+10000,null::int"),
+        ("i,null::int", "j+10000,1"),
+        ("i,null::int,2", "j+10000,1,null::int"),
+    ] {
+        let sql = format!(
+            "select count(*) from range(10000) l(i)
+             where ({probe}) not in (select {candidate} from range(10000) r(j))"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![BigInt(10000)]]);
+    }
+}
+
+#[test]
+fn row_subqueries_bind_each_field_and_check_width_before_lookup() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select ('01', 'x', 9007199254740993) in (select 1,'x',9007199254740993),
+                    (true, 9007199254740993) in (select 1,9007199254740992)",
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(true), Bool(false)]]
+    );
+    for sql in [
+        "select (1,2) in (select 1 where false)",
+        "select row(1) in (1)",
+        "select (1,2) in (select 1,2,3)",
+        "select (1,2) in (select 1,'2'::varchar)",
+        "select (1,missing) in (select 1,2)",
+        "select (x,y) in (select 1,2) from (values (1,2)) t(x,y) group by x",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
 }
 
 #[test]

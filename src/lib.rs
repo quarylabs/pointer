@@ -144,6 +144,9 @@ impl Parser {
             Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(2, depth + 1)?))
+        } else if self.function("row") {
+            let first = self.expr(0, depth + 1)?;
+            self.row_membership(first, min, depth)?
         } else if self.function("exists") {
             self.scalar_input(depth, true)?
         } else if self.peek() == &Token::LParen && self.starts_query(1) {
@@ -151,8 +154,12 @@ impl Parser {
             self.scalar_input(depth, false)?
         } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
-            self.expect(Token::RParen)?;
-            x
+            if self.peek() == &Token::Comma {
+                self.row_membership(x, min, depth)?
+            } else {
+                self.expect(Token::RParen)?;
+                x
+            }
         } else if self.eat(Token::Minus) {
             // Include the sign when sizing a literal, but postfix casts bind first.
             if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
