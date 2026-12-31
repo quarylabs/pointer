@@ -142,6 +142,7 @@ impl Type {
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
+            Self::Json => "JSON",
             Self::TextList => "VARCHAR[]",
             Self::Null | Self::Mixed => return Err("invalid stored type".into()),
         }
@@ -155,6 +156,13 @@ impl Expr {
         Ok(match self {
             Self::In(p) => p.default_sql()?,
             Self::Case(case) => case.default_sql()?,
+            Self::Json(fun, input, path) => {
+                let input = input.default_sql()?;
+                match path {
+                    Some(path) => format!("{}({input}, {})", fun.name(), path.default_sql()?),
+                    None => format!("{}({input})", fun.name()),
+                }
+            }
             Self::Concat(args) | Self::Coalesce(args, _) => {
                 let name = if matches!(self, Self::Concat(_)) {
                     "concat"
@@ -169,6 +177,7 @@ impl Expr {
             }
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
+            Self::Literal(Value::Json(s)) => format!("CAST('{}' AS JSON)", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(v) => v.to_string(),
             Self::Like(op, args) => {

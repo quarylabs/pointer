@@ -1225,3 +1225,14 @@ fn integer_scan_filters_keep_aliases_duplicates_nulls_and_join_scope() {
         [vec![Int(2)], vec![Int(4)]]
     );
 }
+
+#[test]
+fn identity_grouping_deduplicates_integers_and_nulls_in_input_order() {
+    let out = Session::default()
+        .execute_one("select * from (values (2),(null),(2),(-1),(null),(0),(-1)) t(i) group by i")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Int(2)], vec![Null], vec![Int(-1)], vec![Int(0)]]
+    );
+}

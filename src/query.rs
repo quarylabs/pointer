@@ -44,7 +44,7 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
-            Value::Text(s) => return Self::Text(s.as_str().into()),
+            Value::Text(s) | Value::Json(s) => return Self::Text(s.as_str().into()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::TinyInt(_)
             | Value::SmallInt(_)
@@ -1809,6 +1809,15 @@ fn page_indices(
     page.to_vec()
 }
 
+fn validate_sort_values<'a>(values: impl Iterator<Item = &'a Value> + Clone) -> Result<()> {
+    // A VARCHAR sample cannot validate other strings against JSON.
+    let mut sample = values.clone().find(|v| matches!(v, Value::Json(_)));
+    for value in values.filter(|v| **v != Value::Null) {
+        value.compare(sample.get_or_insert(value))?;
+    }
+    Ok(())
+}
+
 fn order_by<'a>(
     order: &'a [SortKey],
     branches: &[Vec<String>],
@@ -1819,14 +1828,7 @@ fn order_by<'a>(
     for key in order {
         for slot in key.resolve(branches)? {
             // VALUES and UNION ALL may mix incomparable types.
-            let mut sample = None;
-            for value in untyped
-                .iter()
-                .map(|row| &row[slot])
-                .filter(|v| **v != Value::Null)
-            {
-                value.compare(sample.get_or_insert(value))?;
-            }
+            validate_sort_values(untyped.iter().map(|row| &row[slot]))?;
             keys.push((slot, key, types[slot]));
         }
     }

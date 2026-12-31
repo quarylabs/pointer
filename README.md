@@ -21,7 +21,7 @@ The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
-VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+VARCHAR, JSON, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (zero divisor raises an integer error or yields floating-point NaN),
 abs, comparisons, IS [NOT] NULL/UNKNOWN/TRUE/FALSE, IS [NOT] DISTINCT FROM, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
@@ -116,6 +116,23 @@ and require at least one shared name. USING matches all listed keys by equality 
 in its left position for * and bare references (right value for RIGHT,
 coalesced for FULL). Qualified columns and table.* retain both inputs.
 No lateral references, hash joins or filter pushdown.
+
+JSON casts and typed literals validate but retain the input text. `json(x)`
+compacts it. `json_valid`, `json_type`, `json_array_length`, `json_exists`,
+`json_value`, `json_extract` (`->`) and `json_extract_string` (`->>`) support
+scalar results. Paths can be keys, zero-based integer indices, JSON Pointers
+or simple JSONPaths with quoted keys and reverse indices. For example:
+
+```sql
+SELECT JSON '{"items":["tea",null]}' -> 'items' ->> 0;
+```
+
+Missing paths produce SQL NULL for extraction; JSON null remains JSON
+`null` with `->` and becomes SQL NULL with `->>`. The Rust parser uses
+serde_json for strings and numbers, preserves duplicate keys and accepts
+trailing commas and nonfinite numbers. Nesting is limited to 128 levels;
+wildcards, path lists, JSON file I/O and nested SQL types are unsupported.
+Array lengths use INT and floating-point formatting can differ from DuckDB.
 
 String filters support NOT, regexp_matches (search) and regexp_full_match.
 regexp_extract returns one capture (default 0, constant index 0–9);
@@ -405,7 +422,8 @@ flow like `continue` are nonpasses.
 Single-line `require` checks use the worker target for `64bit`, `linux`,
 `windows`, `notwindows`, `notmingw` and `notmusl`. No automatic reload or forced
 storage satisfies `skip_reload`, `noforcestorage` and `no_force_storage`.
-Unmet or unknown requirements fail rather than skip. A file or loop body
+The built-in scalar JSON implementation satisfies `require json`; unsupported
+JSON operations still fail. Unmet or unknown requirements fail rather than skip. A file or loop body
 with only requirements cannot pass.
 Other directives including skips, labels, hashes and unsupported
 expectations are nonpasses. Comparison uses exact text, NULL, boolean forms,
