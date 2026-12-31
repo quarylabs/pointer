@@ -57,7 +57,7 @@ impl Source {
         local: &[crate::Binding],
         condition: &super::Condition,
     ) -> bool {
-        let external = |expr: &Expr| !expr.depends_only_on(crate::DependencyScope::Local(local));
+        let external = |expr: &Expr| !expr.uses_only_local_columns(local);
         let names: Vec<_> = match query.terms.as_slice() {
             [Term::Values(rows)] => {
                 if rows.iter().flatten().any(external) {
@@ -82,7 +82,7 @@ impl Source {
                     for (kind, right, on) in &chain.joins {
                         let width = scope.len();
                         if !right.add_local_names(catalog, &mut scope)
-                            || matches!(on, super::Condition::On(expr) if !expr.depends_only_on(crate::DependencyScope::Local(&scope)))
+                            || matches!(on, super::Condition::On(expr) if !expr.uses_only_local_columns(&scope))
                         {
                             return true;
                         }
@@ -91,8 +91,7 @@ impl Source {
                         }
                     }
                 }
-                let external =
-                    |expr: &Expr| !expr.depends_only_on(crate::DependencyScope::Local(&scope));
+                let external = |expr: &Expr| !expr.uses_only_local_columns(&scope);
                 if filter.as_ref().is_some_and(external)
                     || qualify
                         .as_ref()
@@ -124,7 +123,7 @@ impl Source {
             let name = self.columns.get(i).cloned().unwrap_or(name);
             crate::Binding::new(self.alias.clone(), name, i)
         }));
-        !on.depends_only_on(crate::DependencyScope::Local(&scope))
+        !on.uses_only_local_columns(&scope)
     }
 }
 
@@ -132,6 +131,7 @@ impl Input<'_> {
     pub(super) fn join_lateral(
         &mut self,
         catalog: &super::Catalog,
+        root: &super::Catalog,
         outer: usize,
         kind: Join,
         source: Source,
@@ -143,7 +143,7 @@ impl Input<'_> {
         let Relation::Lateral(query) = source.relation else {
             unreachable!()
         };
-        let (plan, mut names, columns) = Projection::bind(query, self, outer, catalog)?;
+        let (plan, mut names, columns) = Projection::bind(query, self, outer, catalog, root)?;
         if source.columns.len() > names.len() {
             return Err("too many column aliases".into());
         }
@@ -171,8 +171,10 @@ impl Projection {
         left: &Input<'_>,
         outer: usize,
         catalog: &super::Catalog,
+        root: &super::Catalog,
     ) -> Result<(super::Lateral, Vec<String>, Vec<Type>)> {
         if query.terms.len() != 1
+            || !query.ctes.is_empty()
             || !query.inputs.is_empty()
             || !query.order.is_empty()
             || query.limit.is_some()
@@ -221,6 +223,7 @@ impl Projection {
             } if sources.len() == 1 => {
                 return Self::bind_chain(
                     catalog,
+                    root,
                     left,
                     outer,
                     sources.pop().unwrap(),
@@ -248,12 +251,13 @@ impl Projection {
                             name: name.to_ascii_lowercase(),
                             slot,
                             used: false,
+                            volatile: matches!(&item, Item::Expression(x, _) if x.is_volatile()),
                         });
                     }
                     names.push(output_name(&item, slot));
                     match item {
                         Item::Expression(mut expr, _) => {
-                            bind(&mut expr)?;
+                            expr.bind_scope(&scope, &mut [], 0, left.columns.len(), &left.columns)?;
                             types.push(expr.ty(&left.columns));
                             exprs.push(expr);
                         }
@@ -278,6 +282,9 @@ impl Projection {
                         plan.windows.push((exprs.len() + i, window));
                     }
                 }
+                for expr in &exprs {
+                    expr.initialize_random();
+                }
                 plan.qualify = qualify;
                 plan.rows.push(exprs);
             }
@@ -288,6 +295,7 @@ impl Projection {
 
     fn bind_chain(
         catalog: &super::Catalog,
+        root: &super::Catalog,
         left: &Input<'_>,
         outer: usize,
         chain: super::FromItem,
@@ -327,7 +335,7 @@ impl Projection {
         } else {
             catalog
         };
-        let input = catalog.scan_chain(Some(input), chain)?;
+        let input = catalog.scan_chain(root, Some(input), chain)?;
         let scope = input.join_names(prefix);
         if let Some(predicate) = &mut filter {
             predicate.bind(&scope, &input.columns)?;
@@ -373,7 +381,7 @@ impl Projection {
             );
         }
         for group in &mut groups {
-            super::Table::promote_wide_doubles(&types, group)?;
+            super::Table::promote_wide_rows(&types, group)?;
         }
         Ok((super::Lateral::Groups(groups), names, types))
     }

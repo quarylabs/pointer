@@ -1,5 +1,7 @@
 mod autocomplete;
+mod compact;
 mod constraint;
+mod cte;
 mod inspect;
 mod lateral;
 pub(super) mod membership;
@@ -21,9 +23,10 @@ pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
     pub(super) used: bool,
+    pub(super) volatile: bool,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 enum GroupKey {
     Null,
     Bool(bool),
@@ -209,25 +212,36 @@ impl Destination<'_> {
 }
 
 struct SelectProjection<'a> {
+    catalog: &'a Catalog,
+    sort_exprs: &'a mut [Expr],
     mode: Projection<'a>,
     deferred: Vec<membership::Input>,
 }
 
 enum Projection<'a> {
-    All { prior_rows: usize },
-    Exists(&'a [&'a SortKey]),
+    All {
+        prior_rows: usize,
+    },
+    Exists {
+        order: &'a [&'a SortKey],
+        distinct: bool,
+    },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Query {
-    inputs: Vec<membership::Input>,
+    ctes: Box<[cte::Cte]>,
+    inputs: Box<[membership::Input]>,
+    anchor_inputs: usize,
     membership: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
+    sort_exprs: Vec<Expr>,
     limit: Option<RowCount>,
     offset: Option<RowCount>,
 }
 
+#[derive(Clone)]
 enum RowCount {
     Literal(usize),
     Expression(Box<Expr>),
@@ -258,12 +272,14 @@ impl RowCount {
     }
 }
 
+#[derive(Clone)]
 struct SortKey<C = SortColumn> {
     column: C,
     descending: bool,
     null_order: NullPlacement,
 }
 
+#[derive(Clone)]
 enum NullPlacement {
     Explicit(bool),
     Session(Arc<std::sync::OnceLock<NullOrder>>),
@@ -301,8 +317,10 @@ impl NullOrder {
     }
 }
 
+#[derive(Clone)]
 enum SortColumn {
     All,
+    Expression(usize),
     Name(String),
     Position(usize),
 }
@@ -311,6 +329,7 @@ impl SortKey {
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
+            SortColumn::Expression(i) => branches[0].len() + i,
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
             SortColumn::Name(name) => {
@@ -360,6 +379,7 @@ impl<C> SortKey<C> {
         }
     }
 }
+#[derive(Clone)]
 pub(super) enum Term {
     Grouped(Box<Query>),
     ShowTables,
@@ -374,6 +394,7 @@ pub(super) enum Term {
         qualify: Option<Box<Qualify>>,
     },
 }
+#[derive(Clone)]
 pub(super) enum Item {
     Window(Window, Option<String>),
     Star,
@@ -420,6 +441,7 @@ impl Item {
     }
 }
 
+#[derive(Clone)]
 enum AggregateKind {
     Reduce(Reduction),
     Count,
@@ -429,6 +451,7 @@ enum AggregateKind {
     Product,
 }
 
+#[derive(Clone)]
 pub(super) struct Aggregate {
     kind: AggregateKind,
     arg: Expr,
@@ -633,11 +656,13 @@ impl Aggregate {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct FromItem {
     first: Source,
     joins: Vec<(Join, Source, Condition)>,
 }
 
+#[derive(Clone)]
 enum Condition {
     Cross,
     On(Expr),
@@ -788,7 +813,7 @@ impl<'a> Input<'a> {
             let mut matched = false;
             let series = range
                 .as_ref()
-                .map(|(kind, args)| range_bounds(*kind, args, &left))
+                .map(|(kind, args)| range_bounds(*kind, args.iter().map(|arg| arg.eval(&left))))
                 .transpose()?;
             let count = series.as_ref().map_or(candidates.len(), |s| s.len);
             remaining = remaining.checked_sub(count).ok_or("cross product limit")?;
@@ -861,18 +886,37 @@ enum Lateral {
     Projection(Box<lateral::Projection>),
 }
 
+mod csv;
+
+#[derive(Clone)]
 struct Source {
     relation: Relation,
     alias: Option<String>,
     columns: Vec<String>,
 }
+impl Expr {
+    fn uses_only_local_columns(&self, names: &[super::Binding]) -> bool {
+        self.uses_local_scope(names, false)
+    }
+
+    fn uses_local_scope(&self, names: &[super::Binding], window_slots: bool) -> bool {
+        self.all_nodes(&|node| match node {
+            Self::Column(table, name) => names
+                .iter()
+                .any(|b| b.name == *name && b.resolve(table).is_some()),
+            Self::Slot(_) => window_slots,
+            _ => true,
+        })
+    }
+}
+
 impl Source {
     fn lateral_range(&self) -> bool {
         self.range_needs_outer(&[])
     }
 
     fn range_needs_outer(&self, local: &[super::Binding]) -> bool {
-        matches!(&self.relation, Relation::Range(_, args, _) if args.iter().any(|arg| !arg.depends_only_on(crate::DependencyScope::Local(local))))
+        matches!(&self.relation, Relation::Range(_, args, _) if args.iter().any(|arg| !arg.uses_only_local_columns(local)))
     }
 
     fn range_binding(&self) -> super::Binding {
@@ -905,7 +949,7 @@ impl Source {
         {
             let mut names = local.to_vec();
             names.push(self.range_binding());
-            return !expr.depends_only_on(crate::DependencyScope::Local(&names));
+            return !expr.uses_only_local_columns(&names);
         }
         false
     }
@@ -1000,10 +1044,11 @@ impl Source {
             Relation::Range(kind, ..) => Some(kind.name()),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
-            Relation::Lateral(_) | Relation::Derived(_) => None,
+            Relation::Lateral(_) | Relation::Derived(_) | Relation::Csv(_) => None,
         })
     }
 }
+#[derive(Clone)]
 enum Relation {
     Table(String),
     Derived(Query),
@@ -1011,6 +1056,7 @@ enum Relation {
     DatabaseSize,
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
+    Csv(Box<csv::Scan>),
 }
 
 #[derive(Clone, Copy)]
@@ -1030,14 +1076,18 @@ impl RangeKind {
 
 fn range(
     kind: RangeKind,
-    mut args: Vec<Expr>,
+    args: Vec<Expr>,
     threads: &super::threads::Threads,
     append_spare: Option<usize>,
 ) -> Result<Table> {
-    for arg in &mut args {
-        arg.bind(&[], &[])?;
-    }
-    let series = range_bounds(kind, &args, &[])?;
+    // Evaluate each bound before binding the next: setseed can affect later streams.
+    let series = range_bounds(
+        kind,
+        args.into_iter().map(|mut arg| {
+            arg.bind(&[], &[])?;
+            arg.eval(&[])
+        }),
+    )?;
     let len = series.len;
     let mut rows = Vec::new();
     rows.try_reserve_exact(len)
@@ -1081,11 +1131,11 @@ impl Series {
     }
 }
 
-fn range_bounds(kind: RangeKind, args: &[Expr], row: &[Value]) -> Result<Series> {
+fn range_bounds(kind: RangeKind, args: impl Iterator<Item = Result<Value>>) -> Result<Series> {
     let mut bounds = vec![];
     let mut empty = false;
     for arg in args {
-        match arg.eval(row)? {
+        match arg? {
             Value::TinyInt(n) => bounds.push(i128::from(n)),
             Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),
@@ -1124,7 +1174,11 @@ fn range_bounds(kind: RangeKind, args: &[Expr], row: &[Value]) -> Result<Series>
 }
 
 impl Table {
-    fn promote_wide_doubles(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
+    fn promote_wide_doubles(&mut self) -> Result<()> {
+        Self::promote_wide_rows(&self.types, &mut self.data.rows)
+    }
+
+    fn promote_wide_rows(types: &[Type], rows: &mut [super::Row]) -> Result<()> {
         for (i, &ty) in types.iter().enumerate() {
             if ty == Type::Double {
                 for row in &mut *rows {
@@ -1406,8 +1460,10 @@ impl Parser {
                 ..Query::default()
             });
         }
+        let ctes = self.with_clause(depth)?;
         let previous_depth = std::mem::replace(&mut self.query_depth, depth);
         let start = self.inputs.len();
+        let mut anchor_inputs = 0;
         let mut terms = vec![];
         loop {
             if self.outer_depth > 0 && self.eat(Token::LParen) {
@@ -1535,27 +1591,49 @@ impl Parser {
                     qualify,
                 });
             }
+            if terms.len() == 1 {
+                anchor_inputs = self.inputs.len() - start;
+            }
             if !self.keyword("union") {
                 break;
             }
             self.require("all")?;
         }
         let mut order = vec![];
+        let mut sort_exprs = vec![];
+        let sort_start = self.inputs.len();
         if self.keyword("order") {
             self.require("by")?;
             loop {
                 let column = if order.is_empty() && self.keyword("all") {
                     SortColumn::All
-                } else if matches!(self.peek(), Token::Number(..)) {
-                    SortColumn::Position(self.nonnegative_integer()?)
                 } else {
-                    SortColumn::Name(self.ident()?)
+                    match self.expr(0, 0)? {
+                        Expr::Column(None, name) => SortColumn::Name(name),
+                        Expr::Literal(value) => SortColumn::Position(
+                            value
+                                .integer()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or("expected nonnegative ORDER BY position")?,
+                        ),
+                        expr => {
+                            sort_exprs.push(expr);
+                            SortColumn::Expression(sort_exprs.len() - 1)
+                        }
+                    }
                 };
                 let all = matches!(column, SortColumn::All);
                 order.push(self.sort_key(column)?);
                 if all || !self.eat(Token::Comma) {
                     break;
                 }
+            }
+        }
+        // Hidden keys follow visible items. An outer EXISTS can discard
+        // the entire inner ordering, including its scalar subqueries.
+        if let [Term::Select { items, .. }] = terms.as_slice() {
+            for input in &mut self.inputs[sort_start..] {
+                input.projected = Some(items.len());
             }
         }
         let page_start = self.inputs.len();
@@ -1575,10 +1653,13 @@ impl Parser {
         }
         self.query_depth = previous_depth;
         Ok(Query {
-            inputs: self.inputs.split_off(start),
+            ctes: ctes.into(),
+            inputs: self.inputs.split_off(start).into(),
+            anchor_inputs,
             membership: self.outer_depth > 0,
             terms,
             order,
+            sort_exprs,
             limit,
             offset,
         })
@@ -1733,6 +1814,8 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Relation::Range(kind, args, None)
+        } else if self.function("read_csv") || self.function("read_csv_auto") {
+            Relation::Csv(Box::new(self.csv_scan()?))
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -1743,16 +1826,11 @@ impl Parser {
             Relation::Table(self.ident()?)
         };
         let alias = self.table_alias()?;
-        let mut columns = vec![];
-        if alias.is_some() && self.eat(Token::LParen) {
-            loop {
-                columns.push(self.ident()?);
-                if !self.eat(Token::Comma) {
-                    break;
-                }
-            }
-            self.expect(Token::RParen)?;
-        }
+        let mut columns = if alias.is_some() {
+            self.column_aliases()?
+        } else {
+            vec![]
+        };
         if matches!(relation, Relation::Range(..)) {
             columns.truncate(1);
         }
@@ -1761,6 +1839,19 @@ impl Parser {
             alias,
             columns,
         })
+    }
+    fn column_aliases(&mut self) -> Result<Vec<String>> {
+        let mut columns = vec![];
+        if self.eat(Token::LParen) {
+            loop {
+                columns.push(self.ident()?);
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(Token::RParen)?;
+        }
+        Ok(columns)
     }
 }
 
@@ -1936,7 +2027,11 @@ impl Catalog {
         if !from.joins.is_empty() || !from.first.columns.is_empty() {
             return None;
         }
-        let table = &self.tables.get(name)?.table;
+        let stored = self.tables.get(name)?;
+        if stored.batch.is_some() {
+            return None;
+        }
+        let table = &stored.table;
         let rows = &table.data.rows;
         if rows.len() > MAX_PRODUCT_ROWS {
             return None;
@@ -2098,14 +2193,20 @@ impl Catalog {
             }
             Statement::Mutate(name, change, inputs) => {
                 for input in inputs {
-                    input.materialize(self)?;
+                    input.materialize(self, self)?;
                 }
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                let data = self
-                    .query_for_destination(q, Destination::Insert, None)?
-                    .data;
+                if q.ctes.is_empty()
+                    && columns.is_none()
+                    && conflict.is_none()
+                    && returning.is_empty()
+                    && let Some(output) = self.compact_insert(&name, &q)?
+                {
+                    return Ok(output);
+                }
+                let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -2123,6 +2224,11 @@ impl Catalog {
                 )?;
                 if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
+                }
+                // Compact tables have no constraints or conflict targets. Validate
+                // the entire insert before allocating or replacing stored rows.
+                if table.batch.is_some() {
+                    Arc::make_mut(table).expand(rows.len())?;
                 }
                 if let Some(slot) = pending
                     && updates.is_empty()
@@ -2143,19 +2249,28 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, Destination::Read, None)
+        self.scoped_query(q, self, Destination::Read, None)
     }
 
-    fn query_for_destination(
+    fn scoped_query(
         &self,
         mut q: Query,
+        catalog: &Catalog,
         destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
         if !self.schema_only && q.membership && q.guaranteed_empty() {
             let mut scope = self.clone();
             scope.schema_only = true;
-            return scope.query_for_destination(q, destination, outer_aliases);
+            return scope.scoped_query(q, catalog, destination, outer_aliases);
+        }
+        if !q.ctes.is_empty() {
+            return self.with_scope(&mut q, catalog)?.scoped_query(
+                q,
+                catalog,
+                destination,
+                outer_aliases,
+            );
         }
         let inserting = matches!(destination, Destination::Insert);
         let (required, needs_order) = match destination {
@@ -2178,27 +2293,37 @@ impl Catalog {
             if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
             {
-                let alias = items[index].alias();
-                // A preceding wildcard can shift the output ordinal.
-                let shifted = items[..index]
-                    .iter()
-                    .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
-                let ordered = keys.iter().any(|key| match &key.column {
-                    SortColumn::All => true,
-                    SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
-                    SortColumn::Name(name) => alias.map_or_else(
-                        || shifted || *name == format!("expr{index}"),
-                        |a| a.eq_ignore_ascii_case(name),
-                    ),
-                });
-                input.unused |= !ordered;
+                if index == items.len() {
+                    input.unused |= !keys
+                        .iter()
+                        .any(|key| matches!(key.column, SortColumn::Expression(_)));
+                } else {
+                    let alias = items[index].alias();
+                    // A preceding wildcard can shift the output ordinal.
+                    let shifted = items[..index]
+                        .iter()
+                        .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                    let ordered = keys.iter().any(|key| match &key.column {
+                        SortColumn::All => true,
+                        // Only explicit aliases can be referenced inside a scalar key.
+                        SortColumn::Expression(i) => {
+                            alias.is_some_and(|a| q.sort_exprs[*i].references_alias(a))
+                        }
+                        SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                        SortColumn::Name(name) => alias.map_or_else(
+                            || shifted || *name == format!("expr{index}"),
+                            |a| a.eq_ignore_ascii_case(name),
+                        ),
+                    });
+                    input.unused |= !ordered;
+                }
             }
             // A later COALESCE column can widen an otherwise unused scalar.
             // Resolve its type against the scanned source before binding SELECT.
             if let Some(term) = input.fallback_scope() {
                 deferred.entry(term).or_default().push(input);
             } else {
-                input.materialize(self)?;
+                input.materialize(self, catalog)?;
             }
         }
         let limit = q
@@ -2210,7 +2335,20 @@ impl Catalog {
             .offset
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
+        if !q.sort_exprs.is_empty() && !matches!(q.terms.as_slice(), [Term::Select { .. }]) {
+            return Err("ORDER BY expressions require a single SELECT".into());
+        }
         if !self.schema_only
+            && q.order.is_empty()
+            && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
+            && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
+            && let Some(stored) = self.tables.get(name)
+            && stored.batch.is_some()
+        {
+            return stored.page(offset, n);
+        }
+        if q.sort_exprs.is_empty()
+            && !self.schema_only
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
             && let Some(page) = self.projected_page(&q, offset, n)
@@ -2221,13 +2359,16 @@ impl Catalog {
         let prefix = limit.map(|n| if n == 0 { 0 } else { n.saturating_add(offset) });
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
-        if !self.schema_only
+        if q.sort_exprs.is_empty()
+            && !self.schema_only
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
             && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
+            // Unlike physical tables, CTEs can retain incompatible VALUES.
+            && !stored.table.types.contains(&Type::Mixed)
         {
-            let table = &stored.table;
+            let table = stored.scan_table(false)?;
             let rows = &table.data.rows;
             if rows.len() > MAX_PRODUCT_ROWS {
                 return Err("cross product limit".into());
@@ -2270,10 +2411,10 @@ impl Catalog {
                         },
                         None => Destination::Read,
                     };
-                    self.query_for_destination(*query, inner, Some(&mut grouped_aliases))?
+                    self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
                 }
-                Term::ShowTables => self.show_tables(),
-                Term::Describe(name) => self.describe(&name)?,
+                Term::ShowTables => catalog.show_tables(),
+                Term::Describe(name) => catalog.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
@@ -2318,9 +2459,12 @@ impl Catalog {
                     qualify,
                 } => {
                     let projection = if let Some(keys) = &required
-                        && !distinct
+                        && (!distinct || !q.sort_exprs.is_empty())
                     {
-                        Projection::Exists(keys)
+                        Projection::Exists {
+                            order: keys,
+                            distinct,
+                        }
                     } else {
                         // DISTINCT only determines its contribution after deduplication.
                         Projection::All {
@@ -2334,16 +2478,20 @@ impl Catalog {
                         group,
                         qualify,
                         SelectProjection {
+                            catalog,
                             mode: projection,
+                            sort_exprs: &mut q.sort_exprs,
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
                     )?;
                     if distinct {
                         has_distinct = true;
                         let mut seen = HashSet::new();
+                        let width = table.data.names.len();
                         table.data.rows.retain(|row| {
                             seen.insert(
                                 row.iter()
+                                    .take(width)
                                     .zip(&table.types)
                                     .map(|(value, &ty)| GroupKey::typed(value, ty))
                                     .collect::<Vec<_>>(),
@@ -2405,6 +2553,12 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
+        if !q.sort_exprs.is_empty() {
+            types.truncate(result.names.len());
+            for row in &mut result.rows {
+                row.truncate(result.names.len());
+            }
+        }
         if let Some(aliases) = outer_aliases {
             aliases.extend(branches);
         }
@@ -2414,12 +2568,13 @@ impl Catalog {
         };
         // Resolve UNION types before rounding DISTINCT results for reads.
         if has_distinct && !inserting {
-            Table::promote_wide_doubles(&table.types, &mut table.data.rows)?;
+            table.promote_wide_doubles()?;
         }
         Ok(table)
     }
     fn bind_filter(
         &self,
+        catalog: &Catalog,
         filter: &mut Option<Expr>,
         deferred: Vec<membership::Input>,
         names: &[super::Binding],
@@ -2427,7 +2582,7 @@ impl Catalog {
     ) -> Result<()> {
         for mut input in deferred {
             input.resolve_fallback(names, types)?;
-            input.materialize(self)?;
+            input.materialize(self, catalog)?;
         }
         if let Some(predicate) = filter {
             predicate.bind(names, types)?;
@@ -2437,6 +2592,7 @@ impl Catalog {
 
     fn scan(
         &self,
+        catalog: &Catalog,
         source: Source,
         filter: &mut Option<Expr>,
         destination: Destination<'_>,
@@ -2444,20 +2600,19 @@ impl Catalog {
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
-            Relation::Table(n) => Cow::Borrowed(
-                &self
-                    .tables
-                    .get(&n)
-                    .ok_or_else(|| format!("unknown table {n}"))?
-                    .table,
-            ),
-            Relation::Derived(q) | Relation::Lateral(q) => {
-                let mut table = self.query_for_destination(q, destination, None)?;
-                Table::promote_wide_doubles(&table.types, &mut table.data.rows)?;
+            Relation::Table(n) => self
+                .tables
+                .get(&n)
+                .ok_or_else(|| format!("unknown table {n}"))?
+                .scan_table(self.schema_only)?,
+            Relation::Lateral(q) | Relation::Derived(q) => {
+                let mut table = self.scoped_query(q, catalog, destination, None)?;
+                table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
-            Relation::Autocomplete(arg) => Cow::Owned(self.autocomplete(*arg)?),
-            Relation::DatabaseSize => Cow::Owned(self.database_size()?),
+            Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
+            Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
+            Relation::Csv(scan) => Cow::Owned(scan.read(self)?),
             Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
@@ -2491,7 +2646,7 @@ impl Catalog {
                 )
             })
             .collect();
-        self.bind_filter(filter, deferred, &names, &table.types)?;
+        self.bind_filter(catalog, filter, deferred, &names, &table.types)?;
         if self.schema_only {
             return Ok(Input {
                 names,
@@ -2536,6 +2691,7 @@ impl Catalog {
     }
     fn join_source(
         &self,
+        catalog: &Catalog,
         left: &mut Input<'_>,
         outer: usize,
         join: Join,
@@ -2543,13 +2699,13 @@ impl Catalog {
         condition: Condition,
     ) -> Result<()> {
         if matches!(source.relation, Relation::Lateral(_)) {
-            return left.join_lateral(self, outer, join, source, condition);
+            return left.join_lateral(self, catalog, outer, join, source, condition);
         }
         if !source.lateral_range() {
             return left.join(
                 outer,
                 join,
-                self.scan(source, &mut None, Destination::Read, vec![])?,
+                self.scan(catalog, source, &mut None, Destination::Read, vec![])?,
                 condition,
                 None,
             );
@@ -2585,10 +2741,10 @@ impl Catalog {
         )
     }
 
-    fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
+    fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            input = Some(self.scan_chain(input, source)?);
+            input = Some(self.scan_chain(catalog, input, source)?);
         }
         Ok(input.unwrap_or_else(|| Input {
             names: vec![],
@@ -2599,6 +2755,7 @@ impl Catalog {
 
     fn scan_chain<'a>(
         &'a self,
+        catalog: &Catalog,
         mut input: Option<Input<'a>>,
         source: FromItem,
     ) -> Result<Input<'a>> {
@@ -2608,10 +2765,17 @@ impl Catalog {
             && let Some(mut left) = input.take()
         {
             outer = left.names.len();
-            self.join_source(&mut left, 0, Join::Cross, source.first, Condition::Cross)?;
+            self.join_source(
+                catalog,
+                &mut left,
+                0,
+                Join::Cross,
+                source.first,
+                Condition::Cross,
+            )?;
             left
         } else {
-            self.scan(source.first, &mut None, Destination::Read, vec![])?
+            self.scan(catalog, source.first, &mut None, Destination::Read, vec![])?
         };
         for (kind, right, condition) in source.joins {
             // Check both local sides before bringing the comma prefix into scope.
@@ -2621,10 +2785,10 @@ impl Catalog {
                 && !matches!(right.relation, Relation::Lateral(_))
                 && !right.lateral_range()
             {
-                let right = self.scan(right, &mut None, Destination::Read, vec![])?;
+                let right = self.scan(catalog, right, &mut None, Destination::Read, vec![])?;
                 let mut local = chain.names.clone();
                 local.extend_from_slice(&right.names);
-                if !expr.depends_only_on(crate::DependencyScope::Local(&local)) {
+                if !expr.uses_only_local_columns(&local) {
                     outer = chain.prepend(input.take().unwrap())?;
                 }
                 chain.join(outer, kind, right, condition, None)?;
@@ -2635,7 +2799,7 @@ impl Catalog {
             {
                 outer = chain.prepend(left)?;
             }
-            self.join_source(&mut chain, outer, kind, right, condition)?;
+            self.join_source(catalog, &mut chain, outer, kind, right, condition)?;
         }
         if let Some(mut left) = input {
             left.join(0, Join::Cross, chain, Condition::Cross, None)?;
@@ -2652,7 +2816,9 @@ impl Catalog {
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
         SelectProjection {
+            catalog,
             mode: projection,
+            sort_exprs,
             deferred,
         }: SelectProjection,
     ) -> Result<Table> {
@@ -2688,10 +2854,15 @@ impl Catalog {
             let top_rank = qualify
                 .as_ref()
                 .is_some_and(|q| q.only_first_rank(&items, &source));
-            let destination = if matches!(projection, Projection::Exists([]))
-                && filter
-                    .as_ref()
-                    .is_none_or(|x| x.constant_filter().is_some())
+            let destination = if matches!(
+                projection,
+                Projection::Exists {
+                    order: [],
+                    distinct: false
+                }
+            ) && filter
+                .as_ref()
+                .is_none_or(|x| x.constant_filter().is_some())
                 && group.is_none()
                 && qualify.is_none()
                 && !items.iter().any(|item| matches!(item, Item::Window(..)))
@@ -2701,10 +2872,10 @@ impl Catalog {
             } else {
                 Destination::Read
             };
-            self.scan(source, &mut filter, destination, deferred)?
+            self.scan(catalog, source, &mut filter, destination, deferred)?
         } else {
-            let input = self.scan_sources(sources)?;
-            self.bind_filter(&mut filter, deferred, &input.names, &input.columns)?;
+            let input = self.scan_sources(sources, catalog)?;
+            self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
             input
         };
         let group = if let Some(mut key) = group {
@@ -2722,13 +2893,14 @@ impl Catalog {
         let mut windows = vec![];
         let mut aliases = vec![];
         for item in items {
-            if qualify.is_some()
+            if (qualify.is_some() || !sort_exprs.is_empty())
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
             {
                 aliases.push(SelectAlias {
                     slot: exprs.len(),
-                    name: alias.clone(),
+                    name: alias.to_ascii_lowercase(),
                     used: false,
+                    volatile: matches!(&item, Item::Expression(x, _) if x.is_volatile()),
                 });
             }
             match item {
@@ -2748,14 +2920,17 @@ impl Catalog {
                             .map(|a| a.to_ascii_lowercase())
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
-                    agg.arg.bind(&names, &columns)?;
+                    let bind_input = |expr: &mut Expr| {
+                        expr.bind_scope(&names, &mut [], 0, columns.len(), &columns)
+                    };
+                    bind_input(&mut agg.arg)?;
                     if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
                         if let Some(predicate) = &mut position.filter {
-                            predicate.bind(&names, &columns)?;
+                            bind_input(predicate)?;
                         }
                         for key in &mut position.keys {
                             let (expr, ty) = &mut key.column;
-                            expr.bind(&names, &columns)?;
+                            bind_input(expr)?;
                             *ty = expr.ty(&columns);
                             if *ty == Type::Mixed {
                                 return Err("invalid aggregate order key type".into());
@@ -2764,7 +2939,20 @@ impl Catalog {
                     }
                     if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
                     {
-                        key.bind(&names, &columns)?;
+                        bind_input(key)?;
+                    }
+                    if let AggregateKind::Reduce(Reduction::WeightedAvg {
+                        weight,
+                        denominator,
+                        ..
+                    }) = &mut agg.kind
+                    {
+                        bind_input(weight)?;
+                        reduction::check_numeric(weight.ty(&columns))?;
+                        if let Some(args) = denominator {
+                            bind_input(&mut args.0)?;
+                            bind_input(&mut args.1)?;
+                        }
                     }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
@@ -2798,21 +2986,59 @@ impl Catalog {
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
-                    x.bind(&names, &columns)?;
+                    x.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
             }
         }
+        // Inside an expression, input names take precedence over SELECT aliases.
+        // Bare ORDER BY names still resolve against the visible output.
+        if !sort_exprs.is_empty() {
+            if group.is_some() || !aggregates.is_empty() || !windows.is_empty() || qualify.is_some()
+            {
+                return Err(
+                    "ORDER BY expressions require an ungrouped, non-windowed SELECT".into(),
+                );
+            }
+            let scope = [columns.as_slice(), &types].concat();
+            for expr in sort_exprs.iter_mut() {
+                // DuckDB reuses the last identical projection, not a new RNG stream.
+                if matches!(expr, Expr::Random(_))
+                    && let Some(slot) = exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
+                {
+                    *expr = Expr::Slot(columns.len() + slot);
+                } else {
+                    expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;
+                }
+                types.push(expr.ty(&scope));
+            }
+        }
+        let needs_aliases = aliases.iter().any(|alias| alias.used);
         // QUALIFY still evaluates referenced aliases itself. Only the final
         // projection can omit values, and ORDER BY must keep its keys.
         let (prior_rows, required) = match projection {
             Projection::All { prior_rows } => (prior_rows, None),
-            Projection::Exists(order) => {
-                let mut keep = vec![false; exprs.len()];
+            Projection::Exists { order, distinct } => {
+                let mut keep = vec![false; types.len()];
+                if distinct {
+                    keep[..exprs.len()].fill(true);
+                }
                 for key in order {
                     for slot in key.resolve(std::slice::from_ref(&out.names))? {
                         keep[slot] = true;
+                    }
+                }
+                if keep[exprs.len()..].contains(&true) {
+                    for alias in aliases.iter().filter(|a| a.used) {
+                        keep[alias.slot] = true;
+                    }
+                    for expr in sort_exprs.iter() {
+                        if let Expr::Slot(i) = expr
+                            && *i >= columns.len()
+                        {
+                            keep[*i - columns.len()] = true;
+                        }
                     }
                 }
                 (0, Some(keep))
@@ -2821,14 +3047,31 @@ impl Catalog {
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = Vec::new();
             values
-                .try_reserve_exact(exprs.len())
+                .try_reserve_exact(exprs.len() + sort_exprs.len())
                 .map_err(|_| "not enough memory for projection")?;
-            for (i, expr) in exprs.iter().enumerate() {
-                values.push(if required.as_ref().is_some_and(|keep| !keep[i]) {
-                    Value::Null
+            let evaluate = |i: usize, expr: &Expr, scope: &[Value]| {
+                if required.as_ref().is_some_and(|keep| !keep[i]) {
+                    Ok(Value::Null)
                 } else {
-                    expr.eval(row)?
-                });
+                    expr.eval(scope)
+                }
+            };
+            for expr in &exprs {
+                values.push(evaluate(values.len(), expr, row)?);
+            }
+            let scope = needs_aliases.then(|| [row, &values].concat());
+            for expr in sort_exprs.iter() {
+                if let Expr::Slot(i) = expr
+                    && *i >= columns.len()
+                {
+                    values.push(values[*i - columns.len()].clone());
+                    continue;
+                }
+                values.push(evaluate(
+                    values.len(),
+                    expr,
+                    scope.as_deref().unwrap_or(row),
+                )?);
             }
             Ok(values)
         };
@@ -2845,32 +3088,62 @@ impl Catalog {
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
             return Err("ranking over grouped results requires a derived table".into());
         }
-        if let Some(slot) = group {
-            if columns[slot] == Type::Mixed {
-                return Err("unsupported mixed GROUP BY types".into());
-            }
-            if !exprs
+        if let Some(slot) = group
+            && columns[slot] == Type::Mixed
+        {
+            return Err("unsupported mixed GROUP BY types".into());
+        }
+        if (group.is_some() || !aggregates.is_empty())
+            && !exprs
                 .iter()
-                .all(|x| x.depends_only_on(crate::DependencyScope::Group(slot)))
-            {
-                return Err("ungrouped column in projection".into());
-            }
-        } else if !aggregates.is_empty() {
-            if aggregates.len() != exprs.len() {
-                return Err("mixed aggregate and scalar projections not supported".into());
-            }
-            if !self.schema_only {
-                out.rows.push(project(&[])?);
-            }
+                .all(|x| x.depends_only_on(crate::Dependency::Group(group)))
+        {
+            return Err("ungrouped column in projection".into());
         }
         if self.schema_only {
             return Ok(Table { types, data: out });
         }
+        let global = group.is_none() && !aggregates.is_empty();
         if let Some(keep) = &required {
-            // Preserve the global aggregate row even with no live arguments.
-            let global = group.is_none() && !aggregates.is_empty();
             aggregates.retain(|(slot, _, _)| keep[*slot]);
-            if global && aggregates.is_empty() {
+        }
+        // Pruned aggregate inputs must not consume seeded streams.
+        for (_, agg, _) in &aggregates {
+            agg.arg.initialize_random();
+            match &agg.kind {
+                AggregateKind::Reduce(Reduction::Positional(position)) => {
+                    if let Some(predicate) = &position.filter {
+                        predicate.initialize_random();
+                    }
+                    for key in &position.keys {
+                        key.column.0.initialize_random();
+                    }
+                }
+                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => key.initialize_random(),
+                AggregateKind::Reduce(Reduction::WeightedAvg {
+                    weight,
+                    denominator,
+                    ..
+                }) => {
+                    weight.initialize_random();
+                    if let Some(args) = denominator {
+                        args.0.initialize_random();
+                        args.1.initialize_random();
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Reserve projection streams only after the SELECT and QUALIFY have bound.
+        for (i, expr) in exprs.iter().chain(sort_exprs.iter()).enumerate() {
+            if required.as_ref().is_none_or(|keep| keep[i]) {
+                expr.initialize_random();
+            }
+        }
+        if global {
+            out.rows.push(project(&[])?);
+            // Preserve the global aggregate row even with no live arguments.
+            if aggregates.is_empty() {
                 for row in rows.iter() {
                     if let Some(x) = &filter {
                         x.matches_filter(row, true)?;
@@ -2915,6 +3188,7 @@ impl Catalog {
         }
         // Identity projections can reuse the scan, unless grouping must widen the key.
         if filter.is_none()
+            && sort_exprs.is_empty()
             && exprs.len() == columns.len()
             && exprs
                 .iter()
@@ -2938,6 +3212,12 @@ impl Catalog {
                     {
                         // A projection always has at least one column.
                         *row = Vec::new();
+                    } else if required.is_none()
+                        && sort_exprs.is_empty()
+                        && row.len() == 1
+                        && let [expr] = exprs.as_slice()
+                    {
+                        row[0] = expr.eval(row)?;
                     } else {
                         *row = project(row)?;
                     }
@@ -3009,6 +3289,13 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::WeightedAvg { totals, .. }) = &agg.kind {
+                // Built-in macros always use floating division, even under integer_division.
+                for (row, total) in out.rows.iter_mut().zip(totals) {
+                    row[i] = row[i].binary(&Token::Div, total)?;
+                }
+                continue;
+            }
             if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
                 for (group, row) in out.rows.iter_mut().enumerate() {
                     row[i] = match row[i] {

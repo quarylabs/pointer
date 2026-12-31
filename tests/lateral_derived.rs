@@ -313,3 +313,15 @@ fn standalone_lateral_keeps_derived_projection_pruning() {
         &[],
     );
 }
+
+#[test]
+fn lateral_qualify_cannot_re_evaluate_a_volatile_alias() {
+    let sql = "from range(1) t(i), lateral (select random()+i as v
+               qualify row_number() over ()=1 and v>0) s";
+    assert!(
+        Session::default()
+            .execute_one(sql)
+            .unwrap_err()
+            .contains("side effects")
+    );
+}
