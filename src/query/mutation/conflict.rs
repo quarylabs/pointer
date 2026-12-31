@@ -201,10 +201,6 @@ impl StoredTable {
                 updates.insert(i, updated);
             }
         }
-        if replace {
-            self.generated
-                .validate(&bindings, &self.table.types, inserts.iter(), None)?;
-        }
         let returning_replacement = replace && !projection.exprs.is_empty();
         self.generated.validate(
             &bindings,
@@ -212,6 +208,10 @@ impl StoredTable {
             updates.values(),
             (!returning_replacement).then_some(assignments.as_slice()),
         )?;
+        if replace {
+            self.generated
+                .validate(&bindings, &self.table.types, inserts.iter(), None)?;
+        }
         // Validate all keys (including non-target keys) before publishing any writes.
         let result = stored
             .iter()

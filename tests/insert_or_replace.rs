@@ -110,6 +110,32 @@ fn generated_checks_precede_both_returning_streams() {
 }
 
 #[test]
+fn mixed_replacement_checks_generated_updates_before_inserts() {
+    let mut db = Session::default();
+    db.execute(
+        "set threads=1;
+         create table t(i int primary key,v int,g tinyint as (random()*200+v));
+         select setseed(0);
+         insert into t values(1,-60);
+         select setseed(0)",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("insert or replace into t values(1,-40),(2,0) returning i")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select v from t").unwrap().rows,
+        [vec![Int(-60)]]
+    );
+    db.execute_one("select setseed(0)").unwrap();
+    let out = db
+        .execute_one("insert or replace into t values(2,-185),(1,0) returning i")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1)], vec![Int(2)]]);
+}
+
+#[test]
 fn replacement_returning_uses_separate_update_and_insert_streams() {
     let mut db = Session::default();
     db.execute(
