@@ -70,7 +70,7 @@ fn visit(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> Result<()>) -> Result
         Case(case) => case.visit(|x| visit(x, f))?,
         In(predicate) => predicate.visit(|x| visit(x, f))?,
         SetSeed(_, x) | Not(x) | IsNull(x, _) | Neg(x) | Abs(x) | Cast(x, _) => visit(x, f)?,
-        Binary(l, _, r) | And(l, r) | Or(l, r) | NullIf(l, r) => {
+        Slash(l, _, r) | Binary(l, _, r) | And(l, r) | Or(l, r) | NullIf(l, r) => {
             visit(l, f)?;
             visit(r, f)?;
         }
@@ -171,6 +171,17 @@ impl Item {
                 visit(&mut agg.arg, &mut f)?;
                 match &mut agg.kind {
                     AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => visit(key, &mut f)?,
+                    AggregateKind::Reduce(Reduction::WeightedAvg {
+                        weight,
+                        denominator,
+                        ..
+                    }) => {
+                        visit(weight, &mut f)?;
+                        if let Some(args) = denominator {
+                            visit(&mut args.0, &mut f)?;
+                            visit(&mut args.1, &mut f)?;
+                        }
+                    }
                     AggregateKind::Reduce(Reduction::Positional(position)) => {
                         if let Some(filter) = &mut position.filter {
                             visit(filter, &mut f)?;

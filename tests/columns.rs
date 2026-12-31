@@ -362,3 +362,55 @@ fn compact_rows_keep_declared_names_in_scans_and_pages() {
     assert_eq!(page.names, ["Txt"]);
     assert_eq!(page.rows, [vec![Value::Text("n1".into())]]);
 }
+
+#[test]
+fn expanded_division_uses_the_prepared_mode() {
+    let mut db = Session::default();
+    let sql = "select columns(*) / 2 from (select 7 a,9 b)";
+    db.execute(&format!(
+        "set integer_division=true; prepare p as {sql}; set integer_division=false"
+    ))
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![Value::Int(3), Value::Int(4)]]
+    );
+    assert_eq!(
+        db.execute_one(sql).unwrap().rows,
+        [vec![Value::Real(3.5), Value::Real(4.5)]]
+    );
+}
+
+#[test]
+fn expanded_weighted_averages_bind_both_arguments() {
+    let out = Session::default()
+        .execute_one(
+            "select weighted_avg(a,columns(*)),wavg(columns(*),b) from (values(1,3),(3,1)) t(a,b)",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["a", "b", "a", "b"]);
+    assert_eq!(
+        out.rows,
+        [vec![
+            Value::Real(2.5),
+            Value::Real(1.5),
+            Value::Real(1.5),
+            Value::Real(2.5)
+        ]]
+    );
+}
+
+#[test]
+fn scalar_order_keys_can_reference_expanded_aliases() {
+    let out = Session::default()
+        .execute_one(r#"select columns(*) as "v_\0" from (values(1,3),(3,1)) t(a,b) order by -v_a"#)
+        .unwrap();
+    assert_eq!(out.names, ["v_a", "v_b"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Value::Int(3), Value::Int(1)],
+            vec![Value::Int(1), Value::Int(3)]
+        ]
+    );
+}
