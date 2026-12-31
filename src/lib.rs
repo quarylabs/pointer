@@ -4,6 +4,7 @@ use conditional::Case;
 mod like;
 mod prepared;
 mod query;
+mod random;
 mod regexp;
 mod threads;
 mod transaction;
@@ -33,6 +34,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    random: random::Connection,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
@@ -51,6 +53,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    random: random::Connection,
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
@@ -141,6 +144,9 @@ impl Parser {
             // Resolve names before rows exist, never against QUALIFY window slots.
             let windows = self.qualify_windows.take();
             let name = self.expr(0, depth + 1)?;
+            if name.is_volatile() {
+                return Err("getvariable requires a constant VARCHAR name".into());
+            }
             self.qualify_windows = windows;
             self.expect(Token::RParen)?;
             self.lookup(name, false)
@@ -182,6 +188,13 @@ impl Parser {
                 unreachable!()
             };
             Expr::Cast(Box::new(Expr::Literal(Value::Text(s))), ty)
+        } else if self.function("random") {
+            self.expect(Token::RParen)?;
+            Expr::Random(Box::new(random::Stream::new(self.random.clone())))
+        } else if self.function("setseed") {
+            let seed = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::SetSeed(self.random.clone(), Box::new(seed))
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -351,6 +364,8 @@ enum Expr {
     // Skip evaluation but retain the bound operand for GROUP BY validation.
     FoldedNull(Box<Expr>),
     OctetLength(Box<Expr>),
+    Random(Box<random::Stream>),
+    SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
@@ -495,36 +510,62 @@ impl Expr {
     }
 
     fn depends_only_on(&self, slot: Option<usize>) -> bool {
-        match self {
-            Self::TypeOf(_) => true,
-            Self::Case(case) => case.depends_only_on(slot),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(slot)),
-            Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().all(|arg| arg.depends_only_on(slot))
-            }
-            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(slot)),
+        self.all_nodes(&|node| match node {
             Self::Slot(i) => Some(*i) == slot,
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => slot.is_some(),
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) => false,
-            Self::FoldedNull(x)
-            | Self::OctetLength(x)
-            | Self::Not(x)
+            _ => true,
+        })
+    }
+
+    fn is_foldable(&self) -> bool {
+        self.depends_only_on(None) && !self.is_volatile()
+    }
+
+    fn is_volatile(&self) -> bool {
+        !self.all_nodes(&|node| !matches!(node, Self::Random(_) | Self::SetSeed(..)))
+    }
+
+    fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        if !check(self) {
+            return false;
+        }
+        match self {
+            Self::Case(case) => case.all_nodes(check),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
+            Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
+            Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
+            Self::TypeOf(_) => true,
+            Self::FoldedNull(x) | Self::OctetLength(x) | Self::SetSeed(_, x) => x.all_nodes(check),
+            Self::Not(x)
             | Self::IsNull(x, _)
             | Self::Neg(x)
             | Self::Abs(x)
             | Self::Cast(x, _)
-            | Self::TryCast(x, _) => x.depends_only_on(slot),
-            Self::In(p) => p.depends_only_on(slot),
-            Self::Between(args) => args.iter().all(|x| x.depends_only_on(slot)),
+            | Self::TryCast(x, _) => x.all_nodes(check),
+            Self::In(p) => p.all_nodes(check),
+            Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.depends_only_on(slot) && r.depends_only_on(slot)
+                l.all_nodes(check) && r.all_nodes(check)
             }
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0, columns.len(), columns)
+        self.bind_scope(names, &mut [], 0, columns.len(), columns)?;
+        self.initialize_random();
+        Ok(())
+    }
+
+    fn initialize_random(&self) {
+        self.all_nodes(&|node| {
+            if let Self::Random(stream) = node {
+                stream.initialize();
+            }
+            true
+        });
     }
     fn bind_scope(
         &mut self,
@@ -544,6 +585,16 @@ impl Expr {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 if x.ty(columns) != Type::Blob {
                     return Err("octet_length expects a BLOB".into());
+                }
+            }
+            Self::SetSeed(_, seed) => {
+                seed.bind_scope(names, aliases, offset, input_width, columns)?;
+                let ty = seed.ty(columns);
+                if !(ty.integer()
+                    || matches!(ty, Type::Null | Type::Double | Type::Float)
+                    || matches!(**seed, Self::Literal(Value::Text(_))))
+                {
+                    return Err("setseed expects a DOUBLE".into());
                 }
             }
             Self::Scalar(cell) if cell.get().is_none() => {
@@ -582,6 +633,9 @@ impl Expr {
                     if matches.next().is_some() {
                         return Err(format!("ambiguous alias {name}"));
                     }
+                    if alias.volatile {
+                        return Err(format!("alias {name} has side effects"));
+                    }
                     alias.used = true;
                     input_width + alias.slot
                 } else {
@@ -597,7 +651,7 @@ impl Expr {
             Self::Neg(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Only a constant minimum can change the result width at bind time.
-                if x.depends_only_on(None)
+                if x.is_foldable()
                     && let Ok(value) = x.eval(&[])
                     && let Some(wider) = Self::widened_negation(&value)
                 {
@@ -654,21 +708,19 @@ impl Expr {
                     let types = (l.ty(columns), r.ty(columns));
                     let null_uuid = (types.0 == Type::Uuid
                         && (l.constant_null(names, offset)
-                            || (l.depends_only_on(None)
-                                && matches!(l.eval(&[]), Ok(Value::Null)))))
+                            || (l.is_foldable() && matches!(l.eval(&[]), Ok(Value::Null)))))
                         || (types.1 == Type::Uuid
-                            && !l.depends_only_on(None)
+                            && !l.is_foldable()
                             && (r.constant_null(names, offset)
-                                || (r.depends_only_on(None)
-                                    && matches!(r.eval(&[]), Ok(Value::Null)))));
+                                || (r.is_foldable() && matches!(r.eval(&[]), Ok(Value::Null)))));
                     match types {
                         // DuckDB folds constants left to right. A constant UUID can
                         // become bytes unless a constant BLOB was visited first.
-                        (Type::Uuid, Type::Blob) if equality && l.depends_only_on(None) => {
+                        (Type::Uuid, Type::Blob) if equality && l.is_foldable() => {
                             l.cast_to(Type::Blob)
                         }
                         (Type::Blob, Type::Uuid)
-                            if equality && !l.depends_only_on(None) && r.depends_only_on(None) =>
+                            if equality && !l.is_foldable() && r.is_foldable() =>
                         {
                             r.cast_to(Type::Blob)
                         }
@@ -718,6 +770,8 @@ impl Expr {
             Self::Threads(_) => Type::Int,
             Self::OctetLength(_) => Type::BigInt,
             Self::Concat(_) | Self::TypeOf(_) => Type::Text,
+            Self::Random(_) => Type::Double,
+            Self::SetSeed(..) => Type::Null,
             Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
@@ -914,6 +968,8 @@ impl Expr {
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::Random(stream) => Ok(stream.draw()),
+            Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::TryCast(x, t) => Ok(x.eval(row)?.cast(*t).unwrap_or(Value::Null)),
             Self::Binary(l, op, r) => {
@@ -983,12 +1039,13 @@ impl Session {
         }
         self.run(statements.remove(0))
     }
-    fn parse(sql: &str) -> Result<Vec<Command>> {
+    fn parse(&self, sql: &str) -> Result<Vec<Command>> {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
             .tokenize()
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
+            random: self.random.clone(),
             tokens: tokens.into_iter(),
             ..Default::default()
         };

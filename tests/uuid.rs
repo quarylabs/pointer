@@ -331,3 +331,10 @@ fn folded_uuid_comparisons_still_require_grouped_columns() {
         );
     }
 }
+
+#[test]
+fn volatile_uuid_casts_are_not_evaluated_during_binding() {
+    assert_eq!(Session::default().execute_one(
+        "select try_cast(random()::varchar as uuid) = uuid '00000000000000000000000000000000'"
+    ).unwrap().rows, [vec![Null]]);
+}
