@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 struct Snapshot {
     file: File,
     threads: i32,
+    csv: Option<Arc<crate::CsvReader>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -28,6 +29,7 @@ enum Page {
     BigInts,
     Nulls,
     Values,
+    MixedIntegers(Vec<bool>),
 }
 
 // A tag outside the i32 domain keeps every integer distinct from NULL.
@@ -43,11 +45,18 @@ fn write_rows(writer: &mut impl Write, rows: &[Row], width: usize) -> Result<(),
     for page in rows.chunks(page_rows(width)) {
         words.clear();
         let mut all_null = true;
-        // BIGINT needs every bit, so only pack homogeneous, non-null pages.
-        let wide = matches!(page[0].first(), Some(Value::BigInt(_)));
-        if (1..=PAGE_CELLS).contains(&width) {
+        if page.iter().any(|row| row.len() != width) {
+            return Err("invalid temporary database row width".into());
+        }
+        let kind = if (1..=PAGE_CELLS).contains(&width) {
+            Page::integer_layout(&page[0])
+        } else {
+            Page::Values
+        };
+        if !matches!(kind, Page::Values) {
             'pack: for row in page {
-                for value in row {
+                for (column, value) in row.iter().enumerate() {
+                    let wide = kind.is_wide(column);
                     let n = match value {
                         Value::BigInt(n) if wide => {
                             all_null = false;
@@ -69,7 +78,6 @@ fn write_rows(writer: &mut impl Write, rows: &[Row], width: usize) -> Result<(),
                 rmp_serde::encode::write(writer, &Page::Nulls).map_err(storage_error)?;
                 continue;
             }
-            let kind = if wide { Page::BigInts } else { Page::Integers };
             rmp_serde::encode::write(writer, &kind).map_err(storage_error)?;
             writer
                 .write_all(words.as_flattened())
@@ -82,6 +90,29 @@ fn write_rows(writer: &mut impl Write, rows: &[Row], width: usize) -> Result<(),
     Ok(())
 }
 
+impl Page {
+    // Only narrow columns can use the NULL tag. If any later cell disagrees
+    // with the first row's layout, write the whole page as Values.
+    fn integer_layout(first: &[Value]) -> Self {
+        let wide = |v: &Value| matches!(v, Value::BigInt(_));
+        if first.iter().all(wide) {
+            Self::BigInts
+        } else if first.iter().any(wide) {
+            Self::MixedIntegers(first.iter().map(wide).collect())
+        } else {
+            Self::Integers
+        }
+    }
+
+    fn is_wide(&self, column: usize) -> bool {
+        match self {
+            Self::MixedIntegers(columns) => columns[column],
+            Self::BigInts => true,
+            _ => false,
+        }
+    }
+}
+
 fn read_rows(reader: &mut impl Read, count: usize, width: usize) -> Result<Vec<Row>, String> {
     let mut rows = Vec::new();
     rows.try_reserve_exact(count).map_err(storage_error)?;
@@ -89,8 +120,10 @@ fn read_rows(reader: &mut impl Read, count: usize, width: usize) -> Result<Vec<R
     while rows.len() < count {
         let n = (count - rows.len()).min(page_rows(width));
         match rmp_serde::from_read(&mut *reader).map_err(storage_error)? {
-            kind @ (Page::Integers | Page::BigInts) => {
-                if !(1..=PAGE_CELLS).contains(&width) {
+            kind @ (Page::Integers | Page::BigInts | Page::MixedIntegers(_)) => {
+                if !(1..=PAGE_CELLS).contains(&width)
+                    || matches!(&kind, Page::MixedIntegers(columns) if columns.len() != width)
+                {
                     return Err("invalid integer page width".into());
                 }
                 words.resize(n * width, [0; 8]);
@@ -99,9 +132,9 @@ fn read_rows(reader: &mut impl Read, count: usize, width: usize) -> Result<Vec<R
                     .map_err(storage_error)?;
                 for row in words.chunks_exact(width) {
                     let mut values = Vec::with_capacity(width);
-                    for &word in row {
+                    for (column, &word) in row.iter().enumerate() {
                         values.push(match i64::from_le_bytes(word) {
-                            n if matches!(kind, Page::BigInts) => Value::BigInt(n),
+                            n if kind.is_wide(column) => Value::BigInt(n),
                             NULL_WORD => Value::Null,
                             n => Value::Int(i32::try_from(n).map_err(storage_error)?),
                         });
@@ -220,6 +253,9 @@ impl Catalog {
             };
             rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
             write_rows(&mut writer, rows, schema.types.len())?;
+            // Preserve compact tails without allocating or serializing repeated prefixes.
+            rmp_serde::encode::write(&mut writer, &stored.batch.as_deref())
+                .map_err(storage_error)?;
         }
         writer.flush().map_err(storage_error)
     }
@@ -245,9 +281,11 @@ impl Session {
 
     /// Discard the current database and create a fresh disposable one.
     pub fn load_temporary(self) -> Result<Self, String> {
+        let csv = self.committed.lock().map_err(storage_error)?.csv.clone();
         drop(self);
         let file = tempfile::tempfile().map_err(storage_error)?;
         let fresh = Catalog {
+            csv,
             checkpoint: Some(Arc::new(Mutex::new(file))),
             ..Catalog::default()
         };
@@ -292,7 +330,11 @@ impl Session {
         file.rewind().map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
         catalog.write_snapshot(&mut file)?;
-        Ok(Snapshot { file, threads })
+        Ok(Snapshot {
+            file,
+            threads,
+            csv: catalog.csv,
+        })
     }
 }
 
@@ -321,17 +363,26 @@ impl Snapshot {
                 data: Output { names, rows },
             };
             let mut stored = StoredTable::new(display_name, table, defaults);
+            let batch: Option<super::compact::Batch> =
+                rmp_serde::from_read(&mut reader).map_err(storage_error)?;
+            if let Some(batch) = batch {
+                stored.install_batch(Arc::new(batch));
+            }
             for constraint in constraints {
                 stored.add_constraint(constraint).map_err(storage_error)?;
             }
             catalog.tables.insert(name, Arc::new(stored));
         }
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
+        catalog.csv = self.csv;
         Ok(Session {
             temporary_owner: true,
+            global_integer_division: Default::default(),
+            integer_division: None,
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
+            random: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,
         })
@@ -491,6 +542,40 @@ mod tests {
         assert_eq!(sizes(&mut owner)[1], before[1]);
         owner.execute_one("CHECKPOINT").unwrap();
         assert_ne!(sizes(&mut other)[1], before[1]);
+    }
+
+    #[test]
+    fn packed_columns_preserve_bigint_min_and_nullable_integers() {
+        let rows = vec![
+            vec![Value::Null, Value::BigInt(i64::MIN)],
+            vec![Value::Int(i32::MAX), Value::BigInt(i64::MAX)],
+        ];
+        let mut bytes = vec![];
+        write_rows(&mut bytes, &rows, 2).unwrap();
+        let kind: Page = rmp_serde::from_read(bytes.as_slice()).unwrap();
+        assert!(matches!(kind, Page::MixedIntegers(columns) if columns == [false, true]));
+        assert_eq!(read_rows(&mut bytes.as_slice(), 2, 2).unwrap(), rows);
+        assert!(read_rows(&mut bytes.as_slice(), 2, 1).is_err());
+        assert!(read_rows(&mut &bytes[..bytes.len() - 1], 2, 2).is_err());
+    }
+
+    #[test]
+    fn incompatible_integer_columns_fall_back_for_the_whole_page() {
+        for last in [
+            vec![Value::Int(0), Value::Null],
+            vec![Value::BigInt(0), Value::BigInt(1)],
+            vec![Value::Int(0), Value::Int(1)],
+            vec![Value::Bool(true), Value::BigInt(1)],
+        ] {
+            let rows = vec![vec![Value::Null, Value::BigInt(i64::MIN)], last];
+            let mut bytes = vec![];
+            write_rows(&mut bytes, &rows, 2).unwrap();
+            assert!(matches!(
+                rmp_serde::from_read(bytes.as_slice()).unwrap(),
+                Page::Values
+            ));
+            assert_eq!(read_rows(&mut bytes.as_slice(), 2, 2).unwrap(), rows);
+        }
     }
 
     #[test]

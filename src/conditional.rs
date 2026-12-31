@@ -1,5 +1,6 @@
 use super::{Expr, Parser, Result, Token, Type, Value};
 
+#[derive(Clone)]
 pub(super) struct Case {
     operand: Option<Expr>,
     arms: Vec<Arm>,
@@ -7,12 +8,76 @@ pub(super) struct Case {
     pub ty: Type,
 }
 
+#[derive(Clone)]
 struct Arm {
     tests: Vec<(Token, Expr)>,
     result: Expr,
 }
 
+impl Expr {
+    // Bind a copy of the whole constant tree: arithmetic can narrow, and
+    // binding the original would erase casts needed by DESCRIBE.
+    fn literal_tree(&self) -> Option<Self> {
+        let child = |x: &Self| x.literal_tree().map(Box::new);
+        Some(match self {
+            Self::Literal(v) => Self::Literal(v.clone()),
+            Self::Cast(x, ty) => Self::Cast(child(x)?, *ty),
+            Self::Abs(x) => Self::Abs(child(x)?),
+            Self::Neg(x) => Self::Neg(child(x)?),
+            Self::Not(x) => Self::Not(child(x)?),
+            Self::IsNull(x, n) => Self::IsNull(child(x)?, *n),
+            Self::IsTruth(x, t, n) => Self::IsTruth(child(x)?, *t, *n),
+            Self::Binary(l, op, r) => Self::Binary(child(l)?, op.clone(), child(r)?),
+            Self::NullIf(l, r) => Self::NullIf(child(l)?, child(r)?),
+            Self::Distinct(l, r, n) => Self::Distinct(child(l)?, child(r)?, *n),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn literal_expression(&self) -> bool {
+        self.literal_tree().is_some()
+    }
+
+    pub(super) fn literal_value(&self) -> Option<Value> {
+        self.literal_tree()?.eval_constant().ok()
+    }
+
+    fn known_non_null(&self) -> bool {
+        self.literal_value().is_some_and(|v| v != Value::Null)
+    }
+
+    pub(super) fn constant_filter(&self) -> Option<bool> {
+        let mut test = self.literal_tree()?;
+        test.bind(&[], &[]).ok()?;
+        test.matches_filter(&[], true).ok()
+    }
+}
+
+fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
+    match operand {
+        None => test.constant_filter(),
+        Some(left) => left
+            .literal_value()?
+            .binary(op, &test.literal_value()?)
+            .ok()
+            .map(|v| v == Value::Bool(true)),
+    }
+}
+
 impl Parser {
+    // Constant CASE arms can discard scalar results, but their queries still
+    // bind and evaluate predicates. Row-dependent conditions cannot do this.
+    fn branch(&mut self, depth: u8, unused: bool) -> Result<Expr> {
+        let start = self.inputs.len();
+        let result = self.expr(0, depth)?;
+        if unused {
+            for input in &mut self.inputs[start..] {
+                input.unused = true;
+            }
+        }
+        Ok(result)
+    }
+
     pub(super) fn case_expr(&mut self, depth: u8) -> Result<Expr> {
         let operand = if self.keyword("when") {
             None
@@ -22,6 +87,7 @@ impl Parser {
             Some(value)
         };
         let mut arms = vec![];
+        let mut done = false;
         loop {
             let mut tests = vec![];
             loop {
@@ -49,16 +115,21 @@ impl Parser {
                 }
             }
             self.require("then")?;
+            let mut conditions = tests
+                .iter()
+                .map(|(op, test)| constant_condition(operand.as_ref(), op, test));
+            let unused = done || conditions.clone().all(|x| x == Some(false));
+            done |= conditions.any(|x| x == Some(true));
             arms.push(Arm {
                 tests,
-                result: self.expr(0, depth)?,
+                result: self.branch(depth, unused)?,
             });
             if !self.keyword("when") {
                 break;
             }
         }
         let fallback = if self.keyword("else") {
-            self.expr(0, depth)?
+            self.branch(depth, done)?
         } else {
             Expr::Literal(Value::Null)
         };
@@ -71,6 +142,31 @@ impl Parser {
         })))
     }
 
+    fn coalesce(&mut self, first: Expr, depth: u8, pair: bool) -> Result<Expr> {
+        let mut args = vec![first];
+        let mut pending = vec![];
+        let mut unused = args[0].known_non_null();
+        while self.eat(Token::Comma) {
+            let start = self.inputs.len();
+            let arg = self.expr(0, depth)?;
+            if unused && start < self.inputs.len() {
+                pending.push((args.len(), start..self.inputs.len()));
+            }
+            unused |= arg.known_non_null();
+            args.push(arg);
+            if pair {
+                break;
+            }
+        }
+        if pair && args.len() != 2 {
+            return Err("expected two arguments to ifnull".into());
+        }
+        for (index, inputs) in pending {
+            super::membership::Input::prune_coalesce(&mut self.inputs, inputs, &args, index);
+        }
+        Ok(Expr::Coalesce(args, Type::Null))
+    }
+
     pub(super) fn conditional_call(&mut self, depth: u8) -> Result<Expr> {
         let name = self.ident()?;
         self.expect(Token::LParen)?;
@@ -78,9 +174,10 @@ impl Parser {
         let expr = match name.as_str() {
             "if" => {
                 self.expect(Token::Comma)?;
-                let result = self.expr(0, depth)?;
+                let condition = constant_condition(None, &Token::Eq, &first);
+                let result = self.branch(depth, condition == Some(false))?;
                 self.expect(Token::Comma)?;
-                let fallback = self.expr(0, depth)?;
+                let fallback = self.branch(depth, condition == Some(true))?;
                 Expr::Case(Box::new(Case {
                     operand: None,
                     arms: vec![Arm {
@@ -91,22 +188,11 @@ impl Parser {
                     ty: Type::Null,
                 }))
             }
-            "nullif" | "ifnull" => {
+            "nullif" => {
                 self.expect(Token::Comma)?;
-                let second = self.expr(0, depth)?;
-                if name == "nullif" {
-                    Expr::NullIf(Box::new(first), Box::new(second))
-                } else {
-                    Expr::Coalesce(vec![first, second], Type::Null)
-                }
+                Expr::NullIf(Box::new(first), Box::new(self.expr(0, depth)?))
             }
-            "coalesce" => {
-                let mut args = vec![first];
-                while self.eat(Token::Comma) {
-                    args.push(self.expr(0, depth)?);
-                }
-                Expr::Coalesce(args, Type::Null)
-            }
+            "coalesce" | "ifnull" => self.coalesce(first, depth, name == "ifnull")?,
             _ => unreachable!(),
         };
         self.expect(Token::RParen)?;
@@ -138,6 +224,10 @@ pub(super) fn result_type<'a>(
 }
 
 impl Case {
+    pub(super) fn results(&self) -> impl Iterator<Item = &Expr> + Clone {
+        std::iter::once(&self.fallback).chain(self.arms.iter().map(|a| &a.result))
+    }
+
     pub(super) fn default_sql(&self) -> Result<String> {
         let mut sql = String::from("CASE");
         if let Some(operand) = &self.operand {
@@ -176,22 +266,17 @@ impl Case {
             bind(&mut arm.result)?;
         }
         bind(&mut self.fallback)?;
-        self.ty = result_type(
-            std::iter::once(&self.fallback).chain(self.arms.iter().map(|a| &a.result)),
-            columns,
-        )?;
+        let ty = result_type(self.results(), columns)?;
+        self.ty = ty;
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: Option<usize>) -> bool {
-        self.operand
-            .as_ref()
-            .is_none_or(|x| x.depends_only_on(slot))
-            && self.fallback.depends_only_on(slot)
+    pub(super) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.operand.as_ref().is_none_or(|x| x.all_nodes(check))
             && self.arms.iter().all(|a| {
-                a.result.depends_only_on(slot)
-                    && a.tests.iter().all(|(_, x)| x.depends_only_on(slot))
+                a.tests.iter().all(|(_, x)| x.all_nodes(check)) && a.result.all_nodes(check)
             })
+            && self.fallback.all_nodes(check)
     }
 
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {

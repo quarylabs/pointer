@@ -115,3 +115,24 @@ fn describe_keeps_glob_default_expression() {
     let result = db.execute_one("select b from copy_t").unwrap();
     assert_eq!(result.rows, [vec![Bool(true)]]);
 }
+
+#[test]
+fn glob_closes_predicates_but_allows_grouping_and_truth_tests() {
+    let mut db = Session::default();
+    for expr in [
+        "'a' glob 'a' in (true)",
+        "'a' ~~~ 'a' in (true)",
+        "'a' is null::varchar glob 'false'",
+        "'a' glob 'a' glob 'a'",
+    ] {
+        let err = db.execute_one(&format!("select {expr}")).unwrap_err();
+        assert!(err.starts_with("Parser Error:"), "{expr}: {err}");
+    }
+    let result = db
+        .execute_one(
+            "select ('a' glob 'a') in (true), 'a' glob '?' is true,
+            position('x' in '🦆x') = 2 and 'ax' glob 'a' || '?'",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true); 3]]);
+}
