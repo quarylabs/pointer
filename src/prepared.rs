@@ -59,13 +59,14 @@ impl Template {
 
 // Leave runtime slots unbound until EXECUTE initializes them.
 fn static_query(command: Command, params: Parameters) -> Option<Box<Query>> {
-    match command {
-        Command::Sql(SqlAction::Statement(Statement::Read(query)), None, _, lookups)
-            if params.slots.is_empty() && lookups.is_empty() =>
-        {
-            Some(Box::new(query))
-        }
-        _ => None,
+    if let Command::Sql(action, None, _, lookups) = command
+        && params.slots.is_empty()
+        && lookups.is_empty()
+        && let SqlAction::Statement(Statement::Read(query)) = *action
+    {
+        Some(Box::new(query))
+    } else {
+        None
     }
 }
 

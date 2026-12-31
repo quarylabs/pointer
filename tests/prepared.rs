@@ -103,6 +103,46 @@ fn prepare_defers_values_and_runtime_types() {
 }
 
 #[test]
+fn insert_values_wrappers_are_not_target_columns() {
+    let mut db = Session::default();
+    db.execute(
+        r#"create table t("values" int, b int);
+           insert into t (values) values (1);
+           insert into t as dst ("values", b) (values (2, 3));
+           insert into t (values, b) values (4, 5);
+           prepare p as insert into t ((values ($1, $2), ($2, $1)));
+           execute p(6, 7)"#,
+    )
+    .unwrap();
+    for sql in [
+        "insert into t (values (8, 9)",
+        "insert into t (values,) values (8, 9)",
+        "insert into t (values (8, 9)) values (10, 11)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("select * from t order by 1").unwrap().rows,
+        [
+            vec![Int(1), Null],
+            vec![Int(2), Int(3)],
+            vec![Int(4), Int(5)],
+            vec![Int(6), Int(7)],
+            vec![Int(7), Int(6)],
+        ]
+    );
+}
+
+#[test]
+fn insert_values_wrappers_respect_query_depth() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    let insert = |n| format!("insert into t {}values (1){}", "(".repeat(n), ")".repeat(n));
+    db.execute_one(&insert(24)).unwrap();
+    assert!(db.execute_one(&insert(25)).is_err());
+}
+
+#[test]
 fn values_are_typed_and_not_reparsed() {
     let mut db = Session::default();
     let batch = db
