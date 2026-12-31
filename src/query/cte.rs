@@ -1,6 +1,6 @@
 use super::{
-    Catalog, Expr, Item, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, StoredTable, Table,
-    Term, Token, Type, Value,
+    Catalog, Expr, FromItem, Item, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, Source,
+    StoredTable, Table, Term, Token, Type, Value,
 };
 use std::{collections::HashSet, sync::Arc};
 
@@ -55,16 +55,19 @@ impl Parser {
     }
 }
 
-// Independent conjuncts reserve streams before the sequence projection,
-// even when grouping or ranking prevents moving the filter itself.
-fn reserve_filter_streams(expr: &Expr) -> bool {
-    if expr.all_nodes(&|e| {
+fn independent_filter(expr: &Expr) -> bool {
+    expr.all_nodes(&|e| {
         !matches!(
             e,
             Expr::Column(..) | Expr::Scalar(_) | Expr::Sequence(..) | Expr::SetSeed(..)
         )
     }) && expr.is_volatile()
-    {
+}
+
+// Independent conjuncts reserve streams before the sequence projection,
+// even when grouping or ranking prevents moving the filter itself.
+fn reserve_filter_streams(expr: &Expr) -> bool {
+    if independent_filter(expr) {
         expr.initialize_random();
         return true;
     }
@@ -75,15 +78,89 @@ fn reserve_filter_streams(expr: &Expr) -> bool {
     false
 }
 
+fn ordered_window(items: &[Item]) -> bool {
+    let mut windows = items.iter().filter_map(|item| match item {
+        Item::Window(window, _) => Some(window),
+        _ => None,
+    });
+    windows.next().is_some_and(|window| {
+        window.globally_ordered() && window.keys.iter().all(|key| !key.column.is_volatile())
+    }) && windows.next().is_none()
+}
+
 impl Query {
-    // A single-use CTE can filter before projecting its sequence values
+    fn ordered_volatile_projection(&self) -> bool {
+        matches!(self.terms.as_slice(), [Term::Select { items, .. }]
+            if ordered_window(items) && items.iter().any(|item|
+                matches!(item, Item::Expression(expr, _) if expr.is_volatile())))
+    }
+
+    // A global aggregate produces one row even on empty input. Keep its
+    // arguments below the filter and the volatile output expressions above it.
+    fn filter_global_projection(&mut self, filter: &mut Option<Expr>) -> bool {
+        let [
+            Term::Select {
+                items,
+                sources,
+                distinct: false,
+                group: None,
+                qualify: None,
+                filter: inner,
+            },
+        ] = self.terms.as_mut_slice()
+        else {
+            return false;
+        };
+        if !self.order.is_empty()
+            || !self.inputs.is_empty()
+            || !self.ctes.is_empty()
+            || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))
+            || !items
+                .iter()
+                .any(|item| matches!(item, Item::Expression(expr, _) if expr.has_sequence()))
+            || !items
+                .iter()
+                .all(|item| matches!(item, Item::Expression(..) | Item::Aggregate(..)))
+        {
+            return false;
+        }
+        let mut aggregates = Vec::new();
+        for item in items {
+            if let Item::Aggregate(_, alias) = item {
+                let output = Item::Expression(Expr::Slot(aggregates.len()), alias.take());
+                aggregates.push(std::mem::replace(item, output));
+            }
+        }
+        let input = Query {
+            terms: vec![Term::Select {
+                items: aggregates,
+                sources: std::mem::take(sources),
+                filter: inner.take(),
+                distinct: false,
+                group: None,
+                qualify: None,
+            }],
+            ..Query::default()
+        };
+        sources.push(FromItem {
+            first: Source {
+                relation: Relation::Derived(input),
+                alias: None,
+                columns: vec![],
+            },
+            joins: vec![],
+        });
+        *inner = filter.take();
+        true
+    }
+
+    // A single-use CTE can filter before projecting its volatile values
     // only when the predicate needs none of those projected columns.
-    fn sequence_filter(&mut self) {
+    fn volatile_filter(&mut self) {
         let dynamic = self.has_dynamic_page();
         if let [cte] = self.ctes.as_mut()
-            && cte.has_sequence
+            && (cte.has_sequence || cte.query.ordered_volatile_projection())
             && !cte.recursive
-            && self.inputs.is_empty()
             && let [
                 Term::Select {
                     sources, filter, ..
@@ -95,17 +172,39 @@ impl Query {
             && let Some(predicate) = filter
         {
             if cte.materialized {
-                predicate.initialize_random();
+                // Sorting and scalar pagination build the materialized input
+                // before the consumer initializes its filter streams.
+                if self.inputs.is_empty()
+                    && self.order.is_empty()
+                    && !self.limit.iter().chain(&self.offset).any(|count| {
+                        matches!(count, super::RowCount::Expression(expr) if !expr.1.is_empty())
+                    })
+                {
+                    predicate.initialize_random();
+                }
                 return;
             }
-            if cte.query.limit.is_some() || cte.query.offset.is_some() {
+            if cte.query.limit.is_some()
+                || cte.query.offset.is_some()
+                || !self.inputs.iter().all(|input| {
+                    input.projected.is_some()
+                        && matches!(input.inline_projection(), Some(Expr::Literal(_)))
+                })
+            {
                 return;
             }
-            if !reserve_filter_streams(predicate) {
+            if self.limit.is_none()
+                && self.offset.is_none()
+                && independent_filter(predicate)
+                && cte.query.filter_global_projection(filter)
+            {
+                return;
+            }
+            if !filter.as_ref().is_some_and(reserve_filter_streams) {
                 return;
             }
             if !dynamic
-                && cte.query.order.is_empty()
+                && cte.query.sort_exprs.is_empty()
                 && cte.query.ctes.is_empty()
                 && cte.query.inputs.is_empty()
                 && let [
@@ -114,19 +213,46 @@ impl Query {
                         sources,
                         distinct: false,
                         group: None,
-                        qualify: None,
+                        qualify,
                         filter: inner,
                     },
                 ] = cte.query.terms.as_mut_slice()
-                && inner.is_none()
+                && qualify.is_none()
+                && inner.as_ref().is_none_or(|expr| !expr.is_volatile())
                 && (sources.is_empty()
                     || matches!(sources.as_slice(), [source] if source.joins.is_empty()
                     && matches!(source.first.relation, Relation::Table(_) | Relation::Range(..))))
-                && items
-                    .iter()
-                    .all(|item| matches!(item, Item::Expression(..)))
+                && items.iter().all(|item| match item {
+                    Item::Window(window, _) => window.keys.is_empty() || ordered_window(items),
+                    Item::Aggregate(..) => false,
+                    _ => true,
+                })
             {
-                *inner = filter.take();
+                if items.iter().any(|item| matches!(item, Item::Window(..))) {
+                    // Keep every input for ranking; filter only before the sequence projection.
+                    *qualify = filter.take().map(super::Qualify::from_filter);
+                    return;
+                }
+                if let Some(earlier) = inner.take() {
+                    *inner = filter
+                        .take()
+                        .map(|later| Expr::And(Box::new(earlier), Box::new(later)));
+                } else {
+                    *inner = filter.take();
+                }
+                // After moving the filter, a pass-through consumer needs only
+                // this prefix. Let the producer apply its vector projection rules.
+                if let Some(super::RowCount::Literal(n)) = self.limit
+                    && self.order.is_empty()
+                    && cte.query.order.is_empty()
+                    && self.inputs.is_empty()
+                    && self.offset.as_ref().is_none_or(|offset| {
+                        matches!(offset, super::RowCount::Expression(x) if matches!(x.0, Expr::Literal(Value::Int(0))))
+                    })
+                    && Self::direct_scan(&mut self.terms).is_some()
+                {
+                    cte.query.limit = Some(super::RowCount::Literal(n));
+                }
             }
         }
     }
@@ -149,6 +275,7 @@ impl Query {
                             }
                             Relation::Derived(q) => names.extend(q.dependencies().0),
                             Relation::Range(..)
+                            | Relation::Tokenize(_)
                             | Relation::Autocomplete(_)
                             | Relation::Csv(_)
                             | Relation::DatabaseSize => {}
@@ -207,7 +334,7 @@ impl Catalog {
         // transaction or replace the target of an INSERT.
         let mut scope = self.clone();
         if !self.schema_only {
-            q.sequence_filter();
+            q.volatile_filter();
         }
         let (_, mut used) = q.dependencies();
         for (index, cte) in std::mem::take(&mut q.ctes).into_iter().enumerate() {

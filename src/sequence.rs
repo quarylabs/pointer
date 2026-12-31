@@ -249,9 +249,10 @@ impl Parser {
                 }
             }
             let s = static_text(&name_expr).ok_or("sequence name must be a constant expression")?;
-            let tokens = super::Tokenizer::new(&super::DuckDbDialect {}, &s)
-                .tokenize()
-                .map_err(|e| e.to_string())?;
+            let tokens =
+                sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::DuckDbDialect {}, &s)
+                    .tokenize()
+                    .map_err(|e| e.to_string())?;
             let mut parser = Parser {
                 tokens: tokens.into_iter(),
                 ..Parser::default()
