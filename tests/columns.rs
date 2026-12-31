@@ -471,3 +471,18 @@ fn scoped_ctes_preserve_selector_names_and_expand_recursive_steps() {
         ]
     );
 }
+
+#[test]
+fn selectors_in_later_ctes_retain_source_spelling() {
+    let mut db = Session::default();
+    for sql in [
+        "with t as (select 1 Col1,2 Col2), u as (select columns('^C') from t) select * from u",
+        "with t as (select 1 Col1,2 Col2), v as (select * from t), u as (select columns('^C') from v) select * from u",
+        "with t as (select 1 Col1,2 Col2) select * from (select columns('^C') from t)",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap().rows,
+            [vec![Value::Int(1), Value::Int(2)]]
+        );
+    }
+}
