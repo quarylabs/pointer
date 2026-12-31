@@ -16,6 +16,70 @@ fn recursive_row_membership_refreshes_the_query_each_iteration() {
 }
 
 #[test]
+fn only_in_can_continue_an_ungrouped_predicate_chain() {
+    let mut db = Session::default();
+    for expr in [
+        "1 BETWEEN 0 AND 2 IN (TRUE)",
+        "1 NOT BETWEEN 0 AND 2 NOT IN [TRUE]",
+        "'1' LIKE '1' IN (TRUE)",
+        "'a' NOT ILIKE 'A' IN (SELECT TRUE)",
+        "1 IN (1) LIKE 'true' ESCAPE '' IN (TRUE)",
+        "'a' ~~ 'a' NOT IN (FALSE)",
+        "1 BETWEEN 0 AND 2 LIKE 'true'",
+        "'a' LIKE 'a' BETWEEN FALSE AND TRUE",
+    ] {
+        let err = db.execute_one(&format!("SELECT {expr}")).unwrap_err();
+        assert!(err.starts_with("Parser Error:"), "{expr}: {err}");
+    }
+    for sql in [
+        "SELECT 1 IN (1) LIKE 'true'",
+        "SELECT (1 IN (1) LIKE 'true' ESCAPE '') IN (TRUE)",
+        "SELECT i IN (1) LIKE 'true' FROM (VALUES (1)) t(i) WHERE FALSE",
+    ] {
+        let err = db.execute_one(sql).unwrap_err();
+        assert!(err.starts_with("Binder Error:"), "{sql}: {err}");
+    }
+    let result = db
+        .execute_one(
+            "SELECT (1 BETWEEN 0 AND 2) IN (TRUE),
+                    ('1' LIKE '1') NOT IN (FALSE),
+                    like_escape('a', 'a', '') IN (TRUE),
+                    1 IN (1) IN (TRUE) BETWEEN FALSE AND TRUE,
+                    'a' LIKE 'a' ESCAPE '' = TRUE,
+                    1 BETWEEN 0 AND 2 AND 1 IN (1)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true); 6]]);
+}
+
+#[test]
+fn null_tests_end_predicates_even_through_casts() {
+    let mut db = Session::default();
+    for expr in [
+        "1 BETWEEN 1 AND 2 IS NULL IN (true)",
+        "1 BETWEEN 1 AND 2 IS NULL NOT IN (true)",
+        "1 NOT BETWEEN 1 AND 2 IS NULL IN (true)",
+        "1 NOT BETWEEN 1 AND 2 IS NULL NOT IN (true)",
+        "1 IS NULL::boolean IN (false)",
+        "1 IS NOT NULL::boolean IN (true)",
+        "1 IS NULL::int + 1 IN (1)",
+        "'a' LIKE 'a' IS NULL IN (false)",
+    ] {
+        let err = db.execute_one(&format!("SELECT {expr}")).unwrap_err();
+        assert!(err.starts_with("Parser Error:"), "{expr}: {err}");
+    }
+    let result = db
+        .execute_one(
+            "SELECT (1 IS NULL)::boolean IN (false),
+                    (1 BETWEEN 1 AND 2 IS NULL) IN (false),
+                    1 BETWEEN 1 AND 2 IS NULL = true IN (false),
+                    1 IS NULL OR 2 IN (2)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true); 4]]);
+}
+
+#[test]
 fn membership_values_keep_fitting_literals_narrow_before_string_conversion() {
     let mut db = Session::default();
     assert_eq!(
@@ -517,14 +581,15 @@ fn row_correlation_uses_join_predicate_scope() {
 #[test]
 fn row_cte_wildcards_follow_join_visibility() {
     let mut db = Session::default();
-    for (projection, join, name) in [
-        ("*", "join", "expr1"),
-        ("a.*, b.*", "join", "expr2"),
-        ("*", "semi join", "expr1"),
+    for (projection, join, condition, name) in [
+        ("*", "join", "using(x)", "expr1"),
+        ("a.*, b.*", "join", "using(x)", "expr2"),
+        ("*", "semi join", "using(x)", "expr1"),
+        ("*", "natural join", "", "expr1"),
     ] {
         let sql = format!(
             "select (1,2) in (with rhs as (
-            select {projection},2 from (values(1)) a(x) {join} (values(1)) b(x) using(x)
+            select {projection},2 from (values(1)) a(x) {join} (values(1)) b(x) {condition}
         ) select 1,{name} from rhs) from (values(3)) o({name})"
         );
         assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Bool(true)]]);

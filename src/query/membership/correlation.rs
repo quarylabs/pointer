@@ -162,6 +162,7 @@ impl Term {
                 if on.is_some_and(|(index, _)| index != chain_index) {
                     continue;
                 }
+                let chain_start = scope.len();
                 chain.first.extend_scope(names, &mut scope, mode)?;
                 for (index, (kind, source, condition)) in chain.joins.iter().enumerate() {
                     // ON sees the right side before semi/anti joins discard it.
@@ -174,6 +175,16 @@ impl Term {
                     }
                     let start = scope.len();
                     source.extend_scope(names, &mut scope, mode)?;
+                    if matches!(condition, Condition::Natural) {
+                        let (left, right) = scope.split_at_mut(start);
+                        for column in right {
+                            if left[chain_start..].iter().any(|b| {
+                                b.visible.is_some() && b.name.eq_ignore_ascii_case(&column.name)
+                            }) {
+                                column.visible = None;
+                            }
+                        }
+                    }
                     if let Condition::Using(keys) = condition
                         && start != scope.len()
                     {
