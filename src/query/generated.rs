@@ -98,7 +98,7 @@ impl StoredTable {
         Ok(())
     }
 
-    pub(super) fn scan_table(&self, schema_only: bool) -> Result<Cow<'_, Table>> {
+    pub(super) fn generated_scan(&self, schema_only: bool) -> Result<Cow<'_, Table>> {
         if self.generated.is_empty() || schema_only {
             return Ok(Cow::Borrowed(&self.table));
         }

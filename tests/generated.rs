@@ -1,6 +1,32 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn compact_insert_respects_virtual_sources_and_destinations() {
+    let mut db = Session::default();
+    db.execute(
+        "create table s(i bigint, j bigint as (i+1));
+         insert into s values (4);
+         create table t(i bigint, v varchar);
+         insert into t select j, concat('n', j) from s;
+         create table d(i bigint, v varchar as (concat('n', i)))",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![BigInt(5), Text("n5".into())]]
+    );
+    assert!(
+        db.execute_one("insert into d select i, concat('n', i) from t")
+            .is_err()
+    );
+    db.execute_one("insert into d select i from t").unwrap();
+    assert_eq!(
+        db.execute_one("select * from d").unwrap().rows,
+        [vec![BigInt(5), Text("n5".into())]]
+    );
+}
+
+#[test]
 fn declaration_order_is_not_evaluation_or_insert_order() {
     let mut db = Session::default();
     db.execute(
