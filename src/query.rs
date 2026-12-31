@@ -710,7 +710,9 @@ impl Source {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, _) => Some(kind.name()),
             Relation::Tokenize(_) => Some("sql_tokenize"),
-            Relation::CheckPeg(_) => Some("check_peg_parser"),
+            Relation::Derived(q) if matches!(q.terms.as_slice(), [Term::CheckPeg(_)]) => {
+                Some("check_peg_parser")
+            }
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) => None,
@@ -721,7 +723,6 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
-    CheckPeg(Box<Expr>),
     Tokenize(Box<Expr>),
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>),
@@ -924,23 +925,23 @@ impl Parser {
         Ok(Box::new(sql))
     }
 
-    fn checker_argument(&mut self) -> Result<Box<Expr>> {
+    fn checker_query(&mut self) -> Result<Query> {
         let start = self.inputs.len();
         let arg = self.sql_argument()?;
         if self.inputs.len() != start {
             return Err("Table function cannot contain subqueries".into());
         }
-        Ok(arg)
+        Ok(Query {
+            terms: vec![Term::CheckPeg(arg)],
+            ..Query::default()
+        })
     }
 
     pub(super) fn statement(&mut self) -> Result<Statement> {
         if self.at_keyword(1, "check_peg_parser") && self.keyword("call") {
             self.require("check_peg_parser")?;
             self.expect(Token::LParen)?;
-            return Ok(Statement::Read(Query {
-                terms: vec![Term::CheckPeg(self.checker_argument()?)],
-                ..Query::default()
-            }));
+            return Ok(Statement::Read(self.checker_query()?));
         }
         if self.keyword("create") {
             self.require("table")?;
@@ -1327,7 +1328,7 @@ impl Parser {
             self.expect(Token::RParen)?;
             Relation::Derived(q)
         } else if self.function("check_peg_parser") {
-            Relation::CheckPeg(self.checker_argument()?)
+            Relation::Derived(self.checker_query()?)
         } else if self.function("sql_tokenize") {
             Relation::Tokenize(self.sql_argument()?)
         } else if self.function("sql_auto_complete") {
@@ -1928,7 +1929,6 @@ impl Catalog {
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
-            Relation::CheckPeg(arg) => Cow::Owned(Catalog::check_peg_parser(*arg)?),
             Relation::Table(n) => Cow::Borrowed(
                 &self
                     .tables
