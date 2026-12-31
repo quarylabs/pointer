@@ -11,7 +11,7 @@ pub(super) enum Command {
     Commit,
     Rollback,
     Sql(
-        Action,
+        Box<Action>,
         Option<Arc<std::sync::OnceLock<i32>>>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Lookups,
@@ -70,7 +70,7 @@ impl Parser {
 
     fn bound_sql(&mut self) -> Result<Command> {
         Ok(Command::Sql(
-            self.action()?,
+            Box::new(self.action()?),
             self.current_threads.take(),
             self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
@@ -259,7 +259,7 @@ impl Session {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());
                 }
                 return self
-                    .execute_action(action, lookups, refs)
+                    .execute_action(*action, lookups, refs)
                     .inspect_err(|_| self.abort());
             }
         }

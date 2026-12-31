@@ -40,6 +40,19 @@ input columns take precedence over SELECT aliases. Bare names still refer to
 output columns. Computed keys are not output columns or ordinal targets.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
+Instead of LIMIT, use `FETCH FIRST [count] ROWS ONLY` (NEXT and ROW also
+work). The count defaults to one. OFFSET accepts an optional ROW or ROWS.
+
+WITH definitions are local to their query and can reference earlier definitions.
+They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
+… WITH. Only referenced definitions run; both MATERIALIZED and NOT MATERIALIZED
+use the same materializing executor.
+
+WITH RECURSIVE supports one anchor and one recursive member joined by UNION ALL.
+Each iteration reads the preceding iteration's rows and casts its output to the
+anchor types. The result must finish within 10,000 steps and one million rows;
+an outer LIMIT does not stop recursion early. No recursive UNION DISTINCT,
+USING KEY, mutual recursion or ORDER BY/LIMIT on the recursive union itself.
 
 `SET integer_division=true` binds `/` like `//`: integer operands truncate
 toward zero, while decimal literals still divide as floating-point values.
@@ -184,6 +197,10 @@ with the number of rows stored (zero for an empty result). With CREATE TABLE
 IF NOT EXISTS ... AS, an existing table skips execution after binding and
 returns the Count column with no rows. Plain column definitions emit no rows.
 
+CREATE OR REPLACE TABLE accepts either a typed definition or AS SELECT.
+The query can read the old table. Only a fully validated replacement
+overwrites its schema, defaults and rows, subject to transaction rollback.
+
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,
 default and extra in declaration order. Use a parenthesized inspection as a
@@ -195,7 +212,9 @@ column type (optionally USING an expression), and set or drop constant
 defaults. Added columns backfill existing rows. INSERT with a column list
 uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
-do not leave partial changes. DROP TABLE accepts IF EXISTS.
+do not leave partial changes. DROP TABLE [IF EXISTS] name [CASCADE] removes
+the table and its constraints. CASCADE has the same effect as plain DROP
+for these tables; foreign keys and other cross-table dependencies are unsupported.
 UPDATE ... FROM uses the same sources and joins as SELECT. Alias the source
 for a self join. SET and WHERE see the original target and source rows.
 The target/source product is limited to one million pairs. For duplicate
@@ -303,8 +322,12 @@ Inputs must be regular UTF-8 files up to 4 MiB, 200,000 fields and 2,048
 columns. Invalid input and unsupported options are errors, not skipped rows.
 
 `SELECT * FROM read_csv('data/csv/people.csv')`, `read_csv_auto` and their
-`FROM` shorthand use the same native reader. It handles double quotes,
-doubled escapes, embedded newlines, and the options `header`, `delim`
+`FROM` shorthand use the same native reader. Set `quote` and `escape` to
+one byte each or an empty string to disable. Both default to double quotes;
+with detection, an omitted escape follows the quote. Equal markers allow
+doubled quotes; a distinct escape consumes the next character only inside
+quotes. Embedded line breaks are preserved. To require one record ending
+set `new_line` to `\n`, `\r` or `\r\n`. Other options are `header`, `delim`
 (`sep`, `delimiter`), `skip` (physical lines), `nullstr`, `allow_quoted_nulls`,
 `all_varchar`, `columns={'id':'int','name':'varchar'}` and `auto_detect`.
 Detection starts with the first unquoted comma, semicolon, pipe or tab
