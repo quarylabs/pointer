@@ -6,6 +6,92 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
+fn profiling_definitions_include_unitless_metrics_and_optimizer_timings() {
+    let mut db = Session::default();
+    let result = db.execute_one("FROM duckdb_available_metrics()").unwrap();
+    assert_eq!(
+        result.names,
+        ["metric_name", "metric_type", "description", "unit"]
+    );
+    let mut metrics = BTreeMap::new();
+    for row in &result.rows {
+        let [
+            Value::Text(name),
+            Value::Text(kind),
+            Value::Text(description),
+            Value::Text(unit),
+        ] = row.as_slice()
+        else {
+            panic!("unexpected metric row: {row:?}");
+        };
+        assert!(
+            metrics
+                .insert(
+                    name.as_str(),
+                    (kind.as_str(), description.as_str(), unit.as_str())
+                )
+                .is_none()
+        );
+    }
+    assert_eq!(metrics.len(), 108);
+    assert_eq!(
+        metrics["operator.extra_info"],
+        ("map", "Unique operator metrics", "")
+    );
+    assert_eq!(
+        metrics["optimizer.total_time"],
+        ("double", "Time spent in all optimizers combined", "seconds")
+    );
+    assert!(metrics.contains_key("optimizer.row_number_rewriter"));
+    assert!(!metrics.contains_key("optimizer.window_rewriter"));
+    let mut timings = 0;
+    for (name, fields) in metrics {
+        if let Some(opt) = name.strip_prefix("optimizer.")
+            && opt != "total_time"
+        {
+            let description = format!("Time spent in the {opt} optimizer");
+            assert_eq!(fields, ("double", description.as_str(), "seconds"));
+            timings += 1;
+        }
+    }
+    assert_eq!(timings, 60);
+}
+
+#[test]
+fn profiling_definitions_bind_and_filter_as_text() {
+    let mut db = Session::default();
+    db.execute_one("CREATE TABLE defs AS FROM duckdb_available_metrics() LIMIT 0")
+        .unwrap();
+    let columns = db.execute_one("DESCRIBE defs").unwrap();
+    assert_eq!(columns.rows.len(), 4);
+    assert!(columns.rows.iter().all(|row| row[1] == text("VARCHAR")));
+    for (name, description) in [
+        ("query.cpu_time", "CPU time spent on the query"),
+        (
+            "optimizer.mark_join_simplifier",
+            "Time spent in the mark_join_simplifier optimizer",
+        ),
+    ] {
+        let result = db
+            .execute_one(&format!(
+                "SELECT metric_name, metric_type, description, unit
+             FROM duckdb_available_metrics() WHERE metric_name = '{name}'"
+            ))
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            [vec![
+                text(name),
+                text("double"),
+                text(description),
+                text("seconds")
+            ]]
+        );
+    }
+    assert!(db.execute_one("FROM duckdb_available_metrics(1)").is_err());
+}
+
+#[test]
 fn keyword_categories_preserve_overlapping_entries() {
     let mut db = Session::default();
     let result = db
