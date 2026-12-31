@@ -73,6 +73,16 @@ pub enum Value {
     TextList(Vec<Option<String>>),
     Bit(BitString),
 }
+
+fn write_float(f: &mut fmt::Formatter, value: impl fmt::Debug) -> fmt::Result {
+    let text = format!("{value:?}");
+    let Some((mantissa, exponent)) = text.split_once('e') else {
+        return f.write_str(&text);
+    };
+    let exponent: i32 = exponent.parse().map_err(|_| fmt::Error)?;
+    write!(f, "{mantissa}e{exponent:+03}")
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -83,8 +93,8 @@ impl fmt::Display for Value {
             Self::Int(n) => write!(f, "{n}"),
             Self::BigInt(n) => write!(f, "{n}"),
             Self::HugeInt(n) => write!(f, "{n}"),
-            Self::Float(n) => write!(f, "{n:?}"),
-            Self::Real(n) => write!(f, "{n:?}"),
+            Self::Float(n) => write_float(f, n),
+            Self::Real(n) => write_float(f, n),
             Self::Bit(bits) => bits.fmt(f),
             Self::Text(s) => write!(f, "{s}"),
             Self::TextList(items) => {
