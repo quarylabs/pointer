@@ -423,3 +423,17 @@ fn fdiv_expands_under_floor() {
     assert_eq!(out.names, ["a", "b"]);
     assert_eq!(out.rows, [vec![Value::Real(3.0), Value::Real(4.0)]]);
 }
+
+#[test]
+fn exists_ignores_expanded_scalars_unrelated_to_sort_keys() {
+    let mut db = Session::default();
+    for alias in ["", "as x", r#"as "v_\0""#] {
+        let sql = format!(
+            "select exists(select columns(*)+(select 1 union all select 2) {alias} from (select 1 a) order by -a limit 1)"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [vec![Value::Bool(true)]]
+        );
+    }
+}

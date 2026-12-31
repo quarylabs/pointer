@@ -130,6 +130,26 @@ pub(super) fn unique_names(names: &mut [String]) {
     }
 }
 
+// Capture values are unknown until the source binds. Literal parts of
+// the alias can still rule out unrelated ORDER BY keys before execution.
+pub(super) fn alias_may_match(alias: &str, name: &str) -> bool {
+    let Some((prefix, rest)) = alias.split_once('\\') else {
+        return alias.eq_ignore_ascii_case(name);
+    };
+    let Some((start, tail)) = name.as_bytes().split_at_checked(prefix.len()) else {
+        return false;
+    };
+    if !start.eq_ignore_ascii_case(prefix.as_bytes()) {
+        return false;
+    }
+    if alias.contains("\\\\") {
+        return true;
+    }
+    let last = rest.rsplit('\\').next().unwrap_or_default();
+    let suffix = last.as_bytes().get(1..).unwrap_or_default();
+    tail.len() >= suffix.len() && tail[tail.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
 fn output_name(alias: Option<&str>, name: &str, regex: Option<&Regex>) -> Result<String> {
     let Some(alias) = alias else {
         return Ok(name.to_owned());

@@ -2088,6 +2088,15 @@ impl Catalog {
                     let alias = items[index].alias();
                     // A preceding wildcard can shift the output ordinal.
                     let dynamic = expanding.contains(&index);
+                    let matches_alias = |name: &str| {
+                        alias.is_some_and(|a| {
+                            if dynamic {
+                                columns::alias_may_match(a, name)
+                            } else {
+                                a.eq_ignore_ascii_case(name)
+                            }
+                        })
+                    };
                     let shifted = expanding.first().is_some_and(|&i| i <= index)
                         || items[..index]
                             .iter()
@@ -2096,14 +2105,11 @@ impl Catalog {
                         SortColumn::All => true,
                         // Only explicit aliases can be referenced inside a scalar key.
                         SortColumn::Expression(i) => {
-                            dynamic || alias.is_some_and(|a| q.sort_exprs[*i].references_alias(a))
+                            q.sort_exprs[*i].references_alias(matches_alias)
                         }
                         SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
-                        SortColumn::Name(_) if dynamic => true,
-                        SortColumn::Name(name) => alias.map_or_else(
-                            || shifted || *name == format!("expr{index}"),
-                            |a| a.eq_ignore_ascii_case(name),
-                        ),
+                        SortColumn::Name(name) if alias.is_some() => matches_alias(name),
+                        SortColumn::Name(name) => shifted || *name == format!("expr{index}"),
                     });
                     input.unused |= !(ordered || dynamic && qualify.is_some());
                 }

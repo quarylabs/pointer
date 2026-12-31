@@ -450,11 +450,11 @@ impl Expr {
         })
     }
 
-    fn references_alias(&self, alias: &str) -> bool {
+    fn references_alias(&self, matches_alias: impl Fn(&str) -> bool) -> bool {
         !self.all_nodes(&|expr| {
             !matches!(expr, Self::Column(table, name)
                 if table.as_deref().is_none_or(|t| t == "alias")
-                    && name.eq_ignore_ascii_case(alias))
+                    && matches_alias(name))
         })
     }
 
