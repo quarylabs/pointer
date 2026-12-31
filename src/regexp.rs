@@ -88,12 +88,13 @@ impl Parser {
         }
         let mut group = Some(0);
         if kind == Kind::Extract && args.len() - usize::from(has_flags) == 3 {
-            // Keep parse-time validation unless a slash still needs the statement mode.
-            if needs_division_mode(&args[2])? {
-                group = None;
+            // Bind a copy: narrowing integer literals must not erase casts in stored defaults.
+            group = if let Some(mut index) = constant_index(&args[2])? {
+                index.bind(&[], &[])?;
+                capture_index(&index)?
             } else {
-                group = capture_index(&args[2])?;
-            }
+                None
+            };
         }
         let call = Call {
             kind,
@@ -106,17 +107,24 @@ impl Parser {
     }
 }
 
-fn needs_division_mode(expr: &Expr) -> Result<bool> {
-    match expr {
-        Expr::Literal(_) => Ok(false),
-        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => needs_division_mode(x),
-        Expr::Slash(l, _, r) | Expr::Binary(l, _, r) => {
-            let left = needs_division_mode(l)?;
-            let right = needs_division_mode(r)?;
-            Ok(left || right || matches!(expr, Expr::Slash(..)))
+// Validate both operands even when a slash defers evaluation until the mode is known.
+fn constant_index(expr: &Expr) -> Result<Option<Expr>> {
+    Ok(match expr {
+        Expr::Literal(v) => Some(Expr::Literal(v.clone())),
+        Expr::Try(x) => constant_index(x)?.map(|x| Expr::Try(Box::new(x))),
+        Expr::Cast(x, ty) => constant_index(x)?.map(|x| Expr::Cast(Box::new(x), *ty)),
+        Expr::Neg(x) => constant_index(x)?.map(|x| Expr::Neg(Box::new(x))),
+        Expr::Abs(x) => constant_index(x)?.map(|x| Expr::Abs(Box::new(x))),
+        Expr::Slash(l, _, r) => {
+            constant_index(l)?;
+            constant_index(r)?;
+            None
         }
-        _ => Err("Group index must be a constant integer".into()),
-    }
+        Expr::Binary(l, op, r) => constant_index(l)?
+            .zip(constant_index(r)?)
+            .map(|(l, r)| Expr::Binary(Box::new(l), op.clone(), Box::new(r))),
+        _ => return Err("Group index must be a constant integer".into()),
+    })
 }
 
 fn capture_index(arg: &Expr) -> Result<Option<usize>> {
@@ -189,7 +197,7 @@ impl Call {
             .map_err(|e| e.to_string())
     }
 
-    pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
+    pub(super) fn eval(&self, row: &[Value]) -> super::ScalarResult<Value> {
         // VALUES and defaults can evaluate expressions without a binding pass.
         let unbound = if self.compiled.is_none() {
             self.literal_pattern()?
@@ -243,10 +251,12 @@ impl Call {
                     None => 0,
                     Some(value) => value.implicit_int().ok_or("expected integer group")?,
                 };
-                extract_all(re, &input, group)
+                Ok(extract_all(re, &input, group)?)
             }
             Kind::Replace => match third {
-                Some(Value::Text(template)) => replace(re, &input, &template, self.options.global),
+                Some(Value::Text(template)) => {
+                    Ok(replace(re, &input, &template, self.options.global)?)
+                }
                 _ => Err("expected regex replacement string".into()),
             },
             Kind::Escape => unreachable!(),

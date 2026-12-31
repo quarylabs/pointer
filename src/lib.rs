@@ -19,8 +19,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use transaction::{Command, Transaction};
-use value::Type;
 pub use value::Value;
+use value::{ScalarError, ScalarResult, Type};
 
 type Result<T> = std::result::Result<T, String>;
 pub type Row = Vec<Value>;
@@ -215,6 +215,19 @@ impl Parser {
             let y = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Floor(Box::new(Expr::Binary(Box::new(x), Token::Div, Box::new(y))))
+        } else if self.function("try") {
+            let start = self.inputs.len();
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            let inputs = &self.inputs[start..];
+            if inputs.iter().any(|input| !input.is_scalar()) {
+                self.bind_error =
+                    Some("TRY can not be used in combination with EXISTS/IN/ANY/ALL subqueries");
+            } else if x.is_volatile() || inputs.iter().any(membership::Input::volatile_projection) {
+                self.bind_error =
+                    Some("TRY can not be used in combination with a volatile function");
+            }
+            Expr::Try(Box::new(x))
         } else if self.function("random") {
             self.expect(Token::RParen)?;
             Expr::Random(Arc::new(random::Stream::new(self.random.clone())))
@@ -398,12 +411,14 @@ enum Expr {
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
+    Alias(Arc<Expr>, usize),
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
+    Try(Box<Expr>),
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
@@ -502,7 +517,9 @@ impl Expr {
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
-            Self::Floor(x)
+            Self::Alias(x, _) => x.all_nodes(check),
+            Self::Try(x)
+            | Self::Floor(x)
             | Self::Not(x)
             | Self::IsNull(x, _)
             | Self::Neg(x)
@@ -599,6 +616,12 @@ impl Expr {
                         return Err(format!("alias {name} has side effects"));
                     }
                     alias.used = true;
+                    // Evaluate a scalar alias at its use site, inside any TRY or CASE.
+                    // Its slots refer to the source row after the hidden window keys.
+                    if let Some(expr) = &alias.expression {
+                        *self = Self::Alias(expr.clone(), offset);
+                        return Ok(());
+                    }
                     input_width + alias.slot
                 } else {
                     return Err(format!("unknown column {name}"));
@@ -633,7 +656,7 @@ impl Expr {
                     *self = Self::Literal(value);
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Floor(x) => {
+            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Try(x) | Self::Floor(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Between(args) => {
@@ -675,6 +698,7 @@ impl Expr {
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
+            Self::Alias(x, offset) => x.ty(&columns[*offset..]),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
@@ -695,7 +719,7 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
-            Self::Floor(x) => x.ty(columns),
+            Self::Try(x) | Self::Floor(x) => x.ty(columns),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
         }
@@ -764,7 +788,7 @@ impl Expr {
         }
     }
 
-    fn matches_filter(&self, row: &[Value], allow_numeric: bool) -> Result<bool> {
+    fn matches_filter(&self, row: &[Value], allow_numeric: bool) -> ScalarResult<bool> {
         if let Self::In(p) = self {
             return Ok(p.eval(row, true)? == Value::Bool(true));
         }
@@ -806,10 +830,14 @@ impl Expr {
     }
     fn eval_constant(&mut self) -> Result<Value> {
         self.bind(&[], &[])?;
-        self.eval(&[])
+        Ok(self.eval(&[])?)
     }
-    fn eval(&self, row: &[Value]) -> Result<Value> {
+    fn eval(&self, row: &[Value]) -> ScalarResult<Value> {
         match self {
+            Self::Try(x) => match x.eval(row) {
+                Err(ScalarError::Recoverable(_)) => Ok(Value::Null),
+                result => result,
+            },
             Self::Concat(args) => {
                 use std::fmt::Write;
                 let mut text = String::with_capacity(24);
@@ -852,8 +880,11 @@ impl Expr {
                     Ok(value)
                 }
             }
+            // Bind-time constant evaluation has no hidden window slots.
+            Self::Alias(x, _) if row.is_empty() => x.eval(row),
+            Self::Alias(x, offset) => x.eval(&row[*offset..]),
             Self::Slot(i) => Ok(row[*i].clone()),
-            Self::Column(_, name) => Err(format!("unbound column {name}")),
+            Self::Column(_, name) => Err(format!("unbound column {name}").into()),
             Self::In(p) => p.eval(row, false),
             Self::Scalar(cell) => Ok(cell
                 .lock()
@@ -878,7 +909,7 @@ impl Expr {
             },
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Random(stream) => Ok(stream.draw()),
-            Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
+            Self::SetSeed(connection, seed) => Ok(connection.set(seed.eval(row)?)?),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Slash(..) => Err("unbound division".into()),
             Self::Binary(l, op, r) => {
@@ -899,12 +930,12 @@ impl Expr {
                 let value = input.eval(row)?;
                 let ge = value.binary(&Token::GtEq, &lower.eval(row)?)?;
                 let le = value.binary(&Token::LtEq, &upper.eval(row)?)?;
-                and(ge, le)
+                Ok(and(ge, le)?)
             }
             Self::Not(x) => match x.eval(row)? {
                 Value::Null => Ok(Value::Null),
                 Value::Bool(b) => Ok(Value::Bool(!b)),
-                _ => Err("expected boolean NOT operand".into()),
+                _ => Err(ScalarError::Other("expected boolean NOT operand".into())),
             },
             Self::Or(l, r) => match (l.eval(row)?, r.eval(row)?) {
                 (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a || b)),
@@ -915,7 +946,7 @@ impl Expr {
                 | (Value::Bool(false), Value::Null) => Ok(Value::Null),
                 _ => Err("expected boolean OR operands".into()),
             },
-            Self::And(l, r) => and(l.eval(row)?, r.eval(row)?),
+            Self::And(l, r) => Ok(and(l.eval(row)?, r.eval(row)?)?),
         }
     }
 }

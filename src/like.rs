@@ -67,7 +67,7 @@ impl Like {
         }
     }
 
-    pub(super) fn eval(self, args: &[Expr], row: &[Value]) -> Result<Value> {
+    pub(super) fn eval(self, args: &[Expr], row: &[Value]) -> super::ScalarResult<Value> {
         let input = args[0].eval(row)?;
         let pattern = args[1].eval(row)?;
         let escape = args.get(2).map(|arg| arg.eval(row)).transpose()?;

@@ -21,6 +21,7 @@ pub(super) use window::Window;
 pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
+    pub(super) expression: Option<Arc<Expr>>,
     pub(super) used: bool,
     pub(super) volatile: bool,
 }
@@ -2295,8 +2296,11 @@ impl Catalog {
                             expr.bind(&[], &[])?;
                         }
                         if !self.schema_only {
-                            data.rows
-                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                            data.rows.push(
+                                row.iter()
+                                    .map(|x| x.eval(&[]))
+                                    .collect::<super::ScalarResult<_>>()?,
+                            );
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
                             *ty = if q.membership {
@@ -2670,6 +2674,7 @@ impl Catalog {
                     name: alias.to_ascii_lowercase(),
                     used: false,
                     volatile: matches!(&item, Item::Expression(x, _) if x.is_volatile()),
+                    expression: None,
                 });
             }
             match item {
@@ -2754,17 +2759,22 @@ impl Catalog {
                     }
                 }
                 Item::Expression(mut x, alias) => {
-                    out.names
-                        .push(
-                            alias
-                                .map(|a| a.to_ascii_lowercase())
-                                .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
-                                    _ => format!("expr{}", exprs.len()),
-                                }),
-                        );
+                    out.names.push(
+                        alias
+                            .as_ref()
+                            .map(|a| a.to_ascii_lowercase())
+                            .unwrap_or_else(|| match &x {
+                                Expr::Column(_, n) => n.clone(),
+                                _ => format!("expr{}", exprs.len()),
+                            }),
+                    );
                     x.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
                     types.push(x.ty(&columns));
+                    if qualify.is_some() && alias.is_some() {
+                        let expression = Arc::new(x);
+                        aliases.last_mut().unwrap().expression = Some(expression.clone());
+                        x = Expr::Alias(expression, 0);
+                    }
                     exprs.push(x);
                 }
             }
@@ -2958,7 +2968,7 @@ impl Catalog {
                 window.apply(&selected, &mut out.rows, slot, &columns)?;
             }
             if let Some(q) = qualify {
-                q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
+                q.filter(&selected, &mut out.rows, exprs.len(), &ranks, project)?;
                 check_union_size(prior_rows, out.rows.len())?;
             }
             return Ok(Table { types, data: out });

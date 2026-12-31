@@ -109,7 +109,7 @@ impl Projection {
             self.exprs
                 .iter()
                 .map(|expr| expr.eval(row))
-                .collect::<Result<_>>()?,
+                .collect::<crate::ScalarResult<_>>()?,
         );
         Ok(())
     }

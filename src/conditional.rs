@@ -260,7 +260,7 @@ impl Case {
             && self.fallback.all_nodes(check)
     }
 
-    pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
+    pub(super) fn eval(&self, row: &[Value]) -> super::ScalarResult<Value> {
         let operand = self.operand.as_ref().map(|x| x.eval(row)).transpose()?;
         for arm in &self.arms {
             for (op, test) in &arm.tests {

@@ -60,7 +60,9 @@ impl ProjectionScope<'_> {
                     .and_then(Expr::widened_negation);
                 Some(wider.unwrap_or(ty))
             }
-            Expr::Abs(x) | Expr::Neg(x) | Expr::NullIf(x, _) => self.projection_type(x),
+            Expr::Try(x) | Expr::Abs(x) | Expr::Neg(x) | Expr::NullIf(x, _) => {
+                self.projection_type(x)
+            }
             Expr::Case(case) => {
                 let mut results = case.results();
                 let first = self.inferred_type(results.next()?)?;
@@ -125,7 +127,7 @@ impl Fallback {
                 self.ty.common(ty) == self.ty
             }
             Expr::Cast(_, ty) => self.ty.common(*ty) == self.ty,
-            Expr::Abs(x) | Expr::Neg(x) => self.fits(x, scope),
+            Expr::Try(x) | Expr::Abs(x) | Expr::Neg(x) => self.fits(x, scope),
             Expr::Binary(l, Token::Plus | Token::Minus | Token::Mul, r) if self.ty.integer() => {
                 self.fits(l, scope) && self.fits(r, scope)
             }
@@ -135,7 +137,49 @@ impl Fallback {
 }
 
 impl Input {
-    pub(super) fn is_scalar(&self) -> bool {
+    pub(crate) fn volatile_projection(&self) -> bool {
+        use super::{AggregateKind, Item, Reduction, Term};
+        self.is_scalar()
+            && self.query.terms.iter().any(|term| {
+                let Term::Select { items, .. } = term else {
+                    return false;
+                };
+                let volatile = |expr: &Expr| {
+                    expr.is_volatile()
+                        || !expr.all_nodes(&|node| {
+                            let Expr::Scalar(cell) = node else {
+                                return true;
+                            };
+                            !self.query.inputs.iter().any(|input| {
+                                matches!(&input.target, Target::Scalar(c) if Arc::ptr_eq(c, cell))
+                                    && input.volatile_projection()
+                            })
+                        })
+                };
+                items.iter().any(|item| match item {
+                    Item::Expression(expr, _) => volatile(expr),
+                    Item::Aggregate(agg, _) => {
+                        volatile(&agg.arg)
+                            || match &agg.kind {
+                                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => {
+                                    volatile(key)
+                                }
+                                AggregateKind::Reduce(Reduction::WeightedAvg {
+                                    weight, ..
+                                }) => volatile(weight),
+                                AggregateKind::Reduce(Reduction::Positional(pos)) => {
+                                    pos.keys.iter().any(|key| volatile(&key.column.0))
+                                        || pos.filter.as_ref().is_some_and(volatile)
+                                }
+                                _ => false,
+                            }
+                    }
+                    _ => false,
+                })
+            })
+    }
+
+    pub(crate) fn is_scalar(&self) -> bool {
         matches!(self.target, Target::Scalar(_))
     }
 
@@ -550,7 +594,7 @@ fn comparison_with(left: Type, right: Type, common: fn(Type, Type) -> Type) -> R
     Ok(ty)
 }
 
-pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
+pub(super) fn coerce(value: Value, ty: Type) -> crate::ScalarResult<Value> {
     match value {
         Value::Bool(b) if ty.integer() || matches!(ty, Type::Float | Type::Double) => {
             Value::Int(i32::from(b)).cast(ty)
@@ -654,7 +698,7 @@ impl Predicate {
         Ok(())
     }
 
-    pub(crate) fn eval(&self, row: &[Value], filter: bool) -> Result<Value> {
+    pub(crate) fn eval(&self, row: &[Value], filter: bool) -> crate::ScalarResult<Value> {
         let probe = coerce(self.probe.eval(row)?, self.ty)?;
         let (matched, unknown) = match &self.candidates {
             Candidates::Query(_) => return Err("unbound IN query".into()),

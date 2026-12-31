@@ -1,5 +1,34 @@
 use super::{Result, Token};
 use std::fmt;
+
+pub(crate) type ScalarResult<T> = std::result::Result<T, ScalarError>;
+
+pub(crate) enum ScalarError {
+    Recoverable(&'static str),
+    Other(String),
+}
+
+impl From<&str> for ScalarError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+impl From<String> for ScalarError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<ScalarError> for String {
+    fn from(error: ScalarError) -> Self {
+        match error {
+            ScalarError::Recoverable(message) => message.into(),
+            ScalarError::Other(message) => message,
+        }
+    }
+}
+
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -172,7 +201,7 @@ impl Value {
             _ => Err("expected number".into()),
         }
     }
-    pub(crate) fn cast(self, t: Type) -> Result<Self> {
+    pub(crate) fn cast(self, t: Type) -> ScalarResult<Self> {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
         }
@@ -180,28 +209,34 @@ impl Value {
             return Ok(Self::Text(self.to_string()));
         }
         if let Self::Text(s) = self {
-            return Self::cast_numeric_text(s, t);
+            if !t.integer() && !matches!(t, Type::Float | Type::Double) {
+                return Err("invalid numeric cast".into());
+            }
+            return Self::cast_numeric_text(s, t).map_err(ScalarError::Recoverable);
         }
         if t.integer()
             && let Some(n) = self.integer()
         {
-            return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
+            return Self::from_integer(n, t)
+                .ok_or(ScalarError::Recoverable("integer out of range"));
         }
         let n = self.real()?;
         let rounded = n.round_ties_even();
         match t {
             _ if t.integer() && (i128::MIN as f64..-(i128::MIN as f64)).contains(&rounded) => {
-                Self::from_integer(rounded as i128, t).ok_or_else(|| "integer out of range".into())
+                Self::from_integer(rounded as i128, t)
+                    .ok_or(ScalarError::Recoverable("integer out of range"))
             }
             Type::Float if n.is_finite() && !(n as f32).is_finite() => {
-                Err("float out of range".into())
+                Err(ScalarError::Recoverable("float out of range"))
             }
             Type::Float => Ok(Self::Float(n as f32)),
             Type::Double => Ok(Self::Real(n)),
-            _ => Err("integer out of range".into()),
+            t if t.integer() => Err(ScalarError::Recoverable("integer out of range")),
+            _ => Err(ScalarError::Other("integer out of range".into())),
         }
     }
-    fn cast_numeric_text(mut s: String, t: Type) -> Result<Self> {
+    fn cast_numeric_text(mut s: String, t: Type) -> std::result::Result<Self, &'static str> {
         if t.integer() {
             let radix = match s.trim_start_matches(numeric_space).as_bytes() {
                 [b'0', b'x' | b'X', ..] => 16,
@@ -214,14 +249,11 @@ impl Value {
             } else {
                 let digits = &s.trim_start_matches(numeric_space)[2..];
                 if digits.starts_with(['+', '-']) {
-                    return Err("invalid numeric cast".into());
+                    return Err("invalid numeric cast");
                 }
                 i128::from_str_radix(digits, radix).map_err(|_| "invalid numeric cast")?
             };
-            return Self::from_integer(n, t).ok_or_else(|| "integer out of range".into());
-        }
-        if !matches!(t, Type::Float | Type::Double) {
-            return Err("invalid numeric cast".into());
+            return Self::from_integer(n, t).ok_or("integer out of range");
         }
         let separator = s.trim_start_matches(numeric_space).find('_');
         if separator.is_some() {
@@ -240,9 +272,9 @@ impl Value {
         } else {
             parse_float_text(s, separator).map(Self::Real)
         }
-        .map_err(|_| "invalid numeric cast".into())
+        .map_err(|_| "invalid numeric cast")
     }
-    pub(crate) fn unary(self, abs: bool) -> Result<Self> {
+    pub(crate) fn unary(self, abs: bool) -> ScalarResult<Self> {
         if let Some(n) = self.integer() {
             return if abs {
                 n.checked_abs()
@@ -250,7 +282,7 @@ impl Value {
                 n.checked_neg()
             }
             .and_then(|n| Self::from_integer(n, self.ty()))
-            .ok_or_else(|| "integer overflow".into());
+            .ok_or(ScalarError::Recoverable("integer overflow"));
         }
         match self {
             Self::Null => Ok(self),
@@ -276,7 +308,7 @@ impl Value {
             }
         }
     }
-    pub(crate) fn binary(&self, op: &Token, r: &Self) -> Result<Self> {
+    pub(crate) fn binary(&self, op: &Token, r: &Self) -> ScalarResult<Self> {
         use Token::*;
         if matches!(self, Self::Null) || matches!(r, Self::Null) {
             return Ok(Self::Null);
@@ -302,12 +334,12 @@ impl Value {
                 Mul => a.checked_mul(b),
                 Mod if b == 0 => return Ok(Self::Null),
                 Mod => Some(a.wrapping_rem(b)),
-                DuckIntDiv if b == 0 => return Err("Division by zero".into()),
+                DuckIntDiv if b == 0 => return Err(ScalarError::Recoverable("Division by zero")),
                 DuckIntDiv => a.checked_div(b),
                 _ => unreachable!(),
             }
             .and_then(|n| Self::from_integer(n, self.ty().max(r.ty())))
-            .ok_or_else(|| "integer overflow".into());
+            .ok_or(ScalarError::Recoverable("integer overflow"));
         }
         if let (Self::Float(a), Self::Float(b)) = (self, r) {
             return Ok(Self::Float(match op {
@@ -316,7 +348,7 @@ impl Value {
                 Mul => a * b,
                 Mod if *b == 0. => return Ok(Self::Null),
                 Mod => a % b,
-                DuckIntDiv if *b == 0. => return Err("Division by zero".into()),
+                DuckIntDiv if *b == 0. => return Err(ScalarError::Recoverable("Division by zero")),
                 Div | DuckIntDiv => a / b,
                 _ => unreachable!(),
             }));
@@ -329,7 +361,7 @@ impl Value {
             Mod if b == 0. => return Ok(Self::Null),
             Mod => a % b,
             Div => a / b,
-            DuckIntDiv if b == 0. => return Err("Division by zero".into()),
+            DuckIntDiv if b == 0. => return Err(ScalarError::Recoverable("Division by zero")),
             DuckIntDiv => a / b,
             _ => unreachable!(),
         }))
@@ -395,7 +427,7 @@ fn parse_float_text<T: std::str::FromStr + PartialEq>(
     Ok(value)
 }
 
-fn remove_digit_separators(s: &mut String, radix: u32) -> Result<()> {
+fn remove_digit_separators(s: &mut String, radix: u32) -> std::result::Result<(), &'static str> {
     if !s.contains('_') {
         return Ok(());
     }
@@ -403,7 +435,7 @@ fn remove_digit_separators(s: &mut String, radix: u32) -> Result<()> {
     let digit = |b: &u8| char::from(*b).is_digit(radix);
     for (i, _) in s.match_indices('_') {
         if i == 0 || !digit(&bytes[i - 1]) || !bytes.get(i + 1).is_some_and(digit) {
-            return Err("invalid numeric cast".into());
+            return Err("invalid numeric cast");
         }
     }
     s.retain(|c| c != '_');
@@ -412,11 +444,11 @@ fn remove_digit_separators(s: &mut String, radix: u32) -> Result<()> {
 
 // Text rounds half away from zero. Shift the decimal point before rounding
 // so BIGINT and HUGEINT never lose significant digits to binary floating point.
-fn parse_integer(s: &str) -> Result<i128> {
+fn parse_integer(s: &str) -> std::result::Result<i128, &'static str> {
     const INVALID: &str = "invalid numeric cast";
     const RANGE: &str = "integer out of range";
     if !s.contains(['.', 'e', 'E']) {
-        return s.parse().map_err(|_| INVALID.into());
+        return s.parse().map_err(|_| INVALID);
     }
     let sign = if s.starts_with('-') { -1 } else { 1 };
     let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
@@ -427,7 +459,7 @@ fn parse_integer(s: &str) -> Result<i128> {
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let mut digits = whole.bytes().chain(fraction.bytes());
     if mantissa.is_empty() || mantissa == "." || !digits.clone().all(|d| d.is_ascii_digit()) {
-        return Err(INVALID.into());
+        return Err(INVALID);
     }
     let point = whole.len() as i64 + i64::from(exponent);
     if point < 0 {
