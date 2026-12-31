@@ -171,11 +171,7 @@ impl Query {
         &mut super::Source,
         &mut Box<[super::membership::Input]>,
     )> {
-        if !self.ctes.is_empty()
-            || !self.order.is_empty()
-            || self.limit.is_some()
-            || self.offset.is_some()
-        {
+        if !self.order.is_empty() || self.limit.is_some() || self.offset.is_some() {
             return None;
         }
         let [
@@ -258,7 +254,12 @@ impl Catalog {
         }))
     }
 
-    pub(super) fn range_ctas(&self, display: &str, q: &mut Query) -> Result<Option<StoredTable>> {
+    pub(super) fn range_ctas(
+        &self,
+        catalog: &Catalog,
+        display: &str,
+        q: &mut Query,
+    ) -> Result<Option<StoredTable>> {
         if self.schema_only {
             return Ok(None);
         }
@@ -274,7 +275,7 @@ impl Catalog {
                 if input.fallback_scope().is_some() {
                     deferred.push(input);
                 } else {
-                    input.materialize(self, self)?;
+                    input.materialize(self, catalog)?;
                 }
             }
             *inputs = deferred.into_boxed_slice();
@@ -312,7 +313,7 @@ impl Catalog {
             Item::Expression(expr, alias) => {
                 let bindings = [Binding::new(qualifier, column.to_ascii_lowercase(), 0)];
                 self.bind_filter(
-                    self,
+                    catalog,
                     &mut None,
                     std::mem::take(inputs).into_vec(),
                     &bindings,
