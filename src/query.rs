@@ -241,7 +241,7 @@ pub(super) struct Query {
     ctes: Box<[cte::Cte]>,
     inputs: Box<[membership::Input]>,
     anchor_inputs: usize,
-    references: Vec<Vec<membership::RowReference>>,
+    references: Vec<membership::RowReference>,
     membership: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
@@ -1344,7 +1344,7 @@ impl Parser {
         let start = self.inputs.len();
         let mut anchor_inputs = 0;
         let mut terms = vec![];
-        let mut references = vec![];
+        let reference_start = self.row_references.as_ref().map_or(0, Vec::len);
         loop {
             let first_input = self.inputs.len();
             let first_ref = self.row_references.as_ref().map_or(0, Vec::len);
@@ -1489,7 +1489,9 @@ impl Parser {
                 input.term = terms.len() - 1;
             }
             if let Some(refs) = &mut self.row_references {
-                references.push(refs.split_off(first_ref));
+                for reference in &mut refs[first_ref..] {
+                    reference.term = terms.len() - 1;
+                }
             }
             if terms.len() == 1 {
                 anchor_inputs = self.inputs.len() - start;
@@ -1558,15 +1560,15 @@ impl Parser {
         }
         // Sort and pagination references belong to this query, not the
         // enclosing term (which can be collecting references for a JOIN).
+        let mut references = vec![];
         if let Some(refs) = &mut self.row_references {
-            for (index, mut reference) in refs.drain(sort_refs..).enumerate() {
-                reference.clause = if index < page_refs - sort_refs {
-                    membership::ReferenceClause::Order
-                } else {
-                    membership::ReferenceClause::Page
-                };
-                references[0].push(reference);
+            for reference in &mut refs[sort_refs..page_refs] {
+                reference.clause = membership::ReferenceClause::Order;
             }
+            for reference in &mut refs[page_refs..] {
+                reference.clause = membership::ReferenceClause::Page;
+            }
+            references = refs.split_off(reference_start);
         }
         self.query_depth = previous_depth;
         Ok(Query {

@@ -26,6 +26,7 @@ pub(crate) enum ReferenceClause {
 
 #[derive(Clone)]
 pub(crate) struct RowReference {
+    pub(crate) term: usize,
     pub(crate) clause: ReferenceClause,
     pub(crate) qualifier: Option<String>,
     pub(crate) name: String,
@@ -398,14 +399,21 @@ struct RowIndex {
 }
 
 fn present(key: &[GroupKey]) -> Vec<usize> {
-    key.iter()
-        .enumerate()
-        .filter_map(|(i, v)| (*v != GroupKey::Null).then_some(i))
-        .collect()
+    let mut columns = Vec::new();
+    for (i, value) in key.iter().enumerate() {
+        if *value != GroupKey::Null {
+            columns.push(i);
+        }
+    }
+    columns
 }
 
 fn project(key: &[GroupKey], columns: &[usize]) -> Vec<GroupKey> {
-    columns.iter().map(|&i| key[i].clone()).collect()
+    let mut projected = Vec::with_capacity(columns.len());
+    for &i in columns {
+        projected.push(key[i].clone());
+    }
+    projected
 }
 
 impl RowIndex {
@@ -430,20 +438,24 @@ impl RowIndex {
             }
             columns
         });
-        let mut matches = Vec::new();
+        let mut matches: Vec<&[usize]> = Vec::new();
+        let mut rarest = 0;
         for (value, column) in probe.iter().zip(postings) {
             if *value != GroupKey::Null {
                 let Some(ids) = column.get(value) else {
                     return false;
                 };
+                if matches.is_empty() || ids.len() < matches[rarest].len() {
+                    rarest = matches.len();
+                }
                 matches.push(ids);
             }
         }
         // IDs are appended in order. Intersect starting with the rarest value.
-        matches.sort_unstable_by_key(|ids| ids.len());
-        matches[0]
+        let candidates = matches.swap_remove(rarest);
+        candidates
             .iter()
-            .any(|id| matches[1..].iter().all(|ids| ids.binary_search(id).is_ok()))
+            .any(|id| matches.iter().all(|ids| ids.binary_search(id).is_ok()))
     }
 }
 
@@ -773,16 +785,25 @@ fn row_order(left: &[Value], right: &[Value]) -> Result<std::cmp::Ordering> {
     Ok(std::cmp::Ordering::Equal)
 }
 
+fn row_types(
+    probe: &[Expr],
+    columns: &[Type],
+    rhs: &[Type],
+    allow_literal: bool,
+) -> Result<Vec<Type>> {
+    let mut types = Vec::with_capacity(probe.len());
+    for (field, &other) in probe.iter().zip(rhs) {
+        types.push(comparison_field_type(field, columns, other, allow_literal)?);
+    }
+    Ok(types)
+}
+
 impl Candidates {
     fn rows(probe: &[Expr], columns: &[Type], table: &super::Table, op: &Token) -> Result<Self> {
         if *op == Token::Eq {
             return RowKeys::bind(probe, columns, table).map(Self::Rows);
         }
-        let types = probe
-            .iter()
-            .zip(&table.types)
-            .map(|(field, &other)| comparison_field_type(field, columns, other, false))
-            .collect::<Result<Vec<_>>>()?;
+        let types = row_types(probe, columns, &table.types, false)?;
         if *op != Token::Neq {
             // Only the maximum can witness < ANY or <= ANY; use the minimum for > and >=.
             let better = if matches!(op, Token::Lt | Token::LtEq) {
@@ -792,11 +813,10 @@ impl Candidates {
             };
             let mut extreme: Option<Vec<Value>> = None;
             for row in &table.data.rows {
-                let values = row
-                    .iter()
-                    .zip(&types)
-                    .map(|(v, &ty)| coerce(v.clone(), ty))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut values = Vec::with_capacity(types.len());
+                for (value, &ty) in row.iter().zip(&types) {
+                    values.push(coerce(value.clone(), ty)?);
+                }
                 if let Some(current) = &extreme
                     && row_order(&values, current)? != better
                 {
@@ -813,14 +833,14 @@ impl Candidates {
 
         // A mismatch in any column witnesses <> ANY. Two distinct non-NULL
         // candidates in one column rule out every non-NULL probe there.
-        let mut fields: Vec<_> = types
-            .into_iter()
-            .map(|ty| MismatchField {
+        let mut fields = Vec::with_capacity(types.len());
+        for ty in types {
+            fields.push(MismatchField {
                 ty,
                 first: None,
                 varied: false,
-            })
-            .collect();
+            });
+        }
         let mut has_null = false;
         for row in &table.data.rows {
             for (field, value) in fields.iter_mut().zip(row) {
@@ -844,19 +864,14 @@ impl Candidates {
 
 impl RowKeys {
     fn bind(probe: &[Expr], columns: &[Type], table: &super::Table) -> Result<Self> {
-        let types = probe
-            .iter()
-            .zip(&table.types)
-            .map(|(field, &other)| query_type(field, columns, other))
-            .collect::<Result<Vec<_>>>()?;
+        let types = row_types(probe, columns, &table.types, true)?;
         let mut complete = RowIndex::default();
         let mut partial = HashMap::<_, RowIndex>::new();
         for row in &table.data.rows {
-            let mut key = row
-                .iter()
-                .zip(&types)
-                .map(|(v, &ty)| Ok(GroupKey::new(&coerce(v.clone(), ty)?)))
-                .collect::<Result<Vec<_>>>()?;
+            let mut key = Vec::with_capacity(types.len());
+            for (value, &ty) in row.iter().zip(&types) {
+                key.push(GroupKey::new(&coerce(value.clone(), ty)?));
+            }
             if key.contains(&GroupKey::Null) {
                 let columns = present(&key);
                 key.retain(|v| *v != GroupKey::Null);
@@ -873,11 +888,10 @@ impl RowKeys {
     }
 
     fn eval(&self, fields: &[Expr], row: &[Value], negated: bool) -> Result<Value> {
-        let probe = fields
-            .iter()
-            .zip(&self.types)
-            .map(|(field, &ty)| Ok(GroupKey::new(&coerce(field.eval(row)?, ty)?)))
-            .collect::<Result<Vec<_>>>()?;
+        let mut probe = Vec::with_capacity(self.types.len());
+        for (field, &ty) in fields.iter().zip(&self.types) {
+            probe.push(GroupKey::new(&coerce(field.eval(row)?, ty)?));
+        }
         if self.complete.compatible(&probe) {
             return Ok(if probe.contains(&GroupKey::Null) {
                 Value::Null
@@ -1001,12 +1015,10 @@ impl Predicate {
         let (matched, unknown) = match &self.candidates {
             Candidates::Query(..) => return Err("unbound IN query".into()),
             Candidates::Ordered { types, op, extreme } => {
-                let probe = self
-                    .probe
-                    .iter()
-                    .zip(types)
-                    .map(|(field, &ty)| coerce(field.eval(row)?, ty))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut probe = Vec::with_capacity(types.len());
+                for (field, &ty) in self.probe.iter().zip(types) {
+                    probe.push(coerce(field.eval(row)?, ty)?);
+                }
                 let Some(extreme) = extreme else {
                     return Ok(Value::Bool(self.negated));
                 };

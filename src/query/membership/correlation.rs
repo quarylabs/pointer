@@ -6,7 +6,7 @@ use std::borrow::Cow;
 #[derive(Clone)]
 struct Names<'a> {
     catalog: &'a Catalog,
-    ctes: std::collections::HashMap<String, Option<Vec<String>>>,
+    ctes: Vec<(String, Option<Vec<String>>)>,
 }
 
 impl Names<'_> {
@@ -23,16 +23,18 @@ impl Names<'_> {
                     .clone_from_slice(&cte.columns);
                 Some(columns)
             });
-            names.ctes.insert(cte.name.clone(), columns);
+            names.ctes.push((cte.name.clone(), columns));
         }
         Cow::Owned(names)
     }
 
     fn table(&self, name: &str) -> Option<Vec<String>> {
-        match self.ctes.get(name) {
-            Some(columns) => columns.clone(),
-            None => Some(self.catalog.tables.get(name)?.table.data.names.clone()),
+        for (cte, columns) in self.ctes.iter().rev() {
+            if cte == name {
+                return columns.clone();
+            }
         }
+        Some(self.catalog.tables.get(name)?.table.data.names.clone())
     }
 }
 
@@ -95,27 +97,31 @@ impl Query {
 
     fn check_references(&self, names: &Names, outer: &dyn Fn(&RowReference) -> bool) -> Result<()> {
         let names = names.with_ctes(self);
-        for (term, refs) in self.terms.iter().zip(&self.references) {
+        for term in &self.terms {
             if let Term::Grouped(query) = term {
                 query.check_references(&names, outer)?;
             }
-            for group in refs.chunk_by(|a, b| a.on == b.on) {
-                let Some(local) = term.scope(&names, group[0].on, Scope::Local) else {
+        }
+        for group in self
+            .references
+            .chunk_by(|a, b| a.term == b.term && a.on == b.on)
+        {
+            let term = &self.terms[group[0].term];
+            let Some(local) = term.scope(&names, group[0].on, Scope::Local) else {
+                continue;
+            };
+            for reference in group {
+                if reference.clause == ReferenceClause::Order
+                    && reference.qualifier.is_none()
+                    && self.has_sort_name(&names, &reference.name)
+                {
                     continue;
-                };
-                for reference in group {
-                    if reference.clause == ReferenceClause::Order
-                        && reference.qualifier.is_none()
-                        && self.has_sort_name(&names, &reference.name)
-                    {
-                        continue;
-                    }
-                    if reference.unresolved(&local) && outer(reference) {
-                        return Err(match reference.clause {
+                }
+                if reference.unresolved(&local) && outer(reference) {
+                    return Err(match reference.clause {
                             ReferenceClause::Page => "Binder Error: Correlated columns not supported in LIMIT/OFFSET",
                             _ => "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported",
                         }.into());
-                    }
                 }
             }
         }
