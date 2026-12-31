@@ -65,10 +65,14 @@ struct Projection {
 }
 
 impl Projection {
-    fn bind(table: &StoredTable, name: &str, items: Vec<Returning>) -> Result<Self> {
+    fn bind(
+        table: &StoredTable,
+        name: &str,
+        items: Vec<Returning>,
+        bindings: &[crate::Binding],
+    ) -> Result<Self> {
         let mut result = Output::default();
         let mut exprs = vec![];
-        let mut bindings = None;
         for item in items {
             match item {
                 Returning::Star(qualifier) => {
@@ -76,17 +80,19 @@ impl Projection {
                         return Err("unknown table in RETURNING".into());
                     }
                     result.names.extend_from_slice(&table.column_names);
-                    exprs.extend((0..table.table.types.len()).map(Expr::Slot));
+                    for slot in 0..table.table.types.len() {
+                        let expr =
+                            crate::Binding::expression(bindings, slot, 0, &table.table.types)?;
+                        expr.initialize_random();
+                        exprs.push(expr);
+                    }
                 }
                 Returning::Expression(mut expr, alias) => {
                     result.names.push(alias.unwrap_or_else(|| match &expr {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    expr.bind(
-                        bindings.get_or_insert_with(|| table.bindings(name)),
-                        &table.table.types,
-                    )?;
+                    expr.bind(bindings, &table.table.types)?;
                     exprs.push(expr);
                 }
             }
@@ -438,6 +444,7 @@ impl StoredTable {
         mut data: Output,
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
+        random: &crate::random::Connection,
     ) -> Result<PreparedInsert> {
         if let Some(slots) = slots {
             if slots.len() != data.names.len() {
@@ -453,15 +460,17 @@ impl StoredTable {
             return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
-        if !self.generated.is_empty() {
-            for row in &data.rows {
-                self.generated.read(row, &self.table.types)?;
-            }
-        }
+        let bindings = if self.generated.is_empty() && returning.is_empty() && conflict.is_none() {
+            vec![]
+        } else {
+            self.read_bindings(name, random)
+        };
+        self.generated
+            .validate(&bindings, &self.table.types, data.rows.iter(), None)?;
         if let Some(clause) = conflict {
             if !clause.ignore_all_keys() {
-                let projection = Projection::bind(self, name, returning)?;
-                return self.upsert(name, *clause, data.rows, projection);
+                let projection = Projection::bind(self, name, returning, &bindings)?;
+                return self.upsert(bindings, *clause, data.rows, projection);
             }
             super::constraint::skip_conflicts(
                 &self.constraints,
@@ -473,10 +482,10 @@ impl StoredTable {
                 key.check_insert(&self.table.data.rows, &data.rows)?;
             }
         }
-        let mut projection = Projection::bind(self, name, returning)?;
+        let mut projection = Projection::bind(self, name, returning, &bindings)?;
         if !projection.exprs.is_empty() {
             for row in &data.rows {
-                projection.push(&self.generated.read(row, &self.table.types)?)?;
+                projection.push(row)?;
             }
         }
         projection.set_count(data.rows.len())?;
@@ -497,6 +506,12 @@ impl StoredTable {
             .collect()
     }
 
+    fn read_bindings(&self, name: &str, random: &crate::random::Connection) -> Vec<crate::Binding> {
+        let mut bindings = self.bindings(name);
+        self.attach_generated(&mut bindings, random);
+        bindings
+    }
+
     fn stage_from(
         &self,
         source: &[crate::Row],
@@ -512,7 +527,6 @@ impl StoredTable {
         }
         for (index, original) in rows.iter().enumerate() {
             let mut row = original.clone();
-            self.generated.fill(&mut row, &self.table.types)?;
             let width = row.len();
             let start = values.len();
             for right in source {
@@ -544,7 +558,7 @@ impl StoredTable {
     }
     fn matching_rows(
         &self,
-        name: &str,
+        bindings: &[crate::Binding],
         mut filter: Option<Expr>,
         tail: &[crate::Row],
     ) -> Result<Vec<usize>> {
@@ -552,10 +566,10 @@ impl StoredTable {
         let Some(filter) = &mut filter else {
             return Ok((0..rows.len() + tail.len()).collect());
         };
-        filter.bind(&self.bindings(name), &self.table.types)?;
+        filter.bind(bindings, &self.table.types)?;
         let mut indices = vec![];
         for (i, row) in rows.iter().chain(tail).enumerate() {
-            if filter.matches_filter(&self.generated.read(row, &self.table.types)?, true)? {
+            if filter.matches_filter(row, true)? {
                 indices.push(i);
             }
         }
@@ -564,7 +578,9 @@ impl StoredTable {
 
     fn prepare_edit(&self, name: &str, change: Mutation, tail: &[crate::Row]) -> Result<Edit> {
         Ok(match change {
-            Mutation::Delete(filter, _) => Edit::Delete(self.matching_rows(name, filter, tail)?),
+            Mutation::Delete(filter, _) => {
+                Edit::Delete(self.matching_rows(&self.bindings(name), filter, tail)?)
+            }
             Mutation::Update {
                 assignments,
                 alias,
@@ -583,7 +599,7 @@ impl StoredTable {
                     updates.push((slot, expr));
                 }
 
-                let indices = self.matching_rows(name, filter, tail)?;
+                let indices = self.matching_rows(&bindings, filter, tail)?;
                 let rows = &self.table.data.rows;
                 let mut values = vec![];
                 // Every assignment sees the original row, including in the append.
@@ -688,7 +704,7 @@ impl PendingAppend {
     pub(super) fn stage(&mut self, catalog: &Catalog, change: Mutation) -> Result<Output> {
         let table = &catalog.tables[&self.name];
         let edit = table.prepare_edit(&self.name, change, &self.rows)?;
-        let mut projection = Projection::bind(table, &self.name, vec![])?;
+        let mut projection = Projection::bind(table, &self.name, vec![], &[])?;
         match &edit {
             Edit::Delete(indices) | Edit::Update { indices, .. } => {
                 projection.set_count(indices.len())?
@@ -710,7 +726,12 @@ impl PendingAppend {
 }
 
 impl Catalog {
-    pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
+    pub(super) fn mutate(
+        &mut self,
+        name: String,
+        mut change: Mutation,
+        random: &crate::random::Connection,
+    ) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
@@ -741,7 +762,7 @@ impl Catalog {
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
-        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
+        Self::mutate_rows(stored, name, change, source, random).inspect_err(|_| {
             // Edit validation rolls back row changes. Restore the storage layout too.
             if batch.is_some() {
                 stored.table.data.rows.truncate(base_len);
@@ -755,20 +776,18 @@ impl Catalog {
         name: String,
         change: Mutation,
         source: Option<super::Input<'_>>,
+        random: &crate::random::Connection,
     ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
-                let mut projection = Projection::bind(stored, &name, returning)?;
-                let indices = stored.matching_rows(&name, filter, &[])?;
+                let bindings = stored.read_bindings(&name, random);
+                let mut projection = Projection::bind(stored, &name, returning, &bindings)?;
+                let indices = stored.matching_rows(&bindings, filter, &[])?;
                 projection.set_count(indices.len())?;
                 if !projection.exprs.is_empty() {
                     for &i in &indices {
-                        projection.push(
-                            &stored
-                                .generated
-                                .read(&stored.table.data.rows[i], &stored.table.types)?,
-                        )?;
+                        projection.push(&stored.table.data.rows[i])?;
                     }
                 }
                 stored.delete(indices);
@@ -782,8 +801,8 @@ impl Catalog {
                 ..
             } => {
                 let target = alias.as_deref().unwrap_or(&name);
-                let mut projection = Projection::bind(stored, target, returning)?;
-                let mut bindings = stored.bindings(target);
+                let mut bindings = stored.read_bindings(target, random);
+                let mut projection = Projection::bind(stored, target, returning, &bindings)?;
                 let mut columns = stored.table.types.clone();
                 if let Some(input) = &source {
                     let width = bindings.len();
@@ -805,14 +824,12 @@ impl Catalog {
                     }
                     stored.stage_from(&input.rows, filter.as_ref(), &updates)?
                 } else {
-                    let indices = stored.matching_rows(target, filter, &[])?;
+                    let indices = stored.matching_rows(&bindings, filter, &[])?;
                     let mut values = vec![];
                     for &index in &indices {
-                        let row = stored
-                            .generated
-                            .read(&stored.table.data.rows[index], &stored.table.types)?;
+                        let row = &stored.table.data.rows[index];
                         for (slot, expr) in &updates {
-                            values.push(expr.eval(&row)?.cast(stored.table.types[*slot])?);
+                            values.push(expr.eval(row)?.cast(stored.table.types[*slot])?);
                         }
                     }
                     let matched = indices.len();
@@ -843,17 +860,26 @@ impl Catalog {
                         return Err(err);
                     }
                 }
-                if !stored.generated.is_empty() || !projection.exprs.is_empty() {
-                    for &index in &indices {
-                        if let Err(err) = stored
-                            .generated
-                            .read(&rows[index], &stored.table.types)
-                            .and_then(|row| projection.push(&row))
-                        {
-                            swap(rows, &mut values);
-                            return Err(err);
+                let affected = indices.iter().map(|&index| &rows[index]);
+                let result = stored
+                    .generated
+                    .validate(
+                        &bindings,
+                        &stored.table.types,
+                        affected.clone(),
+                        Some(&updates),
+                    )
+                    .and_then(|_| {
+                        if !projection.exprs.is_empty() {
+                            for row in affected {
+                                projection.push(row)?;
+                            }
                         }
-                    }
+                        Ok(())
+                    });
+                if let Err(err) = result {
+                    swap(rows, &mut values);
+                    return Err(err);
                 }
                 for index in indices {
                     stored.versions.get_mut().unwrap()[index].1 += 1;
@@ -914,17 +940,14 @@ impl Catalog {
                 }
                 stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
-                expr.bind(&stored.bindings(&name), &stored.table.types)?;
+                expr.bind(&stored.read_bindings(&name, random), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;
                 let mut values = Vec::new();
                 values
                     .try_reserve_exact(rows.len())
                     .map_err(|_| "not enough memory for column conversion")?;
                 for row in rows.iter() {
-                    values.push(
-                        expr.eval(&stored.generated.read(row, &stored.table.types)?)?
-                            .cast(ty)?,
-                    );
+                    values.push(expr.eval(row)?.cast(ty)?);
                 }
                 if stored.constraints.iter().any(|key| key.requires_value(i))
                     && values.contains(&Value::Null)

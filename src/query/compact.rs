@@ -218,7 +218,7 @@ impl StoredTable {
             }
             return Ok(Cow::Owned(self.page(0, self.len())?));
         }
-        self.generated_scan(schema_only)
+        Ok(Cow::Borrowed(&self.table))
     }
 
     pub(super) fn expand(&mut self, additional: usize) -> Result<()> {

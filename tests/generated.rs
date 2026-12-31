@@ -243,3 +243,96 @@ fn malformed_generated_expression_rejects_the_batch_before_writes() {
     );
     assert!(db.execute_one("select * from log").unwrap().rows.is_empty());
 }
+
+// Exact next draws from DuckDB 0a7e8df597 with one thread.
+#[test]
+fn unused_virtual_cast_does_not_fail_or_advance_the_stream() {
+    let mut db = Session::default();
+    db.execute(
+        "set threads=1;
+         create table t(i int, g tinyint as (random()*200), k as (j+3), j as (i+2));
+         select setseed(0.42)",
+    )
+    .unwrap();
+    assert!(db.execute_one("insert into t values(1)").is_err());
+    assert_eq!(
+        db.execute_one("select count(*) from t").unwrap().rows,
+        [vec![BigInt(0)]]
+    );
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.44176862017860546)]]
+    );
+    db.execute("select setseed(0); insert into t values (1)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.7874595015335146)]]
+    );
+    db.execute_one("select setseed(0.42)").unwrap();
+    for (sql, expected) in [
+        ("select i from t", Int(1)),
+        ("select count(*) from t", BigInt(1)),
+        ("select k from t where j=3", Int(6)),
+        ("select k from t group by k", Int(6)),
+        ("select k from (select * from t) q", Int(6)),
+        (
+            "select a.z from (values (1)) s(v) join t a(w,x,z,y) on a.w=s.v",
+            Int(6),
+        ),
+        ("select exists(select g from t)", Bool(true)),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![expected]], "{sql}");
+    }
+    for sql in [
+        "select g from t where i=7",
+        "select g from t where i>2",
+        "select g from t limit 0",
+    ] {
+        assert!(db.execute_one(sql).unwrap().rows.is_empty());
+    }
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.747204143391125)]]
+    );
+    for sql in [
+        "select g from t",
+        "select * from t",
+        "select i from t where g>0",
+    ] {
+        db.execute_one("select setseed(0.42)").unwrap();
+        assert!(db.execute_one(sql).is_err());
+        assert_eq!(
+            db.execute_one("select random()").unwrap().rows,
+            [vec![Real(0.44176862017860546)]]
+        );
+    }
+}
+
+#[test]
+fn virtual_references_use_independent_streams_on_the_reading_connection() {
+    let mut db = Session::default();
+    db.execute(
+        "set threads=1; select setseed(0.42);
+         create table t(i int, r as(random()), s as(r+1)); insert into t values(1)",
+    )
+    .unwrap();
+    let mut other = db.connect();
+    other.execute_one("select setseed(0.42)").unwrap();
+    assert_eq!(
+        other.execute_one("select r, s from t").unwrap().rows,
+        [vec![Real(0.747204143391125), Real(1.4417686201786055)]]
+    );
+    assert_eq!(
+        other.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.18256470778688086)]]
+    );
+    assert_eq!(
+        db.execute_one("select s from t").unwrap().rows,
+        [vec![Real(1.1825647077868808)]]
+    );
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.7935885720545943)]]
+    );
+}

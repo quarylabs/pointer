@@ -168,7 +168,8 @@ AS (x * qty), qty INT)`. INSERT takes only the ordinary columns, so
 type before AS casts the result. GENERATED ALWAYS before AS and VIRTUAL
 after the expression are optional. Expressions can reference later columns
 and other generated columns, but not cycles or subqueries. Writes validate
-the result; reads compute it again. Generated columns cannot be assigned
+the result; reads evaluate only referenced expressions and their dependencies.
+Each reference gets its own random stream. Generated columns cannot be assigned
 or used as keys. DROP COLUMN CASCADE removes dependent generated columns.
 
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
