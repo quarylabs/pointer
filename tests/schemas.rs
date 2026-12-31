@@ -239,3 +239,17 @@ fn schema_qualified_columns_disambiguate_join_inputs() {
     assert!(db.execute_one("select a.t.id from b.t").is_err());
     assert!(db.execute_one("select a.t.id from a.t x").is_err());
 }
+
+#[test]
+fn returning_binds_the_same_target_as_the_write() {
+    let mut db = Session::default();
+    db.execute("create schema s; create table s.t(v int)")
+        .unwrap();
+    for (sql, value) in [
+        ("insert into s.t values (1) returning s.t.v", 1),
+        ("update s.t set v=3 returning s.t.v", 3),
+        ("delete from s.t returning s.t.v", 3),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(value)]]);
+    }
+}
