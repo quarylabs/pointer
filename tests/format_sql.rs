@@ -140,3 +140,18 @@ fn formatter_propagates_volatile_inputs() {
         .unwrap_err();
     assert!(err.contains("side effects"), "{err}");
 }
+
+#[test]
+fn query_source_uses_statement_division_mode() {
+    let mut session = Session::default();
+    let sql = "from query(concat('select ', 3 / 2, ', ', 3.0 / 2))";
+    assert_eq!(
+        session.execute_one(sql).unwrap().rows,
+        [vec![Value::Real(1.5), Value::Real(1.5)]]
+    );
+    session.execute_one("set integer_division=true").unwrap();
+    assert_eq!(
+        session.execute_one(sql).unwrap().rows,
+        [vec![Value::Int(1), Value::Real(1.5)]]
+    );
+}

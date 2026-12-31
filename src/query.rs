@@ -1588,6 +1588,9 @@ impl Parser {
     // outer parameter or window slot. Only a single read query can become a source.
     fn query_source(&mut self, depth: u8) -> Result<Query> {
         let mut argument = Parser {
+            // Validate with floating division first. Statements containing / are
+            // parsed again with the execution or preparation mode.
+            prepared_division: Some(self.prepared_division.unwrap_or_default()),
             random: self.random.clone(),
             tokens: std::mem::take(&mut self.tokens),
             query_depth: depth,
