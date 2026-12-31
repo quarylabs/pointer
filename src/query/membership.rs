@@ -572,12 +572,12 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn all_columns(&self, check: &impl Fn(&Expr) -> bool) -> bool {
-        self.probe.all_columns(check)
+    pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.probe.all_nodes(check)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.all_columns(check))
+                    xs.iter().all(|x| x.all_nodes(check))
                 }
             }
     }

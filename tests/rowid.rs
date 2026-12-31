@@ -461,3 +461,37 @@ fn exists_rowid_alias_does_not_require_unrelated_scalar_after_star() {
     assert_eq!(db.execute_one("select exists(select *, 1 as rowid,(select 1 union all select 2) from range(1) order by rowid limit 1)").unwrap().rows,[vec![Bool(true)]]);
     assert!(db.execute_one("select exists(select *, (select 1 union all select 2) as rowid from range(1) order by rowid limit 1)").is_err());
 }
+
+#[test]
+fn compact_tail_ids_follow_the_base_across_restart_and_edit() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "create table s as select i from range(3) r(i);
+        create table t as select i,concat('a',i) as v from range(1) r(i);
+        insert into t select i,concat('n',i) from s",
+    )
+    .unwrap();
+    let sql = "select rowid,v from t order by rowid";
+    let expected = [
+        vec![BigInt(0), Text("a0".into())],
+        vec![BigInt(1), Text("n0".into())],
+        vec![BigInt(2), Text("n1".into())],
+        vec![BigInt(3), Text("n2".into())],
+    ];
+    assert_eq!(db.execute_one(sql).unwrap().rows, expected);
+    db = db.restart().unwrap();
+    assert_eq!(db.execute_one(sql).unwrap().rows, expected);
+    db.execute("delete from t where rowid=2; insert into t values(4,'new')")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select rowid from t order by rowid")
+            .unwrap()
+            .rows,
+        [
+            vec![BigInt(0)],
+            vec![BigInt(1)],
+            vec![BigInt(3)],
+            vec![BigInt(4)]
+        ]
+    );
+}

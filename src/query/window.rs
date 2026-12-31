@@ -45,6 +45,7 @@ impl Predicate {
             }
             Self::Leaf(expr, slots) => {
                 expr.bind_scope(names, aliases, offset, input_width, columns)?;
+                expr.initialize_random();
                 for alias in aliases {
                     if std::mem::take(&mut alias.used) {
                         slots.push(alias.slot);
