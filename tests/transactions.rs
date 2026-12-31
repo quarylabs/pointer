@@ -436,8 +436,72 @@ fn stale_distinct_insert_opens_target_when_the_projection_is_a_key() {
         ("i int, j int, primary key(i,j)", "i", "i is null", false),
         ("i int primary key", "i + 1", "i is null", false),
         ("i int primary key", "i", "false", false),
+        ("i int primary key", "i", "false and i > 0", false),
+        ("i int primary key", "i", "i > 0 and false", false),
+        ("i int primary key", "i", "false or i > 0", true),
     ] {
         let query = format!("select distinct {column} from s where {predicate}");
         check_stale_insert(2, &format!("create table s({schema})"), &query, conflict);
     }
+}
+
+#[test]
+fn distinct_key_requires_an_order_preserving_plan() {
+    for (extra_column, query, conflict) in [
+        (true, "i, count(*) from s where i is null group by i", false),
+        (false, "i from s where i is null group by i", true),
+        (
+            true,
+            "i, row_number() over(partition by i) from s where i is null",
+            false,
+        ),
+        (
+            false,
+            "i from s where i is null qualify row_number() over(partition by i)>0",
+            false,
+        ),
+        (
+            false,
+            "i from s where i is null qualify row_number() over(order by i)>0",
+            true,
+        ),
+    ] {
+        let setup = if extra_column {
+            "create table s(i int primary key); alter table t add n bigint"
+        } else {
+            "create table s(i int primary key)"
+        };
+        check_stale_insert(2, setup, &format!("select distinct {query}"), conflict);
+    }
+}
+
+#[test]
+fn adding_a_primary_key_only_enables_distinct_elimination_after_commit() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("set threads=2; create table t(i int); create table u(i int); create table s(i int)")
+        .unwrap();
+    for (alter, conflict) in [
+        ("alter table t add j int", false),
+        ("alter table t drop j", true),
+    ] {
+        b.execute("begin; select * from t; insert into u values(1)")
+            .unwrap();
+        if !conflict {
+            b.execute_one("alter table s add primary key(i)").unwrap();
+        }
+        a.execute_one(alter).unwrap();
+        let result = b.execute_one("insert into t(i) select distinct i from s where i is null");
+        b.execute_one("commit").unwrap();
+        assert_eq!(
+            a.execute_one("select * from u").unwrap().rows,
+            [vec![Value::Int(1)]]
+        );
+        if conflict {
+            assert!(result.unwrap_err().contains("conflict"));
+        } else {
+            result.unwrap();
+        }
+    }
+    assert!(a.execute_one("insert into s values(null)").is_err());
 }

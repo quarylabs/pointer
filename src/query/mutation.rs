@@ -24,6 +24,8 @@ pub(crate) struct StoredTable {
     schema: Arc<()>,
     // Shared across row edits and metadata changes, not storage replacements.
     alter: Arc<Mutex<AlterState>>,
+    // ADD PRIMARY KEY enforces the key immediately, but planning sees it after commit.
+    pending_primary: Weak<()>,
     pub(super) batch: Option<Arc<super::compact::Batch>>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
@@ -253,10 +255,18 @@ impl StoredTable {
             constraints: vec![],
             schema: Arc::new(()),
             alter: Default::default(),
+            pending_primary: Weak::new(),
             batch: None,
             versions: OnceLock::new(),
             next_id,
         }
+    }
+
+    pub(super) fn visible_unique_keys(&self) -> impl Iterator<Item = &[usize]> {
+        self.constraints
+            .iter()
+            .filter(|key| !key.primary() || self.pending_primary.strong_count() == 0)
+            .filter_map(Constraint::unique_columns)
     }
 
     pub(crate) fn retire_storage(&self, owner: &Arc<()>) {
@@ -763,6 +773,7 @@ impl Catalog {
         let schema = table.schema.clone();
         let name = name.clone();
         let staged_drop = matches!(change, Mutation::DropColumn(_));
+        let adding_primary = matches!(change, Mutation::AddPrimary(_));
         let output = self.run_statement(stmt, pending)?;
         let table = self.tables.get(&name);
         // A buffered DROP changes storage before its schema is materialized.
@@ -777,6 +788,10 @@ impl Catalog {
             alter.storage_changed =
                 replaced || (alter.owner.strong_count() != 0 && alter.storage_changed);
             alter.owner = Arc::downgrade(owner);
+            if adding_primary {
+                Arc::make_mut(self.tables.get_mut(&name).unwrap()).pending_primary =
+                    alter.owner.clone();
+            }
         }
         Ok(output)
     }

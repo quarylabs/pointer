@@ -1837,9 +1837,7 @@ fn projects_unique_key(catalog: &Catalog, sources: &[FromItem], items: &[Item]) 
     };
     from.joins.is_empty()
         && table
-            .constraints
-            .iter()
-            .filter_map(constraint::Constraint::unique_columns)
+            .visible_unique_keys()
             .any(|key| key.iter().all(projected))
 }
 
@@ -1865,6 +1863,7 @@ impl Query {
                 sources,
                 items,
                 qualify,
+                filter,
                 ..
             },
         ] = self.terms.as_slice()
@@ -1872,9 +1871,25 @@ impl Query {
             return true;
         };
         if *distinct {
-            // A projected non-null key makes DISTINCT redundant, preserving scan order.
-            return !self.order.is_empty()
-                || (!self.guaranteed_empty() && projects_unique_key(catalog, sources, items));
+            if !self.order.is_empty() {
+                return true;
+            }
+            // Only a surviving key scan can eliminate DISTINCT and supply batch indexes.
+            if filter
+                .as_ref()
+                .is_some_and(|f| membership::Input::folded_predicate(f, &[]) == Some(false))
+                || items.iter().any(|item| match item {
+                    Item::Aggregate(..) => true,
+                    Item::Window(w, _) => w.partitioned(),
+                    _ => false,
+                })
+                || qualify
+                    .as_ref()
+                    .is_some_and(|q| q.windows.iter().any(Window::partitioned))
+            {
+                return false;
+            }
+            return projects_unique_key(catalog, sources, items);
         }
         if self.order.is_empty()
             && let [from] = sources.as_slice()
