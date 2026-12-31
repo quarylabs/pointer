@@ -169,6 +169,8 @@ fn snapshot_starts_at_first_access_not_begin() {
         ("with c as (select 1+1) select * from c", true),
         ("set integer_division=true", false),
         ("select current_setting('integer_division')", true),
+        ("set preserve_insertion_order=false", false),
+        ("select current_setting('preserve_insertion_order')", true),
         ("prepare p as select 1/2", true),
         ("select 1 as i order by abs(i)", true),
         ("prepare p as select random()", true),
