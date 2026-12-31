@@ -118,7 +118,7 @@ impl Projection {
 
 // Inserts allocate increasing row IDs. Index-changing updates also move
 // their keys to transaction-local storage, even for a same-value assignment.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct LocalKeys {
     first_insert: u64,
     updated: std::collections::HashSet<u64>,

@@ -465,3 +465,28 @@ fn compact_insert_keys_stay_local_after_adding_a_primary_key() {
         r#"Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key "1""#
     );
 }
+
+#[test]
+fn replacement_does_not_reuse_the_old_tables_local_row_boundary() {
+    for replacement in [
+        "create or replace table t(i int primary key); insert into t values (7)",
+        "create or replace table t as select 7 as i; alter table t add primary key(i)",
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table t(i int primary key);
+             insert into t values (1),(2);
+             begin;
+             insert into t values (3);
+             {replacement}"
+        ))
+        .unwrap();
+        let err = db
+            .execute_one_detailed("insert into t values (7)")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key "7""#
+        );
+    }
+}
