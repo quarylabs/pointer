@@ -9,6 +9,22 @@ pub(super) struct Definition {
     pub(super) division: super::prepared::Slot,
 }
 
+// Definitions staged by an earlier CREATE in this batch have no mode yet.
+// Reparse calls after CREATE runs so constant folding sees the actual operator.
+pub(super) fn needs_division_binding(tokens: &[Token], macros: &Definitions) -> bool {
+    if tokens.contains(&Token::Div) {
+        return true;
+    }
+    !macros.is_empty()
+        && tokens.windows(2).any(|pair| match pair {
+            [Token::Word(w), Token::LParen] => macros.contains_key(&w.value.to_ascii_lowercase()),
+            _ => false,
+        })
+        && macros
+            .values()
+            .any(|def| def.division.get().is_none() && def.body.contains(&Token::Div))
+}
+
 impl Catalog {
     pub(super) fn insert_macro(&mut self, name: String, definition: Arc<Definition>) -> Result<()> {
         if self.macros.contains_key(&name) {

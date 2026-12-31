@@ -44,8 +44,7 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != super::Token::SemiColon)
                 .count();
-            let deferred = tokens[..len]
-                .contains(&super::Token::Div)
+            let deferred = super::macros::needs_division_binding(&tokens[..len], &self.macros)
                 .then(|| tokens[..len].to_vec());
             let command = self.sql_command()?;
             return Ok(deferred.map_or(command, Command::BindDivision));

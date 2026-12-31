@@ -283,9 +283,17 @@ impl Parser {
                 let op = self.tokens.next().unwrap();
                 let right = self.expr(prec + 1, depth + 1)?;
                 left = match (op, self.prepared_division, self.expansion.division()) {
-                    (Token::Div, _, Some(slot)) => {
-                        Expr::Slash(Box::new(left), slot.clone(), Box::new(right))
-                    }
+                    (Token::Div, _, Some(slot)) => match slot.get() {
+                        Some((_, Value::Bool(integer))) => {
+                            let op = if *integer {
+                                Token::DuckIntDiv
+                            } else {
+                                Token::Div
+                            };
+                            Expr::Binary(Box::new(left), op, Box::new(right))
+                        }
+                        _ => Expr::Slash(Box::new(left), slot.clone(), Box::new(right)),
+                    },
                     (Token::Div, None, None) => Expr::Slash(
                         Box::new(left),
                         self.lookups.division_slot(),

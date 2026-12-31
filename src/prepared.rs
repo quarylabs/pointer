@@ -28,6 +28,7 @@ pub(super) enum Action {
 pub(super) struct Template {
     tokens: Vec<Token>,
     integer_division: Option<bool>,
+    bind_division: bool,
 }
 
 impl Parameters {
@@ -113,8 +114,10 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
+            let tokens = self.tokens.by_ref().take(len).collect::<Vec<_>>();
             let template = Template {
-                tokens: self.tokens.by_ref().take(len).collect(),
+                bind_division: super::macros::needs_division_binding(&tokens, &self.macros),
+                tokens,
                 integer_division: None,
             };
             if let (Command::BindError(message), _) =
@@ -167,7 +170,7 @@ impl Session {
                     self.division_mode(),
                     super::variables::DivisionMode::Integer
                 ));
-                if template.tokens.contains(&Token::Div) {
+                if template.bind_division {
                     template.instantiate(self.random.clone(), self.macro_snapshot())?;
                 }
                 self.prepared.insert(name, template);

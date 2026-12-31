@@ -264,3 +264,44 @@ fn division_in_macro_bodies_keeps_the_definition_mode() {
     assert_eq!(out[6].rows, [vec![Real(1.75)]]);
     assert_eq!(out[7].rows, [vec![Int(2), Real(2.5)]]);
 }
+
+#[test]
+fn macro_division_folds_before_selecting_subqueries() {
+    let mut db = Session::default();
+    let result = db
+        .execute(
+            "
+        set integer_division=true;
+        create macro half(x) as x/2;
+        create macro nested(x) as half(x);
+        reset integer_division;
+        select if(nested(3)=1, 7, (select i from range(2) t(i)));
+        select case half(3) when 1 then 7 else (select i from range(2) t(i)) end;
+    ",
+        )
+        .unwrap();
+    assert_eq!(result[4].rows, [vec![BigInt(7)]]);
+    assert_eq!(result[5].rows, result[4].rows);
+}
+
+#[test]
+fn invalid_macro_capture_indexes_fail_before_writes_or_prepare_replacement() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); prepare p as select 42; set integer_division=true")
+        .unwrap();
+    let invalid = "select regexp_extract('a','a',half(20))";
+    assert!(
+        db.execute(&format!(
+            "create macro half(x) as x/2; prepare p as {invalid}"
+        ))
+        .is_err()
+    );
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    assert!(
+        db.execute(&format!("insert into t values (1); {invalid}"))
+            .is_err()
+    );
+    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+    assert!(db.execute_one(&format!("prepare p as {invalid}")).is_err());
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+}
