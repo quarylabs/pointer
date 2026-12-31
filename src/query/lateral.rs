@@ -31,7 +31,7 @@ impl Source {
         local: &[crate::Binding],
         condition: &super::Condition,
     ) -> bool {
-        let external = |expr: &Expr| !expr.depends_only_on(crate::DependencyScope::Local(local));
+        let external = |expr: &Expr| !expr.uses_only_local_columns(local);
         let names: Vec<_> = match query.terms.as_slice() {
             [Term::Values(rows)] => {
                 if rows.iter().flatten().any(external) {
@@ -75,7 +75,7 @@ impl Source {
             let name = self.columns.get(i).cloned().unwrap_or(name);
             crate::Binding::new(self.alias.clone(), name, i)
         }));
-        !on.depends_only_on(crate::DependencyScope::Local(&scope))
+        !on.uses_only_local_columns(&scope)
     }
 }
 
@@ -186,12 +186,13 @@ impl Projection {
                             name: name.to_ascii_lowercase(),
                             slot,
                             used: false,
+                            volatile: matches!(&item, Item::Expression(x, _) if x.is_volatile()),
                         });
                     }
                     names.push(output_name(&item, slot));
                     match item {
                         Item::Expression(mut expr, _) => {
-                            bind(&mut expr)?;
+                            expr.bind_scope(&scope, &mut [], 0, left.columns.len(), &left.columns)?;
                             types.push(expr.ty(&left.columns));
                             exprs.push(expr);
                         }
@@ -215,6 +216,9 @@ impl Projection {
                     for (i, window) in q.windows.drain(..).enumerate() {
                         plan.windows.push((exprs.len() + i, window));
                     }
+                }
+                for expr in &exprs {
+                    expr.initialize_random();
                 }
                 plan.qualify = qualify;
                 plan.rows.push(exprs);

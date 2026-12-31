@@ -38,6 +38,7 @@ impl Predicate {
             }
             Self::Leaf(expr, slots) => {
                 expr.bind_scope(names, aliases, offset, input_width, columns)?;
+                expr.initialize_random();
                 for alias in aliases {
                     if std::mem::take(&mut alias.used) {
                         slots.push(alias.slot);
@@ -90,7 +91,7 @@ fn independent_output(expr: &Expr) -> bool {
         Expr::Scalar(_) => true,
         Expr::Cast(x, _) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
         Expr::Binary(l, _, r) => independent_output(l) && independent_output(r),
-        _ => expr.depends_only_on(crate::DependencyScope::Constant),
+        _ => expr.depends_only_on(None),
     }
 }
 
@@ -104,9 +105,7 @@ impl Qualify {
         fn local(predicate: &Predicate, names: &[crate::Binding]) -> bool {
             match predicate {
                 Predicate::And(l, r) | Predicate::Or(l, r) => local(l, names) && local(r, names),
-                Predicate::Leaf(expr, _) => {
-                    expr.depends_only_on(crate::DependencyScope::Local(names))
-                }
+                Predicate::Leaf(expr, _) => expr.uses_local_scope(names, true),
             }
         }
         // Source columns take precedence over SELECT aliases in QUALIFY.
@@ -130,10 +129,9 @@ impl Qualify {
         }
         local(&self.predicate, &scope)
             && self.windows.iter().all(|w| {
-                w.keys.iter().all(|k| {
-                    k.column
-                        .depends_only_on(crate::DependencyScope::Local(names))
-                })
+                w.keys
+                    .iter()
+                    .all(|k| k.column.uses_only_local_columns(names))
             })
     }
 
