@@ -153,6 +153,28 @@ fn snapshot_starts_at_first_access_not_begin() {
         ("", false),
         ("select 1; values (2); set variable n=3", false),
         ("prepare p as select 1", false),
+        ("with c as (select 1) select * from c", false),
+        (
+            "with c as (select current_setting('immediate_transaction_mode')) select 1",
+            false,
+        ),
+        (
+            "with c as (select current_setting('immediate_transaction_mode')) select * from c",
+            true,
+        ),
+        ("with c as (select getvariable('x')) select 1", false),
+        (
+            "with c as (select current_setting('integer_division')) select 1",
+            false,
+        ),
+        ("with c as (select getvariable('x')) select * from c", true),
+        (
+            "with c as (select current_setting('integer_division')) select * from c",
+            true,
+        ),
+        ("with c as (select * from t) select 1", false),
+        ("with c as (select * from t) select * from c", true),
+        ("with c as (select 1+1) select * from c", true),
         ("set integer_division=true", false),
         ("select current_setting('integer_division')", true),
         ("prepare p as select 1/2", true),

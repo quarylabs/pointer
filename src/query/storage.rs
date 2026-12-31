@@ -11,6 +11,7 @@ struct Snapshot {
     threads: i32,
     transaction_mode: crate::transaction::Mode,
     immediate_override: Option<crate::transaction::Mode>,
+    csv: Option<Arc<crate::CsvReader>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -250,9 +251,11 @@ impl Session {
 
     /// Discard the current database and create a fresh disposable one.
     pub fn load_temporary(self) -> Result<Self, String> {
+        let csv = self.committed.lock().map_err(storage_error)?.csv.clone();
         drop(self);
         let file = tempfile::tempfile().map_err(storage_error)?;
         let fresh = Catalog {
+            csv,
             checkpoint: Some(Arc::new(Mutex::new(file))),
             ..Catalog::default()
         };
@@ -300,6 +303,7 @@ impl Session {
         Ok(Snapshot {
             file,
             threads,
+            csv: catalog.csv,
             transaction_mode: catalog.transaction_mode,
             immediate_override: self.immediate_override,
         })
@@ -345,6 +349,7 @@ impl Snapshot {
             catalog.tables.insert(name, Arc::new(stored));
         }
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
+        catalog.csv = self.csv;
         Ok(Session {
             temporary_owner: true,
             global_integer_division: Default::default(),

@@ -224,7 +224,7 @@ impl Expr {
             ),
             Self::ImmediateMode(_) => "current_setting('immediate_transaction_mode')".into(),
             Self::Threads(_) => "current_setting('threads')".into(),
-            Self::Variable(slot) => {
+            Self::Variable { slot, .. } => {
                 let (_, value) = slot.get().ok_or("invalid column default")?;
                 match value {
                     Value::Float(_) => format!("CAST({value} AS FLOAT)"),
@@ -241,7 +241,15 @@ impl Expr {
 #[test]
 fn only_variable_slots_render_as_defaults() {
     let slot = std::sync::Arc::new(std::sync::OnceLock::from((Type::Int, Value::Int(7))));
-    assert_eq!(Expr::Variable(slot.clone()).default_sql().unwrap(), "7");
+    assert_eq!(
+        Expr::Variable {
+            slot: slot.clone(),
+            catalog_function: true
+        }
+        .default_sql()
+        .unwrap(),
+        "7"
+    );
     assert!(Expr::Parameter(slot).default_sql().is_err());
 }
 

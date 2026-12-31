@@ -48,7 +48,7 @@ pub(super) enum Command {
     Commit,
     Rollback,
     Sql(
-        Action,
+        Box<Action>,
         super::variables::CurrentSettings,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Lookups,
@@ -59,9 +59,9 @@ impl Command {
     pub(super) fn needs_snapshot(&self) -> bool {
         use super::prepared::Action as Prepared;
         match self {
-            Self::Sql(action, _, _, lookups) => action.needs_snapshot() || lookups.needs_snapshot(),
-            Self::Prepared(Prepared::Execute(_, args, _, lookups)) => {
-                args.iter().any(|(_, expr)| expr.needs_snapshot()) || lookups.needs_snapshot()
+            Self::Sql(action, ..) => action.needs_snapshot(),
+            Self::Prepared(Prepared::Execute(_, args, ..)) => {
+                args.iter().any(|(_, expr)| expr.needs_snapshot())
             }
             Self::Prepared(Prepared::Prepare(_, _, needs_snapshot)) => *needs_snapshot,
             _ => false,
@@ -103,7 +103,7 @@ impl Parser {
 
     pub(super) fn sql_command(&mut self) -> Result<Command> {
         Ok(Command::Sql(
-            self.action()?,
+            Box::new(self.action()?),
             std::mem::take(&mut self.settings),
             self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
@@ -272,7 +272,7 @@ impl Session {
                 }
                 settings.resolve(self);
                 return self
-                    .execute_action(action, lookups)
+                    .execute_action(*action, lookups)
                     .inspect_err(|_| self.abort());
             }
         }
