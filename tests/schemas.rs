@@ -147,3 +147,34 @@ fn returning_binds_the_same_target_as_the_write() {
         assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(value)]]);
     }
 }
+
+#[test]
+fn ctes_shadow_only_unqualified_tables() {
+    let mut db = Session::default();
+    db.execute(
+        "create schema s; create table t as select 1 as i;
+                create table s.t as select 2 as i",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "with t as (select 3 as i)
+            select x.i,y.i,z.i from t x,main.t y,s.t z"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(3), Int(1), Int(2)]]
+    );
+    assert!(
+        db.execute_one("with t as (select 3 as i) select main.t.i from t")
+            .is_err()
+    );
+    db.execute_one("create or replace table s.t as with t as (select 4 as i) select i from t")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select s.t.i, main.t.i from s.t,main.t")
+            .unwrap()
+            .rows,
+        [vec![Int(4), Int(1)]]
+    );
+}
