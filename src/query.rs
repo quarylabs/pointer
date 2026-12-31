@@ -165,6 +165,7 @@ fn group_identity<'a>(
 }
 
 const MAX_PRODUCT_ROWS: usize = 1_000_000;
+const MAX_QUERY_DEPTH: u8 = 24;
 
 #[derive(Clone, Default)]
 pub(super) struct Table {
@@ -172,16 +173,24 @@ pub(super) struct Table {
     pub(super) data: Output,
 }
 
+#[derive(PartialEq)]
+pub(super) enum CreateMode {
+    Error,
+    Ignore,
+    Replace,
+}
+
 pub(super) enum Statement {
     Threads(Option<Expr>),
     Create(
         String,
+        CreateMode,
         Vec<String>,
         Vec<Type>,
         Vec<Option<Expr>>,
         Vec<constraint::Definition>,
     ),
-    CreateAs(String, Query, bool),
+    CreateAs(String, Query, CreateMode),
     Insert(
         String,
         Option<Vec<String>>,
@@ -256,29 +265,40 @@ impl Query {
     }
 
     pub(super) fn reads_table(&self) -> bool {
-        self.inputs.iter().any(membership::Input::reads_table)
-            || self.terms.iter().any(|term| {
-                let sources = match term {
-                    Term::Grouped(query) => return query.reads_table(),
-                    Term::Select { sources, .. } => sources,
-                    _ => return false,
-                };
-                sources.iter().any(|from| {
-                    std::iter::once(&from.first)
-                        .chain(from.joins.iter().map(|(_, source, _)| source))
-                        .any(|source| match &source.relation {
-                            Relation::Derived(query) => query.reads_table(),
-                            other => matches!(other, Relation::Table(_)),
-                        })
-                })
-            })
+        fn reads(source: &Source) -> bool {
+            match &source.relation {
+                Relation::Derived(query) => query.reads_table(),
+                other => matches!(other, Relation::Table(_)),
+            }
+        }
+        for input in &self.inputs {
+            if input.reads_table() {
+                return true;
+            }
+        }
+        for term in &self.terms {
+            match term {
+                Term::Grouped(query) if query.reads_table() => return true,
+                Term::Select { sources, .. } => {
+                    for from in sources {
+                        if reads(&from.first)
+                            || from.joins.iter().any(|(_, source, _)| reads(source))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     pub(super) fn bind_membership_source(
         mut self,
         catalog: &Catalog,
-        slots: &HashMap<String, crate::prepared::Slot>,
-    ) -> Result<Option<SourceSignature>> {
+        slots: usize,
+    ) -> Result<Option<SourceParameters>> {
         let mut schema = catalog.clone();
         schema.schema_only = true;
         let local;
@@ -289,21 +309,21 @@ impl Query {
             &local
         };
         for input in std::mem::take(&mut self.inputs) {
-            input.bind_schema(scope, &schema)?;
+            input.materialize(scope, &schema)?;
         }
         let signature = self.insert_parameter_types(slots);
         scope.scoped_query(self, &schema, Destination::Read, None)?;
         Ok(signature)
     }
 
-    pub(super) fn insert_parameter_types(
-        &self,
-        slots: &HashMap<String, crate::prepared::Slot>,
-    ) -> Option<SourceSignature> {
-        if slots.is_empty() {
-            return Some(SourceSignature::default());
+    pub(super) fn insert_parameter_types(&self, slots: usize) -> Option<SourceParameters> {
+        if slots == 0 {
+            return Some(SourceParameters::default());
         }
-        let mut binder = SourceParameters::default();
+        let mut binder = SourceParameters {
+            types: vec![None; slots],
+            ..Default::default()
+        };
         match self.terms.as_slice() {
             [Term::Values(rows)] => {
                 for row in rows {
@@ -328,81 +348,78 @@ impl Query {
             }
             _ => return None,
         }
-        let types = slots
-            .iter()
-            .map(|(name, slot)| {
-                let &(index, ty) = binder.types.get(&Arc::as_ptr(slot))?;
-                Some((name.clone(), index, ty))
-            })
-            .collect::<Option<_>>()?;
-        Some(SourceSignature {
-            types,
-            rebind: binder.rebind,
-            occurrences: binder.occurrences,
-        })
-    }
-}
-
-// Known parameter types suffice for the INSERT count, but don't guarantee
-// that RETURNING can reuse values bound at PREPARE.
-#[derive(Default)]
-pub(super) struct SourceSignature {
-    types: Vec<(String, usize, Option<InputType>)>,
-    rebind: bool,
-    occurrences: usize,
-}
-
-impl SourceSignature {
-    pub(super) fn reusable(
-        self,
-        tokens: &[Token],
-    ) -> Option<Vec<(String, usize, Option<InputType>)>> {
-        // A slot can also occur outside the expressions we inferred (e.g. WHERE).
-        let total = tokens
-            .iter()
-            .filter(|t| matches!(t, Token::Placeholder(_)))
-            .count();
-        (!self.rebind && total == self.occurrences).then_some(self.types)
+        for ty in &binder.types {
+            (*ty)?;
+        }
+        Some(binder)
     }
 }
 
 // A slot is shared by all occurrences in a template. Seeing another occurrence
 // after its input type was pinned forces DuckDB to rebind at EXECUTE.
-type SlotId = *const std::sync::OnceLock<(Type, Value)>;
-
 #[derive(Default)]
-struct SourceParameters {
+pub(super) struct SourceParameters {
     index: usize,
     rebind: bool,
     occurrences: usize,
-    types: HashMap<SlotId, (usize, Option<InputType>)>,
+    types: Vec<Option<(usize, Option<InputType>)>>,
 }
 
 impl SourceParameters {
-    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<InputType>) {
-        self.occurrences += 1;
-        self.rebind |= self
-            .types
-            .insert(Arc::as_ptr(slot), (self.index, ty))
-            .is_some();
+    // Known types suffice for INSERT count. Reuse also requires binding
+    // all occurrences, including those outside the projection (e.g. WHERE).
+    pub(super) fn reusable(&self, tokens: &[Token]) -> bool {
+        let mut total = 0;
+        for token in tokens {
+            if matches!(token, Token::Placeholder(_)) {
+                total += 1;
+            }
+        }
+        !self.rebind && total == self.occurrences
     }
 
-    fn conditional<'a>(
+    pub(super) fn resolve(
         &mut self,
-        children: impl Iterator<Item = (&'a Expr, super::conditional::BranchRole)>,
-    ) -> Option<Type> {
+        table: &StoredTable,
+        columns: Option<&[String]>,
+    ) -> Result<()> {
+        for ty in &mut self.types {
+            let (index, cast) = ty.as_mut().expect("inferred parameter");
+            let slot = match columns {
+                Some(columns) => table.slot(columns.get(*index).ok_or("wrong insert width")?)?,
+                None => *index,
+            };
+            if cast.is_none() {
+                *cast = Some(InputType::Native(
+                    table.column_type(slot).ok_or("wrong insert width")?,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn input(&self, index: usize) -> Option<InputType> {
+        self.types.get(index)?.as_ref()?.1
+    }
+
+    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<InputType>) {
+        self.occurrences += 1;
+        self.rebind |= self.types[slot.index].replace((self.index, ty)).is_some();
+    }
+
+    fn conditional(&mut self, expr: &Expr) -> Option<Type> {
         use super::conditional::BranchRole;
         // CASE and COALESCE bind children in order, then coerce bare result
         // parameters to the common type. Explicit casts bind immediately.
         let mut pending = Vec::new();
         let mut common = Type::Null;
         let mut input = InputType::Native(Type::Null);
-        for (expr, role) in children {
+        expr.visit_branches(|expr, role| {
             if role != BranchRole::Comparison
                 && let Expr::Parameter(slot) = expr
             {
                 self.defer(slot);
-                pending.push((slot, role));
+                pending.push((slot.index, role));
             } else {
                 let ty = self.infer(expr)?;
                 if role == BranchRole::Result {
@@ -410,7 +427,8 @@ impl SourceParameters {
                     input = input.combine(InputType::of(expr, ty), None);
                 }
             }
-        }
+            Some(())
+        })?;
         for (slot, role) in pending {
             let ty = if role == BranchRole::Predicate {
                 InputType::Native(Type::Bool)
@@ -424,17 +442,14 @@ impl SourceParameters {
 
     fn defer(&mut self, slot: &crate::prepared::Slot) {
         self.occurrences += 1;
-        self.rebind |= self.types.contains_key(&Arc::as_ptr(slot));
+        self.rebind |= self.types[slot.index].is_some();
     }
 
-    fn coerce(&mut self, slot: &crate::prepared::Slot, common: InputType) -> Option<()> {
+    fn coerce(&mut self, index: usize, common: InputType) -> Option<()> {
         if matches!(common, InputType::Native(Type::Mixed | Type::Null)) {
             return None;
         }
-        let (_, ty) = self
-            .types
-            .entry(Arc::as_ptr(slot))
-            .or_insert((self.index, Some(common)));
+        let (_, ty) = self.types[index].get_or_insert((self.index, Some(common)));
         self.rebind |= *ty != Some(common);
         Some(())
     }
@@ -461,18 +476,14 @@ impl SourceParameters {
                 }
                 *ty
             }
-            Expr::Case(case) => self.conditional(case.source_expressions())?,
-            Expr::Coalesce(args, _) => self.conditional(
-                args.iter()
-                    .map(|expr| (expr, super::conditional::BranchRole::Result)),
-            )?,
+            Expr::Case(_) | Expr::Coalesce(..) => self.conditional(expr)?,
             Expr::Literal(value) | Expr::Decimal(value, ..) => value.ty(),
             Expr::Neg(x) | Expr::Abs(x) | Expr::Floor(x) => self.infer(x)?,
             Expr::NullIf(left, right) => {
                 // DuckDB expands the left argument twice.
-                let count = self.types.len();
+                let count = self.occurrences;
                 let ty = self.infer(left)?;
-                self.rebind |= self.types.len() != count;
+                self.rebind |= self.occurrences != count;
                 if let Expr::Parameter(slot) = right.as_ref() {
                     if matches!(ty, Type::Null | Type::Mixed) {
                         return None;
@@ -498,9 +509,36 @@ impl SourceParameters {
                     _ => l.common(r),
                 }
             }
+            Expr::Distinct(l, r, _) => {
+                match (l.as_ref(), r.as_ref()) {
+                    (Expr::Parameter(slot), other) => {
+                        self.defer(slot);
+                        let ty = self.infer(other)?;
+                        self.coerce(slot.index, InputType::of(other, ty))?;
+                    }
+                    (other, Expr::Parameter(slot)) => {
+                        let ty = self.infer(other)?;
+                        self.defer(slot);
+                        self.coerce(slot.index, InputType::of(other, ty))?;
+                    }
+                    _ => {
+                        self.infer(l)?;
+                        self.infer(r)?;
+                    }
+                }
+                Type::Bool
+            }
             Expr::And(l, r) | Expr::Or(l, r) => {
                 self.infer(l)?;
                 self.infer(r)?;
+                Type::Bool
+            }
+            Expr::IsTruth(x, ..) => {
+                if let Expr::Parameter(slot) = x.as_ref() {
+                    self.bind(slot, Some(InputType::Native(Type::Bool)));
+                } else {
+                    self.infer(x)?;
+                }
                 Type::Bool
             }
             Expr::Not(x) | Expr::IsNull(x, _) => {
@@ -629,7 +667,9 @@ impl SortKey {
                 let mut slot = None;
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
-                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
+                        if n.eq_ignore_ascii_case(name)
+                            && slot.replace(i).is_some_and(|old| old != i)
+                        {
                             return Err(format!("ambiguous ORDER BY column {name}"));
                         }
                     }
@@ -721,6 +761,7 @@ pub(super) struct Aggregate {
     kind: AggregateKind,
     arg: Expr,
     distinct: bool,
+    filter: Option<Box<Expr>>,
 }
 
 #[derive(Default)]
@@ -762,6 +803,9 @@ impl Aggregate {
     // Direct column reductions can borrow values instead of evaluating and
     // cloning a scalar for each input row.
     fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
+        if self.filter.is_some() {
+            return None;
+        }
         let result = match (&self.kind, &self.arg, self.distinct) {
             (AggregateKind::Count, Expr::Literal(Value::Int(1)), false) => {
                 Value::BigInt(rows.len() as i64)
@@ -930,6 +974,7 @@ pub(super) struct FromItem {
 #[derive(Clone)]
 enum Condition {
     Cross,
+    Natural,
     On(Expr),
     Using(Vec<String>),
 }
@@ -968,32 +1013,53 @@ impl Input<'_> {
         let mut predicates = vec![];
         let mut coalesce = vec![];
         self.columns.extend_from_slice(&right.columns);
-        match condition {
-            Condition::Cross => (),
-            Condition::On(expr) => predicates.push(expr),
-            Condition::Using(keys) => {
-                for key in keys {
-                    let (li, l) = super::Binding::using_key(&self.names, &key)?;
-                    let (ri, r) = super::Binding::using_key(&right.names, &key)?;
-                    let r = left_width + r;
-                    predicates.push(Expr::Binary(
-                        Box::new(Expr::Slot(l)),
-                        Token::Eq,
-                        Box::new(Expr::Slot(r)),
-                    ));
-                    right.names[ri].visible = None;
-                    if kind == Join::Right {
-                        self.names[li].visible = Some(r);
-                    } else if kind == Join::Full {
-                        let ty = self.columns[l].common(self.columns[r]);
-                        if ty == Type::Mixed {
-                            return Err(format!("incompatible USING types for {key}"));
-                        }
-                        self.names[li].visible = Some(self.columns.len());
-                        coalesce.push((l, r));
-                        self.columns.push(ty);
-                    }
+        let keys = match condition {
+            Condition::Cross => vec![],
+            Condition::On(expr) => {
+                predicates.push(expr);
+                vec![]
+            }
+            Condition::Using(keys) => keys,
+            Condition::Natural => {
+                let candidates: HashSet<_> = right
+                    .names
+                    .iter()
+                    .filter(|b| b.visible.is_some())
+                    .map(|b| b.name.to_ascii_lowercase())
+                    .collect();
+                let keys: Vec<_> = self
+                    .names
+                    .iter()
+                    .filter(|b| b.visible.is_some())
+                    .map(|b| b.name.to_ascii_lowercase())
+                    .filter(|name| candidates.contains(name))
+                    .collect();
+                if keys.is_empty() {
+                    return Err("No columns found to join on in NATURAL JOIN".into());
                 }
+                keys
+            }
+        };
+        for key in keys {
+            let (li, l) = super::Binding::using_key(&self.names, &key)?;
+            let (ri, r) = super::Binding::using_key(&right.names, &key)?;
+            let r = left_width + r;
+            predicates.push(Expr::Binary(
+                Box::new(Expr::Slot(l)),
+                Token::Eq,
+                Box::new(Expr::Slot(r)),
+            ));
+            right.names[ri].visible = None;
+            if kind == Join::Right {
+                self.names[li].visible = Some(r);
+            } else if kind == Join::Full {
+                let ty = self.columns[l].common(self.columns[r]);
+                if ty == Type::Mixed {
+                    return Err(format!("incompatible USING types for {key}"));
+                }
+                self.names[li].visible = Some(self.columns.len());
+                coalesce.push((l, r));
+                self.columns.push(ty);
             }
         }
         self.names
@@ -1088,10 +1154,7 @@ impl Source {
 
     fn constant_value(&self, expr: &Expr) -> Option<Value> {
         let Expr::Column(table, name) = expr else {
-            return expr
-                .literal_expression()
-                .then(|| expr.eval(&[]).ok())
-                .flatten();
+            return expr.literal_value();
         };
         if table
             .as_deref()
@@ -1133,10 +1196,7 @@ impl Source {
             }
             _ => return None,
         };
-        value
-            .literal_expression()
-            .then(|| value.eval(&[]).ok())
-            .flatten()
+        value.literal_value()
     }
 
     // Only fold a predicate when its inputs are fixed by the derived projection.
@@ -1338,6 +1398,7 @@ impl Parser {
             kind,
             arg,
             distinct,
+            filter: None,
         }))
     }
 
@@ -1406,16 +1467,28 @@ impl Parser {
     }
     pub(super) fn statement(&mut self) -> Result<Statement> {
         if self.keyword("create") {
+            let replace = self.keyword("or");
+            if replace {
+                self.require("replace")?;
+            }
             self.require("table")?;
             let if_missing = matches!(self.tokens.as_slice().get(1), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("not"))
                 && self.keyword("if");
-            if if_missing {
+            let mode = if if_missing {
+                if replace {
+                    return Err("OR REPLACE cannot be combined with IF NOT EXISTS".into());
+                }
                 self.require("not")?;
                 self.require("exists")?;
-            }
+                CreateMode::Ignore
+            } else if replace {
+                CreateMode::Replace
+            } else {
+                CreateMode::Error
+            };
             let name = self.declared_name()?;
             if self.keyword("as") {
-                return Ok(Statement::CreateAs(name, self.query(0)?, if_missing));
+                return Ok(Statement::CreateAs(name, self.query(0)?, mode));
             }
             if if_missing {
                 return Err("IF NOT EXISTS requires CREATE TABLE AS".into());
@@ -1444,12 +1517,29 @@ impl Parser {
                 }
             }
             self.expect(Token::RParen)?;
-            Ok(Statement::Create(name, names, types, defaults, constraints))
+            Ok(Statement::Create(
+                name,
+                mode,
+                names,
+                types,
+                defaults,
+                constraints,
+            ))
         } else if self.keyword("insert") {
             self.require("into")?;
             let name = self.ident()?;
             let alias = self.keyword("as").then(|| self.ident()).transpose()?;
-            let columns = if self.eat(Token::LParen) {
+            // (values) and (values, b) are target lists, unlike (VALUES (...)).
+            let columns = if matches!(
+                self.tokens.as_slice(),
+                [
+                    Token::LParen,
+                    Token::Word(_),
+                    Token::Comma | Token::RParen,
+                    ..
+                ]
+            ) {
+                self.tokens.next();
                 let mut list = vec![self.ident()?];
                 while self.eat(Token::Comma) {
                     list.push(self.ident()?);
@@ -1459,7 +1549,7 @@ impl Parser {
             } else {
                 None
             };
-            let query = self.query(0)?;
+            let query = self.insert_source()?;
             if let Some(params) = &mut self.parameters {
                 params.source_membership = self.has_query_input;
             }
@@ -1545,8 +1635,11 @@ impl Parser {
             if if_exists {
                 self.require("exists")?;
             }
+            let name = self.ident()?;
+            // All supported constraints belong to the table; there are no external dependents.
+            self.keyword("cascade");
             Ok(Statement::Mutate(
-                self.ident()?,
+                name,
                 Mutation::DropTable { if_exists },
                 vec![],
             ))
@@ -1557,8 +1650,26 @@ impl Parser {
     fn filter(&mut self) -> Result<Option<Expr>> {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
+    fn insert_source(&mut self) -> Result<Query> {
+        let mut depth = 0;
+        while self.eat(Token::LParen) {
+            depth += 1;
+            if depth > MAX_QUERY_DEPTH {
+                return Err("query depth limit".into());
+            }
+        }
+        // Keep direct VALUES destination casts and prepared parameter inference.
+        if depth > 0 && !self.at_keyword(0, "values") {
+            return Err("expected VALUES".into());
+        }
+        let query = self.query(depth)?;
+        for _ in 0..depth {
+            self.expect(Token::RParen)?;
+        }
+        Ok(query)
+    }
     pub(super) fn query(&mut self, depth: u8) -> Result<Query> {
-        if depth > 24 {
+        if depth > MAX_QUERY_DEPTH {
             return Err("query depth limit".into());
         }
         if self.keyword("show") || self.keyword("describe") || self.keyword("desc") {
@@ -1608,7 +1719,19 @@ impl Parser {
                         self.expect(Token::Period)?;
                         self.expect(Token::Mul)?;
                         items.push(Item::QualifiedStar(table))
-                    } else if let Some(agg) = self.aggregate()? {
+                    } else if let Some(mut agg) = self.aggregate()? {
+                        if self.function("filter") {
+                            self.keyword("where");
+                            let predicate = self.expr(0, 0)?;
+                            if let AggregateKind::Reduce(Reduction::Positional(position)) =
+                                &mut agg.kind
+                            {
+                                position.filter = Some(predicate);
+                            } else {
+                                agg.filter = Some(Box::new(predicate));
+                            }
+                            self.expect(Token::RParen)?;
+                        }
                         items.push(Item::Aggregate(agg, self.alias()?))
                     } else if let Some(window) = self.ranking_window()? {
                         items.push(Item::Window(window, self.alias()?))
@@ -1749,8 +1872,11 @@ impl Parser {
         loop {
             if limit.is_none() && self.keyword("limit") {
                 limit = Some(self.row_count()?);
+            } else if limit.is_none() && self.keyword("fetch") {
+                limit = Some(self.fetch_count()?);
             } else if offset.is_none() && self.keyword("offset") {
                 offset = Some(self.row_count()?);
+                self.row_unit();
             } else {
                 break;
             }
@@ -1786,6 +1912,25 @@ impl Parser {
             descending,
             null_order,
         })
+    }
+    fn row_unit(&mut self) -> bool {
+        self.keyword("row") || self.keyword("rows")
+    }
+    fn fetch_count(&mut self) -> Result<RowCount> {
+        if !self.keyword("first") {
+            self.require("next")?;
+        }
+        let count = if self.row_unit() {
+            RowCount::Literal(1)
+        } else {
+            let count = self.row_count()?;
+            if !self.row_unit() {
+                return Err("expected ROW or ROWS".into());
+            }
+            count
+        };
+        self.require("only")?;
+        Ok(count)
     }
     fn row_count(&mut self) -> Result<RowCount> {
         // Bare row counts can be wider than the engine's INT.
@@ -1878,9 +2023,23 @@ impl Parser {
             loop {
                 let first = self.source(depth)?;
                 let mut joins = vec![];
-                while let Some(kind) = self.join_kind()? {
+                loop {
+                    let natural = self.keyword("natural");
+                    let Some(kind) = self.join_kind()? else {
+                        if natural {
+                            return Err("expected JOIN after NATURAL".into());
+                        }
+                        break;
+                    };
                     let right = self.source(depth)?;
-                    let condition = self.join_condition(kind)?;
+                    let condition = if natural {
+                        if kind == Join::Cross {
+                            return Err("NATURAL CROSS JOIN is not supported".into());
+                        }
+                        Condition::Natural
+                    } else {
+                        self.join_condition(kind)?
+                    };
                     joins.push((kind, right, condition));
                 }
                 sources.push(FromItem { first, joins });
@@ -2215,14 +2374,14 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(display_name, q, if_missing) => {
+            Statement::CreateAs(display_name, q, mode) => {
                 let mut result = Output {
                     names: vec!["Count".into()],
                     rows: vec![],
                 };
                 let name = display_name.to_ascii_lowercase();
-                if self.tables.contains_key(&name) {
-                    if if_missing {
+                if mode != CreateMode::Replace && self.tables.contains_key(&name) {
+                    if mode == CreateMode::Ignore {
                         // DuckDB binds a skipped CTAS but does not execute its source.
                         let mut scope = self.clone();
                         scope.schema_only = true;
@@ -2263,9 +2422,9 @@ impl Catalog {
                 );
                 return Ok(result);
             }
-            Statement::Create(display_name, names, types, defaults, constraints) => {
+            Statement::Create(display_name, mode, names, types, defaults, constraints) => {
                 let name = display_name.to_ascii_lowercase();
-                if self.tables.contains_key(&name) {
+                if mode != CreateMode::Replace && self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
                 let defaults = defaults
@@ -2534,7 +2693,7 @@ impl Catalog {
                             return Err("inconsistent VALUES width".into());
                         }
                         for (unknown, expr) in unresolved.iter_mut().zip(&row) {
-                            *unknown |= matches!(expr, Expr::Parameter(_));
+                            *unknown |= expr.untyped_parameter();
                         }
                         for expr in &mut row {
                             expr.bind(&[], &[])?;
@@ -2943,6 +3102,9 @@ impl Catalog {
                         expr.bind_scope(&names, &mut [], 0, columns.len(), &columns)
                     };
                     bind_input(&mut agg.arg)?;
+                    if let Some(predicate) = &mut agg.filter {
+                        bind_input(predicate)?;
+                    }
                     if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
                         if let Some(predicate) = &mut position.filter {
                             bind_input(predicate)?;
@@ -3137,6 +3299,9 @@ impl Catalog {
         // Pruned aggregate inputs must not consume seeded streams.
         for (_, agg, _) in &aggregates {
             agg.arg.initialize_random();
+            if let Some(predicate) = &agg.filter {
+                predicate.initialize_random();
+            }
             match &agg.kind {
                 AggregateKind::Reduce(Reduction::Positional(position)) => {
                     if let Some(predicate) = &position.filter {
@@ -3296,6 +3461,15 @@ impl Catalog {
             };
             for (i, agg, seen) in &mut aggregates {
                 let mut value = agg.arg.eval(row)?;
+                if let Some(predicate) = &agg.filter
+                    && !predicate.matches_filter(row, true)?
+                {
+                    // Both arguments must still be evaluated on excluded rows.
+                    if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &agg.kind {
+                        key.eval(row)?;
+                    }
+                    continue;
+                }
                 if value == Value::Null && !matches!(agg.kind, AggregateKind::Reduce(_)) {
                     continue;
                 }

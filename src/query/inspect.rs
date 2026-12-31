@@ -217,6 +217,18 @@ impl Expr {
                 )
             }
             Self::Not(x) => format!("(NOT {})", x.default_sql()?),
+            Self::IsTruth(x, expected, not) => format!(
+                "({} IS {}{})",
+                x.default_sql()?,
+                if *not { "NOT " } else { "" },
+                if *expected { "TRUE" } else { "FALSE" }
+            ),
+            Self::Distinct(l, r, not) => format!(
+                "({} IS {}DISTINCT FROM {})",
+                l.default_sql()?,
+                if *not { "NOT " } else { "" },
+                r.default_sql()?
+            ),
             Self::IsNull(x, not) => format!(
                 "({} IS {}NULL)",
                 x.default_sql()?,
@@ -239,7 +251,8 @@ impl Expr {
 
 #[test]
 fn only_variable_slots_render_as_defaults() {
-    let slot = std::sync::Arc::new(std::sync::OnceLock::from((Type::Int, Value::Int(7))));
+    let slot = crate::prepared::Slot::default();
+    slot.bind((Type::Int, Value::Int(7)));
     assert_eq!(Expr::Variable(slot.clone()).default_sql().unwrap(), "7");
     assert!(Expr::Parameter(slot).default_sql().is_err());
 }
