@@ -43,6 +43,17 @@ Quote "all" to sort by a column of that name.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
+`sql_auto_complete('select strp')` is a table function returning ranked
+`suggestion`, byte offset `suggestion_start`, `suggestion_type`, edit score
+`suggestion_score` (BIGINT here), and nullable `extra_char`. It recognizes
+partial SQL without executing it. User tables and columns reflect the current
+transaction; built-in suggestions use [pinned DuckDB metadata](src/query/autocomplete/README.md)
+and do not imply Pointer implements those functions. The optional
+`max_suggestion_count` and `max_exact_suggestion_count` take nonnegative
+integer literals. No filesystem completion or extension loading. Very long
+or deeply nested inputs, unusual literals and malformed SQL may produce
+incomplete or different suggestions.
+
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
 
