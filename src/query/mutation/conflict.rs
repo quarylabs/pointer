@@ -71,7 +71,8 @@ impl Parser {
 impl StoredTable {
     pub(super) fn upsert(
         &self,
-        name: &crate::Qualifier,
+        name: &super::TableName,
+        alias: Option<&str>,
         clause: ConflictClause,
         rows: Vec<Row>,
         mut projection: Projection,
@@ -91,7 +92,7 @@ impl StoredTable {
         let mut assignments = vec![];
         let mut filter = None;
         if let Some(update) = clause.update {
-            let mut bindings = self.qualified_bindings(name.clone());
+            let mut bindings = self.target_bindings(name, alias);
             let width = bindings.len();
             bindings.extend(self.bindings("excluded").into_iter().map(|mut b| {
                 b.visible = None;
