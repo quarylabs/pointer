@@ -15,7 +15,7 @@ impl Query {
             {
                 for item in items {
                     match item {
-                        Item::Star | Item::QualifiedStar(_) => {
+                        Item::Star { alias: None, .. } => {
                             for column in table.column_names.iter().skip(source.first.columns.len())
                             {
                                 aliases.insert(column.to_ascii_lowercase(), column.clone());
@@ -36,7 +36,12 @@ impl Query {
                 }
             }
             for item in items {
-                if let Item::Expression(_, Some(name)) | Item::Aggregate(_, Some(name)) = item {
+                if let Item::Star {
+                    alias: Some(name), ..
+                }
+                | Item::Expression(_, Some(name))
+                | Item::Aggregate(_, Some(name)) = item
+                {
                     aliases.insert(name.to_ascii_lowercase(), name.clone());
                 }
             }

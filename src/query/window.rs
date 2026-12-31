@@ -134,7 +134,7 @@ impl Qualify {
             return false;
         };
         for (i, item) in items.iter().enumerate() {
-            if matches!(item, Item::Star | Item::QualifiedStar(_)) {
+            if matches!(item, Item::Star { .. }) {
                 return false;
             }
             let Some(name) = source
