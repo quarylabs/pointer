@@ -1,5 +1,5 @@
 use super::query::{Returning, Statement};
-use super::variables::{Action as SqlAction, Lookup};
+use super::variables::{Action as SqlAction, Lookups};
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
@@ -13,7 +13,8 @@ pub(super) struct Parameters {
     pub(super) returning_lookup_start: usize,
     pub(super) returning_parameter: bool,
     pub(super) source_membership: bool,
-    highest_position: usize,
+    pub(super) highest_position: usize,
+    positional: bool,
     slots: HashMap<String, Slot>,
 }
 
@@ -25,7 +26,7 @@ pub(super) struct InsertReturning {
     columns: Option<Vec<String>>,
     source: InsertSource,
     threads: Option<Arc<OnceLock<i32>>>,
-    lookups: Vec<Lookup>,
+    lookups: Lookups,
 }
 
 enum InsertSource {
@@ -43,7 +44,7 @@ pub(super) enum Action {
         String,
         Vec<(Option<String>, Expr)>,
         Option<Arc<OnceLock<i32>>>,
-        Vec<Lookup>,
+        Lookups,
     ),
     Deallocate(String),
 }
@@ -72,7 +73,9 @@ impl InputType {
             Expr::SetSeed(..) => Self::Native(Type::Null),
             Expr::Random(_) => Self::Native(Type::Double),
             Expr::Cast(_, ty) => Self::Native(*ty),
-            Expr::Neg(x) | Expr::Abs(x) | Expr::NullIf(x, _) => Self::of(x, runtime),
+            Expr::Neg(x) | Expr::Abs(x) | Expr::Floor(x) | Expr::NullIf(x, _) => {
+                Self::of(x, runtime)
+            }
             Expr::Case(case) if matches!(runtime, Type::Double | Type::Mixed) => {
                 Self::branches(case.source_expressions().filter_map(|(expr, role)| {
                     (role == super::conditional::BranchRole::Result).then_some(expr)
@@ -157,26 +160,96 @@ struct BoundReturning {
     schema: Arc<()>,
     types: HashMap<String, InputType>,
     values: Vec<Slot>,
+    division: Option<Slot>,
 }
 
 pub(super) struct Template {
     tokens: Vec<Token>,
+    integer_division: Option<bool>,
     returning: Option<Arc<BoundReturning>>,
 }
 
 impl Parameters {
     fn named(&self) -> bool {
-        self.highest_position == 0
+        !self.positional
     }
 }
 
 impl Template {
+    fn insert_returning(
+        command: Command,
+        params: Parameters,
+    ) -> Result<Option<Box<InsertReturning>>> {
+        Ok(match command {
+            Command::BindError(message) => return Err(message.into()),
+            Command::Sql(
+                SqlAction::Statement(Statement::Insert(
+                    table,
+                    columns,
+                    source,
+                    alias,
+                    conflict,
+                    items,
+                )),
+                threads,
+                _,
+                mut lookups,
+            ) if !items.is_empty() || params.source_membership => {
+                let can_reuse = conflict.is_none()
+                    && !source.reads_table()
+                    && params.returning_lookup_start == 0;
+                let returning = if items.is_empty() {
+                    vec![]
+                } else {
+                    lookups.variables.split_off(params.returning_lookup_start)
+                };
+                let source = if params.source_membership {
+                    // These slots belong only to the PREPARE binder, never EXECUTE.
+                    for slot in params
+                        .slots
+                        .values()
+                        .chain(lookups.variables.iter().map(|lookup| &lookup.value))
+                    {
+                        slot.get_or_init(|| (Type::Null, Value::Null));
+                    }
+                    InsertSource::Membership {
+                        query: source,
+                        slots: params.slots.clone(),
+                        can_reuse,
+                    }
+                } else {
+                    InsertSource::Inferred(if can_reuse {
+                        source.insert_parameter_types(&params.slots)
+                    } else {
+                        None
+                    })
+                };
+                Some(Box::new(InsertReturning {
+                    columns,
+                    source,
+                    threads,
+                    // Source and conflict lookups can still depend on EXECUTE arguments.
+                    lookups: Lookups {
+                        variables: returning,
+                        division: lookups.division,
+                    },
+                    table,
+                    alias,
+                    items,
+                    has_parameter: params.returning_parameter,
+                }))
+            }
+            _ => None,
+        })
+    }
+
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
     fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             random,
             tokens: self.tokens.clone().into_iter(),
+            prepared_division: self.integer_division,
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -220,6 +293,7 @@ impl Parser {
                     .map_err(|_| "invalid parameter index")?
                     .get()
             };
+            params.positional = true;
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
@@ -246,69 +320,17 @@ impl Parser {
             let template = Template {
                 tokens: self.tokens.by_ref().take(len).collect(),
                 returning: None,
+                integer_division: None,
             };
             // Binding may initialize random streams. Only EXECUTE consumes the session seed.
             let (command, params) = template.instantiate(Default::default())?;
-            let returning = match command {
-                Command::BindError(message) => {
-                    self.bind_error = Some(message);
-                    None
-                }
-                Command::Sql(
-                    SqlAction::Statement(Statement::Insert(
-                        table,
-                        columns,
-                        source,
-                        alias,
-                        conflict,
-                        items,
-                    )),
-                    threads,
-                    _,
-                    mut lookups,
-                ) if !items.is_empty() || params.source_membership => {
-                    let can_reuse = conflict.is_none()
-                        && !source.reads_table()
-                        && params.returning_lookup_start == 0;
-                    let returning = if items.is_empty() {
-                        vec![]
-                    } else {
-                        lookups.split_off(params.returning_lookup_start)
-                    };
-                    let source = if params.source_membership {
-                        // These slots belong only to the PREPARE binder, never EXECUTE.
-                        for slot in params
-                            .slots
-                            .values()
-                            .chain(lookups.iter().map(|lookup| &lookup.value))
-                        {
-                            slot.get_or_init(|| (Type::Null, Value::Null));
-                        }
-                        InsertSource::Membership {
-                            query: source,
-                            slots: params.slots.clone(),
-                            can_reuse,
-                        }
-                    } else {
-                        InsertSource::Inferred(if can_reuse {
-                            source.insert_parameter_types(&params.slots)
-                        } else {
-                            None
-                        })
-                    };
-                    Some(Box::new(InsertReturning {
-                        columns,
-                        source,
-                        threads,
-                        // Source and conflict lookups can still depend on EXECUTE arguments.
-                        lookups: returning,
-                        table,
-                        alias,
-                        items,
-                        has_parameter: params.returning_parameter,
-                    }))
-                }
-                _ => None,
+            let returning = if let Command::BindError(message) = command {
+                self.bind_error = Some(message);
+                None
+            } else if template.tokens.contains(&Token::Div) {
+                None
+            } else {
+                Template::insert_returning(command, params)?
             };
             return Ok(Some(Action::Prepare(name, template, returning)));
         }
@@ -360,8 +382,10 @@ impl Session {
         if let Some(value) = insert.threads {
             value.get_or_init(|| self.committed.lock().unwrap().threads.count());
         }
+        let division = insert.lookups.division.clone();
         let values: Vec<_> = insert
             .lookups
+            .variables
             .iter()
             .map(|lookup| lookup.value.clone())
             .collect();
@@ -389,7 +413,7 @@ impl Session {
                 insert.items,
             )?;
             let Some(source) = signature
-                .filter(|_| !values.is_empty())
+                .filter(|_| !values.is_empty() || division.is_some())
                 .and_then(|s| s.reusable(tokens))
             else {
                 return Ok(None);
@@ -409,6 +433,7 @@ impl Session {
             }
             Ok(Some(Arc::new(BoundReturning {
                 schema: table.schema.clone(),
+                division,
                 types,
                 values,
             })))
@@ -417,7 +442,16 @@ impl Session {
 
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, mut template, returning) => {
+            Action::Prepare(name, mut template, mut returning) => {
+                // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
+                template.integer_division = Some(matches!(
+                    self.division_mode(),
+                    super::variables::DivisionMode::Integer
+                ));
+                if template.tokens.contains(&Token::Div) {
+                    let (command, params) = template.instantiate(Default::default())?;
+                    returning = Template::insert_returning(command, params)?;
+                }
                 if let Some(insert) = returning {
                     let insert = *insert;
                     template.returning = self.bind_insert_returning(insert, &template.tokens)?;
@@ -478,7 +512,13 @@ impl Session {
                             .is_some_and(|table| Arc::ptr_eq(&table.schema, &bound.schema)))
                     })?
                 {
+                    if let (Some(slot), Some(saved)) = (&lookups.division, &bound.division) {
+                        slot.get_or_init(|| {
+                            saved.get().expect("resolved division setting").clone()
+                        });
+                    }
                     for (lookup, saved) in lookups
+                        .variables
                         .drain(params.returning_lookup_start..)
                         .zip(&bound.values)
                     {
