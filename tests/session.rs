@@ -781,8 +781,13 @@ fn sort_union_then_limit() {
             .rows,
         [vec![Null], vec![Int(4)]]
     );
+    assert_eq!(
+        db.execute_one("select 9 as x, 1 union all select 2, 8 as x order by x")
+            .unwrap()
+            .rows,
+        [vec![Int(2), Int(8)], vec![Int(9), Int(1)]]
+    );
     for sql in [
-        "select 1 as x, 2 union all select 3, 4 as x order by x",
         "select 1 order by 0",
         "select 1 order by 2",
         "select 1 limit -1",

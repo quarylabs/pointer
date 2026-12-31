@@ -152,6 +152,10 @@ impl Cte {
                 .contains(&self.name);
         let step = if recursive {
             if self.query.terms.len() != 2
+                || !matches!(
+                    self.query.ops.as_ref(),
+                    [super::set::SetOp::Union { all: true }]
+                )
                 || !self.query.ctes.is_empty()
                 || !self.query.order.is_empty()
                 || self.query.limit.is_some()
@@ -160,6 +164,7 @@ impl Cte {
                 return Err("expected anchor UNION ALL recursive member".into());
             }
             let member = self.query.terms.pop().unwrap();
+            self.query.ops = Box::default();
             let mut inputs = std::mem::take(&mut self.query.inputs).into_vec();
             let mut step_inputs = inputs.split_off(self.query.anchor_inputs);
             for input in &mut step_inputs {

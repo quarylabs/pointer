@@ -6,6 +6,7 @@ mod inspect;
 pub(super) mod membership;
 mod mutation;
 mod reduction;
+mod set;
 mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
@@ -204,6 +205,7 @@ pub(super) enum Statement {
 enum Destination<'a> {
     Read,
     Insert,
+    SetOperand,
     Exists {
         keys: Vec<&'a SortKey>,
         needs_order: bool,
@@ -243,8 +245,9 @@ pub(super) struct Query {
     anchor_inputs: usize,
     membership: bool,
     terms: Vec<Term>,
-    order: Vec<SortKey>,
-    sort_exprs: Vec<Expr>,
+    ops: Box<[set::SetOp]>,
+    order: Box<[SortKey]>,
+    sort_exprs: Box<[Expr]>,
     limit: Option<RowCount>,
     offset: Option<RowCount>,
 }
@@ -340,6 +343,11 @@ impl SortKey {
             SortColumn::Expression(i) => branches[0].len() + i,
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
+            // Set operations resolve aliases from the first matching branch.
+            SortColumn::Name(name) if branches.len() > 1 => branches
+                .iter()
+                .find_map(|names| names.iter().position(|n| n == name))
+                .ok_or_else(|| format!("unknown ORDER BY column {name}"))?,
             SortColumn::Name(name) => {
                 let mut slot = None;
                 for names in branches {
@@ -1203,7 +1211,7 @@ impl Parser {
             } else {
                 None
             };
-            let query = self.insert_source()?;
+            let query = self.query(0)?;
             let conflict = self.conflict_clause()?;
             Ok(Statement::Insert(
                 name,
@@ -1287,24 +1295,6 @@ impl Parser {
     fn filter(&mut self) -> Result<Option<Expr>> {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
-    fn insert_source(&mut self) -> Result<Query> {
-        let mut depth = 0;
-        while self.eat(Token::LParen) {
-            depth += 1;
-            if depth > MAX_QUERY_DEPTH {
-                return Err("query depth limit".into());
-            }
-        }
-        // Keep direct VALUES destination casts and prepared parameter inference.
-        if depth > 0 && !self.at_keyword(0, "values") {
-            return Err("expected VALUES".into());
-        }
-        let query = self.query(depth)?;
-        for _ in 0..depth {
-            self.expect(Token::RParen)?;
-        }
-        Ok(query)
-    }
     pub(super) fn query(&mut self, depth: u8) -> Result<Query> {
         if depth > MAX_QUERY_DEPTH {
             return Err("query depth limit".into());
@@ -1320,8 +1310,9 @@ impl Parser {
         let start = self.inputs.len();
         let mut anchor_inputs = 0;
         let mut terms = vec![];
+        let mut ops = vec![];
         loop {
-            if self.outer_depth > 0 && self.eat(Token::LParen) {
+            if self.eat(Token::LParen) {
                 terms.push(Term::Grouped(Box::new(self.query(depth + 1)?)));
                 self.expect(Token::RParen)?;
             } else if self.keyword("values") {
@@ -1449,10 +1440,10 @@ impl Parser {
             if terms.len() == 1 {
                 anchor_inputs = self.inputs.len() - start;
             }
-            if !self.keyword("union") {
+            let Some(op) = self.set_op() else {
                 break;
-            }
-            self.require("all")?;
+            };
+            ops.push(op);
         }
         let mut order = vec![];
         let mut sort_exprs = vec![];
@@ -1516,8 +1507,9 @@ impl Parser {
             anchor_inputs,
             membership: self.outer_depth > 0,
             terms,
-            order,
-            sort_exprs,
+            ops: ops.into(),
+            order: order.into(),
+            sort_exprs: sort_exprs.into(),
             limit,
             offset,
         })
@@ -1850,12 +1842,12 @@ impl Query {
 
 // Ordinary queries defer floating casts to their destination. Subqueries
 // used by predicates need a common type before sorting or projecting.
-fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
+fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], comparing: bool) -> Result<()> {
     for (i, &ty) in types.iter().enumerate() {
-        if membership && ty == Type::Mixed {
-            return Err("incompatible IN input types".into());
+        if comparing && ty == Type::Mixed {
+            return Err("incompatible input types for comparison".into());
         }
-        if membership || ty.integer() {
+        if comparing || ty.integer() {
             for row in rows.iter_mut() {
                 if row[i].ty() != ty {
                     row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
@@ -2136,6 +2128,7 @@ impl Catalog {
                 outer_aliases,
             );
         }
+        let compared_by_parent = matches!(destination, Destination::SetOperand);
         let inserting = matches!(destination, Destination::Insert);
         let (required, needs_order) = match destination {
             Destination::Exists {
@@ -2255,145 +2248,129 @@ impl Catalog {
                 },
             });
         }
-        let mut result = Output::default();
-        let mut types: Vec<Type> = vec![];
-        let mut branches: Vec<Vec<String>> = vec![];
-        let mut grouped_aliases = vec![];
         let union = q.terms.len() > 1;
+        // Only standalone UNION ALL chains can defer casts to the destination.
+        let compare = compared_by_parent
+            || q.ops
+                .iter()
+                .any(|op| !matches!(op, set::SetOp::Union { all: true }));
         let mut has_distinct = false;
         let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
-        for (index, term) in q.terms.into_iter().enumerate() {
-            let Table {
-                types: branch_types,
-                data,
-            } = match term {
-                Term::Grouped(query) => {
-                    let inner = match &required {
-                        Some(keys) => Destination::Exists {
-                            keys: keys.clone(),
-                            needs_order,
-                        },
-                        None => Destination::Read,
-                    };
-                    self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
-                }
-                Term::ShowTables => catalog.show_tables(),
-                Term::Describe(name) => catalog.describe(&name)?,
-                Term::Values(rows) => {
-                    let width = rows[0].len();
-                    // VALUES starts from SQLNULL, so even the first literal resolves to a type.
-                    let mut types = vec![Type::Null; width];
-                    let mut data = Output {
-                        names: (0..width).map(|i| format!("col{i}")).collect(),
-                        rows: vec![],
-                    };
-                    for mut row in rows {
-                        if row.len() != width {
-                            return Err("inconsistent VALUES width".into());
-                        }
-                        for expr in &mut row {
-                            expr.bind(&[], &[])?;
-                        }
-                        if !self.schema_only {
-                            data.rows
-                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
-                        }
-                        for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = if q.membership {
-                                membership::values_type(*ty, &expr)
-                            } else {
-                                super::InferredType::Typed(*ty)
-                                    .combine(super::InferredType::of(&expr, &[]))
-                                    .resolve()
-                            };
-                        }
+        let (
+            Table {
+                mut types,
+                data: mut result,
+            },
+            mut branches,
+        ) = set::evaluate(
+            q.terms,
+            &q.ops,
+            compare,
+            q.membership,
+            |(index, term), prior, nested| {
+                Ok(match term {
+                    Term::Grouped(query) => {
+                        let inner = match &required {
+                            Some(keys) => Destination::Exists {
+                                keys: keys.clone(),
+                                needs_order,
+                            },
+                            None if compare => Destination::SetOperand,
+                            None if inserting => Destination::Insert,
+                            None => Destination::Read,
+                        };
+                        self.scoped_query(*query, catalog, inner, Some(nested))?
                     }
-                    // Resolve VALUES before UNION can widen the branch to VARCHAR.
-                    if q.membership {
-                        coerce_input_rows(&types, &mut data.rows, true)?;
+                    Term::ShowTables => catalog.show_tables(),
+                    Term::Describe(name) => catalog.describe(&name)?,
+                    Term::Values(rows) => {
+                        let width = rows[0].len();
+                        // VALUES starts from SQLNULL, so even the first literal resolves to a type.
+                        let mut types = vec![Type::Null; width];
+                        let mut data = Output {
+                            names: (0..width).map(|i| format!("col{i}")).collect(),
+                            rows: vec![],
+                        };
+                        for mut row in rows {
+                            if row.len() != width {
+                                return Err("inconsistent VALUES width".into());
+                            }
+                            for expr in &mut row {
+                                expr.bind(&[], &[])?;
+                            }
+                            if !self.schema_only {
+                                data.rows
+                                    .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                            }
+                            for (ty, expr) in types.iter_mut().zip(row) {
+                                *ty = if q.membership {
+                                    membership::values_type(*ty, &expr)
+                                } else {
+                                    super::InferredType::Typed(*ty)
+                                        .combine(super::InferredType::of(&expr, &[]))
+                                        .resolve()
+                                };
+                            }
+                        }
+                        // Resolve VALUES before UNION can widen the branch to VARCHAR.
+                        if q.membership {
+                            coerce_input_rows(&types, &mut data.rows, true)?;
+                        }
+                        Table { types, data }
                     }
-                    Table { types, data }
-                }
-                Term::Select {
-                    distinct,
-                    items,
-                    sources,
-                    filter,
-                    group,
-                    qualify,
-                } => {
-                    let projection = if let Some(keys) = &required
-                        && (!distinct || !q.sort_exprs.is_empty())
-                    {
-                        Projection::Exists {
-                            order: keys,
-                            distinct,
-                        }
-                    } else {
-                        // DISTINCT only determines its contribution after deduplication.
-                        Projection::All {
-                            prior_rows: if distinct { 0 } else { result.rows.len() },
-                        }
-                    };
-                    let mut table = self.select(
+                    Term::Select {
+                        distinct,
                         items,
                         sources,
                         filter,
                         group,
                         qualify,
-                        SelectProjection {
-                            catalog,
-                            mode: projection,
-                            sort_exprs: &mut q.sort_exprs,
-                            deferred: deferred.remove(&index).unwrap_or_default(),
-                        },
-                    )?;
-                    if distinct {
-                        has_distinct = true;
-                        let mut seen = HashSet::new();
-                        let width = table.data.names.len();
-                        table.data.rows.retain(|row| {
-                            seen.insert(
-                                row.iter()
-                                    .take(width)
-                                    .zip(&table.types)
-                                    .map(|(value, &ty)| GroupKey::typed(value, ty))
-                                    .collect::<Vec<_>>(),
-                            )
-                        });
+                    } => {
+                        let projection = if let Some(keys) = &required
+                            && (!distinct || !q.sort_exprs.is_empty())
+                        {
+                            Projection::Exists {
+                                order: keys,
+                                distinct,
+                            }
+                        } else {
+                            // DISTINCT only determines its contribution after deduplication.
+                            Projection::All {
+                                prior_rows: if distinct { 0 } else { prior },
+                            }
+                        };
+                        let mut table = self.select(
+                            items,
+                            sources,
+                            filter,
+                            group,
+                            qualify,
+                            SelectProjection {
+                                catalog,
+                                mode: projection,
+                                sort_exprs: &mut q.sort_exprs,
+                                deferred: deferred.remove(&index).unwrap_or_default(),
+                            },
+                        )?;
+                        if distinct {
+                            has_distinct = true;
+                            let mut seen = HashSet::new();
+                            let width = table.data.names.len();
+                            table.data.rows.retain(|row| {
+                                seen.insert(
+                                    row.iter()
+                                        .take(width)
+                                        .zip(&table.types)
+                                        .map(|(value, &ty)| GroupKey::typed(value, ty))
+                                        .collect::<Vec<_>>(),
+                                )
+                            });
+                        }
+                        table
                     }
-                    table
-                }
-            };
-            if union {
-                check_union_size(result.rows.len(), data.rows.len())?;
-            }
-            if branches
-                .first()
-                .is_some_and(|names| names.len() != data.names.len())
-            {
-                return Err("UNION width mismatch".into());
-            }
-            if branches.is_empty() {
-                types = branch_types;
-            } else {
-                for (ty, other) in types.iter_mut().zip(branch_types) {
-                    *ty = if q.membership {
-                        membership::union_type(*ty, other)
-                    } else {
-                        ty.common(other)
-                    };
-                }
-            }
-            branches.push(data.names);
-            if result.rows.is_empty() {
-                result.rows = data.rows;
-            } else {
-                result.rows.extend(data.rows);
-            }
-        }
-        // Parentheses preserve branch aliases for an enclosing ORDER BY.
-        branches.extend(grouped_aliases);
+                })
+            },
+        )?;
         if union || (has_values && !q.membership) {
             coerce_input_rows(&types, &mut result.rows, q.membership)?;
         }
