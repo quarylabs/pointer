@@ -10,7 +10,7 @@ pub(super) struct Case {
 
 #[derive(Clone)]
 struct Arm {
-    tests: Vec<(Token, Expr)>,
+    tests: Vec<(Token, Expr, bool)>,
     result: Expr,
 }
 
@@ -56,7 +56,7 @@ fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option
 impl Parser {
     // Constant CASE arms can discard scalar results, but their queries still
     // bind and evaluate predicates. Row-dependent conditions cannot do this.
-    fn branch(&mut self, depth: u8, unused: bool) -> Result<Expr> {
+    pub(super) fn branch(&mut self, depth: u8, unused: bool) -> Result<Expr> {
         let start = self.inputs.len();
         let result = self.expr(0, depth)?;
         if unused {
@@ -98,7 +98,7 @@ impl Parser {
                 } else {
                     Token::Eq
                 };
-                tests.push((op, self.expr(0, depth)?));
+                tests.push((op, self.expr(0, depth)?, false));
                 if operand.is_none() || !self.eat(Token::Comma) {
                     break;
                 }
@@ -106,7 +106,7 @@ impl Parser {
             self.require("then")?;
             let mut conditions = tests
                 .iter()
-                .map(|(op, test)| constant_condition(operand.as_ref(), op, test));
+                .map(|(op, test, _)| constant_condition(operand.as_ref(), op, test));
             let unused = done || conditions.clone().all(|x| x == Some(false));
             done |= conditions.any(|x| x == Some(true));
             arms.push(Arm {
@@ -170,7 +170,7 @@ impl Parser {
                 Expr::Case(Box::new(Case {
                     operand: None,
                     arms: vec![Arm {
-                        tests: vec![(Token::Eq, first)],
+                        tests: vec![(Token::Eq, first, false)],
                         result,
                     }],
                     fallback,
@@ -198,7 +198,7 @@ pub(super) fn result_type<'a>(
         .reduce(super::InferredType::combine)
         .unwrap_or(super::InferredType::Typed(Type::Null))
         .resolve();
-    if ty == Type::Mixed {
+    if ty.is_mixed() {
         return Err("incompatible conditional result types".into());
     }
     Ok(ty)
@@ -217,7 +217,7 @@ impl Case {
         }
         for arm in &self.arms {
             sql.push_str(" WHEN ");
-            for (i, (op, test)) in arm.tests.iter().enumerate() {
+            for (i, (op, test, _)) in arm.tests.iter().enumerate() {
                 if i != 0 {
                     sql.push_str(", ");
                 }
@@ -236,13 +236,18 @@ impl Case {
         &mut self,
         mut bind: impl FnMut(&mut Expr) -> Result<()>,
         columns: &[Type],
+        names: &[super::Binding],
+        offset: usize,
     ) -> Result<()> {
         if let Some(x) = &mut self.operand {
             bind(x)?;
         }
         for arm in &mut self.arms {
-            for (_, test) in &mut arm.tests {
+            for (op, test, cast_left) in &mut arm.tests {
                 bind(test)?;
+                if let Some(operand) = &self.operand {
+                    *cast_left = operand.bind_comparison(op, test, columns, names, offset)?;
+                }
             }
             bind(&mut arm.result)?;
         }
@@ -255,7 +260,7 @@ impl Case {
     pub(super) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
         self.operand.as_ref().is_none_or(|x| x.all_nodes(check))
             && self.arms.iter().all(|a| {
-                a.tests.iter().all(|(_, x)| x.all_nodes(check)) && a.result.all_nodes(check)
+                a.tests.iter().all(|(_, x, _)| x.all_nodes(check)) && a.result.all_nodes(check)
             })
             && self.fallback.all_nodes(check)
     }
@@ -263,8 +268,15 @@ impl Case {
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
         let operand = self.operand.as_ref().map(|x| x.eval(row)).transpose()?;
         for arm in &self.arms {
-            for (op, test) in &arm.tests {
+            for (op, test, cast_left) in &arm.tests {
                 let matches = if let Some(value) = &operand {
+                    let bytes;
+                    let value = if *cast_left {
+                        bytes = value.clone().cast(Type::Blob)?;
+                        &bytes
+                    } else {
+                        value
+                    };
                     value.binary(op, &test.eval(row)?)? == Value::Bool(true)
                 } else {
                     test.matches_filter(row, true)?

@@ -131,7 +131,7 @@ impl Catalog {
 }
 
 impl Type {
-    fn sql_name(&self) -> Result<String> {
+    pub(crate) fn sql_name(&self) -> Result<String> {
         Ok(match self {
             Self::Bool => "BOOLEAN",
             Self::TinyInt => "TINYINT",
@@ -141,9 +141,11 @@ impl Type {
             Self::HugeInt => "HUGEINT",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
+            Self::Blob => "BLOB",
             Self::Text => "VARCHAR",
             Self::TextList => "VARCHAR[]",
-            Self::Null | Self::Mixed => return Err("invalid stored type".into()),
+            Self::Null => r#""NULL""#,
+            Self::Mixed | Self::MixedWithBlob => return Err("invalid stored type".into()),
         }
         .into())
     }
@@ -170,6 +172,7 @@ impl Expr {
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            Self::Literal(v @ Value::Blob(_)) => format!("BLOB '{v}'"),
             Self::Literal(v) => v.to_string(),
             Self::Like(op, args) => {
                 let input = args[0].default_sql()?;
@@ -197,6 +200,7 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::OctetLength(x) => format!("octet_length({})", x.default_sql()?),
             Self::Floor(x) => format!("floor({})", x.default_sql()?),
             Self::Random(_) | Self::SetSeed(..) => {
                 return Err("volatile defaults unsupported".into());
@@ -230,7 +234,12 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) | Self::Scalar(_) => {
+            Self::FoldedNull(x) => x.default_sql()?,
+            Self::TypeOf(_)
+            | Self::Column(..)
+            | Self::Slot(_)
+            | Self::Parameter(_)
+            | Self::Scalar(_) => {
                 return Err("invalid column default".into());
             }
         })

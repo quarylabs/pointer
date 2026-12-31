@@ -6,6 +6,7 @@ use std::fmt;
 pub(crate) enum Type {
     Null,
     Mixed,
+    MixedWithBlob,
     Bool,
     // Signed types are ordered by width for common type inference.
     TinyInt,
@@ -16,9 +17,14 @@ pub(crate) enum Type {
     Float,
     Double,
     Text,
+    Blob,
     TextList,
 }
 impl Type {
+    pub fn is_mixed(self) -> bool {
+        matches!(self, Self::Mixed | Self::MixedWithBlob)
+    }
+
     pub fn integer(self) -> bool {
         matches!(
             self,
@@ -29,6 +35,9 @@ impl Type {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
+            (Self::Blob | Self::MixedWithBlob, _) | (_, Self::Blob | Self::MixedWithBlob) => {
+                Self::MixedWithBlob
+            }
             (a, b) if a.integer() && b.integer() => a.max(b),
             (a, b)
                 if (a.integer() || matches!(a, Self::Float | Self::Double))
@@ -50,6 +59,7 @@ impl Type {
             "real" | "float" => Ok(Self::Float),
             "double" => Ok(Self::Double),
             "varchar" | "text" | "string" => Ok(Self::Text),
+            "blob" | "bytea" => Ok(Self::Blob),
             _ => Err(format!("unsupported type {s}")),
         }
     }
@@ -66,6 +76,7 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
+    Blob(Box<[u8]>),
     TextList(Vec<Option<String>>),
 }
 impl fmt::Display for Value {
@@ -81,6 +92,16 @@ impl fmt::Display for Value {
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
+            Self::Blob(bytes) => {
+                for &b in bytes {
+                    if (32..127).contains(&b) && !matches!(b, b'\\' | b'\'' | b'"') {
+                        write!(f, "{}", char::from(b))?;
+                    } else {
+                        write!(f, "\\x{b:02X}")?;
+                    }
+                }
+                Ok(())
+            }
             Self::TextList(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -118,6 +139,7 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
+            Self::Blob(_) => Type::Blob,
             Self::TextList(_) => Type::TextList,
         }
     }
@@ -178,6 +200,12 @@ impl Value {
         }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
+        }
+        if t == Type::Blob {
+            return match self {
+                Self::Text(s) => Ok(Self::Blob(super::blob::parse(&s)?)),
+                _ => Err("expected string for BLOB cast".into()),
+            };
         }
         if let Self::Text(s) = self {
             return Self::cast_numeric_text(s, t);
@@ -267,6 +295,7 @@ impl Value {
         }
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
+            (Self::Blob(a), Self::Blob(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
                 let (a, b) = (self.real()?, other.real()?);
@@ -281,8 +310,21 @@ impl Value {
         if matches!(self, Self::Null) || matches!(r, Self::Null) {
             return Ok(Self::Null);
         }
+        if *op == StringConcat {
+            return Ok(match (self, r) {
+                (Self::Blob(a), Self::Blob(b)) => {
+                    Self::Blob([a.as_ref(), b.as_ref()].concat().into())
+                }
+                (a, b) => Self::Text(format!("{a}{b}")),
+            });
+        }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = self.compare(r)?;
+            // Decode here for both bound comparisons and pre-binding CASE pruning.
+            let ord = match (self, r) {
+                (Self::Blob(bytes), Self::Text(s)) => bytes.cmp(&super::blob::parse(s)?),
+                (Self::Text(s), Self::Blob(bytes)) => super::blob::parse(s)?.cmp(bytes),
+                _ => self.compare(r)?,
+            };
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),

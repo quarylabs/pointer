@@ -1,3 +1,4 @@
+mod blob;
 mod conditional;
 use conditional::Case;
 mod like;
@@ -162,7 +163,7 @@ impl Parser {
                 self.tokens.next();
                 Expr::Literal(value)
             } else {
-                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+                Expr::Neg(Box::new(self.expr(8, depth + 1)?))
             }
         } else if self.keyword("case") {
             self.case_expr(depth + 1)?
@@ -175,13 +176,6 @@ impl Parser {
             }
         {
             self.conditional_call(depth + 1)?
-        } else if self.function("concat") {
-            let mut args = vec![self.expr(0, depth + 1)?];
-            while self.eat(Token::Comma) {
-                args.push(self.expr(0, depth + 1)?);
-            }
-            self.expect(Token::RParen)?;
-            Expr::Concat(args)
         } else if self.function("getvariable") {
             // Resolve names before rows exist, never against QUALIFY window slots.
             let windows = self.qualify_windows.take();
@@ -213,6 +207,30 @@ impl Parser {
             let y = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Floor(Box::new(Expr::Binary(Box::new(x), Token::Div, Box::new(y))))
+        } else if self.function("concat") {
+            let mut args = vec![self.expr(0, depth + 1)?];
+            while self.eat(Token::Comma) {
+                args.push(self.expr(0, depth + 1)?);
+            }
+            self.expect(Token::RParen)?;
+            Expr::Concat(args)
+        } else if self.function("octet_length") {
+            let x = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::OctetLength(Box::new(x))
+        } else if self.function("typeof") {
+            let x = self.branch(depth + 1, true)?;
+            self.expect(Token::RParen)?;
+            Expr::TypeOf(Box::new(x))
+        } else if matches!(
+            self.tokens.as_slice().get(1),
+            Some(Token::SingleQuotedString(_))
+        ) && (self.keyword("blob") || self.keyword("bytea"))
+        {
+            let Some(Token::SingleQuotedString(s)) = self.tokens.next() else {
+                unreachable!()
+            };
+            Expr::Cast(Box::new(Expr::Literal(Value::Text(s))), Type::Blob)
         } else if self.function("random") {
             self.expect(Token::RParen)?;
             Expr::Random(Arc::new(random::Stream::new(self.random.clone())))
@@ -312,8 +330,9 @@ impl Parser {
             } else {
                 let prec = match self.peek() {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
-                    Token::Plus | Token::Minus => 5,
-                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
+                    Token::StringConcat => 5,
+                    Token::Plus | Token::Minus => 6,
+                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 7,
                     _ => break,
                 };
                 if prec < min {
@@ -346,6 +365,7 @@ struct Binding {
     table: Option<String>,
     name: String,
     slot: usize,
+    constant_null: bool,
     // USING keeps the qualified slot, but redirects or hides the bare name and *.
     visible: Option<usize>,
 }
@@ -357,6 +377,7 @@ impl Binding {
             name,
             slot,
             visible: Some(slot),
+            constant_null: false,
         }
     }
 
@@ -400,6 +421,10 @@ impl Binding {
 
 #[derive(Clone)]
 enum Expr {
+    TypeOf(Box<Expr>),
+    // Skip evaluation but retain the bound operand for GROUP BY validation.
+    FoldedNull(Box<Expr>),
+    OctetLength(Box<Expr>),
     Random(Arc<random::Stream>),
     SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
@@ -471,6 +496,67 @@ enum Dependency {
 }
 
 impl Expr {
+    fn check_blob_ordering(&self, columns: &[Type]) -> Result<()> {
+        if self.ty(columns) == Type::Text && !matches!(self, Self::Literal(Value::Text(_))) {
+            return Err("BLOB ordering requires an explicit VARCHAR cast to BLOB".into());
+        }
+        Ok(())
+    }
+
+    fn constant_null(&self, names: &[Binding], offset: usize) -> bool {
+        match self {
+            Self::Literal(Value::Null) => true,
+            Self::Cast(x, _) => x.constant_null(names, offset),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.constant_null(names, offset)),
+            Self::Slot(i) => names
+                .iter()
+                .any(|b| b.slot + offset == *i && b.constant_null),
+            _ => false,
+        }
+    }
+
+    fn cast_to_blob(&mut self) {
+        let text = std::mem::replace(self, Self::Literal(Value::Null));
+        *self = Self::Cast(Box::new(text), Type::Blob);
+    }
+
+    // A simple CASE shares its left operand, so request its cast per test.
+    fn bind_comparison(
+        &self,
+        op: &Token,
+        other: &mut Self,
+        columns: &[Type],
+        names: &[Binding],
+        offset: usize,
+    ) -> Result<bool> {
+        let ordering = matches!(op, Token::Lt | Token::LtEq | Token::Gt | Token::GtEq);
+        if !ordering && !matches!(op, Token::Eq | Token::Neq) {
+            return Ok(false);
+        }
+        match (self.ty(columns), other.ty(columns)) {
+            (Type::Blob, ty @ (Type::Text | Type::Blob)) => {
+                if ordering {
+                    other.check_blob_ordering(columns)?;
+                }
+                if self.constant_null(names, offset) {
+                    let bound = std::mem::replace(other, Self::Literal(Value::Null));
+                    *other = Self::FoldedNull(Box::new(bound));
+                } else if ty == Type::Text {
+                    other.cast_to_blob();
+                }
+            }
+            (Type::Text, Type::Blob) => {
+                if ordering {
+                    self.check_blob_ordering(columns)?;
+                }
+                // DuckDB folds a literal on the left before a NULL on the right.
+                return Ok(self.literal_expression() || !other.constant_null(names, offset));
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
             Value::TinyInt(i8::MIN) => Some(Type::SmallInt),
@@ -483,6 +569,7 @@ impl Expr {
 
     fn depends_only_on(&self, slot: Dependency) -> bool {
         self.all_nodes(&|node| match node {
+            Self::FoldedNull(x) => x.depends_only_on(slot),
             Self::Slot(i) => slot == Dependency::Group(Some(*i)),
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => matches!(slot, Dependency::Group(_)),
@@ -514,7 +601,8 @@ impl Expr {
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
-            Self::SetSeed(_, seed) => seed.all_nodes(check),
+            Self::TypeOf(_) | Self::FoldedNull(_) => true,
+            Self::OctetLength(x) | Self::SetSeed(_, x) => x.all_nodes(check),
             Self::Floor(x)
             | Self::Not(x)
             | Self::IsNull(x, _)
@@ -564,6 +652,17 @@ impl Expr {
             *self = Self::Binary(l, op, r);
         }
         match self {
+            Self::TypeOf(x) => {
+                // Type-only references must not schedule QUALIFY alias evaluation.
+                x.bind_scope(names, &mut aliases.to_vec(), offset, input_width, columns)?;
+                *self = Self::Literal(Value::Text(x.ty(columns).sql_name()?));
+            }
+            Self::OctetLength(x) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                if x.ty(columns) != Type::Blob {
+                    return Err("octet_length expects a BLOB".into());
+                }
+            }
             Self::SetSeed(_, seed) => {
                 seed.bind_scope(names, aliases, offset, input_width, columns)?;
                 let ty = seed.ty(columns);
@@ -584,6 +683,8 @@ impl Expr {
             Self::Case(case) => case.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
+                names,
+                offset,
             )?,
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
@@ -663,10 +764,26 @@ impl Expr {
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
+                if args.iter().any(|x| x.ty(columns) == Type::Blob) {
+                    // BETWEEN resolves the input and lower bound before the upper bound.
+                    if args[0].ty(columns).common(args[1].ty(columns)) == Type::Text {
+                        return Err("incompatible BETWEEN types".into());
+                    }
+                    let null_input = args[0].constant_null(names, offset);
+                    for x in args.iter_mut() {
+                        x.check_blob_ordering(columns)?;
+                        if !null_input && x.ty(columns) == Type::Text {
+                            x.cast_to_blob();
+                        }
+                    }
+                }
             }
             Self::Binary(l, op, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
+                if l.bind_comparison(op, r, columns, names, offset)? {
+                    l.cast_to_blob();
+                }
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
@@ -705,12 +822,15 @@ impl Expr {
         match self {
             Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
+            Self::FoldedNull(x) => x.ty(columns),
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
+            Self::OctetLength(_) => Type::BigInt,
+            Self::Concat(_) | Self::TypeOf(_) => Type::Text,
             Self::Random(_) => Type::Double,
             Self::SetSeed(..) => Type::Null,
             Self::Scalar(cell) => {
@@ -721,7 +841,6 @@ impl Expr {
                     .0
             }
             Self::In(_) | Self::Like(..) => Type::Bool,
-            Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
@@ -734,6 +853,13 @@ impl Expr {
     }
     fn binary_type(left: Type, op: &Token, right: Type) -> Type {
         match op {
+            Token::StringConcat => match (left, right) {
+                (Type::Blob, Type::Blob) => Type::Blob,
+                (Type::Null, _) | (_, Type::Null) => Type::Null,
+                (Type::MixedWithBlob, Type::MixedWithBlob | Type::Blob)
+                | (Type::Blob, Type::MixedWithBlob) => Type::MixedWithBlob,
+                _ => Type::Text,
+            },
             Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
                 Type::Bool
             }
@@ -745,7 +871,7 @@ impl Expr {
                 _ if *op == Token::Div => Type::Double,
                 (a, b) if a.integer() && b.integer() => a.common(b),
                 (Type::Null, t) | (t, Type::Null) => t,
-                (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
+                (a, b) if a.is_mixed() || b.is_mixed() => Type::Mixed,
                 _ => Type::Double,
             },
         }
@@ -845,6 +971,15 @@ impl Expr {
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::TypeOf(_) => Err("expression requires binding".into()),
+            Self::FoldedNull(_) => Ok(Value::Null),
+            Self::OctetLength(x) => match x.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Blob(bytes) => Ok(Value::BigInt(
+                    bytes.len().try_into().map_err(|_| "integer overflow")?,
+                )),
+                _ => Err("octet_length expects a BLOB".into()),
+            },
             Self::Concat(args) => {
                 use std::fmt::Write;
                 let mut text = String::with_capacity(24);
