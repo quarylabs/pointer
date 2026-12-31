@@ -622,3 +622,23 @@ fn volatile_variable_name_does_not_cancel_earlier_commit() {
     scalar(&mut peer, "select count(*) from t", 1);
     scalar(&mut peer, "select nextval('s')", 1);
 }
+
+#[test]
+fn grouped_exists_binds_order_before_compact_offset() {
+    let mut s = Session::default();
+    s.execute(
+        "create sequence s; create table src as select i from range(5) t(i);
+         create table dst(i bigint, v varchar);
+         insert into dst select i, concat('x',i) from src",
+    )
+    .unwrap();
+    let query = "select exists((select * from dst limit 2 offset setval('s',10)) order by";
+    assert!(
+        s.execute_one(&format!("{query} missing)"))
+            .unwrap_err()
+            .contains("ORDER BY")
+    );
+    scalar(&mut s, "select nextval('s')", 1);
+    s.execute_one(&format!("{query} i)")).unwrap();
+    scalar(&mut s, "select currval('s')", 10);
+}

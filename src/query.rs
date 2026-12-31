@@ -192,6 +192,7 @@ pub(super) enum Statement {
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
+#[derive(Clone)]
 enum Destination<'a> {
     Read,
     Insert(&'a [&'a Expr]),
@@ -2112,11 +2113,7 @@ impl Catalog {
         {
             let mut scope = self.clone();
             scope.schema_only = true;
-            scope.query_for_destination(
-                q.clone(),
-                defaults.map_or(Destination::Read, Destination::Insert),
-                None,
-            )?;
+            scope.query_for_destination(q.clone(), destination.clone(), None)?;
         }
         // Only a foldable zero can discard the input plan. Runtime counts
         // apply to the rows produced by it, even when they turn out to be zero.
