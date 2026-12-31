@@ -2,6 +2,7 @@ use super::{Expr, Parser, Result, SortKey, Token, Value};
 use crate::Row;
 use std::cmp::Ordering;
 
+#[derive(Clone)]
 pub(crate) struct Qualify {
     predicate: Expr,
     pub(super) windows: Vec<Window>,
@@ -154,12 +155,14 @@ impl Qualify {
     }
 }
 
+#[derive(Clone)]
 enum Function {
     RowNumber,
     Rank,
     DenseRank,
 }
 
+#[derive(Clone)]
 pub(crate) struct Window {
     function: Function,
     pub(super) keys: Vec<SortKey<Expr>>,
