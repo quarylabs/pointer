@@ -117,7 +117,12 @@ Each SELECT can group by one input column or scalar expression after filtering.
 A bare GROUP BY name resolves to an input column first, then to the last
 matching SELECT alias. Use an alias to project a computed key; grouping by
 an expression does not match repeated expressions in the SELECT list.
-GROUP BY positions and HAVING are unsupported. COUNT(*), COUNT(),
+Grouped HAVING filters finalized groups before DISTINCT, ordering and limits.
+A grouped input column takes precedence over a SELECT alias. Predicates can
+also use aggregates absent from the output. False and NULL discard the group.
+GROUP BY positions and ungrouped HAVING are unsupported.
+
+COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
 project alongside expressions of the group key. Constants can accompany
 aggregates with or without GROUP BY.
