@@ -574,10 +574,10 @@ impl Expr {
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
             Self::Regex(call) => {
-                call.bind_pattern()?;
                 for arg in &mut call.args {
                     arg.bind_with(resolve, columns)?;
                 }
+                call.bind_pattern()?;
             }
             Self::Column(qualifier, name) => {
                 *self = Self::Slot(resolve(qualifier, name)?);
