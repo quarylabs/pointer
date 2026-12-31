@@ -4,13 +4,17 @@ use super::{
 };
 use crate::query::{Item, Relation, Term, check_union_size};
 use crate::{Binding, Row};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 pub(crate) struct Plan {
     name: Binding,
     aggregate: Aggregate,
     arms: Vec<Arm>,
     limit: usize,
+    unused: bool,
 }
 
 #[derive(Clone)]
@@ -26,6 +30,7 @@ struct Arm {
 pub(super) struct Bound {
     arms: Vec<Arm>,
     ty: Type,
+    remaining: Option<Arc<AtomicUsize>>,
 }
 
 pub(super) fn supported(query: &Query) -> bool {
@@ -135,6 +140,7 @@ impl Plan {
             aggregate,
             arms,
             limit,
+            unused,
         };
         if let Ok(local) = plan.bind(&[], &[], 0) {
             return Prepared::scalar(
@@ -163,39 +169,52 @@ impl Plan {
         for arm in &mut arms {
             let (scope, columns) = combined_scope(&arm.names, &arm.columns, outer, types, offset);
             for expr in arm.filter.iter_mut().chain([&mut arm.projection]) {
-                expr.bind(&scope, &columns)?;
+                expr.bind_scope(&scope, &mut [], 0, columns.len(), &columns)?;
             }
             ty = super::union_type(ty, arm.projection.ty(&columns));
         }
         if ty == Type::Mixed {
             return Err("incompatible IN input types".into());
         }
-        let mut aggregate = self.aggregate.clone();
-        aggregate
-            .arg
-            .bind(std::slice::from_ref(&self.name), &[ty])?;
-        let result = aggregate.bind_type(aggregate.arg.ty(&[ty]))?;
-        Ok(Probe {
+        if self.limit != 0 {
+            for arm in &arms {
+                for expr in arm.filter.iter().chain([&arm.projection]) {
+                    expr.initialize_random();
+                }
+            }
+        }
+        let remaining =
+            (!outer.is_empty()).then(|| Arc::new(AtomicUsize::new(crate::query::MAX_PRODUCT_ROWS)));
+        Probe {
             rows: Arc::default(),
+            remaining: None,
             width: 1,
             filter: None,
             projection: vec![],
             limit: self.limit,
-            scalar_type: Some(result),
-            aggregate: Some(Box::new(aggregate)),
-            union: Some(Bound { arms, ty }),
-        })
+            skip_projection: self.unused,
+            scalar_type: Some(Type::Null),
+            aggregate: Some(Box::new(self.aggregate.clone())),
+            union: Some(Bound {
+                arms,
+                ty,
+                remaining,
+            }),
+        }
+        .bound(std::slice::from_ref(&self.name), &[ty])
     }
 }
 
 impl Bound {
-    pub(super) fn slots_match(&self, allowed: &dyn Fn(usize) -> bool) -> bool {
+    pub(super) fn slots_match(&self, check: crate::SlotCheck<'_>) -> bool {
         self.arms.iter().all(|arm| {
             let width = arm.columns.len();
-            arm.filter
-                .iter()
-                .chain([&arm.projection])
-                .all(|e| e.slots_match(Some(&|i| i < width || allowed(i - width))))
+            arm.filter.iter().chain([&arm.projection]).all(|e| {
+                e.slots_match(Some(crate::SlotCheck {
+                    accept: &|i| i < width || (check.accept)(i - width),
+                    usage: check.usage,
+                }))
+            })
         })
     }
 
@@ -221,6 +240,13 @@ impl Bound {
         let mut count = 0;
         let mut joined = vec![];
         for arm in &self.arms {
+            if let Some(remaining) = &self.remaining {
+                remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        n.checked_sub(arm.rows.len())
+                    })
+                    .map_err(|_| "cross product limit")?;
+            }
             for local in arm.rows.iter() {
                 joined.clear();
                 joined.extend_from_slice(local);

@@ -3,6 +3,7 @@ use conditional::Case;
 mod like;
 mod prepared;
 mod query;
+mod random;
 mod regexp;
 mod threads;
 mod transaction;
@@ -32,6 +33,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    random: random::Connection,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
@@ -50,6 +52,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    random: random::Connection,
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
@@ -147,6 +150,9 @@ impl Parser {
             // Resolve names before rows exist, never against QUALIFY window slots.
             let windows = self.qualify_windows.take();
             let name = self.expr(0, depth + 1)?;
+            if name.is_volatile() {
+                return Err("getvariable requires a constant VARCHAR name".into());
+            }
             self.qualify_windows = windows;
             self.expect(Token::RParen)?;
             self.lookup(name, false)
@@ -161,6 +167,13 @@ impl Parser {
             threads::check_name(&name)?;
             self.expect(Token::RParen)?;
             Expr::Threads(self.current_threads.get_or_insert_default().clone())
+        } else if self.function("random") {
+            self.expect(Token::RParen)?;
+            Expr::Random(Arc::new(random::Stream::new(self.random.clone())))
+        } else if self.function("setseed") {
+            let seed = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::SetSeed(self.random.clone(), Box::new(seed))
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -316,6 +329,8 @@ impl Binding {
 
 #[derive(Clone)]
 enum Expr {
+    Random(Arc<random::Stream>),
+    SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
@@ -343,41 +358,121 @@ enum Expr {
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
 }
+// A lone integer literal can still adopt a narrow type. Two literals
+// together resolve to their ordinary integer type.
+#[derive(Clone, Copy)]
+enum InferredType {
+    Typed(Type),
+    Literal(i32),
+}
+
+impl InferredType {
+    fn of(expr: &Expr, columns: &[Type]) -> Self {
+        match expr {
+            Expr::Literal(Value::Int(n)) => Self::Literal(*n),
+            _ => Self::Typed(expr.ty(columns)),
+        }
+    }
+
+    fn combine(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Literal(n), Self::Typed(t)) | (Self::Typed(t), Self::Literal(n))
+                if matches!(t, Type::TinyInt | Type::SmallInt) && Value::Int(n).cast(t).is_ok() =>
+            {
+                Self::Typed(t)
+            }
+            _ => Self::Typed(self.resolve().common(next.resolve())),
+        }
+    }
+
+    fn resolve(self) -> Type {
+        match self {
+            Self::Typed(t) => t,
+            Self::Literal(_) => Type::Int,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SlotCheck<'a> {
+    accept: &'a dyn Fn(usize) -> bool,
+    usage: SlotUsage,
+}
+
+#[derive(Clone, Copy)]
+enum SlotUsage {
+    Bound,
+    Predicate,
+    LiteralPredicate,
+}
+
 impl Expr {
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
+            Value::TinyInt(i8::MIN) => Some(Type::SmallInt),
+            Value::SmallInt(i16::MIN) => Some(Type::Int),
             Value::Int(i32::MIN) => Some(Type::BigInt),
             Value::BigInt(i64::MIN) => Some(Type::HugeInt),
             _ => None,
         }
     }
 
-    fn slots_match(&self, allowed: Option<&dyn Fn(usize) -> bool>) -> bool {
-        match self {
-            Self::Case(case) => case.slots_match(allowed),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.slots_match(allowed)),
-            Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().all(|arg| arg.slots_match(allowed))
-            }
-            Self::Regex(call) => call.args.iter().all(|arg| arg.slots_match(allowed)),
-            Self::Slot(i) => allowed.is_some_and(|accept| accept(*i)),
+    fn slots_match(&self, allowed: Option<SlotCheck<'_>>) -> bool {
+        self.all_nodes(&|node| match node {
+            Self::Slot(i) => allowed.is_some_and(|check| (check.accept)(*i)),
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => allowed.is_some(),
+            Self::Probe(p) => allowed.is_some_and(|check| p.slots_match(check)),
+            Self::Subquery(_) => false,
+            Self::Column(..) => false,
+            _ => true,
+        })
+    }
+
+    fn is_volatile(&self) -> bool {
+        !self.all_nodes(&|node| !matches!(node, Self::Random(_) | Self::SetSeed(..)))
+    }
+
+    fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        if !check(self) {
+            return false;
+        }
+        match self {
+            Self::Case(case) => case.all_nodes(check),
+            Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
+            Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
+            Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::Column(..) | Self::Subquery(_) => false,
-            Self::Probe(p) => allowed.is_some_and(|accept| p.slots_match(accept)),
+            Self::Column(..)
+            | Self::Slot(_)
+            | Self::Random(_)
+            | Self::Scalar(_)
+            | Self::Probe(_)
+            | Self::Subquery(_) => true,
+            Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.slots_match(allowed)
+                x.all_nodes(check)
             }
-            Self::In(p) => p.slots_match(allowed),
-            Self::Between(args) => args.iter().all(|x| x.slots_match(allowed)),
+            Self::In(p) => p.all_nodes(check),
+            Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.slots_match(allowed) && r.slots_match(allowed)
+                l.all_nodes(check) && r.all_nodes(check)
             }
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0, columns.len(), columns)
+        self.bind_scope(names, &mut [], 0, columns.len(), columns)?;
+        self.initialize_random();
+        Ok(())
+    }
+
+    fn initialize_random(&self) {
+        self.all_nodes(&|node| {
+            if let Self::Random(stream) = node {
+                stream.initialize();
+            }
+            true
+        });
     }
     fn bind_scope(
         &mut self,
@@ -389,10 +484,61 @@ impl Expr {
     ) -> Result<()> {
         match self {
             Self::Subquery(cell) => {
-                *self = cell
-                    .get()
-                    .ok_or("unresolved subquery")?
-                    .bind(names, columns, offset)?;
+                let prepared = cell.get().ok_or("unresolved subquery")?;
+                if aliases.is_empty() {
+                    *self = prepared.bind(names, columns, offset)?;
+                    return Ok(());
+                }
+                let mut scope = names.to_vec();
+                for alias in aliases.iter() {
+                    let mut binding = Binding::new(
+                        Some("alias".into()),
+                        alias.name.clone(),
+                        input_width + alias.slot,
+                    );
+                    if names
+                        .iter()
+                        .any(|n| n.visible.is_some() && n.name == alias.name)
+                    {
+                        binding.visible = None;
+                    }
+                    scope.push(binding);
+                }
+                *self = prepared.bind(&scope, columns, offset)?;
+                for alias in aliases {
+                    let slot = offset + input_width + alias.slot;
+                    let usage = if alias.window || alias.volatile {
+                        SlotUsage::Bound
+                    } else if alias.literal {
+                        SlotUsage::LiteralPredicate
+                    } else {
+                        SlotUsage::Predicate
+                    };
+                    if !self.slots_match(Some(SlotCheck {
+                        accept: &|i| i != slot,
+                        usage,
+                    })) {
+                        if alias.volatile {
+                            return Err(format!("alias {} has side effects", alias.name));
+                        }
+                        if alias.window {
+                            return Err(
+                                "correlated columns in window functions not supported".into()
+                            );
+                        }
+                        alias.used = true;
+                    }
+                }
+            }
+            Self::SetSeed(_, seed) => {
+                seed.bind_scope(names, aliases, offset, input_width, columns)?;
+                let ty = seed.ty(columns);
+                if !(ty.integer()
+                    || matches!(ty, Type::Null | Type::Double | Type::Float)
+                    || matches!(**seed, Self::Literal(Value::Text(_))))
+                {
+                    return Err("setseed expects a DOUBLE".into());
+                }
             }
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
@@ -425,6 +571,9 @@ impl Expr {
                     if matches.next().is_some() {
                         return Err(format!("ambiguous alias {name}"));
                     }
+                    if alias.volatile {
+                        return Err(format!("alias {name} has side effects"));
+                    }
                     alias.used = true;
                     input_width + alias.slot
                 } else {
@@ -441,13 +590,26 @@ impl Expr {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Only a constant minimum can change the result width at bind time.
                 if x.slots_match(None)
+                    && !x.is_volatile()
                     && let Ok(value) = x.eval(&[])
                     && let Some(wider) = Self::widened_negation(&value)
                 {
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::Cast(x, ty) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                // Keep explicit INT casts distinct from untyped integer literals.
+                if ty.integer()
+                    && *ty != Type::Int
+                    && let Self::Literal(v) = x.as_ref()
+                    && v.ty().integer()
+                    && let Ok(value) = v.clone().cast(*ty)
+                {
+                    *self = Self::Literal(value);
+                }
+            }
+            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Between(args) => {
@@ -455,13 +617,33 @@ impl Expr {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
-            Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+            Self::Binary(l, op, r) => {
+                l.bind_scope(names, aliases, offset, input_width, columns)?;
+                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                // A fitting integer literal takes the other operand's narrow width.
+                if matches!(
+                    op,
+                    Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
+                ) {
+                    l.bind_integer_literal(r, columns);
+                    r.bind_integer_literal(l, columns);
+                }
+            }
+            Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
             }
             _ => {}
         }
         Ok(())
+    }
+    fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
+        if let Self::Literal(Value::Int(n)) = self
+            && let ty @ (Type::TinyInt | Type::SmallInt) = other.ty(columns)
+            && let Ok(value) = Value::Int(*n).cast(ty)
+        {
+            *self = Self::Literal(value);
+        }
     }
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
@@ -473,6 +655,8 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
+            Self::Random(_) => Type::Double,
+            Self::SetSeed(..) => Type::Null,
             Self::Scalar(cell) => cell.0,
             Self::Probe(p) => p.ty(),
             Self::Subquery(_) | Self::In(_) | Self::Like(..) => Type::Bool,
@@ -654,13 +838,27 @@ impl Expr {
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::Random(stream) => Ok(stream.draw()),
+            Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
-            Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
+            Self::Binary(l, op, r) => {
+                let left = match l.as_ref() {
+                    Self::Literal(v) => v,
+                    Self::Slot(i) => &row[*i],
+                    _ => &l.eval(row)?,
+                };
+                let right = match r.as_ref() {
+                    Self::Literal(v) => v,
+                    Self::Slot(i) => &row[*i],
+                    _ => &r.eval(row)?,
+                };
+                left.binary(op, right)
+            }
             Self::Between(args) => {
                 let [input, lower, upper] = args.as_ref();
                 let value = input.eval(row)?;
-                let ge = value.clone().binary(&Token::GtEq, lower.eval(row)?)?;
-                let le = value.binary(&Token::LtEq, upper.eval(row)?)?;
+                let ge = value.binary(&Token::GtEq, &lower.eval(row)?)?;
+                let le = value.binary(&Token::LtEq, &upper.eval(row)?)?;
                 and(ge, le)
             }
             Self::Not(x) => match x.eval(row)? {
@@ -710,12 +908,13 @@ impl Session {
         }
         self.run(statements.remove(0))
     }
-    fn parse(sql: &str) -> Result<Vec<Command>> {
+    fn parse(&self, sql: &str) -> Result<Vec<Command>> {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
             .tokenize()
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
+            random: self.random.clone(),
             tokens: tokens.into_iter(),
             ..Default::default()
         };

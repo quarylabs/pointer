@@ -29,9 +29,7 @@ pub(crate) enum Reduction {
         counts: Vec<usize>,
         integer: bool,
     },
-    First(usize),
-    Last,
-    AnyValue,
+    Positional(Box<Position>),
     BoolAnd,
     BoolOr,
     StringAgg {
@@ -55,7 +53,101 @@ impl Aggregate {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Endpoint {
+    First,
+    Last,
+    AnyValue,
+}
+
+#[derive(Clone)]
+pub(crate) struct Position {
+    endpoint: Endpoint,
+    pub(super) keys: Vec<super::SortKey<(Expr, Type)>>,
+    pub(super) filter: Option<Expr>,
+    best: Vec<Option<Vec<Value>>>,
+}
+
+impl Position {
+    fn update(
+        &mut self,
+        state: &mut Value,
+        value: Value,
+        row: &[Value],
+        group: usize,
+    ) -> Result<()> {
+        let candidate = self
+            .keys
+            .iter()
+            .map(|key| key.column.0.eval(row)?.cast(key.column.1))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(filter) = &self.filter
+            && !filter.matches_filter(row, true)?
+        {
+            return Ok(());
+        }
+        if self.endpoint == Endpoint::AnyValue && value == Value::Null {
+            return Ok(());
+        }
+        if group >= self.best.len() {
+            self.best.resize_with(group + 1, || None);
+        }
+        let last = self.endpoint == Endpoint::Last;
+        if let Some(best) = &self.best[group] {
+            // Ordered endpoints keep the first tie, like arg_min_null/arg_max_null.
+            let order = self
+                .keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| key.compare_as(&candidate[i], &best[i], key.column.1))
+                .find(|order| !order.is_eq());
+            let better = match order {
+                Some(order) => order.is_gt() == last,
+                None => last && self.keys.is_empty(),
+            };
+            if !better {
+                return Ok(());
+            }
+        }
+        self.best[group] = Some(candidate);
+        *state = value;
+        Ok(())
+    }
+}
+
 impl Parser {
+    fn positional(&mut self, endpoint: Endpoint) -> Result<Option<Aggregate>> {
+        let arg = self.expr(0, 0)?;
+        let mut keys = vec![];
+        if self.keyword("order") {
+            self.require("by")?;
+            loop {
+                let expr = self.expr(0, 0)?;
+                keys.push(self.sort_key((expr, Type::Null))?);
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(Token::RParen)?;
+        let filter = if self.function("filter") {
+            self.keyword("where");
+            let predicate = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            Some(predicate)
+        } else {
+            None
+        };
+        Ok(Some(Aggregate::reduction(
+            arg,
+            Reduction::Positional(Box::new(Position {
+                endpoint,
+                keys,
+                filter,
+                best: vec![],
+            })),
+        )))
+    }
     pub(super) fn reduction(&mut self) -> Result<Option<Aggregate>> {
         let kind = if self.function("avg") || self.function("mean") {
             Reduction::Avg {
@@ -63,11 +155,11 @@ impl Parser {
                 integer: false,
             }
         } else if self.function("first") || self.function("arbitrary") {
-            Reduction::First(0)
+            return self.positional(Endpoint::First);
         } else if self.function("last") {
-            Reduction::Last
+            return self.positional(Endpoint::Last);
         } else if self.function("any_value") {
-            Reduction::AnyValue
+            return self.positional(Endpoint::AnyValue);
         } else if self.function("bool_and") {
             Reduction::BoolAnd
         } else if self.function("bool_or") {
@@ -148,14 +240,7 @@ impl Reduction {
         group: usize,
     ) -> Result<()> {
         match self {
-            Self::First(seen) => {
-                // Group indexes are allocated in encounter order. A first NULL is final.
-                if group == *seen {
-                    *seen += 1;
-                    *state = value;
-                }
-            }
-            Self::Last => *state = value,
+            Self::Positional(position) => position.update(state, value, row, group)?,
             Self::ArgExtreme { key, max, best } => {
                 let candidate = key.eval(row)?;
                 if best.len() == group {
@@ -176,11 +261,6 @@ impl Reduction {
                 }
             }
             _ if value == Value::Null => (),
-            Self::AnyValue => {
-                if *state == Value::Null {
-                    *state = value;
-                }
-            }
             Self::Avg { counts, integer } => {
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);
@@ -194,7 +274,7 @@ impl Reduction {
                 *state = if *state == Value::Null {
                     n
                 } else {
-                    state.clone().binary(&Token::Plus, n)?
+                    state.binary(&Token::Plus, &n)?
                 };
             }
             Self::BoolAnd | Self::BoolOr => {
