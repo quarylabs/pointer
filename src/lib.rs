@@ -1,5 +1,6 @@
 mod conditional;
 use conditional::Case;
+mod identifier_case;
 mod like;
 mod prepared;
 mod query;
@@ -33,6 +34,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    identifier_case: identifier_case::Settings,
     global_integer_division: Arc<Mutex<variables::DivisionMode>>,
     integer_division: Option<variables::DivisionMode>,
     random: random::Connection,
@@ -193,7 +195,9 @@ impl Parser {
                 return Err("expected setting name".into());
             };
             self.expect(Token::RParen)?;
-            if name.eq_ignore_ascii_case("integer_division") {
+            if name.eq_ignore_ascii_case("preserve_identifier_case") {
+                self.case_lookup()
+            } else if name.eq_ignore_ascii_case("integer_division") {
                 Expr::Variable(self.lookups.division_slot())
             } else {
                 threads::check_name(&name)?;
@@ -957,26 +961,51 @@ impl Session {
             .tokenize()
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+        let mut results = vec![];
+        let mut reparse = false;
+        let mut tokens = tokens.into_iter();
+        while !tokens.as_slice().is_empty() {
+            if tokens.as_slice().first() == Some(&Token::SemiColon) {
+                tokens.next();
+                continue;
+            }
+            let len = tokens
+                .as_slice()
+                .iter()
+                .position(|t| *t == Token::SemiColon)
+                .map_or(tokens.len(), |i| i + 1);
+            let statement: Vec<_> = tokens.by_ref().take(len).collect();
+            // Validate the whole batch before execution. Only statements after
+            // a case change need their original tokens for a second parse.
+            if reparse {
+                self.parse_statement(statement.clone())?;
+                results.push(Command::Reparse(statement));
+            } else {
+                let command = self.parse_statement(statement)?;
+                reparse = matches!(
+                    command,
+                    Command::Sql(ref action, ..) if matches!(action.as_ref(), variables::Action::IdentifierCase { .. })
+                );
+                results.push(command);
+            }
+        }
+        Ok(results)
+    }
+
+    fn parse_statement(&self, mut tokens: Vec<Token>) -> Result<Command> {
+        self.identifier_case.current().fold(&mut tokens);
         let mut parser = Parser {
             random: self.random.clone(),
             tokens: tokens.into_iter(),
             ..Default::default()
         };
-        let mut results = vec![];
-        while parser.peek() != &Token::EOF {
-            if parser.eat(Token::SemiColon) {
-                continue;
-            }
-            parser.expanded_tokens = 0;
-            let stmt = parser.command()?;
-            if !parser.inputs.is_empty() {
-                return Err("subqueries require a query or mutation".into());
-            }
-            if parser.peek() != &Token::EOF {
-                parser.expect(Token::SemiColon)?
-            }
-            results.push(parser.bind_error.take().map_or(stmt, Command::BindError));
+        let command = parser.command()?;
+        if !parser.inputs.is_empty() {
+            return Err("subqueries require a query or mutation".into());
         }
-        Ok(results)
+        if parser.peek() != &Token::EOF {
+            parser.expect(Token::SemiColon)?;
+        }
+        Ok(parser.bind_error.take().map_or(command, Command::BindError))
     }
 }

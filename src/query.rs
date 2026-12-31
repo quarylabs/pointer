@@ -1135,7 +1135,11 @@ impl Parser {
             || self.at_keyword(0, "columns")
             || matches!(self.peek(),Token::Word(w) if w.quote_style.is_some() || w.keyword==sqlparser::keywords::Keyword::NoKeyword)
         {
-            Ok(Some(self.declared_name()?))
+            match self.tokens.next() {
+                Some(Token::SingleQuotedString(alias)) => Ok(Some(alias)),
+                Some(Token::Word(word)) => Ok(Some(word.value)),
+                _ => Err("expected identifier".into()),
+            }
         } else {
             Ok(None)
         }
@@ -1949,7 +1953,19 @@ impl Catalog {
                 q.name_mode = q.name_mode.max(NameMode::Declared);
                 return Ok(self.query(q)?.data);
             }
-            Statement::CreateAs(display_name, q, if_missing) => {
+            Statement::CreateAs(display_name, mut q, if_missing) => {
+                // A derived source has no catalog entry to restore its spelling from.
+                if let Some(Term::Select { sources, .. }) = q.terms.first()
+                    && sources.iter().any(|source| {
+                        matches!(source.first.relation, Relation::Derived(_))
+                            || source
+                                .joins
+                                .iter()
+                                .any(|(_, right, _)| matches!(right.relation, Relation::Derived(_)))
+                    })
+                {
+                    q.name_mode = q.name_mode.max(NameMode::Declared);
+                }
                 let mut result = Output {
                     names: vec!["Count".into()],
                     rows: vec![],
@@ -1966,13 +1982,19 @@ impl Catalog {
                     return Err(format!("table {name} already exists"));
                 }
                 let aliases = (q.name_mode == NameMode::Folded).then(|| q.declared_aliases(self));
+                let name_mode = q.name_mode;
                 let mut table = self.query(q)?;
-                if aliases.is_none() {
+                if name_mode == NameMode::Selector {
                     columns::unique_names(&mut table.data.names);
                 }
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
-                    if !seen.insert(col) {
+                    let key = if name_mode == NameMode::Declared {
+                        col.to_ascii_lowercase()
+                    } else {
+                        col.clone()
+                    };
+                    if !seen.insert(key) {
                         return Err(format!("duplicate column {col}"));
                     }
                 }

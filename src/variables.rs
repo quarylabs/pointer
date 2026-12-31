@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
+    IdentifierCase { global: bool, value: Option<Expr> },
     IntegerDivision(Scope, Option<Expr>),
     Reset(String),
     Set(String, Expr),
@@ -17,6 +18,7 @@ pub(super) enum Action {
 // start so nested calls and assignments see the previous statement's values.
 #[derive(Default)]
 pub(super) struct Lookups {
+    case: Option<super::prepared::Slot>,
     division: Option<super::prepared::Slot>,
     variables: Vec<Lookup>,
 }
@@ -80,6 +82,10 @@ struct Lookup {
 }
 
 impl Parser {
+    pub(super) fn case_lookup(&mut self) -> Expr {
+        Expr::Variable(self.lookups.case.get_or_insert_default().clone())
+    }
+
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
         let value = Arc::new(OnceLock::new());
         self.lookups.variables.push(Lookup {
@@ -143,7 +149,7 @@ impl Parser {
             if global {
                 return Err("global null order is not supported".into());
             }
-        } else if name != "integer_division" {
+        } else if name != "preserve_identifier_case" && name != "integer_division" {
             super::threads::check_name(&name)?;
             if session {
                 return Err("threads is a global setting".into());
@@ -153,6 +159,16 @@ impl Parser {
             self.expect(Token::Eq)?;
         }
         let default = reset || (!pragma && self.keyword("default"));
+        if name == "preserve_identifier_case" {
+            let value = if default {
+                None
+            } else if let Some(text) = self.setting_text() {
+                Some(Expr::Literal(Value::Text(text)))
+            } else {
+                Some(self.expr(0, 0)?)
+            };
+            return Ok(Action::IdentifierCase { global, value });
+        }
         if name == "integer_division" {
             let scope = if global {
                 Scope::Global
@@ -240,6 +256,9 @@ impl Session {
 
     pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
         lookups.bind_division(|| self.division_mode());
+        if let Some(slot) = lookups.case {
+            slot.get_or_init(|| (Type::Text, Value::Text(self.identifier_case.current().name)));
+        }
         for mut lookup in lookups.variables {
             let value = match lookup.name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
@@ -260,6 +279,12 @@ impl Session {
     pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::IdentifierCase { global, value } => {
+                self.identifier_case.set(
+                    global,
+                    value.map(|mut expr| expr.eval_constant()).transpose()?,
+                )?;
+            }
             Action::IntegerDivision(scope, mut value) => {
                 let mode = value
                     .as_mut()

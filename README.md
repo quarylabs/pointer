@@ -41,6 +41,14 @@ output columns. Computed keys are not output columns or ordinal targets.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
+`SET preserve_identifier_case = 'uppercase'` folds ASCII letters in unquoted
+names in subsequent SQL. Use `'lowercase'` or `'preserve_case'` (default) for
+the other modes. Legacy false and true select lowercase and preserve_case.
+Quoted names, string literals and previously declared names keep their spelling;
+lookup stays case-insensitive. PREPARE retains the original identifier spelling
+after folding. Unqualified SET is session-local; RESET reveals the GLOBAL
+setting. Read the mode with `current_setting('preserve_identifier_case')`.
+
 WITH definitions are local to their query and can reference earlier definitions.
 They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
 … WITH. Only referenced definitions run; both MATERIALIZED and NOT MATERIALIZED

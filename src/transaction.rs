@@ -3,6 +3,7 @@ use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    Reparse(Vec<super::Token>),
     BindDivision(Vec<super::Token>),
     BindError(&'static str),
     Prepared(super::prepared::Action),
@@ -107,6 +108,7 @@ impl Session {
     pub fn connect(&self) -> Self {
         Self {
             committed: self.committed.clone(),
+            identifier_case: self.identifier_case.connect(),
             global_integer_division: self.global_integer_division.clone(),
             integer_division: None,
             temporary_owner: false,
@@ -130,6 +132,10 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::Reparse(tokens) => {
+                let command = self.parse_statement(tokens).inspect_err(|_| self.abort())?;
+                return self.run(command);
+            }
             Command::BindDivision(tokens) => {
                 let mode = self.division_mode();
                 let mut parser = Parser {
