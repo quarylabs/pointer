@@ -131,3 +131,12 @@ fn query_source_normalizes_positional_slots() {
         [vec![Value::Int(42), Value::Int(42)]]
     );
 }
+
+#[test]
+fn formatter_propagates_volatile_inputs() {
+    let mut session = Session::default();
+    let err = session
+        .execute_one("select duckdb_format_sql(concat('select ', random())) as x, row_number() over () from range(1) qualify x is not null")
+        .unwrap_err();
+    assert!(err.contains("side effects"), "{err}");
+}

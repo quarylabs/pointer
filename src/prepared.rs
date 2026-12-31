@@ -36,15 +36,19 @@ impl Parameters {
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self) -> Result<(Command, Parameters)> {
+    fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
+            random,
             tokens: self.0.clone().into_iter(),
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
         let command = parser.sql_command()?;
         parser.expect(Token::EOF)?;
-        Ok((command, parser.parameters.unwrap()))
+        Ok((
+            parser.bind_error.map_or(command, Command::BindError),
+            parser.parameters.unwrap(),
+        ))
     }
 }
 
@@ -122,7 +126,9 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            template.instantiate()?;
+            if let (Command::BindError(message), _) = template.instantiate(self.random.clone())? {
+                self.bind_error = Some(message);
+            }
             return Ok(Some(Action::Prepare(name, template)));
         }
         if self.keyword("deallocate") {
@@ -173,7 +179,7 @@ impl Session {
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate()?;
+                let (command, mut params) = template.instantiate(self.random.clone())?;
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
