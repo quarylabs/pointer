@@ -1,6 +1,14 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn repeat_row_function_is_independent_of_same_named_cte() {
+    let result = Session::default()
+        .execute_one("WITH repeat_row AS (SELECT * FROM repeat_row(7, num_rows=2)) FROM repeat_row")
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(7)], vec![Int(7)]]);
+}
+
+#[test]
 fn bounds_repeated_payloads_before_limit() {
     let sql = format!(
         "FROM repeat_row('{}', num_rows=1000000) LIMIT 1",
