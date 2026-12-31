@@ -91,7 +91,9 @@ impl Parser {
 fn independent_output(expr: &Expr) -> bool {
     match expr {
         Expr::Scalar(_) => true,
-        Expr::Cast(x, _) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
+        Expr::Cast(x, _) | Expr::TryCast(x, _) | Expr::Neg(x) | Expr::Abs(x) => {
+            independent_output(x)
+        }
         Expr::Binary(l, _, r) => independent_output(l) && independent_output(r),
         _ => expr.depends_only_on(crate::Dependency::Constant),
     }

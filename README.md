@@ -21,7 +21,11 @@ The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
-VARCHAR, BLOB (BYTEA), BOOLEAN and NULL; inserts cast all rows before appending.
+VARCHAR, BLOB (BYTEA), UUID, BOOLEAN and NULL; inserts cast all rows before appending.
+UUID literals and casts accept 32 hexadecimal digits with optional hyphens and
+surrounding braces. UUIDs sort by their unsigned 128-bit value and round-trip
+through canonical lowercase VARCHAR or exactly 16 big-endian BLOB bytes.
+TRY_CAST returns NULL on conversion failure, not on errors evaluating its input.
 BLOB literals and casts accept ASCII with `\xHH` byte escapes. Casting back to
 VARCHAR escapes nonprintable bytes, quotes and backslashes. OCTET_LENGTH counts
 bytes (BIGINT). `||` preserves two BLOB inputs and propagates NULL;

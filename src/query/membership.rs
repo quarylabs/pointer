@@ -48,7 +48,7 @@ impl ProjectionScope<'_> {
         use super::{Item, Term};
         match expr {
             Expr::Literal(v) => Some(v.ty()),
-            Expr::Cast(_, ty) => Some(*ty),
+            Expr::Cast(_, ty) | Expr::TryCast(_, ty) => Some(*ty),
             Expr::Neg(x) if x.literal_expression() => {
                 // Evaluation before binding still uses INT for fitting literals.
                 let ty = self.projection_type(x)?;
@@ -124,7 +124,7 @@ impl Fallback {
                 let ty = scope.projection_type(expr).unwrap_or_else(|| expr.ty(&[]));
                 self.ty.common(ty) == self.ty
             }
-            Expr::Cast(_, ty) => self.ty.common(*ty) == self.ty,
+            Expr::Cast(_, ty) | Expr::TryCast(_, ty) => self.ty.common(*ty) == self.ty,
             Expr::Abs(x) | Expr::Neg(x) => self.fits(x, scope),
             Expr::Binary(l, Token::Plus | Token::Minus | Token::Mul, r) if self.ty.integer() => {
                 self.fits(l, scope) && self.fits(r, scope)
@@ -492,7 +492,7 @@ pub(super) fn values_type(left: Type, expr: &Expr) -> Type {
     // A string literal can adopt an established type, but a leading string
     // establishes VARCHAR and an explicit VARCHAR never acts as a literal.
     if matches!(expr, Expr::Literal(Value::Text(_)))
-        && (left.integer() || matches!(left, Float | Double | Bool | Blob))
+        && (left.integer() || matches!(left, Float | Double | Bool | Blob | Uuid))
     {
         return left;
     }
@@ -646,7 +646,10 @@ impl Predicate {
             Candidates::Expressions(xs) => {
                 for x in xs {
                     bind(x)?;
-                    ty = comparison_with(ty, x.ty(columns), input_type)?;
+                    ty = match (ty, x.ty(columns)) {
+                        (Type::Blob, Type::Uuid) | (Type::Uuid, Type::Blob) => Type::Uuid,
+                        (left, right) => comparison_with(left, right, input_type)?,
+                    };
                 }
             }
         }

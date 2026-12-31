@@ -19,9 +19,12 @@ impl Expr {
     pub(super) fn literal_expression(&self) -> bool {
         match self {
             Self::Literal(_) => true,
-            Self::Cast(x, _) | Self::Abs(x) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
-                x.literal_expression()
-            }
+            Self::Cast(x, _)
+            | Self::TryCast(x, _)
+            | Self::Abs(x)
+            | Self::Neg(x)
+            | Self::Not(x)
+            | Self::IsNull(x, _) => x.literal_expression(),
             Self::Binary(l, _, r) | Self::NullIf(l, r) => {
                 l.literal_expression() && r.literal_expression()
             }

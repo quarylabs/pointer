@@ -225,12 +225,15 @@ impl Parser {
         } else if matches!(
             self.tokens.as_slice().get(1),
             Some(Token::SingleQuotedString(_))
-        ) && (self.keyword("blob") || self.keyword("bytea"))
+        ) && (self.at_keyword(0, "blob")
+            || self.at_keyword(0, "bytea")
+            || self.at_keyword(0, "uuid"))
         {
+            let ty = self.ty()?;
             let Some(Token::SingleQuotedString(s)) = self.tokens.next() else {
                 unreachable!()
             };
-            Expr::Cast(Box::new(Expr::Literal(Value::Text(s))), Type::Blob)
+            Expr::Cast(Box::new(Expr::Literal(Value::Text(s))), ty)
         } else if self.function("random") {
             self.expect(Token::RParen)?;
             Expr::Random(Arc::new(random::Stream::new(self.random.clone())))
@@ -242,7 +245,11 @@ impl Parser {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))
-        } else if self.keyword("cast") {
+        } else if (self.at_keyword(0, "cast") || self.at_keyword(0, "try_cast"))
+            && matches!(self.tokens.as_slice().get(1), Some(Token::LParen))
+        {
+            let tolerant = self.at_keyword(0, "try_cast");
+            self.tokens.next();
             self.expect(Token::LParen)?;
             let x = self.expr(0, depth + 1)?;
             if !self.keyword("as") {
@@ -250,7 +257,11 @@ impl Parser {
             }
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+            if tolerant {
+                Expr::TryCast(Box::new(x), ty)
+            } else {
+                Expr::Cast(Box::new(x), ty)
+            }
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -445,6 +456,7 @@ enum Expr {
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
+    TryCast(Box<Expr>, Type),
     Slash(Box<Expr>, prepared::Slot, Box<Expr>),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
@@ -496,28 +508,36 @@ enum Dependency {
 }
 
 impl Expr {
-    fn check_blob_ordering(&self, columns: &[Type]) -> Result<()> {
-        if self.ty(columns) == Type::Text && !matches!(self, Self::Literal(Value::Text(_))) {
-            return Err("BLOB ordering requires an explicit VARCHAR cast to BLOB".into());
+    fn cast_to(&mut self, ty: Type) {
+        let operand = std::mem::replace(self, Self::Literal(Value::Null));
+        *self = Self::Cast(Box::new(operand), ty);
+    }
+
+    fn check_ordering(&self, columns: &[Type], target: Type) -> Result<()> {
+        match self.ty(columns) {
+            Type::Text if !matches!(self, Self::Literal(Value::Text(_))) => {
+                let name = target.sql_name()?;
+                Err(format!(
+                    "{name} ordering requires an explicit VARCHAR cast to {name}"
+                ))
+            }
+            Type::Blob if target == Type::Uuid => {
+                Err("ordering UUID and BLOB requires an explicit cast".into())
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn constant_null(&self, names: &[Binding], offset: usize) -> bool {
         match self {
-            Self::Literal(Value::Null) => true,
-            Self::Cast(x, _) => x.constant_null(names, offset),
+            Self::Literal(Value::Null) | Self::FoldedNull(_) => true,
+            Self::Cast(x, _) | Self::TryCast(x, _) => x.constant_null(names, offset),
             Self::Coalesce(args, _) => args.iter().all(|x| x.constant_null(names, offset)),
             Self::Slot(i) => names
                 .iter()
                 .any(|b| b.slot + offset == *i && b.constant_null),
             _ => false,
         }
-    }
-
-    fn cast_to_blob(&mut self) {
-        let text = std::mem::replace(self, Self::Literal(Value::Null));
-        *self = Self::Cast(Box::new(text), Type::Blob);
     }
 
     // A simple CASE shares its left operand, so request its cast per test.
@@ -534,20 +554,22 @@ impl Expr {
             return Ok(false);
         }
         match (self.ty(columns), other.ty(columns)) {
+            (Type::Uuid, _) if ordering => other.check_ordering(columns, Type::Uuid)?,
+            (_, Type::Uuid) if ordering => self.check_ordering(columns, Type::Uuid)?,
             (Type::Blob, ty @ (Type::Text | Type::Blob)) => {
                 if ordering {
-                    other.check_blob_ordering(columns)?;
+                    other.check_ordering(columns, Type::Blob)?;
                 }
                 if self.constant_null(names, offset) {
                     let bound = std::mem::replace(other, Self::Literal(Value::Null));
                     *other = Self::FoldedNull(Box::new(bound));
                 } else if ty == Type::Text {
-                    other.cast_to_blob();
+                    other.cast_to(Type::Blob);
                 }
             }
             (Type::Text, Type::Blob) => {
                 if ordering {
-                    self.check_blob_ordering(columns)?;
+                    self.check_ordering(columns, Type::Blob)?;
                 }
                 // DuckDB folds a literal on the left before a NULL on the right.
                 return Ok(self.literal_expression() || !other.constant_null(names, offset));
@@ -576,6 +598,10 @@ impl Expr {
             Self::Column(..) => false,
             _ => true,
         })
+    }
+
+    fn is_foldable(&self) -> bool {
+        self.depends_only_on(Dependency::Constant) && !self.is_volatile()
     }
 
     fn references_alias(&self, alias: &str) -> bool {
@@ -608,7 +634,8 @@ impl Expr {
             | Self::IsNull(x, _)
             | Self::Neg(x)
             | Self::Abs(x)
-            | Self::Cast(x, _) => x.all_nodes(check),
+            | Self::Cast(x, _)
+            | Self::TryCast(x, _) => x.all_nodes(check),
             Self::In(p) => p.all_nodes(check),
             Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
             Self::Slash(l, _, r)
@@ -737,8 +764,7 @@ impl Expr {
             Self::Neg(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Only a constant minimum can change the result width at bind time.
-                if x.depends_only_on(Dependency::Constant)
-                    && !x.is_volatile()
+                if x.is_foldable()
                     && let Ok(value) = x.eval(&[])
                     && let Some(wider) = Self::widened_negation(&value)
                 {
@@ -757,23 +783,28 @@ impl Expr {
                     *self = Self::Literal(value);
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Floor(x) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?
-            }
+            Self::Not(x)
+            | Self::IsNull(x, _)
+            | Self::Abs(x)
+            | Self::Floor(x)
+            | Self::TryCast(x, _) => x.bind_scope(names, aliases, offset, input_width, columns)?,
             Self::Between(args) => {
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
-                if args.iter().any(|x| x.ty(columns) == Type::Blob) {
+                if let Some(target) = [Type::Uuid, Type::Blob]
+                    .into_iter()
+                    .find(|t| args.iter().any(|x| x.ty(columns) == *t))
+                {
                     // BETWEEN resolves the input and lower bound before the upper bound.
                     if args[0].ty(columns).common(args[1].ty(columns)) == Type::Text {
                         return Err("incompatible BETWEEN types".into());
                     }
                     let null_input = args[0].constant_null(names, offset);
                     for x in args.iter_mut() {
-                        x.check_blob_ordering(columns)?;
+                        x.check_ordering(columns, target)?;
                         if !null_input && x.ty(columns) == Type::Text {
-                            x.cast_to_blob();
+                            x.cast_to(target);
                         }
                     }
                 }
@@ -782,13 +813,45 @@ impl Expr {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
                 if l.bind_comparison(op, r, columns, names, offset)? {
-                    l.cast_to_blob();
+                    l.cast_to(Type::Blob);
                 }
-                // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
+                    op,
+                    Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq
+                ) {
+                    let equality = matches!(op, Token::Eq | Token::Neq);
+                    let types = (l.ty(columns), r.ty(columns));
+                    let null_uuid = (types.0 == Type::Uuid
+                        && (l.constant_null(names, offset)
+                            || (l.is_foldable() && matches!(l.eval(&[]), Ok(Value::Null)))))
+                        || (types.1 == Type::Uuid
+                            && !l.is_foldable()
+                            && (r.constant_null(names, offset)
+                                || (r.is_foldable() && matches!(r.eval(&[]), Ok(Value::Null)))));
+                    match types {
+                        // DuckDB folds constants left to right. A constant UUID can
+                        // become bytes unless a constant BLOB was visited first.
+                        (Type::Uuid, Type::Blob) if equality && l.is_foldable() => {
+                            l.cast_to(Type::Blob)
+                        }
+                        (Type::Blob, Type::Uuid)
+                            if equality && !l.is_foldable() && r.is_foldable() =>
+                        {
+                            r.cast_to(Type::Blob)
+                        }
+                        (Type::Uuid, Type::Text | Type::Blob) => r.cast_to(Type::Uuid),
+                        (Type::Text | Type::Blob, Type::Uuid) => l.cast_to(Type::Uuid),
+                        _ => {}
+                    }
+                    if null_uuid {
+                        let comparison = std::mem::replace(self, Self::Literal(Value::Null));
+                        *self = Self::FoldedNull(Box::new(comparison));
+                    }
+                } else if matches!(
                     op,
                     Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
                 ) {
+                    // A fitting integer literal takes the other operand's narrow width.
                     l.bind_integer_literal(r, columns);
                     r.bind_integer_literal(l, columns);
                 }
@@ -844,7 +907,7 @@ impl Expr {
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
-            Self::Cast(_, t) => *t,
+            Self::Cast(_, t) | Self::TryCast(_, t) => *t,
             Self::Regex(call) => call.ty(),
             Self::Floor(x) => x.ty(columns),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
@@ -1016,7 +1079,10 @@ impl Expr {
             Self::NullIf(x, y) => {
                 let value = x.eval(row)?;
                 let other = y.eval(row)?;
-                if value != Value::Null && other != Value::Null && value.compare(&other)?.is_eq() {
+                if value != Value::Null
+                    && other != Value::Null
+                    && value.compare_sql(&other)?.is_eq()
+                {
                     Ok(Value::Null)
                 } else {
                     Ok(value)
@@ -1050,6 +1116,7 @@ impl Expr {
             Self::Random(stream) => Ok(stream.draw()),
             Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::TryCast(x, t) => Ok(x.eval(row)?.cast(*t).unwrap_or(Value::Null)),
             Self::Slash(..) => Err("unbound division".into()),
             Self::Binary(l, op, r) => {
                 let left = match l.as_ref() {
