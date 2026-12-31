@@ -233,6 +233,10 @@ fn projected_page_honors_explicit_sort_collation() {
         rows(&mut db, "SELECT s FROM t ORDER BY s COLLATE nocase LIMIT 1"),
         [["a"]]
     );
+    assert_eq!(
+        rows(&mut db, "SELECT i FROM t ORDER BY s COLLATE nocase LIMIT 1"),
+        [["2"]]
+    );
     assert!(
         db.execute_one("SELECT i FROM t ORDER BY i COLLATE nocase LIMIT 1")
             .is_err()

@@ -1398,6 +1398,18 @@ impl Parser {
         let sort_start = self.inputs.len();
         if self.keyword("order") {
             self.require("by")?;
+            let visible_name = |name: &str| match terms.as_slice() {
+                [Term::Select { items, .. }] => items.iter().any(|item| match item {
+                    Item::Star => true,
+                    Item::Expression(Expr::Column(_, column), None) => {
+                        column.eq_ignore_ascii_case(name)
+                    }
+                    _ => item
+                        .alias()
+                        .is_some_and(|alias| alias.eq_ignore_ascii_case(name)),
+                }),
+                _ => true,
+            };
             loop {
                 let mut collation = None;
                 let column = if order.is_empty() && self.keyword("all") {
@@ -1406,7 +1418,7 @@ impl Parser {
                     // Collated names and positions still refer to visible output columns.
                     let expr = match self.expr(0, 0)? {
                         Expr::Collate(inner, c, ..)
-                            if matches!(&*inner, Expr::Column(None, _))
+                            if matches!(&*inner, Expr::Column(None, name) if visible_name(name))
                                 || matches!(&*inner, Expr::Literal(v) if v.integer().is_some()) =>
                         {
                             collation = Some(c);
