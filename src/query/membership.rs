@@ -1,12 +1,14 @@
 use super::{
     Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
-type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
+// Recursive members reuse the parsed expressions but refresh their inputs each iteration.
+type Column = Arc<Mutex<Option<(Type, Vec<Value>)>>>;
 
-pub(crate) type Scalar = Arc<OnceLock<(Type, Value)>>;
+pub(crate) type Scalar = Arc<Mutex<Option<(Type, Value)>>>;
 
+#[derive(Clone)]
 enum Target {
     Membership(Column),
     Scalar(Scalar),
@@ -14,8 +16,9 @@ enum Target {
 }
 
 // Each enclosing query runs its uncorrelated inputs once, against its own snapshot.
+#[derive(Clone)]
 pub(crate) struct Input {
-    query: Query,
+    pub(super) query: Query,
     target: Target,
     pub(super) projected: Option<usize>,
     pub(crate) unused: bool,
@@ -300,17 +303,17 @@ impl Input {
         Ok(())
     }
 
-    pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
+    pub(crate) fn materialize(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
         let table = if self.unused || matches!(self.target, Target::Exists(_)) {
-            catalog.query_for_destination(self.query, Destination::exists(), None)?
+            scope.scoped_query(self.query, catalog, Destination::exists(), None)?
         } else {
-            catalog.query(self.query)?
+            scope.scoped_query(self.query, catalog, Destination::Read, None)?
         };
         let column = match self.target {
             Target::Exists(cell) => {
-                return cell
-                    .set((Type::Bool, Value::Bool(!table.data.rows.is_empty())))
-                    .map_err(|_| "repeated EXISTS input".into());
+                *cell.lock().unwrap() =
+                    Some((Type::Bool, Value::Bool(!table.data.rows.is_empty())));
+                return Ok(());
             }
             Target::Scalar(cell) => {
                 let [ty] = table.types.as_slice() else {
@@ -332,9 +335,8 @@ impl Input {
                     .next()
                     .unwrap_or(Value::Null);
                 let ty = *ty;
-                return cell
-                    .set((ty, coerce(value, ty)?))
-                    .map_err(|_| "repeated scalar input".into());
+                *cell.lock().unwrap() = Some((ty, coerce(value, ty)?));
+                return Ok(());
             }
             Target::Membership(column) => column,
         };
@@ -342,12 +344,12 @@ impl Input {
             return Err("IN/ANY/ALL query must return one column".into());
         };
         let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
-        column
-            .set((*ty, data))
-            .map_err(|_| "repeated IN input".into())
+        *column.lock().unwrap() = Some((*ty, data));
+        Ok(())
     }
 }
 
+#[derive(Clone)]
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
@@ -364,8 +366,8 @@ enum Candidates {
 }
 
 impl Candidates {
-    fn from_column(op: &Token, values: &[Value], ty: Type) -> Result<Self> {
-        let values = values.iter().map(|v| coerce(v.clone(), ty));
+    fn from_column(op: &Token, values: Vec<Value>, ty: Type) -> Result<Self> {
+        let values = values.into_iter().map(|v| coerce(v, ty));
         if matches!(op, Token::Eq | Token::Neq) {
             let mut keys = HashSet::new();
             for value in values {
@@ -406,6 +408,7 @@ impl Candidates {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Predicate {
     probe: Expr,
     candidates: Candidates,
@@ -420,7 +423,7 @@ impl Parser {
         while tokens.get(first) == Some(&Token::LParen) {
             first += 1;
         }
-        if !["select", "from", "values"]
+        if !["select", "from", "values", "with"]
             .iter()
             .any(|k| self.at_keyword(first, k))
         {
@@ -679,15 +682,15 @@ impl Predicate {
         let mut ty = self.probe.ty(columns);
         match &mut self.candidates {
             Candidates::Query(column, op) => {
-                let (other, values) = column.get().ok_or("unresolved IN query")?;
+                let (other, values) = column.lock().unwrap().take().ok_or("unresolved IN query")?;
                 if ty != Type::Null
-                    && *other != Type::Null
-                    && (ty == Type::Text) != (*other == Type::Text)
+                    && other != Type::Null
+                    && (ty == Type::Text) != (other == Type::Text)
                     && !matches!(self.probe, Expr::Literal(Value::Text(_)))
                 {
                     return Err("IN/ANY/ALL subquery requires an explicit cast".into());
                 }
-                ty = comparison_type(ty, *other)?;
+                ty = comparison_type(ty, other)?;
                 self.candidates = Candidates::from_column(op, values, ty)?;
             }
             Candidates::Bound { .. } | Candidates::Extreme { .. } => {
