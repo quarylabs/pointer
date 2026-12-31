@@ -128,7 +128,7 @@ impl Session {
 
     fn write_parquet(&mut self, command: Command, sink: impl Write + Send) -> Result<usize> {
         let Command::Sql(Action::Statement(Statement::Read(query)), threads, order, lookups) =
-            command
+            self.bind_command(command)?
         else {
             return Err("expected a query".into());
         };

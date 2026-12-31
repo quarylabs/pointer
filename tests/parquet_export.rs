@@ -245,6 +245,30 @@ fn copy_query_failure_aborts_pending_writes_and_blocks_further_exports() {
 }
 
 #[test]
+fn export_binds_division_and_variables_with_session_settings() {
+    let mut db = Session::default();
+    db.execute_one("set variable n = 7").unwrap();
+    let sql = "select getvariable('n') / 2 as i";
+    assert!(db.export_parquet(sql, Vec::new()).is_err());
+    let copy = format!("copy ({sql}) to 'division.parquet'");
+    let mut bytes = Vec::new();
+    assert!(
+        db.copy_to_parquet(&copy, "division.parquet", &mut bytes)
+            .is_err()
+    );
+    assert!(bytes.is_empty());
+    db.execute_one("set integer_division = true").unwrap();
+    let file = export(&mut db, sql);
+    let row = file.get_row_iter(None).unwrap().next().unwrap().unwrap();
+    assert_eq!(row.into_columns(), [("i".into(), Field::Int(3))]);
+    db.copy_to_parquet(&copy, "division.parquet", &mut bytes)
+        .unwrap();
+    let file = SerializedFileReader::new(Bytes::from(bytes)).unwrap();
+    let row = file.get_row_iter(None).unwrap().next().unwrap().unwrap();
+    assert_eq!(row.into_columns(), [("i".into(), Field::Int(3))]);
+}
+
+#[test]
 fn reports_sink_failure_on_close() {
     struct Sink;
     impl Write for Sink {
