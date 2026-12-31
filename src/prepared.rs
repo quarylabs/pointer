@@ -104,7 +104,8 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            let (command, params) = template.instantiate(self.random.clone())?;
+            // Binding VALUES can reserve random streams. Only EXECUTE owns session draws.
+            let (command, params) = template.instantiate(Default::default())?;
             // Leave runtime slots unbound until EXECUTE initializes them.
             let query = match command {
                 Command::BindError(message) => {

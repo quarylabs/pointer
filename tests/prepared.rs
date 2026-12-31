@@ -35,6 +35,19 @@ fn prepare_binds_reads_before_replacing_a_statement() {
 }
 
 #[test]
+fn prepare_does_not_reserve_session_random_streams() {
+    let mut db = Session::default();
+    let result = db
+        .execute(
+            "select setseed(0.42); prepare p as values (random());
+             select random(); execute p",
+        )
+        .unwrap();
+    assert_eq!(result[2].rows, [vec![Real(0.747204143391125)]]);
+    assert_eq!(result[3].rows, [vec![Real(0.44176862017860546)]]);
+}
+
+#[test]
 fn prepare_defers_values_and_runtime_types() {
     let mut db = Session::default();
     for query in [
