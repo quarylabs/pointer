@@ -1,6 +1,28 @@
 use pointer::Session;
 
 #[test]
+fn input_order_breaks_ties_without_splitting_computed_peers() {
+    let out = Session::default()
+        .execute_one(
+            "select i,
+                row_number() over (partition by p order by i%6),
+                rank() over (partition by p order by i%6),
+                dense_rank() over (partition by p order by i%6)
+             from (select i, i%2 as p from range(120) t(i)) s order by i",
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 120);
+    for (i, row) in out.rows.iter().enumerate() {
+        let group = (i % 6) / 2;
+        let rank = group * 20 + 1;
+        assert_eq!(
+            row.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [i, rank + i / 6, rank, group + 1].map(|n| n.to_string())
+        );
+    }
+}
+
+#[test]
 fn qualify_ranks_after_where_before_outer_sort_and_limit() {
     check(
         "select i, row_number() over (partition by i%2 order by i desc) as rn
@@ -93,6 +115,27 @@ fn check(sql: &str, expected: &[&str]) {
         })
         .collect();
     assert_eq!(rows, expected);
+}
+
+#[test]
+fn aggregate_filters_preserve_window_rows_and_hidden_counts() {
+    check(
+        "select i, sum(i) filter (where i=2) over (partition by i%2),
+                avg(i) filter (i>1) over ()
+         from range(4) t(i) qualify count(*) filter (where i<2) over () = 2 order by i",
+        &["0,2,2.5", "1,NULL,2.5", "2,2,2.5", "3,NULL,2.5"],
+    );
+}
+
+#[test]
+fn repeated_cte_references_keep_partition_averages_independent() {
+    check(
+        "with w as (
+            select i, avg(i) over (partition by i%2) as a from range(5) t(i)
+            qualify i > a and count(*) over () = 5
+         ) select * from w union all select * from w order by i",
+        &["3,2.0", "3,2.0", "4,2.0", "4,2.0"],
+    );
 }
 
 #[test]
@@ -313,6 +356,26 @@ fn rows_use_wide_integer_and_independent_float_totals() {
         "select sum(v) over (rows 1 preceding)
          from (values (1e30),(1.0),(2.0)) t(v)",
         &["1e30", "1e30", "3.0"],
+    );
+}
+
+#[test]
+fn rows_count_filtered_positions_but_not_their_values() {
+    check(
+        "select i, sum(i) filter (where i%3=1) over (order by i rows 1 preceding)
+         from range(5) t(i) order by i",
+        &["0,NULL", "1,1", "2,1", "3,NULL", "4,4"],
+    );
+}
+
+#[test]
+fn ordered_filters_keep_excluded_peers_and_empty_prefixes() {
+    check(
+        "select id, sum(v) filter (where v>0) over (order by k),
+                max(v) filter (v>0) over (order by k)
+         from (values (1,1,-1),(2,2,-2),(3,2,5),(4,3,null),(5,4,3)) t(id,k,v)
+         order by id",
+        &["1,NULL,NULL", "2,5,5", "3,5,5", "4,5,5", "5,8,5"],
     );
 }
 
