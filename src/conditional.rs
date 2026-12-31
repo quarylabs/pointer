@@ -250,12 +250,12 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn all_slots(&self, check: &mut impl FnMut(Option<usize>) -> bool) -> bool {
-        self.operand.as_ref().is_none_or(|x| x.all_slots(check))
-            && self.fallback.all_slots(check)
+    pub(super) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.operand.as_ref().is_none_or(|x| x.all_nodes(check))
             && self.arms.iter().all(|a| {
-                a.result.all_slots(check) && a.tests.iter().all(|(_, x)| x.all_slots(check))
+                a.tests.iter().all(|(_, x)| x.all_nodes(check)) && a.result.all_nodes(check)
             })
+            && self.fallback.all_nodes(check)
     }
 
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {

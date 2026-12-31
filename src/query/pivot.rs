@@ -1,5 +1,6 @@
 use super::*;
 use crate::Binding;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 pub(crate) struct Pivot {
@@ -220,18 +221,18 @@ impl Catalog {
                 }
             }
         }
-        let mut used = vec![false; names.len()];
-        let mut bind = |expr: &mut Expr| -> Result<bool> {
-            let mut references_column = false;
+        let used = vec![Cell::new(false); names.len()];
+        let bind = |expr: &mut Expr| -> Result<bool> {
+            let references_column = Cell::new(false);
             expr.bind(&names, &columns)?;
-            expr.all_slots(&mut |slot| {
-                if let Some(slot) = slot {
-                    references_column = true;
-                    used[slot] = true;
+            expr.all_nodes(&|node| {
+                if let Expr::Slot(slot) = node {
+                    references_column.set(true);
+                    used[*slot].set(true);
                 }
                 true
             });
-            Ok(references_column)
+            Ok(references_column.get())
         };
         for axis in &mut axes {
             for part in &mut axis.parts {
@@ -250,7 +251,7 @@ impl Catalog {
             }
         }
         let slots: Vec<_> = if groups.is_empty() && !axes.is_empty() {
-            (0..names.len()).filter(|&i| !used[i]).collect()
+            (0..names.len()).filter(|&i| !used[i].get()).collect()
         } else {
             groups
                 .iter()
