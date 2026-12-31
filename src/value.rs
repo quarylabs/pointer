@@ -202,6 +202,12 @@ impl Value {
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
+        // Rounding through f64 can move a wide integer onto an f32 midpoint.
+        if t == Type::Float
+            && let Some(n) = self.integer()
+        {
+            return Ok(Self::Float(n as f32));
+        }
         if let Self::Text(s) = self {
             return Self::cast_numeric_text(s, t);
         }
