@@ -33,7 +33,7 @@ impl Parser {
 // Flat chains do not consume stack or require retaining all input tables.
 pub(super) fn evaluate(
     terms: Vec<Term>,
-    ops: Vec<SetOp>,
+    mut ops: &[SetOp],
     compare: bool,
     membership: bool,
     mut run: impl FnMut((usize, Term), usize, &mut Vec<Vec<String>>) -> Result<Table>,
@@ -50,7 +50,8 @@ pub(super) fn evaluate(
         // VALUES can carry integers in a DOUBLE column. Stage the operand's
         // declared type before a wider set cast (e.g. to VARCHAR).
         if compare {
-            coerce_input_rows(&table.types, &mut table.data.rows, true)?;
+            let visible = &table.types[..table.data.names.len()];
+            coerce_input_rows(visible, &mut table.data.rows, true)?;
         }
         names.push(std::mem::take(&mut table.data.names));
         names.append(&mut nested);
@@ -71,7 +72,6 @@ pub(super) fn evaluate(
         }
         Ok(left)
     };
-    let mut ops = ops.as_slice();
     let mut result = group(0, &mut ops)?;
     while let Some((&op, rest)) = ops.split_first() {
         ops = rest;
