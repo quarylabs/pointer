@@ -46,6 +46,7 @@ impl Aggregate {
             arg,
             kind: super::AggregateKind::Reduce(kind),
             distinct: false,
+            filter: None,
         }
     }
 }
@@ -127,20 +128,12 @@ impl Parser {
             }
         }
         self.expect(Token::RParen)?;
-        let filter = if self.function("filter") {
-            self.keyword("where");
-            let predicate = self.expr(0, 0)?;
-            self.expect(Token::RParen)?;
-            Some(predicate)
-        } else {
-            None
-        };
         Ok(Some(Aggregate::reduction(
             arg,
             Reduction::Positional(Box::new(Position {
                 endpoint,
                 keys,
-                filter,
+                filter: None,
                 best: vec![],
             })),
         )))
@@ -313,8 +306,8 @@ impl Reduction {
             Self::Positional(position) => position.update(state, value, row, group)?,
             Self::ArgExtreme { key, max, best } => {
                 let candidate = key.eval(row)?;
-                if best.len() == group {
-                    best.push(Value::Null);
+                if group >= best.len() {
+                    best.resize(group + 1, Value::Null);
                 }
                 let current = &mut best[group];
                 let better = if *max {

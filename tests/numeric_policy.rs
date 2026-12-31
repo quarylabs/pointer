@@ -294,3 +294,14 @@ fn integer_division_and_macro_divisors() {
         "Division by zero"
     );
 }
+
+#[test]
+fn prepared_csv_rebinds_arithmetic_with_the_scan() {
+    let mut db = Session::with_csv_reader(|_| Ok("i\n4\n".to_owned()));
+    db.execute(
+        "prepare p as select i/0,4/0 from read_csv('test',header=true,columns={'i':'int'});
+        set ieee_floating_point_ops=false; set error_on_division_by_zero=false",
+    )
+    .unwrap();
+    assert_eq!(row(&mut db, "execute p"), [Null, Null]);
+}
