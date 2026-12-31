@@ -185,13 +185,14 @@ fn integer_predicates_and_concat_preserve_width_nulls_and_errors() {
     db.execute("create table t(i bigint); insert into t values (-7),(null),(9);")
         .unwrap();
     assert_eq!(
-        db.execute_one("select concat('x', (i+1)//2, i%0) from t where i%3 <> 0")
+        db.execute_one("select concat('x', (i+1)//2, i%null) from t where i%3 <> 0")
             .unwrap()
             .rows,
         [vec![Text("x-3".into())]]
     );
     for sql in [
         "select concat(i//0) from t",
+        "select concat(i%0) from t",
         "select i from t where i+9223372036854775807 > 0",
         "select concat(2147483647+1) from t",
     ] {
