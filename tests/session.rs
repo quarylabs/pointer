@@ -453,13 +453,46 @@ fn join_binding_and_limits() {
 #[test]
 fn division_has_numeric_output_after_filtering() {
     let mut db = Session::default();
+    let sql = "create table t as select x/2 as y from (values (3,1),('bad',0)) r(x,i) where i=1";
+    assert_eq!(
+        db.execute_one(sql).unwrap_err().to_string(),
+        "invalid numeric cast"
+    );
     db.execute_one(
-        "create table t as select x/2 as y from (values (3,1),('bad',0)) r(x,i) where i=1",
+        "create table t as select x/2 as y from (values (3,1),('4',0)) r(x,i) where i=1",
     )
     .unwrap();
     assert_eq!(
         db.execute_one("select y from t").unwrap().rows,
         [vec![Real(1.5)]]
+    );
+}
+
+#[test]
+fn floating_point_text_uses_signed_two_digit_minimum_exponents() {
+    let result = Session::default()
+        .execute_one(
+            "select 1e300::double::varchar, '-1.25e16'::float::varchar,
+                    1e-5::float::varchar, '-2.5e-9'::double::varchar,
+                    1e-10::double::varchar, 5e-324::double::varchar,
+                    1e15::double::varchar, 1e-4::float::varchar,
+                    '-0'::double::varchar, 'inf'::float::varchar",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Text("1e+300".into()),
+            Text("-1.25e+16".into()),
+            Text("1e-05".into()),
+            Text("-2.5e-09".into()),
+            Text("1e-10".into()),
+            Text("5e-324".into()),
+            Text("1000000000000000.0".into()),
+            Text("0.0001".into()),
+            Text("-0.0".into()),
+            Text("inf".into()),
+        ]]
     );
 }
 

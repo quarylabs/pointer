@@ -72,7 +72,7 @@ pub(super) struct InsertReturning {
     membership: bool,
     slots: usize,
     can_reuse: bool,
-    threads: Option<Arc<OnceLock<i32>>>,
+    settings: Option<super::Settings>,
     lookups: Lookups,
 }
 
@@ -81,7 +81,7 @@ pub(super) enum Action {
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
-        Option<Arc<OnceLock<i32>>>,
+        Option<super::Settings>,
         Lookups,
     ),
     Deallocate(String),
@@ -120,7 +120,7 @@ impl InputType {
             }
             Expr::Case(_) | Expr::Coalesce(..) if matches!(runtime, Type::Double | Type::Mixed) => {
                 let mut input = Self::Native(Type::Null);
-                expr.visit_branches(|child, role| {
+                expr.visit_branches(&mut |child, role| {
                     if role == super::conditional::BranchRole::Result {
                         input = input.combine(Self::of(child, Type::Double), None);
                     }
@@ -205,8 +205,7 @@ impl InputType {
 struct BoundReturning {
     schema: Arc<()>,
     types: super::query::SourceParameters,
-    values: Vec<Slot>,
-    division: Option<Slot>,
+    saved: Lookups,
 }
 
 struct Template {
@@ -230,7 +229,7 @@ impl Template {
     ) -> Result<Option<Box<InsertReturning>>> {
         Ok(match command {
             Command::BindError(message) => return Err(message.into()),
-            Command::Sql(action, threads, _, mut lookups, _) => match *action {
+            Command::Sql(action, settings, _, mut lookups, _) => match *action {
                 SqlAction::Statement(Statement::Insert(
                     table,
                     columns,
@@ -262,7 +261,7 @@ impl Template {
                         membership: params.source_membership,
                         slots: params.slots.len(),
                         can_reuse,
-                        threads,
+                        settings,
                         // Source and conflict lookups can still depend on EXECUTE arguments.
                         lookups: Lookups {
                             variables: returning,
@@ -276,7 +275,7 @@ impl Template {
                 }
                 SqlAction::Statement(stmt) => {
                     *result_types =
-                        Entry::result_types(stmt, params, &self.tokens, threads.is_some())
+                        Entry::result_types(stmt, params, &self.tokens, settings.is_some())
                             .unwrap_or(Value::Null);
                     None
                 }
@@ -288,11 +287,16 @@ impl Template {
 
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
+    fn instantiate(
+        &self,
+        settings: Option<super::Settings>,
+        random: super::random::Connection,
+    ) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             random,
             tokens: self.tokens.clone().into_iter(),
             prepared_division: self.integer_division,
+            settings,
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -376,14 +380,15 @@ impl Parser {
             position.to_string()
         };
         params.display.occurrences.push(name.clone());
-        let index = params.slots.len();
-        let slot = params.slots.entry(name).or_insert_with(|| {
-            Arc::new(Binding {
-                index,
-                ..Default::default()
-            })
+        if let Some(slot) = params.slots.get(&name) {
+            return Ok(Expr::Parameter(slot.clone()));
+        }
+        let slot = Arc::new(Binding {
+            index: params.slots.len(),
+            ..Default::default()
         });
-        Ok(Expr::Parameter(slot.clone()))
+        params.slots.insert(name, slot.clone());
+        Ok(Expr::Parameter(slot))
     }
 
     pub(super) fn prepared_action(&mut self) -> Result<Option<Action>> {
@@ -407,7 +412,7 @@ impl Parser {
                 integer_division: None,
             };
             // Binding may initialize random streams. Only EXECUTE consumes the session seed.
-            let (command, params) = template.instantiate(Default::default())?;
+            let (command, params) = template.instantiate(None, Default::default())?;
             let mut result_types = Value::Null;
             let returning = if let Command::BindError(message) = command {
                 self.bind_error = Some(message);
@@ -448,7 +453,7 @@ impl Parser {
         Ok(Some(Action::Execute(
             name,
             args,
-            self.current_threads.take(),
+            self.settings.take(),
             std::mem::take(&mut self.lookups),
         )))
     }
@@ -466,15 +471,10 @@ impl Session {
                 "Unexpected prepared parameter. This type of statement can't be prepared!".into(),
             );
         }
-        if let Some(value) = insert.threads {
-            value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+        if let Some(value) = insert.settings {
+            self.init_settings(&value);
         }
-        let division = insert.lookups.division.clone();
-        let mut values = Vec::new();
-        for lookup in &insert.lookups.variables {
-            values.push(lookup.value.clone());
-        }
-        self.resolve_variables(insert.lookups)?;
+        let saved = self.resolve_variables(insert.lookups)?;
         self.with_catalog(true, |catalog, _| {
             let table = catalog
                 .tables
@@ -506,15 +506,14 @@ impl Session {
                 return Ok(None);
             }
             *result_types = projection_types;
-            if values.is_empty() && division.is_none() {
+            if saved.variables.is_empty() && saved.division.is_none() {
                 return Ok(None);
             }
             types.resolve(table, insert.columns.as_deref())?;
             Ok(Some(Arc::new(BoundReturning {
                 schema: table.schema.clone(),
-                division,
+                saved,
                 types,
-                values,
             })))
         })
     }
@@ -528,7 +527,7 @@ impl Session {
                     super::variables::DivisionMode::Integer
                 ));
                 if entry.template.tokens.contains(&Token::Div) {
-                    let (command, params) = entry.template.instantiate(Default::default())?;
+                    let (command, params) = entry.template.instantiate(None, Default::default())?;
                     returning = entry.template.insert_returning(
                         command,
                         &params,
@@ -549,18 +548,20 @@ impl Session {
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads, lookups) => {
+            Action::Execute(name, args, settings, lookups) => {
                 let entry = self
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (mut command, mut params) = entry.template.instantiate(self.random.clone())?;
+                let (mut command, mut params) = entry
+                    .template
+                    .instantiate(settings.clone(), self.random.clone())?;
                 let mut bound = entry.template.returning.clone();
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
-                if let Some(value) = threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                if let Some(value) = settings {
+                    self.init_settings(&value);
                 }
                 self.resolve_variables(lookups)?;
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
@@ -590,7 +591,7 @@ impl Session {
                 if let Some(bound) = bound
                     && let Command::Sql(action, _, _, lookups, _) = &mut command
                     && let SqlAction::Statement(Statement::Insert(name, ..)) = action.as_ref()
-                    && lookups.variables.len() == bound.values.len()
+                    && lookups.variables.len() == bound.saved.variables.len()
                     && self.with_catalog(true, |catalog, _| {
                         Ok(catalog
                             .tables
@@ -598,12 +599,12 @@ impl Session {
                             .is_some_and(|table| Arc::ptr_eq(&table.schema, &bound.schema)))
                     })?
                 {
-                    if let (Some(slot), Some(saved)) = (&lookups.division, &bound.division) {
+                    if let (Some(slot), Some(saved)) = (&lookups.division, &bound.saved.division) {
                         slot.copy_from(saved);
                     }
-                    for (index, saved) in bound.values.iter().enumerate() {
+                    for (index, saved) in bound.saved.variables.iter().enumerate() {
                         let lookup = &lookups.variables[index];
-                        lookup.value.copy_from(saved);
+                        lookup.value.copy_from(&saved.value);
                     }
                     lookups.variables.clear();
                 }
@@ -651,7 +652,7 @@ impl Entry {
         stmt: super::query::Statement,
         params: &Parameters,
         tokens: &[Token],
-        depends_on_threads: bool,
+        depends_on_settings: bool,
     ) -> Option<Value> {
         use super::query::{Mutation, Statement};
         match stmt {
@@ -663,10 +664,10 @@ impl Entry {
             Statement::Insert(..) => Some(count_types()),
             Statement::Mutate(
                 _,
-                Mutation::Update { returning, .. } | Mutation::Delete(_, returning),
+                Mutation::Update { returning, .. } | Mutation::Delete { returning, .. },
                 ..,
             ) if returning.is_empty() => Some(count_types()),
-            Statement::Read(query) if !depends_on_threads => {
+            Statement::Read(query) if !depends_on_settings => {
                 if !params.slots.is_empty() {
                     query.bind_metadata_parameters(&params.slots, tokens)?;
                 }

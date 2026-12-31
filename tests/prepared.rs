@@ -645,33 +645,36 @@ fn failed_insert_binding_does_not_publish_metadata() {
 }
 
 #[test]
-fn mixed_source_division_still_binds_after_filtering() {
+fn mixed_source_division_converts_values_before_filtering() {
     let mut db = Session::default();
-    db.execute_one(
-        "create table quotients as select v / 2::float as q
-         from (values (1, 4), (2, 'bad')) t(k,v) where k=1",
-    )
-    .unwrap();
+    let sql = "create table quotients as select v / 2::float as q
+         from (values (1, 4::float), (2, 'bad')) t(k,v) where k=1";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "invalid numeric cast");
+    db.execute_one(&sql.replace("bad", "8")).unwrap();
     assert_eq!(
         db.execute_one("select q from quotients").unwrap().rows,
-        [vec![Real(2.)]]
+        [vec![Float(2.)]]
     );
 }
 
 #[test]
-fn metadata_does_not_promise_double_for_mixed_float_division() {
+fn metadata_uses_ordered_values_type_for_float_division() {
     let mut db = Session::default();
-    db.execute_one(
-        "prepare p as select v / 2::float from (values (1, 4::float), (2, 'bad')) t(k,v) where k=1",
-    )
-    .unwrap();
+    let sql =
+        "prepare p as select v / 2::float from (values (1, 4::float), (2, '8')) t(k,v) where k=1";
+    db.execute_one(sql).unwrap();
     assert_eq!(
         db.execute_one("select result_types from duckdb_prepared_statements()")
             .unwrap()
             .rows,
-        [vec![Null]]
+        [vec![types(&["FLOAT"])]]
     );
     assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Float(2.)]]);
+    assert_eq!(
+        db.execute(&format!("{}; execute p", sql.replace("'8'", "'bad'")))
+            .unwrap_err(),
+        "invalid numeric cast"
+    );
 }
 
 #[test]
@@ -1103,6 +1106,8 @@ fn skipped_ctas_binds_nested_conditionals_like_execution() {
     let sql = "create table if not exists t as select coalesce(q,0) as a from
         (select case when true then v / 2::float end as q
          from (values (1,4::float),(2,'bad')) t(k,v) where k=1) d";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "invalid numeric cast");
+    let sql = &sql.replace("bad", "8");
     db.execute_one(sql).unwrap();
     db.execute_one(sql).unwrap();
     assert_eq!(db.execute_one("select * from t").unwrap().rows.len(), 1);
@@ -1594,6 +1599,23 @@ fn membership_union_defers_only_untyped_input_comparisons() {
 }
 
 #[test]
+fn membership_values_use_insert_and_derived_column_types() {
+    let mut db = Session::default();
+    db.execute("create table t(i int,b bool);
+        prepare p as insert into t values ('1',1 in (1)),(2,true) returning i;
+        prepare q as insert into t select x, x in (1) from (values (?), ('1'), (2)) v(x) returning i").unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [[Int(1)], [Int(2)]]
+    );
+    assert!(db.execute_one("prepare q as insert into t select x, x in (1) from (values (null), ('1'), (2)) v(x) returning i").is_err());
+    assert_eq!(
+        db.execute_one("execute q(3)").unwrap().rows,
+        [[Int(3)], [Int(1)], [Int(2)]]
+    );
+}
+
+#[test]
 fn membership_values_resolve_untyped_parameters_at_execution() {
     let mut db = Session::default();
     db.execute(
@@ -1906,8 +1928,11 @@ fn volatile_weighted_average_displays_only_source_arguments() {
 #[test]
 fn fdiv_metadata_uses_the_quotient_width() {
     let mut db = Session::default();
-    db.execute("prepare p as select fdiv(v,2::float) from (values (1,4::float),(2,'bad')) t(k,v) where k=1;
-        prepare q as select fdiv(4::float,2)").unwrap();
+    db.execute(
+        "prepare p as select fdiv(v,2::float) from (values (1,4::float),(2,'8')) t(k,v) where k=1;
+        prepare q as select fdiv(4::float,2)",
+    )
+    .unwrap();
     for view in [
         "duckdb_prepared_statements()",
         "pg_catalog.pg_prepared_statements",
@@ -1919,7 +1944,7 @@ fn fdiv_metadata_uses_the_quotient_width() {
             .unwrap()
             .rows,
             [
-                vec![Text("p".into()), Null],
+                vec![Text("p".into()), types(&["FLOAT"])],
                 vec![Text("q".into()), types(&["FLOAT"])]
             ]
         );

@@ -1,8 +1,10 @@
 //! Native completion for partial SQL, adapted from DuckDB's autocomplete_core.cpp
 //! and sql_autocomplete.cpp (see LICENSE.duckdb and autocomplete/README.md).
 mod grammar;
+mod highlight;
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
 use grammar::Expected;
+pub(crate) use highlight::execution_tokens;
 use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
 
