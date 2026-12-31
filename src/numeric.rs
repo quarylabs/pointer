@@ -1,4 +1,4 @@
-use super::{Expr, Result, Token, Type, Value};
+use super::{Error, Expr, Result, Token, Type, Value};
 
 pub(super) fn arithmetic(name: &str) -> Option<Token> {
     Some(match name.to_ascii_lowercase().as_str() {
@@ -81,7 +81,7 @@ impl NumericFn {
                 _ => t.integer() || matches!(t, Type::Float | Type::Double),
             };
             if !valid {
-                return Err(format!("invalid argument to {self:?}"));
+                return Err(format!("invalid argument to {self:?}").into());
             }
             ty = ty.common(t);
         }
@@ -127,24 +127,37 @@ impl NumericFn {
             Self::Factorial => {
                 let n = integer(&x)?;
                 if n < 0 {
-                    return Err("factorial of a negative number is undefined".into());
+                    return Err(Error::Range("factorial of a negative number is undefined"));
                 }
                 Value::HugeInt(
                     (2..=n)
                         .try_fold(1i128, i128::checked_mul)
-                        .ok_or("factorial out of range")?,
+                        .ok_or(Error::Range("Value out of range"))?,
                 )
             }
             Self::Binom => Value::HugeInt(binom(integer(&x)?, integer(&y)?)?),
             Self::Gcd | Self::Lcm => {
-                let (a, b) = (integer(&x)?.unsigned_abs(), integer(&y)?.unsigned_abs());
-                let d = gcd(a, b);
-                let result = if matches!(self, Self::Lcm) && d != 0 {
-                    (a / d).checked_mul(b).ok_or("lcm value is out of range")?
+                let (a, b) = (integer(&x)?, integer(&y)?);
+                if matches!(self, Self::Lcm) && (a == 0 || b == 0) {
+                    return Value::Int(0).cast(ty);
+                }
+                let d = gcd(a.unsigned_abs(), b.unsigned_abs());
+                let (min, max) = if ty == Type::BigInt {
+                    (i128::from(i64::MIN), i128::from(i64::MAX))
                 } else {
-                    d
+                    (i128::MIN, i128::MAX)
                 };
-                Value::HugeInt(i128::try_from(result).map_err(|_| "integer overflow")?).cast(ty)?
+                if d > max as u128 {
+                    return Err(Error::Overflow(format!("Overflow on abs({min})")));
+                }
+                let result = if matches!(self, Self::Lcm) {
+                    a.checked_mul(b / d as i128)
+                        .filter(|n| (min..=max).contains(n))
+                        .ok_or(Error::Range("lcm value is out of range"))?
+                } else {
+                    d as i128
+                };
+                Value::HugeInt(result).cast(ty)?.unary(true)?
             }
             Self::Sign => {
                 let n = x.real()?;
@@ -186,7 +199,7 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
 
 fn binom(n: i128, k: i128) -> Result<i128> {
     if n < 0 || k < 0 {
-        return Err("binom with negative input is undefined".into());
+        return Err(Error::Range("binom with negative input is undefined"));
     }
     if k > n {
         return Ok(0);
@@ -198,7 +211,7 @@ fn binom(n: i128, k: i128) -> Result<i128> {
         let d = gcd(numerator as u128, i as u128) as i128;
         result = (result / (i / d))
             .checked_mul(numerator / d)
-            .ok_or("Value out of range")?;
+            .ok_or(Error::Range("Value out of range"))?;
     }
     Ok(result)
 }

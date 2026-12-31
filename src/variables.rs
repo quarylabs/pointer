@@ -165,7 +165,7 @@ impl Session {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
                     None if lookup.required => {
-                        return Err(format!("Values were not provided for parameter {name}"));
+                        return Err(format!("Values were not provided for parameter {name}").into());
                     }
                     None => (Type::Null, Value::Null),
                 },

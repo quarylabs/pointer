@@ -80,7 +80,7 @@ impl StoredTable {
         for col in clause.target {
             let slot = self.slot(&col)?;
             if slots.contains(&slot) {
-                return Err(format!("duplicate conflict column {col}"));
+                return Err(format!("duplicate conflict column {col}").into());
             }
             slots.push(slot);
         }
@@ -102,7 +102,7 @@ impl StoredTable {
             for (col, expr) in update.assignments {
                 let slot = self.slot(&col)?;
                 if assignments.iter().any(|(i, _)| *i == slot) {
-                    return Err(format!("duplicate assignment to {col}"));
+                    return Err(format!("duplicate assignment to {col}").into());
                 }
                 let mut expr = expr.unwrap_or_else(|| Expr::Literal(self.defaults[slot].clone()));
                 bind(&mut expr)?;

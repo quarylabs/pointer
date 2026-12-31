@@ -101,7 +101,7 @@ impl Definition {
                 .position(|n| n == &name)
                 .ok_or_else(|| format!("unknown column {name}"))?;
             if columns.contains(&slot) {
-                return Err(format!("duplicate key column {name}"));
+                return Err(format!("duplicate key column {name}").into());
             }
             columns.push(slot);
         }

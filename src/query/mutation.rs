@@ -381,7 +381,7 @@ impl StoredTable {
             .names
             .iter()
             .position(|n| n == column)
-            .ok_or_else(|| format!("unknown column {column}"))
+            .ok_or_else(|| format!("unknown column {column}").into())
     }
 
     pub(super) fn can_buffer_append(&self) -> bool {
@@ -389,25 +389,32 @@ impl StoredTable {
         !self.table.data.rows.is_empty() && self.constraints.is_empty()
     }
 
+    pub(super) fn insert_slots(&self, columns: Option<Vec<String>>) -> Result<Option<Vec<usize>>> {
+        let Some(columns) = columns else {
+            return Ok(None);
+        };
+        let mut slots = vec![];
+        for column in columns {
+            let slot = self.slot(&column)?;
+            if slots.contains(&slot) {
+                return Err(format!("duplicate column {column}").into());
+            }
+            slots.push(slot);
+        }
+        Ok(Some(slots))
+    }
+
     pub(super) fn prepare_insert(
         &self,
         name: &str,
-        columns: Option<Vec<String>>,
+        slots: Option<Vec<usize>>,
         mut data: Output,
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
     ) -> Result<PreparedInsert> {
-        if let Some(columns) = columns {
-            if columns.len() != data.names.len() {
+        if let Some(slots) = slots {
+            if slots.len() != data.names.len() {
                 return Err("wrong insert width".into());
-            }
-            let mut slots = vec![];
-            for column in columns {
-                let slot = self.slot(&column)?;
-                if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}"));
-                }
-                slots.push(slot);
             }
             for row in &mut data.rows {
                 let values = std::mem::replace(row, self.defaults.clone());
@@ -537,7 +544,7 @@ impl StoredTable {
                 for (col, mut expr) in assignments {
                     let slot = self.slot(&col)?;
                     if updates.iter().any(|(i, _)| *i == slot) {
-                        return Err(format!("duplicate assignment to {col}"));
+                        return Err(format!("duplicate assignment to {col}").into());
                     }
                     expr.bind(&bindings, &self.table.types)?;
                     updates.push((slot, expr));
@@ -674,14 +681,14 @@ impl Catalog {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
-                return Err(missing());
+                return Err(missing().into());
             }
             return Ok(Output::default());
         }
         if let Mutation::RenameTable(display_name) = change {
             let new = display_name.to_ascii_lowercase();
             if new != name && self.tables.contains_key(&new) {
-                return Err(format!("table {new} already exists"));
+                return Err(format!("table {new} already exists").into());
             }
             let mut table = self.tables.remove(&name).ok_or_else(missing)?;
             let stored = Arc::make_mut(&mut table);
@@ -750,7 +757,7 @@ impl Catalog {
                 for (col, mut expr) in assignments {
                     let slot = stored.slot(&col)?;
                     if updates.iter().any(|(i, _)| *i == slot) {
-                        return Err(format!("duplicate assignment to {col}"));
+                        return Err(format!("duplicate assignment to {col}").into());
                     }
                     expr.bind(&bindings, &columns)?;
                     updates.push((slot, expr));
@@ -815,7 +822,7 @@ impl Catalog {
                 let new = display_name.to_ascii_lowercase();
                 let i = stored.slot(&old)?;
                 if new != old && stored.table.data.names.contains(&new) {
-                    return Err(format!("duplicate column {new}"));
+                    return Err(format!("duplicate column {new}").into());
                 }
                 stored.column_names[i] = display_name;
                 stored.table.data.names[i] = new;
@@ -832,7 +839,7 @@ impl Catalog {
                     if if_missing {
                         return Ok(Output::default());
                     }
-                    return Err(format!("duplicate column {column}"));
+                    return Err(format!("duplicate column {column}").into());
                 }
                 let (default, sql) = default_value(default, ty)?;
                 let value = default.clone().cast(ty)?;

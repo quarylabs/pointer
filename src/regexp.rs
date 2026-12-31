@@ -81,7 +81,7 @@ impl Parser {
                         );
                     }
                     ' ' | '\t' | '\n' => (),
-                    _ => return Err(format!("Unrecognized Regex option {c}")),
+                    _ => return Err(format!("Unrecognized Regex option {c}").into()),
                 }
             }
         }
@@ -174,7 +174,7 @@ impl Call {
             .dot_matches_new_line(self.options.dot_nl)
             .octal(true)
             .build()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string().into())
     }
 
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
@@ -252,7 +252,8 @@ fn extract_all(re: &Regex, input: &str, group: i32) -> Result<Value> {
                 return Err(format!(
                     "Pattern has {} groups. Cannot access group {index}",
                     caps.len() - 1
-                ));
+                )
+                .into());
             }
             values.push(caps.get(index).map(|m| m.as_str().to_owned()));
             let whole = caps.get(0).unwrap();
@@ -338,7 +339,7 @@ fn re2_pattern(pattern: &str) -> Result<String> {
                 chars = rest.chars();
             }
             Some(d @ '1'..='7') if !matches!(chars.clone().next(), Some('0'..='7')) => {
-                return Err(format!("invalid escape sequence: \\{d}"));
+                return Err(format!("invalid escape sequence: \\{d}").into());
             }
             Some(c) if c.is_ascii_whitespace() => result.push_str(&format!(r"\x{:02X}", c as u8)),
             Some(other) => {

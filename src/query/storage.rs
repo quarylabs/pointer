@@ -307,7 +307,8 @@ impl Snapshot {
         let mut catalog = Catalog::default();
         catalog
             .threads
-            .set(Some(Expr::Literal(Value::Int(self.threads))))?;
+            .set(Some(Expr::Literal(Value::Int(self.threads))))
+            .map_err(crate::Error::message)?;
         for _ in 0..tables {
             let Schema {
                 name,

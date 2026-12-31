@@ -52,7 +52,7 @@ impl Parser {
         let mut name = self.ident()?;
         if self.eat(Token::Period) {
             if name != "main" {
-                return Err(format!("unknown schema {name}"));
+                return Err(format!("unknown schema {name}").into());
             }
             name = self.ident()?;
         }
@@ -301,7 +301,7 @@ fn only_variable_slots_render_as_defaults() {
 fn defaults_reject_parameters() {
     let parameter = Expr::Parameter(Default::default());
     assert_eq!(
-        parameter.default_sql().unwrap_err(),
+        parameter.default_sql().unwrap_err().to_string(),
         "invalid column default"
     );
 }

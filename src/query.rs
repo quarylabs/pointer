@@ -292,9 +292,7 @@ impl NullOrder {
             "nulls_last" | "nulls last" | "null last" | "last" => Ok(Self::Last),
             "nulls_first_on_asc_last_on_desc" | "sqlite" | "mysql" => Ok(Self::FirstOnAsc),
             "nulls_last_on_asc_first_on_desc" | "postgres" => Ok(Self::FirstOnDesc),
-            _ => Err(format!(
-                "Unrecognized parameter for option NULL_ORDER \"{value}\""
-            )),
+            _ => Err(format!("Unrecognized parameter for option NULL_ORDER \"{value}\"").into()),
         }
     }
 
@@ -327,7 +325,7 @@ impl SortKey {
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
                         if n == name && slot.replace(i).is_some_and(|old| old != i) {
-                            return Err(format!("ambiguous ORDER BY column {name}"));
+                            return Err(format!("ambiguous ORDER BY column {name}").into());
                         }
                     }
                 }
@@ -581,7 +579,15 @@ impl Aggregate {
                 };
                 let total = match state {
                     Value::Null => n,
-                    Value::HugeInt(total) => total.checked_add(n).ok_or("integer overflow")?,
+                    Value::HugeInt(total) => total.checked_add(n).ok_or_else(|| {
+                        // DuckDB can multiply a constant by the row count instead.
+                        let detail = if matches!(self.arg, Expr::Slot(_)) {
+                            "Overflow in HUGEINT addition"
+                        } else {
+                            "Overflow"
+                        };
+                        super::Error::Overflow(detail.into())
+                    })?,
                     _ => unreachable!(),
                 };
                 *state = Value::HugeInt(total);
@@ -678,7 +684,7 @@ impl Input<'_> {
                     } else if kind == Join::Full {
                         let ty = self.columns[l].common(self.columns[r]);
                         if ty == Type::Mixed {
-                            return Err(format!("incompatible USING types for {key}"));
+                            return Err(format!("incompatible USING types for {key}").into());
                         }
                         self.names[li].visible = Some(self.columns.len());
                         coalesce.push((l, r));
@@ -1036,7 +1042,7 @@ impl Parser {
         if self.keyword(k) {
             Ok(())
         } else {
-            Err(format!("expected {k}"))
+            Err(format!("expected {k}").into())
         }
     }
     pub(super) fn ident(&mut self) -> Result<String> {
@@ -1117,7 +1123,7 @@ impl Parser {
                 } else {
                     let col = self.declared_name()?;
                     if names.iter().any(|n: &String| n.eq_ignore_ascii_case(&col)) {
-                        return Err(format!("duplicate column {col}"));
+                        return Err(format!("duplicate column {col}").into());
                     }
                     types.push(self.ty()?);
                     defaults.push(
@@ -1182,7 +1188,7 @@ impl Parser {
                         if let Some(q) = source.qualifier()
                             && !names.insert(q)
                         {
-                            return Err(format!("duplicate table alias {q}"));
+                            return Err(format!("duplicate table alias {q}").into());
                         }
                     }
                 }
@@ -1861,14 +1867,14 @@ impl Catalog {
                         scope.query(q)?;
                         return Ok(result);
                     }
-                    return Err(format!("table {name} already exists"));
+                    return Err(format!("table {name} already exists").into());
                 }
                 let aliases = q.declared_aliases(self);
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
                     if !seen.insert(col) {
-                        return Err(format!("duplicate column {col}"));
+                        return Err(format!("duplicate column {col}").into());
                     }
                 }
                 for ty in &mut table.types {
@@ -1897,7 +1903,7 @@ impl Catalog {
             Statement::Create(display_name, names, types, defaults, constraints) => {
                 let name = display_name.to_ascii_lowercase();
                 if self.tables.contains_key(&name) {
-                    return Err(format!("table {name} already exists"));
+                    return Err(format!("table {name} already exists").into());
                 }
                 let defaults = defaults
                     .into_iter()
@@ -1924,7 +1930,12 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                if columns.is_none()
+                let slots = self
+                    .tables
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown table {name}"))?
+                    .insert_slots(columns)?;
+                if slots.is_none()
                     && conflict.is_none()
                     && returning.is_empty()
                     && let Some(output) = self.compact_insert(&name, &q)?
@@ -1937,14 +1948,14 @@ impl Catalog {
                 let table = self
                     .tables
                     .get_mut(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?;
+                    .expect("query cannot remove its target");
                 let mutation::PreparedInsert {
                     rows,
                     updates,
                     output,
                 } = table.prepare_insert(
                     alias.as_deref().unwrap_or(&name),
-                    columns,
+                    slots,
                     data,
                     conflict,
                     returning,
@@ -2450,7 +2461,7 @@ impl Catalog {
                     })
                     .filter(|source| source.qualifier() == Some(table));
                 if matches.nth(1).is_some() {
-                    return Err(format!("ambiguous table {table}"));
+                    return Err(format!("ambiguous table {table}").into());
                 }
             }
         }
