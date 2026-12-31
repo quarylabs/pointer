@@ -625,6 +625,7 @@ impl Predicate {
                     }
                     comparison_type(ty, other)
                 };
+                // A local EXISTS bind may retry with outer names after binding this IN.
                 let data = column
                     .lock()
                     .unwrap()
