@@ -339,6 +339,7 @@ impl Snapshot {
             temporary_owner: true,
             variables: Default::default(),
             prepared: Default::default(),
+            explain_output: Default::default(),
             default_null_order: Default::default(),
             random: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),

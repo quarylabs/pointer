@@ -68,8 +68,19 @@ binding more tightly than OR.
 
 `EXPLAIN FROM range(...)` and `EXPLAIN SELECT * FROM generate_series(...)`
 report the physical scan and estimated rows without materializing the range.
-Both forms accept either integer function. Only single wildcard scans are
-supported. As in the pinned DuckDB planner, a nonzero remainder can add one
+Both forms accept either integer function. EXPLAIN also binds single-column
+derived queries over these scans, simple scalar projections, ungrouped SUM,
+simple predicates and constant LIMIT. It does not run the query. A zero limit
+or a constant false/NULL filter yields an empty subtree; SUM above such a
+subtree still emits one row. Joins, grouping, ORDER BY and OFFSET are not
+supported by this planner. Plan formatting and estimates are approximate
+outside this subset.
+
+Use `SET explain_output='all'` for logical, optimized and physical plans, or
+`'optimized_only'` for just the optimized logical plan. `RESET explain_output`
+restores the connection default, `'physical_only'`.
+
+As in the pinned DuckDB planner, a nonzero remainder can add one
 estimated row even for a step pointing away from the end. Execution still
 returns no rows in that case and rejects zero steps.
 

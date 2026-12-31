@@ -35,6 +35,7 @@ pub struct Output {
 pub struct Session {
     random: random::Connection,
     default_null_order: query::NullOrder,
+    explain_output: query::ExplainOutput,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,

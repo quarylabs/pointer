@@ -1,12 +1,13 @@
 use super::{
     Expr, Output, Parser, Result, Session, Token, Type, Value,
-    query::{NullOrder, Query, Statement},
+    query::{ExplainOutput, NullOrder, Query, Statement},
 };
 use std::sync::{Arc, OnceLock};
 
 pub(super) enum Action {
     Statement(Statement),
     NullOrder(NullOrder),
+    ExplainOutput(ExplainOutput),
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
@@ -80,9 +81,9 @@ impl Parser {
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
-        if null_order {
+        if null_order || name == "explain_output" {
             if global {
-                return Err("global null order is not supported".into());
+                return Err(format!("global {name} is not supported"));
             }
         } else {
             super::threads::check_name(&name)?;
@@ -94,6 +95,28 @@ impl Parser {
             self.expect(Token::Eq)?;
         }
         let default = reset || (!pragma && self.keyword("default"));
+        if name == "explain_output" {
+            let mode = if default {
+                ExplainOutput::default()
+            } else {
+                let value = match self.tokens.next() {
+                    Some(Token::SingleQuotedString(s)) => s,
+                    Some(Token::Word(w))
+                        if w.quote_style.is_some() || !w.value.eq_ignore_ascii_case("all") =>
+                    {
+                        w.value
+                    }
+                    _ => return Err("expected explain_output mode".into()),
+                };
+                match value.to_ascii_lowercase().as_str() {
+                    "physical_only" => ExplainOutput::PhysicalOnly,
+                    "optimized_only" => ExplainOutput::OptimizedOnly,
+                    "all" => ExplainOutput::All,
+                    _ => return Err("invalid explain_output mode".into()),
+                }
+            };
+            return Ok(Action::ExplainOutput(mode));
+        }
         if null_order {
             let order = if default {
                 NullOrder::default()
@@ -185,10 +208,12 @@ impl Session {
         self.resolve_variables(lookups)?;
         match action {
             Action::NullOrder(order) => self.default_null_order = order,
+            Action::ExplainOutput(mode) => self.explain_output = mode,
             Action::Statement(stmt) => {
+                let mode = self.explain_output;
                 return self.with_catalog(
                     matches!(stmt, Statement::Read(_) | Statement::Explain(_)),
-                    |catalog, pending| catalog.run(stmt, pending),
+                    |catalog, pending| catalog.run(stmt, mode, pending),
                 );
             }
             Action::Reset(name) => {
