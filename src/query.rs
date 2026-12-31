@@ -1975,7 +1975,11 @@ impl Catalog {
                 Statement::Mutate(name, change, inputs)
                     if inputs.is_empty() && batch.accepts(&name, &change) =>
                 {
+                    let ddl = matches!(change, Mutation::DropColumn(_));
                     let output = batch.stage(self, change)?;
+                    if ddl {
+                        self.schema_version = Arc::new(());
+                    }
                     **slot = Some(batch);
                     return Ok(output);
                 }
@@ -2047,6 +2051,7 @@ impl Catalog {
                     name,
                     Arc::new(StoredTable::new(display_name, table, defaults)),
                 );
+                self.schema_version = Arc::new(());
                 return Ok(result);
             }
             Statement::Create(display_name, names, types, defaults, constraints) => {
@@ -2071,12 +2076,19 @@ impl Catalog {
                     stored.add_constraint(def)?;
                 }
                 self.tables.insert(name, Arc::new(stored));
+                self.schema_version = Arc::new(());
             }
             Statement::Mutate(name, change, inputs) => {
                 for input in inputs {
                     input.materialize(self)?;
                 }
-                return self.mutate(name, change);
+                let ddl = !matches!(change, Mutation::Update { .. } | Mutation::Delete(..))
+                    && self.tables.contains_key(&name);
+                let result = self.mutate(name, change)?;
+                if ddl {
+                    self.schema_version = Arc::new(());
+                }
+                return Ok(result);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
                 if columns.is_none()

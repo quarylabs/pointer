@@ -572,6 +572,55 @@ fn invalid_set_pagination_does_not_cancel_earlier_commit() {
 }
 
 #[test]
+fn prepared_shared_calls_ignore_later_temporary_shadowing() {
+    let mut s = Session::default();
+    assert!(s.execute("prepare missing as select nextval('s')").is_err());
+    s.execute(
+        "create sequence s start 100;
+         prepare p as select nextval('s');
+         prepare c as select currval('main.s');
+         prepare w as select setval('s',300);
+         create temp sequence s",
+    )
+    .unwrap();
+    scalar(&mut s, "execute p", 100);
+    scalar(&mut s, "execute c", 100);
+    scalar(&mut s, "execute w", 300);
+    scalar(&mut s, "select nextval('s')", 1);
+    scalar(&mut s, "execute p", 301);
+    s.execute("begin; create sequence x").unwrap();
+    scalar(&mut s, "execute p", 2);
+    s.execute("rollback").unwrap();
+    scalar(&mut s, "execute p", 302);
+    let mut peer = s.connect();
+    peer.execute("begin; create table unrelated(i int)")
+        .unwrap();
+    scalar(&mut s, "execute p", 303);
+    peer.execute("commit").unwrap();
+    scalar(&mut s, "execute p", 3);
+}
+
+#[test]
+fn prepared_sequences_rebind_for_temporary_dependencies_and_untyped_arguments() {
+    let mut s = Session::default();
+    s.execute(
+        "create sequence s start 100;
+         prepare typed as select nextval('s') + ?::integer;
+         prepare untyped as select nextval('s') + ?;
+         create temp sequence s;
+         prepare local_seq as select nextval('s')",
+    )
+    .unwrap();
+    scalar(&mut s, "execute typed(1)", 101);
+    scalar(&mut s, "execute untyped(1)", 2);
+    scalar(&mut s, "execute typed(1::bigint)", 3);
+    s.execute("drop sequence temp.s").unwrap();
+    scalar(&mut s, "execute local_seq", 101);
+    s.execute("create temp sequence s start 50").unwrap();
+    scalar(&mut s, "execute local_seq", 50);
+}
+
+#[test]
 fn temporary_shadowing_and_qualified_calls() {
     let mut s = Session::default();
     s.execute(
@@ -584,15 +633,15 @@ fn temporary_shadowing_and_qualified_calls() {
     assert!(s.execute_one("create temp sequence s").is_err());
     assert!(s.execute_one("create sequence temp.x").is_err());
     assert!(s.execute_one("create temp sequence memory.x").is_err());
-    scalar(&mut s, "execute q", 4);
+    scalar(&mut s, "execute q", 100);
     assert_eq!(
         s.execute_one("select nextval('main.s'),nextval('temp.main.s'),nextval('memory.s')")
             .unwrap()
             .rows,
-        [vec![BigInt(5), BigInt(3), BigInt(100)]]
+        [vec![BigInt(4), BigInt(5), BigInt(101)]]
     );
     s.execute("create or replace sequence s start 200").unwrap();
-    scalar(&mut s, "select currval('temp.s')", 3);
+    scalar(&mut s, "select currval('temp.s')", 5);
     scalar(&mut s, "select nextval('memory.main.s')", 200);
     s.execute("drop sequence main.s; drop sequence if exists temp.s")
         .unwrap();

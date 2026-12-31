@@ -48,6 +48,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    schema_version: Arc<()>,
     sequences: sequence::Registry,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
@@ -60,7 +61,7 @@ struct Parser {
     random: random::Connection,
     // Batches parse up front, but binding failures belong to one statement.
     bind_error: Option<&'static str>,
-    sequence_calls: Vec<Arc<sequence::Call>>,
+    sequence_calls: sequence::Calls,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     expanded_tokens: usize,
@@ -210,7 +211,7 @@ impl Parser {
             }
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+            self.cast_expr(x, ty)
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -236,7 +237,8 @@ impl Parser {
         let mut chain = 0;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                let ty = self.ty()?;
+                left = self.cast_expr(left, ty);
             } else if min <= 1 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {

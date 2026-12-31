@@ -261,7 +261,7 @@ impl Session {
         &mut self,
         action: Action,
         lookups: Lookups,
-        calls: Vec<Arc<super::sequence::Call>>,
+        calls: super::sequence::Calls,
     ) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {

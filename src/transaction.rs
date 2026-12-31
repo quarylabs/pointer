@@ -15,7 +15,7 @@ pub(super) enum Command {
         Option<Arc<std::sync::OnceLock<i32>>>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Lookups,
-        Vec<Arc<super::sequence::Call>>,
+        super::sequence::Calls,
     ),
 }
 
@@ -104,6 +104,9 @@ impl Transaction {
             if !self.base.tables.contains_key(&name) && next.tables.insert(name, table).is_some() {
                 return Err("transaction conflict: table created".into());
             }
+        }
+        if !Arc::ptr_eq(&self.base.schema_version, &self.working.schema_version) {
+            next.schema_version = Arc::new(());
         }
         next.validate_sequence_dependencies()?;
         *committed = next;

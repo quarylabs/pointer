@@ -230,7 +230,9 @@ drop dependent defaults before dropping or replacing a sequence.
 DDL rolls back, but changes to an existing counter survive rollback. Regular
 counters are visible to other connections immediately. CREATE TEMP[ORARY]
 SEQUENCE creates a connection-local counter that shadows a regular one even
-for main.s; use memory.s or temp.s to select a catalog explicitly. INSERT
+for main.s; use memory.s or temp.s to select a catalog explicitly. A prepared
+call bound to a regular sequence keeps that binding across temporary
+shadowing until shared DDL or parameter changes require rebinding. INSERT
 resolves sequence defaults in the inserting connection. Checkpoint-backed
 databases allow temporary sequences but not regular sequences or stored
 sequence defaults. No custom schemas, CASCADE or sequence persistence.

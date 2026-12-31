@@ -89,6 +89,28 @@ enum Binding {
     Temporary(Weak<Mutex<Sequence>>),
 }
 
+#[derive(Default)]
+pub(super) struct Calls {
+    pub(super) entries: Vec<Arc<Call>>,
+    pub(super) prepared_schema: Option<Arc<()>>,
+}
+
+impl Calls {
+    pub(super) fn prepare(
+        self,
+        catalog: &Catalog,
+        temporary: &Registry,
+    ) -> Result<Option<Arc<()>>> {
+        // Only plans depending exclusively on the shared catalog survive temporary DDL.
+        let mut shared = true;
+        for call in self.entries {
+            call.bind(&catalog.sequences, temporary)?;
+            shared &= call.shared().is_some();
+        }
+        Ok(shared.then(|| catalog.schema_version.clone()))
+    }
+}
+
 pub(super) struct Call {
     name: Name,
     name_sql: String,
@@ -261,7 +283,7 @@ impl Parser {
             function,
             entry: OnceLock::new(),
         });
-        self.sequence_calls.push(call.clone());
+        self.sequence_calls.entries.push(call.clone());
         Ok(Expr::Sequence(call, args))
     }
 
@@ -382,12 +404,20 @@ impl Catalog {
         Ok(bound)
     }
 
-    pub(super) fn resolve_sequences(
-        &self,
-        temporary: &Registry,
-        calls: Vec<Arc<Call>>,
-    ) -> Result<()> {
-        for call in calls {
+    pub(super) fn resolve_sequences(&self, temporary: &Registry, calls: Calls) -> Result<()> {
+        if calls.entries.is_empty() {
+            return Ok(());
+        }
+        let empty = Registry::new();
+        let temporary = if calls
+            .prepared_schema
+            .is_some_and(|version| Arc::ptr_eq(&version, &self.schema_version))
+        {
+            &empty
+        } else {
+            temporary
+        };
+        for call in calls.entries {
             call.bind(&self.sequences, temporary)?;
         }
         Ok(())
@@ -423,16 +453,24 @@ impl Catalog {
                     }
                 }
                 registry.insert(name, Arc::new(Mutex::new(sequence)));
+                if !local {
+                    self.schema_version = Arc::new(());
+                }
             }
             Ddl::Drop { name, optional } => {
-                let registry = if name.is_temporary(temporary) {
+                let local = name.is_temporary(temporary);
+                let registry = if local {
                     temporary
                 } else {
                     Self::check_sequence_dependencies(self.tables.values(), &name.key)?;
                     &mut self.sequences
                 };
                 let name = name.key;
-                if registry.remove(&name).is_none() && !optional {
+                if registry.remove(&name).is_some() {
+                    if !local {
+                        self.schema_version = Arc::new(());
+                    }
+                } else if !optional {
                     return Err(format!("Catalog Error: Sequence {name} does not exist"));
                 }
             }
