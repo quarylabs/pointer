@@ -249,6 +249,7 @@ enum Ranking {
     RowNumber,
     Rank,
     DenseRank,
+    PercentRank,
 }
 
 #[derive(Clone)]
@@ -287,6 +288,8 @@ impl Parser {
             Function::Ranking(Ranking::Rank)
         } else if self.function("dense_rank") {
             Function::Ranking(Ranking::DenseRank)
+        } else if self.function("percent_rank") {
+            Function::Ranking(Ranking::PercentRank)
         } else {
             let Some(mut agg) = self.aggregate()? else {
                 return Ok(None);
@@ -394,7 +397,8 @@ impl Window {
                 }
                 agg.bind_type(agg.arg.ty(columns))?
             }
-            _ => Type::Int,
+            Function::Ranking(Ranking::PercentRank) => Type::Double,
+            Function::Ranking(_) => Type::Int,
         };
         Ok(self.result_type)
     }
@@ -498,6 +502,14 @@ impl Window {
                             Ranking::RowNumber => pos + 1,
                             Ranking::Rank => rank,
                             Ranking::DenseRank => dense,
+                            Ranking::PercentRank => {
+                                output[index][slot] = Value::Real(if partition.len() == 1 {
+                                    0.0
+                                } else {
+                                    (rank - 1) as f64 / (partition.len() - 1) as f64
+                                });
+                                continue;
+                            }
                         };
                         output[index][slot] =
                             Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
