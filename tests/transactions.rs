@@ -153,6 +153,8 @@ fn snapshot_starts_at_first_access_not_begin() {
         ("", false),
         ("select 1; values (2); set variable n=3", false),
         ("prepare p as select 1", false),
+        ("prepare p as select random()", true),
+        ("select case when true then random() end", true),
         ("set variable n=1; select $n", false),
         ("select getvariable('n')", true),
         ("prepare p as select $1; execute p(1+1)", true),
