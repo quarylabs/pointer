@@ -217,7 +217,6 @@ impl Expr {
                 x.default_sql()?,
                 if *not { "NOT " } else { "" }
             ),
-            Self::DefaultCollation => "current_setting('default_collation')".into(),
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable(slot) => {
                 let (_, value) = slot.get().ok_or("invalid column default")?;

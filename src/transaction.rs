@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 pub(super) enum Command {
     Prepared(super::prepared::Action),
-    Conditional(Vec<super::Token>),
+    Conditional(Vec<super::Token>, Arc<std::sync::Mutex<Parser>>),
     Begin,
     Checkpoint,
     Commit,
@@ -125,12 +125,11 @@ impl Session {
 
     pub(super) fn run_scoped(&mut self, command: Command) -> Result<Output> {
         match command {
-            Command::Conditional(tokens) => {
-                let mut parser = Parser {
-                    tokens: tokens.into_iter(),
-                    ..Default::default()
-                };
+            Command::Conditional(tokens, shared) => {
+                let mut parser = shared.lock().unwrap();
+                parser.tokens = tokens.into_iter();
                 let command = parser.command().inspect_err(|_| self.abort())?;
+                drop(parser);
                 return self.run_scoped(command);
             }
             Command::Checkpoint => {
