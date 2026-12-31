@@ -223,6 +223,9 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Random(_) | Self::SetSeed(..) => {
+                return Err("volatile defaults unsupported".into());
+            }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty, display) => {
                 let name = match display {
