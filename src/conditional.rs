@@ -12,7 +12,59 @@ struct Arm {
     result: Expr,
 }
 
+impl Expr {
+    // Only evaluate expressions that need neither binding nor a row.
+    pub(super) fn literal_expression(&self) -> bool {
+        match self {
+            Self::Literal(_) => true,
+            Self::Cast(x, _) | Self::Abs(x) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
+                x.literal_expression()
+            }
+            Self::Binary(l, _, r) | Self::NullIf(l, r) => {
+                l.literal_expression() && r.literal_expression()
+            }
+            _ => false,
+        }
+    }
+
+    fn known_non_null(&self) -> bool {
+        self.literal_expression() && self.eval(&[]).is_ok_and(|v| v != Value::Null)
+    }
+
+    pub(super) fn constant_filter(&self) -> Option<bool> {
+        self.literal_expression()
+            .then(|| self.matches_filter(&[], true).ok())
+            .flatten()
+    }
+}
+
+fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
+    match operand {
+        None => test.constant_filter(),
+        Some(left) if left.literal_expression() && test.literal_expression() => left
+            .eval(&[])
+            .ok()?
+            .binary(op, &test.eval(&[]).ok()?)
+            .ok()
+            .map(|v| v == Value::Bool(true)),
+        _ => None,
+    }
+}
+
 impl Parser {
+    // Constant CASE arms can discard scalar results, but their queries still
+    // bind and evaluate predicates. Row-dependent conditions cannot do this.
+    fn branch(&mut self, depth: u8, unused: bool) -> Result<Expr> {
+        let start = self.inputs.len();
+        let result = self.expr(0, depth)?;
+        if unused {
+            for input in &mut self.inputs[start..] {
+                input.unused = true;
+            }
+        }
+        Ok(result)
+    }
+
     pub(super) fn case_expr(&mut self, depth: u8) -> Result<Expr> {
         let operand = if self.keyword("when") {
             None
@@ -22,6 +74,7 @@ impl Parser {
             Some(value)
         };
         let mut arms = vec![];
+        let mut done = false;
         loop {
             let mut tests = vec![];
             loop {
@@ -49,16 +102,21 @@ impl Parser {
                 }
             }
             self.require("then")?;
+            let mut conditions = tests
+                .iter()
+                .map(|(op, test)| constant_condition(operand.as_ref(), op, test));
+            let unused = done || conditions.clone().all(|x| x == Some(false));
+            done |= conditions.any(|x| x == Some(true));
             arms.push(Arm {
                 tests,
-                result: self.expr(0, depth)?,
+                result: self.branch(depth, unused)?,
             });
             if !self.keyword("when") {
                 break;
             }
         }
         let fallback = if self.keyword("else") {
-            self.expr(0, depth)?
+            self.branch(depth, done)?
         } else {
             Expr::Literal(Value::Null)
         };
@@ -71,6 +129,31 @@ impl Parser {
         })))
     }
 
+    fn coalesce(&mut self, first: Expr, depth: u8, pair: bool) -> Result<Expr> {
+        let mut args = vec![first];
+        let mut pending = vec![];
+        let mut unused = args[0].known_non_null();
+        while self.eat(Token::Comma) {
+            let start = self.inputs.len();
+            let arg = self.expr(0, depth)?;
+            if unused && start < self.inputs.len() {
+                pending.push((args.len(), start..self.inputs.len()));
+            }
+            unused |= arg.known_non_null();
+            args.push(arg);
+            if pair {
+                break;
+            }
+        }
+        if pair && args.len() != 2 {
+            return Err("expected two arguments to ifnull".into());
+        }
+        for (index, inputs) in pending {
+            super::membership::Input::prune_coalesce(&mut self.inputs, inputs, &args, index);
+        }
+        Ok(Expr::Coalesce(args, Type::Null))
+    }
+
     pub(super) fn conditional_call(&mut self, depth: u8) -> Result<Expr> {
         let name = self.ident()?;
         self.expect(Token::LParen)?;
@@ -78,9 +161,10 @@ impl Parser {
         let expr = match name.as_str() {
             "if" => {
                 self.expect(Token::Comma)?;
-                let result = self.expr(0, depth)?;
+                let condition = constant_condition(None, &Token::Eq, &first);
+                let result = self.branch(depth, condition == Some(false))?;
                 self.expect(Token::Comma)?;
-                let fallback = self.expr(0, depth)?;
+                let fallback = self.branch(depth, condition == Some(true))?;
                 Expr::Case(Box::new(Case {
                     operand: None,
                     arms: vec![Arm {
@@ -91,22 +175,11 @@ impl Parser {
                     ty: Type::Null,
                 }))
             }
-            "nullif" | "ifnull" => {
+            "nullif" => {
                 self.expect(Token::Comma)?;
-                let second = self.expr(0, depth)?;
-                if name == "nullif" {
-                    Expr::NullIf(Box::new(first), Box::new(second))
-                } else {
-                    Expr::Coalesce(vec![first, second], Type::Null)
-                }
+                Expr::NullIf(Box::new(first), Box::new(self.expr(0, depth)?))
             }
-            "coalesce" => {
-                let mut args = vec![first];
-                while self.eat(Token::Comma) {
-                    args.push(self.expr(0, depth)?);
-                }
-                Expr::Coalesce(args, Type::Null)
-            }
+            "coalesce" | "ifnull" => self.coalesce(first, depth, name == "ifnull")?,
             _ => unreachable!(),
         };
         self.expect(Token::RParen)?;
@@ -118,7 +191,11 @@ pub(super) fn result_type<'a>(
     args: impl Iterator<Item = &'a Expr>,
     columns: &[Type],
 ) -> Result<Type> {
-    let ty = args.fold(Type::Null, |ty, x| ty.common(x.ty(columns)));
+    let ty = args
+        .map(|x| super::InferredType::of(x, columns))
+        .reduce(super::InferredType::combine)
+        .unwrap_or(super::InferredType::Typed(Type::Null))
+        .resolve();
     if ty == Type::Mixed {
         return Err("incompatible conditional result types".into());
     }
@@ -126,6 +203,10 @@ pub(super) fn result_type<'a>(
 }
 
 impl Case {
+    pub(super) fn results(&self) -> impl Iterator<Item = &Expr> {
+        std::iter::once(&self.fallback).chain(self.arms.iter().map(|a| &a.result))
+    }
+
     pub(super) fn default_sql(&self) -> Result<String> {
         let mut sql = String::from("CASE");
         if let Some(operand) = &self.operand {
@@ -164,22 +245,17 @@ impl Case {
             bind(&mut arm.result)?;
         }
         bind(&mut self.fallback)?;
-        self.ty = result_type(
-            self.arms.iter().map(|a| &a.result).chain([&self.fallback]),
-            columns,
-        )?;
+        let ty = result_type(self.results(), columns)?;
+        self.ty = ty;
         Ok(())
     }
 
-    pub(super) fn depends_only_on(&self, slot: usize) -> bool {
-        self.operand
-            .as_ref()
-            .is_none_or(|x| x.depends_only_on(slot))
-            && self.fallback.depends_only_on(slot)
+    pub(super) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.operand.as_ref().is_none_or(|x| x.all_nodes(check))
             && self.arms.iter().all(|a| {
-                a.result.depends_only_on(slot)
-                    && a.tests.iter().all(|(_, x)| x.depends_only_on(slot))
+                a.tests.iter().all(|(_, x)| x.all_nodes(check)) && a.result.all_nodes(check)
             })
+            && self.fallback.all_nodes(check)
     }
 
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
@@ -187,7 +263,7 @@ impl Case {
         for arm in &self.arms {
             for (op, test) in &arm.tests {
                 let matches = if let Some(value) = &operand {
-                    value.clone().binary(op, test.eval(row)?)? == Value::Bool(true)
+                    value.binary(op, &test.eval(row)?)? == Value::Bool(true)
                 } else {
                     test.matches_filter(row, true)?
                 };
