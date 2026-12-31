@@ -1589,8 +1589,12 @@ impl Parser {
             self.expect(Token::RParen)?;
             Relation::Derived(q)
         } else if self.function("sql_tokenize") {
+            let inputs = self.inputs.len();
             let sql = self.expr(0, 0)?;
             self.expect(Token::RParen)?;
+            if self.inputs.len() != inputs {
+                return Err("Table function cannot contain subqueries".into());
+            }
             Relation::Tokenize(Box::new(sql))
         } else if self.function("sql_auto_complete") {
             Relation::Autocomplete(Box::new(self.autocomplete_args()?))
