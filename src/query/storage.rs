@@ -10,6 +10,7 @@ struct Snapshot {
     macros: crate::macros::Definitions,
     file: File,
     threads: i32,
+    csv: Option<Arc<crate::CsvReader>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -249,9 +250,11 @@ impl Session {
 
     /// Discard the current database and create a fresh disposable one.
     pub fn load_temporary(self) -> Result<Self, String> {
+        let csv = self.committed.lock().map_err(storage_error)?.csv.clone();
         drop(self);
         let file = tempfile::tempfile().map_err(storage_error)?;
         let fresh = Catalog {
+            csv,
             checkpoint: Some(Arc::new(Mutex::new(file))),
             ..Catalog::default()
         };
@@ -300,6 +303,7 @@ impl Session {
             file,
             threads,
             macros: catalog.macros,
+            csv: catalog.csv,
         })
     }
 }
@@ -343,6 +347,7 @@ impl Snapshot {
             catalog.tables.insert(name, Arc::new(stored));
         }
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
+        catalog.csv = self.csv;
         Ok(Session {
             temporary_owner: true,
             global_integer_division: Default::default(),
