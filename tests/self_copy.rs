@@ -162,6 +162,15 @@ fn filtered_double_sum_visits_matching_rows_only() {
             .rows,
         [vec![Real(4.0)]]
     );
+    for _ in 0..18 {
+        db.execute_one("insert into t select * from t").unwrap();
+    }
+    assert_eq!(
+        db.execute_one("select sum(i) filter(where i>1), sum(i) filter(where true) from t")
+            .unwrap()
+            .rows,
+        [vec![Real(1_048_576.0), Real(1_572_864.0)]]
+    );
 }
 
 #[test]

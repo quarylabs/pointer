@@ -3209,7 +3209,20 @@ impl Catalog {
             }
             return Ok(Table { types, data: out });
         }
-        if repeated.is_some_and(|table| table.len() > MAX_PRODUCT_ROWS) {
+        // Filtered scalar reductions can stream the logical rows in order
+        // without materializing the repeated table or retaining row sets.
+        if repeated.is_some_and(|table| table.len() > MAX_PRODUCT_ROWS)
+            && !(aggregates.iter().any(|(_, agg, _)| agg.filter.is_some())
+                && aggregates.iter().all(|(_, agg, _)| {
+                    matches!(
+                        agg.kind,
+                        AggregateKind::Sum
+                            | AggregateKind::Count
+                            | AggregateKind::Min
+                            | AggregateKind::Max
+                    ) && matches!(agg.arg, Expr::Slot(_) | Expr::Literal(_))
+                }))
+        {
             return Err("cross product limit".into());
         }
         let mut groups = HashMap::new();
