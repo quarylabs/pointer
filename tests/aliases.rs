@@ -60,6 +60,38 @@ fn enum_aliases_preserve_label_validation_and_order() {
 }
 
 #[test]
+fn resolved_aliases_prune_unused_scalar_branches() {
+    let mut db = Session::default();
+    db.execute(
+        "create type flag as boolean; create type amount as int;
+                create type code as enum ('a','b'); create type tag as code;
+                prepare p as select if(true::flag, ?, (select i from range(2) t(i)))",
+    )
+    .unwrap();
+    assert_eq!(
+        cells(
+            &mut db,
+            "select if(true::flag, 1, (select i from range(2) t(i))),
+        case 'a'::tag when 'a' then 2 else (select i from range(2) t(i)) end,
+        coalesce(3::amount, (select 2147483647+1)),
+        coalesce(4, (select 2147483647+1), 1::amount)"
+        ),
+        ["1", "2", "3", "4"]
+    );
+    assert_eq!(cells(&mut db, "execute p(42)"), ["42"]);
+    assert!(
+        db.execute_one("select if(true::flag, 1, (select missing))")
+            .unwrap_err()
+            .contains("unknown column")
+    );
+    assert!(
+        db.execute_one("select if(false::flag, 1, (select i from range(2) t(i)))")
+            .unwrap_err()
+            .contains("More than one row")
+    );
+}
+
+#[test]
 fn named_defaults_survive_literal_folding_and_restart() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute("create type byte_num as tinyint; create type code as enum ('1','2');

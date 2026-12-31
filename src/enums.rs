@@ -25,6 +25,12 @@ pub(crate) type References = HashMap<String, NamedType>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct NamedType(Arc<OnceLock<Arc<TypeEntry>>>);
 
+impl NamedType {
+    pub(crate) fn is_resolved(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
 impl Type {
     pub(crate) fn resolved(&self) -> Result<Self> {
         match self {
@@ -133,12 +139,12 @@ impl Parser {
             return Ok(Type::Enum(EnumType(def)));
         }
         Type::parse(name).or_else(|_| {
-            Ok(Type::Named(
-                self.type_refs
-                    .entry(name.to_ascii_lowercase())
-                    .or_default()
-                    .clone(),
-            ))
+            let slot = self.type_refs.entry(name.to_ascii_lowercase()).or_default();
+            // Replayed conditional statements can prune branches using the bound type.
+            Ok(match slot.0.get() {
+                Some(entry) => entry.ty.clone(),
+                None => Type::Named(slot.clone()),
+            })
         })
     }
 

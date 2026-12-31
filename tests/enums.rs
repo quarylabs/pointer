@@ -272,6 +272,58 @@ fn between_uses_one_domain_for_both_bounds() {
 }
 
 #[test]
+fn named_enum_conditions_prune_scalar_inputs_after_resolution() {
+    let mut db = Session::default();
+    let rows = db
+        .execute(
+            "create type e as enum ('a','1');
+         select if('a'::e='a', 1, (select i from range(2) t(i))),
+                case 'a'::e when 'a' then 2 else (select i from range(2) t(i)) end,
+                coalesce('1'::e::int, (select 2147483647+1)),
+                coalesce(1, (select 2147483647+1), '1'::e::int);
+         prepare p as select if('a'::e='a', ?, (select i from range(2) t(i)))",
+        )
+        .unwrap();
+    assert_eq!(
+        rows[1].rows[0]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["1", "2", "1", "1"]
+    );
+    assert_eq!(cells(&mut db, "execute p(42)"), ["42"]);
+    for (expr, error) in [
+        ("if('a'::e='a', 1, (select missing))", "unknown column"),
+        ("if('a'::e='a', 1, (select 'a'::e+1))", "explicit cast"),
+        (
+            "case 'a'::e when 'a' then 1 else (select 1 from missing) end",
+            "unknown table",
+        ),
+        ("if('a'::e='a', 1, (select 1::badtype))", "unsupported type"),
+        ("if('a'::e='a', 1, (select 1,2))", "one column"),
+        (
+            "coalesce('1'::e::int, (select missing+1))",
+            "unknown column",
+        ),
+        (
+            "coalesce('1'::e::int, (select i from range(2) t(i)))",
+            "More than one row",
+        ),
+        (
+            "if('a'::e='1', 1, (select i from range(2) t(i)))",
+            "More than one row",
+        ),
+    ] {
+        assert!(
+            db.execute_one(&format!("select {expr}"))
+                .unwrap_err()
+                .contains(error),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
 fn inline_enum_conditions_skip_unused_scalar_branches() {
     let mut db = Session::default();
     assert_eq!(

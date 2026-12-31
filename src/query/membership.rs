@@ -415,6 +415,7 @@ impl Parser {
     }
 
     pub(crate) fn scalar_input(&mut self, depth: u8, exists: bool) -> Result<Expr> {
+        self.has_scalar = true;
         let query = self.nested_input(depth)?;
         let cell = Scalar::default();
         let target = if exists {
