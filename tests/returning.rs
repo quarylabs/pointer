@@ -254,3 +254,26 @@ fn with_values_orders_the_source_before_the_insert_cast() {
         .unwrap();
     assert_eq!(out.rows, [vec![Text("2".into())]]);
 }
+
+#[test]
+fn direct_values_does_not_coerce_literals_through_a_common_integer_type() {
+    let mut db = Session::default();
+    db.execute("create table t(v varchar); create table u(v int)")
+        .unwrap();
+    for (sql, expected) in [
+        (
+            "insert into t values (1),('002') order by 1 limit 1 returning *",
+            Text("002".into()),
+        ),
+        (
+            "insert into t values (true),(2) order by 1 limit 1 returning *",
+            Text("2".into()),
+        ),
+        (
+            "insert into u values (true),(2) order by 1 limit 1 returning *",
+            Int(1),
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![expected]]);
+    }
+}
