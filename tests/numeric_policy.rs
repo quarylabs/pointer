@@ -86,6 +86,25 @@ fn zero_policy_matrix() {
 }
 
 #[test]
+fn power_preserves_ieee_edges() {
+    let values = row(
+        &mut Session::default(),
+        "select power(-4,0.5),pow(-2,-3),power(2,1024),9^0.5,2^(-1074),pow(-0::double,-3)",
+    );
+    assert!(matches!(values[0], Real(n) if n.is_nan()));
+    assert_eq!(
+        values[1..],
+        [
+            Real(-0.125),
+            Real(f64::INFINITY),
+            Real(3.),
+            Real(f64::from_bits(1)),
+            Real(f64::NEG_INFINITY),
+        ]
+    );
+}
+
+#[test]
 fn scoped_assignments_and_resets() {
     for key in ["ieee_floating_point_ops", "error_on_division_by_zero"] {
         let mut db = Session::default();

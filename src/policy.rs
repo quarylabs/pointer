@@ -67,7 +67,8 @@ impl Policy {
         if !self.ieee() && base == 0. && exponent < 0. {
             return Err(Fault::Range("zero raised to a negative power is undefined"));
         }
-        Ok(Value::Real(base.powf(exponent)))
+        // Avoid mapping system libm into every memory-limited worker just for pow.
+        Ok(Value::Real(libm::pow(base, exponent)))
     }
 }
 
