@@ -378,10 +378,12 @@ impl StoredTable {
         Ok(())
     }
 
-    fn delete(&mut self, indices: Vec<usize>) {
+    fn delete(&mut self, mut indices: Vec<usize>) {
         if indices.is_empty() {
             return;
         }
+        // Release spare match capacity before allocating dense row versions.
+        indices.shrink_to_fit();
         self.versions();
         let retain = || {
             let mut deleted = indices.iter().copied().peekable();
