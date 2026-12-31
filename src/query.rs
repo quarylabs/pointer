@@ -2103,10 +2103,9 @@ impl Catalog {
                             .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
                     let ordered = keys.iter().any(|key| match &key.column {
                         SortColumn::All => true,
-                        // Only explicit aliases can be referenced inside a scalar key.
-                        SortColumn::Expression(i) => {
-                            q.sort_exprs[*i].references_alias(matches_alias)
-                        }
+                        // Unqualified names resolve to inputs before generated aliases.
+                        SortColumn::Expression(i) => q.sort_exprs[*i]
+                            .references_alias(dynamic && alias.is_none(), matches_alias),
                         SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
                         SortColumn::Name(name) if alias.is_some() => matches_alias(name),
                         SortColumn::Name(name) => shifted || *name == format!("expr{index}"),

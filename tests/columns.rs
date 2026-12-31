@@ -437,3 +437,15 @@ fn exists_ignores_expanded_scalars_unrelated_to_sort_keys() {
         );
     }
 }
+
+#[test]
+fn exists_keeps_scalars_for_qualified_generated_aliases() {
+    let mut db = Session::default();
+    for key in ["alias.a", "-alias.a"] {
+        let sql = format!(
+            "select exists(select columns(*)+(select 1 union all select 2) from (select 1 a) order by {key} limit 1)"
+        );
+        let err = db.execute_one(&sql).unwrap_err();
+        assert!(err.contains("More than one row"), "{err}");
+    }
+}
