@@ -7,7 +7,7 @@ mod mutation;
 mod reduction;
 mod storage;
 mod window;
-use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
+use super::{Catalog, Expr, Output, Parser, Result, TextFn, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
 use reduction::Reduction;
@@ -450,6 +450,24 @@ impl Aggregate {
         let result = match (&self.kind, &self.arg, self.distinct) {
             (AggregateKind::Count, Expr::Literal(Value::Int(1)), false) => {
                 Value::BigInt(rows.len() as i64)
+            }
+            (AggregateKind::Sum, Expr::TextCall(function, args), false)
+                if matches!(function, TextFn::Length | TextFn::BitLength) =>
+            {
+                let [Expr::Slot(i)] = args.as_slice() else {
+                    return None;
+                };
+                let mut sum = None;
+                for row in rows {
+                    match &row[*i] {
+                        Value::Null => continue,
+                        Value::Text(text) => {
+                            *sum.get_or_insert(0i128) += i128::from(function.measure(text));
+                        }
+                        _ => return None,
+                    }
+                }
+                sum.map_or(Value::Null, Value::HugeInt)
             }
             (AggregateKind::Count, Expr::Slot(i), false) => {
                 let mut n = 0;

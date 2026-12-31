@@ -1,6 +1,40 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn text_length_sums_preserve_nulls_unicode_and_duplicates() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i bigint, s varchar)")
+        .unwrap();
+    let query = "select sum(i), sum(length(s)), sum(bit_length(s)) from t";
+    assert_eq!(
+        db.execute_one(query).unwrap().rows,
+        [vec![Null, Null, Null]]
+    );
+    db.execute_one("insert into t values (1, null)").unwrap();
+    assert_eq!(
+        db.execute_one(query).unwrap().rows,
+        [vec![HugeInt(1), Null, Null]]
+    );
+    db.execute_one("insert into t values (2, '')").unwrap();
+    assert_eq!(
+        db.execute_one(query).unwrap().rows,
+        [vec![HugeInt(3), HugeInt(0), HugeInt(0)]]
+    );
+    db.execute_one("insert into t values (3, 'é🦆'), (4, 'é🦆')")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(query).unwrap().rows,
+        [vec![HugeInt(10), HugeInt(4), HugeInt(96)]]
+    );
+    assert_eq!(
+        db.execute_one("select sum(distinct length(s)), sum(length(upper(s))) from t")
+            .unwrap()
+            .rows,
+        [vec![HugeInt(2), HugeInt(4)]]
+    );
+}
+
+#[test]
 fn text_arguments_participate_in_random_stream_order() {
     let results = Session::default()
         .execute(

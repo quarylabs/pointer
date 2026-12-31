@@ -89,6 +89,14 @@ impl TextFn {
         }
     }
 
+    pub fn measure(self, text: &str) -> i64 {
+        match self {
+            Self::Length => text.chars().count() as i64,
+            Self::BitLength => text.len() as i64 * 8,
+            _ => unreachable!(),
+        }
+    }
+
     pub fn eval(self, args: &[Expr], row: &[Value]) -> Result<Value> {
         use Value::{BigInt, Bool, Null, Text};
         if matches!(self, Self::Length | Self::BitLength | Self::Replace) {
@@ -96,11 +104,8 @@ impl TextFn {
             let Some(s) = args[0].text_arg(row, &mut input)? else {
                 return Ok(Null);
             };
-            if matches!(self, Self::Length) {
-                return Ok(BigInt(s.chars().count() as i64));
-            }
-            if matches!(self, Self::BitLength) {
-                return Ok(BigInt(s.len() as i64 * 8));
+            if matches!(self, Self::Length | Self::BitLength) {
+                return Ok(BigInt(self.measure(s)));
             }
             let (mut needle, mut replacement) = (Null, Null);
             let Some(pattern) = args[1].text_arg(row, &mut needle)? else {
