@@ -80,6 +80,17 @@ impl Query {
         Ok(())
     }
 
+    fn has_sort_name(&self, names: &Names, name: &str) -> bool {
+        self.terms.iter().any(|term| match term {
+            Term::Grouped(query) => query.has_sort_name(&names.with_ctes(query), name),
+            _ => term.output_names(names).is_some_and(|columns| {
+                columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(name))
+            }),
+        })
+    }
+
     fn check_references(&self, names: &Names, outer: &dyn Fn(&RowReference) -> bool) -> Result<()> {
         let names = names.with_ctes(self);
         for (term, refs) in self.terms.iter().zip(&self.references) {
@@ -93,11 +104,7 @@ impl Query {
                 for reference in group {
                     if reference.clause == ReferenceClause::Order
                         && reference.qualifier.is_none()
-                        && let Term::Select { items, .. } = term
-                        && items
-                            .iter()
-                            .filter_map(Item::alias)
-                            .any(|a| a.eq_ignore_ascii_case(&reference.name))
+                        && self.has_sort_name(&names, &reference.name)
                     {
                         continue;
                     }

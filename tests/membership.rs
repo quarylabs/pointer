@@ -403,6 +403,26 @@ fn correlated_row_inputs_fail_before_prepared_statement_registration() {
 }
 
 #[test]
+fn later_union_outputs_shadow_outer_sort_names() {
+    let mut db = Session::default();
+    for branch in [
+        "select 3 as z,4",
+        "select z,4 from (values(3)) t(z)",
+        "(select 3 as a,4 union all select 5 as z,6)",
+    ] {
+        let sql = format!(
+            "select (1,2) in (select 1 as x,2 union all {branch} order by z) from (values(0)) o(z)"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Bool(true)]]);
+        db.execute_one(&format!("prepare p as {sql}")).unwrap();
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [vec![Bool(true)]]
+        );
+    }
+}
+
+#[test]
 fn nested_sort_and_page_correlations_fail_before_registration() {
     let mut db = Session::default();
     db.execute_one("prepare p as select 42").unwrap();
