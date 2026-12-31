@@ -1,11 +1,12 @@
-use super::variables::Lookup;
+use super::variables::Lookups;
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
 
-pub(super) type Slot = Arc<OnceLock<Argument>>;
+pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
+pub(super) type ArgumentSlot = Arc<OnceLock<Argument>>;
 
 pub(super) struct Argument {
     pub ty: Type,
@@ -15,8 +16,9 @@ pub(super) struct Argument {
 
 #[derive(Default)]
 pub(super) struct Parameters {
-    highest_position: usize,
-    slots: HashMap<String, Slot>,
+    pub(super) highest_position: usize,
+    positional: bool,
+    slots: HashMap<String, ArgumentSlot>,
 }
 
 pub(super) enum Action {
@@ -25,25 +27,30 @@ pub(super) enum Action {
         String,
         Vec<(Option<String>, Expr)>,
         Option<Arc<OnceLock<i32>>>,
-        Vec<Lookup>,
+        Lookups,
     ),
     Deallocate(String),
 }
 
-pub(super) struct Template(Vec<Token>);
+pub(super) struct Template {
+    tokens: Vec<Token>,
+    integer_division: Option<bool>,
+}
 
 impl Parameters {
     fn named(&self) -> bool {
-        self.highest_position == 0
+        !self.positional
     }
 }
 
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self) -> Result<(Command, Parameters)> {
+    fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
-            tokens: self.0.clone().into_iter(),
+            random,
+            tokens: self.tokens.clone().into_iter(),
+            prepared_division: self.integer_division,
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -84,6 +91,7 @@ impl Parser {
                     .map_err(|_| "invalid parameter index")?
                     .get()
             };
+            params.positional = true;
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
@@ -107,8 +115,11 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
-            let template = Template(self.tokens.by_ref().take(len).collect());
-            if let (Command::BindError(message), _) = template.instantiate()? {
+            let template = Template {
+                tokens: self.tokens.by_ref().take(len).collect(),
+                integer_division: None,
+            };
+            if let (Command::BindError(message), _) = template.instantiate(self.random.clone())? {
                 self.bind_error = Some(message);
             }
             return Ok(Some(Action::Prepare(name, template)));
@@ -150,7 +161,15 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template) => {
+            Action::Prepare(name, mut template) => {
+                // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
+                template.integer_division = Some(matches!(
+                    self.division_mode(),
+                    super::variables::DivisionMode::Integer
+                ));
+                if template.tokens.contains(&Token::Div) {
+                    template.instantiate(self.random.clone())?;
+                }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {
@@ -161,7 +180,7 @@ impl Session {
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate()?;
+                let (command, mut params) = template.instantiate(self.random.clone())?;
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
