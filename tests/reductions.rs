@@ -200,6 +200,26 @@ fn ordered_averages_skip_null_values_not_null_keys() {
 }
 
 #[test]
+fn only_live_average_keys_reserve_random_streams() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.42)").unwrap();
+    db.execute_one("select exists(select avg(1 order by random()))")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.747204143391125)]]
+    );
+
+    db.execute_one("select setseed(0.42)").unwrap();
+    db.execute_one("select avg(i order by random()) from range(3) t(i)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.44176862017860546)]]
+    );
+}
+
+#[test]
 fn ordered_average_evaluates_keys_even_for_direct_columns_and_nulls() {
     for value in ["1", "NULL"] {
         let sql =

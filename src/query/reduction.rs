@@ -57,7 +57,7 @@ impl AggregateKeys {
     fn bind(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<()> {
         for key in &mut self.0 {
             let (expr, ty) = &mut key.column;
-            expr.bind(names, columns)?;
+            expr.bind_scope(names, &mut [], 0, columns.len(), columns)?;
             *ty = expr.ty(columns);
             if *ty == Type::Mixed {
                 return Err("invalid aggregate order key type".into());
@@ -272,11 +272,30 @@ impl Parser {
 }
 
 impl Reduction {
+    pub(super) fn initialize_random(&self) {
+        let keys = match self {
+            Self::Positional(position) => {
+                if let Some(predicate) = &position.filter {
+                    predicate.initialize_random();
+                }
+                &position.keys
+            }
+            Self::Avg {
+                order: Some(order), ..
+            } => &order.keys,
+            Self::ArgExtreme { key, .. } => return key.initialize_random(),
+            _ => return,
+        };
+        for key in &keys.0 {
+            key.column.0.initialize_random();
+        }
+    }
+
     pub(super) fn bind_inputs(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<()> {
         match self {
             Self::Positional(position) => {
                 if let Some(predicate) = &mut position.filter {
-                    predicate.bind(names, columns)?;
+                    predicate.bind_scope(names, &mut [], 0, columns.len(), columns)?;
                 }
                 position.keys.bind(names, columns)?;
             }
@@ -296,7 +315,9 @@ impl Reduction {
                     }
                 }
             }
-            Self::ArgExtreme { key, .. } => key.bind(names, columns)?,
+            Self::ArgExtreme { key, .. } => {
+                key.bind_scope(names, &mut [], 0, columns.len(), columns)?
+            }
             _ => (),
         }
         Ok(())
