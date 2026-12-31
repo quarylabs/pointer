@@ -20,7 +20,7 @@ pub(super) enum Action {
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
-        Option<Arc<OnceLock<i32>>>,
+        Option<super::Settings>,
         Lookups,
     ),
     Deallocate(String),
@@ -40,11 +40,16 @@ impl Parameters {
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
+    fn instantiate(
+        &self,
+        settings: Option<super::Settings>,
+        random: super::random::Connection,
+    ) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             random,
             tokens: self.tokens.clone().into_iter(),
             prepared_division: self.integer_division,
+            settings,
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -127,7 +132,7 @@ impl Parser {
                 integer_division: None,
             };
             // Binding VALUES can reserve random streams. Only EXECUTE owns session draws.
-            let (command, params) = template.instantiate(Default::default())?;
+            let (command, params) = template.instantiate(None, Default::default())?;
             if let Command::BindError(message) = command {
                 self.bind_error = Some(message);
             }
@@ -162,7 +167,7 @@ impl Parser {
         Ok(Some(Action::Execute(
             name,
             args,
-            self.current_threads.take(),
+            self.settings.take(),
             std::mem::take(&mut self.lookups),
         )))
     }
@@ -178,7 +183,7 @@ impl Session {
                     super::variables::DivisionMode::Integer
                 ));
                 if template.tokens.contains(&Token::Div) {
-                    let (command, params) = template.instantiate(Default::default())?;
+                    let (command, params) = template.instantiate(None, Default::default())?;
                     if let Command::BindError(message) = command {
                         return Err(message.into());
                     }
@@ -192,17 +197,18 @@ impl Session {
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads, lookups) => {
+            Action::Execute(name, args, settings, lookups) => {
                 let template = self
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate(self.random.clone())?;
+                let (command, mut params) =
+                    template.instantiate(settings.clone(), self.random.clone())?;
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
-                if let Some(value) = threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                if let Some(value) = settings {
+                    self.init_settings(&value);
                 }
                 self.resolve_variables(lookups)?;
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
