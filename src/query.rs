@@ -2826,10 +2826,16 @@ impl Catalog {
             }
             let scope = [columns.as_slice(), &types].concat();
             for expr in sort_exprs.iter_mut() {
-                // DuckDB reuses the last identical projection, not a new RNG stream.
-                if matches!(expr, Expr::Random(_))
+                // A bare rowid is still an output name alongside scalar keys.
+                if matches!(expr, Expr::Column(None, name) if name == "rowid")
+                    && out.names.iter().any(|n| n.eq_ignore_ascii_case("rowid"))
+                {
+                    let slot = SortKey::named_slot("rowid", std::slice::from_ref(&out.names))?;
+                    *expr = Expr::Slot(columns.len() + slot);
+                } else if matches!(expr, Expr::Random(_))
                     && let Some(slot) = exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
                 {
+                    // DuckDB reuses the last identical projection, not a new RNG stream.
                     *expr = Expr::Slot(columns.len() + slot);
                 } else {
                     expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;
