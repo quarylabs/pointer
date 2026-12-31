@@ -381,6 +381,119 @@ fn nested_schema_claims_are_path_local_and_released_on_disconnect() {
 }
 
 #[test]
+fn nested_table_keys_and_bindings_preserve_quoted_dots() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        r#"create schema a; create schema a.b; create schema "a.b";
+           create table "a.b".t as select 11 as i;
+           create table a.b.t as select 22 as i"#,
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    assert_eq!(
+        db.execute_one(r#"select A.B.t.i, "a.b".t.i from a.b.t, "a.b".t"#)
+            .unwrap()
+            .rows,
+        [vec![Int(22), Int(11)]]
+    );
+    for sql in [
+        "select a.b.t.i from a.b.t x",
+        "select a.t.i from a.b.t",
+        r#"select "a.b".t.i from a.b.t"#,
+        r#"select t.i from a.b.t, "a.b".t"#,
+        "create table a.missing.t(i int)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    db.execute(r#"update a.b.t set i=a.b.t.i+"a.b".t.i from "a.b".t"#)
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select b.t.i from a.b.t").unwrap().rows,
+        [vec![Int(33)]]
+    );
+    assert_eq!(
+        db.execute_one(r#"from "a.b".t"#).unwrap().rows,
+        [vec![Int(11)]]
+    );
+}
+
+#[test]
+fn nested_tables_in_selected_catalog_keep_the_full_parent_path() {
+    let mut db = Session::default();
+    db.execute(
+        "attach ':memory:' as d; create schema d.a; create schema d.a.b;
+         create schema d.a.b.c; use d;
+         create table a.b.c.t(i int); insert into A.B.C.t values (42);
+         alter table a.b.c.t rename to u",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select b.c.u.i from a.b.c.u").unwrap().rows,
+        [vec![Int(42)]]
+    );
+    db.execute("begin; drop table a.b.c.u; rollback; describe a.b.c.u")
+        .unwrap();
+    db.execute_one("use memory").unwrap();
+    assert!(db.execute_one("from a.b.c.u").is_err());
+}
+
+#[test]
+fn attached_catalog_shadows_nested_tables_without_local_fallback() {
+    let mut db = Session::default();
+    db.execute(
+        "create schema side; create schema side.s;
+                create table side.s.t as select 42 as i;
+                prepare p as select * from side.s.t;
+                attach ':memory:' as SIDE",
+    )
+    .unwrap();
+    for sql in [
+        "execute p",
+        "from side.s.t",
+        "insert into side.s.t values (7)",
+        "create table side.s.u(i int)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn reserved_catalog_roots_do_not_fall_back_to_nested_schemas() {
+    for root in ["temp", "system"] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create schema {root}; create schema memory.{root}.jobs"
+        ))
+        .unwrap();
+        assert!(
+            db.execute_one(&format!("create table {root}.jobs.t(i int)"))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn nested_mutation_targets_bind_in_returning_and_upsert() {
+    let mut db = Session::default();
+    db.execute(
+        "create schema a; create schema a.b;
+                create table a.b.t(i int primary key, v int)",
+    )
+    .unwrap();
+    for (sql, value) in [
+        ("insert into a.b.t values (1,3) returning a.b.t.v", 3),
+        (
+            "insert into a.b.t values (1,4) on conflict(i) do update set v=a.b.t.v+excluded.v returning a.b.t.v",
+            7,
+        ),
+        ("update a.b.t set v=v+1 returning a.b.t.v", 8),
+        ("delete from a.b.t returning a.b.t.v", 8),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(value)]]);
+    }
+}
+
+#[test]
 fn returning_binds_the_same_target_as_the_write() {
     let mut db = Session::default();
     db.execute("create schema s; create table s.t(v int)")

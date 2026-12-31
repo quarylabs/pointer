@@ -255,7 +255,7 @@ fn rejected_writes_preserve_compact_storage() {
         assert!(db.execute_one(sql).is_err());
         assert!(
             db.committed.lock().unwrap().tables[&super::TableName {
-                schema: "main".into(),
+                schema: ["main".into()].into(),
                 table: "t".into()
             }]
                 .batch

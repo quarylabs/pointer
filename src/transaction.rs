@@ -17,6 +17,7 @@ pub(super) enum Command {
         Option<Arc<std::sync::OnceLock<i32>>>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Lookups,
+        Vec<String>,
     ),
 }
 
@@ -61,6 +62,7 @@ impl Parser {
             self.current_threads.take(),
             self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
+            std::mem::take(&mut self.nested_table_roots),
         ))
     }
 }
@@ -226,7 +228,7 @@ impl Session {
                     ..Default::default()
                 };
                 let command = parser.sql_command().inspect_err(|_| self.abort())?;
-                if let Command::Sql(_, _, _, lookups) = &command {
+                if let Command::Sql(_, _, _, lookups, _) = &command {
                     // A concurrent SET GLOBAL cannot split / and current_setting.
                     lookups.bind_division(|| mode);
                 }
@@ -279,9 +281,21 @@ impl Session {
                     }
                 }
             }
-            Command::Sql(action, current_threads, current_null_order, lookups) => {
+            Command::Sql(action, current_threads, current_null_order, lookups, roots) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
+                }
+                // A catalog shadows a nested schema even when the target is missing.
+                // Never redirect unsupported catalog-qualified writes to a local table.
+                for root in roots {
+                    if matches!(root.as_str(), "temp" | "system")
+                        || self.lookup_catalog(&root).is_some()
+                    {
+                        self.abort();
+                        return Err(format!(
+                            "catalog-qualified table names are unsupported: {root}"
+                        ));
+                    }
                 }
                 // Batches parse up front, but settings are stable only within a statement.
                 if let Some(value) = current_null_order {

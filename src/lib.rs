@@ -68,6 +68,7 @@ struct Parser {
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
     lookups: variables::Lookups,
+    nested_table_roots: Vec<String>,
     prepared_division: Option<bool>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
@@ -222,23 +223,17 @@ impl Parser {
                 Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::Word(w)) => {
-                    let name = w.value.to_ascii_lowercase();
-                    if self.eat(Token::Period) {
-                        let second = self.ident()?;
-                        if self.eat(Token::Period) {
-                            Expr::Column(
-                                Some(Qualifier {
-                                    schema: Some(name.into()),
-                                    table: second.into(),
-                                }),
-                                self.ident()?,
-                            )
-                        } else {
-                            Expr::Column(Some(Qualifier::local(name)), second)
-                        }
-                    } else {
-                        Expr::Column(None, name)
+                    let mut column = w.value.to_ascii_lowercase();
+                    let mut parts = Vec::new();
+                    while self.eat(Token::Period) {
+                        parts.push(column);
+                        column = self.ident()?;
                     }
+                    let qualifier = parts.pop().map(|table| Qualifier {
+                        schema: (!parts.is_empty()).then(|| parts.into()),
+                        table: table.into(),
+                    });
+                    Expr::Column(qualifier, column)
                 }
                 t => return Err(format!("unsupported expression {t:?}")),
             }
@@ -316,7 +311,7 @@ impl Parser {
 }
 #[derive(Clone)]
 struct Qualifier {
-    schema: Option<Box<str>>,
+    schema: Option<Box<[String]>>,
     table: Box<str>,
 }
 
@@ -380,8 +375,14 @@ impl Binding {
             return self.visible;
         };
         let source = self.table.as_ref()?;
-        (q.table == source.table && (q.schema.is_none() || q.schema == source.schema))
-            .then_some(self.slot)
+        (q.table == source.table
+            && q.schema.as_ref().is_none_or(|path| {
+                source
+                    .schema
+                    .as_ref()
+                    .is_some_and(|schema| schema.ends_with(path))
+            }))
+        .then_some(self.slot)
     }
 }
 

@@ -62,7 +62,7 @@ impl Catalog {
         } else {
             self.tables
                 .iter()
-                .filter(|(name, _)| name.schema.as_ref() == "main")
+                .filter(|(name, _)| name.in_main())
                 .map(|(_, t)| t.display_name.clone())
                 .collect()
         };
