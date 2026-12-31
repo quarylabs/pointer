@@ -1,4 +1,4 @@
-use super::{Expr, Parser, Result, SortKey, Token, Value};
+use super::{Expr, Parser, Result, SortKey, Token, Type, Value};
 use crate::Row;
 use std::cmp::Ordering;
 
@@ -176,7 +176,7 @@ impl Qualify {
                 key.column.bind(names, columns)?;
             }
         }
-        let mut scope = vec![crate::Type::Int; self.windows.len()];
+        let mut scope = self.windows.iter().map(Window::ty).collect::<Vec<_>>();
         scope.extend_from_slice(columns);
         scope.extend_from_slice(types);
         self.predicate
@@ -227,6 +227,7 @@ enum Function {
     RowNumber,
     Rank,
     DenseRank,
+    PercentRank,
 }
 
 #[derive(Clone)]
@@ -244,6 +245,8 @@ impl Parser {
             Function::Rank
         } else if self.function("dense_rank") {
             Function::DenseRank
+        } else if self.function("percent_rank") {
+            Function::PercentRank
         } else {
             return Ok(None);
         };
@@ -299,6 +302,13 @@ impl WindowKey {
 }
 
 impl Window {
+    pub(super) fn ty(&self) -> Type {
+        match self.function {
+            Function::PercentRank => Type::Double,
+            _ => Type::Int,
+        }
+    }
+
     pub(super) fn apply(
         self,
         rows: &[&Row],
@@ -349,28 +359,30 @@ impl Window {
             .map_err(|_| "not enough memory for window order")?;
         indices.extend(0..rows.len());
         indices.sort_unstable_by(|&a, &b| compare(a, b, keys.len()).then_with(|| a.cmp(&b)));
-        let mut start = 0;
-        let mut rank = 1;
-        let mut dense = 1;
-        for (pos, &index) in indices.iter().enumerate() {
-            if pos > 0 {
-                let prev = indices[pos - 1];
-                if !compare(prev, index, self.partition_len).is_eq() {
-                    start = pos;
-                    rank = 1;
-                    dense = 1;
-                } else if !compare(prev, index, keys.len()).is_eq() {
-                    rank = pos - start + 1;
+        for partition in indices.chunk_by(|&a, &b| compare(a, b, self.partition_len).is_eq()) {
+            let mut peer_start = 0;
+            let mut dense = 1;
+            for (pos, &index) in partition.iter().enumerate() {
+                if pos > 0 && !compare(partition[pos - 1], index, keys.len()).is_eq() {
+                    peer_start = pos;
                     dense += 1;
                 }
+                let number = match self.function {
+                    Function::RowNumber => pos + 1,
+                    Function::Rank => peer_start + 1,
+                    Function::DenseRank => dense,
+                    Function::PercentRank => {
+                        output[index][slot] = Value::Real(if partition.len() == 1 {
+                            0.0
+                        } else {
+                            peer_start as f64 / (partition.len() - 1) as f64
+                        });
+                        continue;
+                    }
+                };
+                output[index][slot] =
+                    Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
             }
-            let number = match self.function {
-                Function::RowNumber => pos - start + 1,
-                Function::Rank => rank,
-                Function::DenseRank => dense,
-            };
-            output[index][slot] =
-                Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
         }
         Ok(())
     }
