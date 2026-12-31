@@ -257,8 +257,7 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
-        self.resolve_variables(lookups)?;
+    pub(super) fn execute_action(&mut self, action: Action) -> Result<Output> {
         match action {
             Action::IntegerDivision(scope, mut value) => {
                 let mode = value
