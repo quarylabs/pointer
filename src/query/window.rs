@@ -26,6 +26,13 @@ enum Predicate {
 }
 
 impl Predicate {
+    fn uses_alias(&self, slot: usize) -> bool {
+        match self {
+            Self::And(l, r) | Self::Or(l, r) => l.uses_alias(slot) || r.uses_alias(slot),
+            Self::Leaf(_, slots) => slots.contains(&slot),
+        }
+    }
+
     fn new(expr: Expr) -> Self {
         match expr {
             Expr::And(l, r) => Self::And(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
@@ -108,6 +115,10 @@ fn independent_output(expr: &Expr) -> bool {
 }
 
 impl Qualify {
+    pub(super) fn uses_alias(&self, slot: usize) -> bool {
+        self.predicate.uses_alias(slot)
+    }
+
     // The first unpartitioned row number is always 1 on nonempty input.
     // Its order keys must bind but need not be evaluated when no row data escapes.
     pub(super) fn only_first_rank(&self, items: &[super::Item], source: &super::Source) -> bool {

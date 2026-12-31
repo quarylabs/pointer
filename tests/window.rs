@@ -118,6 +118,35 @@ fn check(sql: &str, expected: &[&str]) {
 }
 
 #[test]
+fn exists_prunes_unused_windows_but_keeps_qualify_inputs() {
+    let window = "count(*) filter (where cast('x' as integer)>0) over ()";
+    check(
+        &format!("select exists(select {window} from range(1) qualify false)"),
+        &["false"],
+    );
+    check(
+        &format!("select exists(select {window} from range(1))"),
+        &["true"],
+    );
+    check(
+        &format!("select exists(select {window} from range(0))"),
+        &["false"],
+    );
+    check(
+        &format!("select exists(select {window} from range(1) qualify row_number() over ()=2)"),
+        &["false"],
+    );
+    assert!(
+        Session::default()
+            .execute_one(&format!(
+                "select exists(select {window} as c from range(1) qualify c>0)"
+            ))
+            .unwrap_err()
+            .contains("invalid numeric cast")
+    );
+}
+
+#[test]
 fn aggregate_filters_preserve_window_rows_and_hidden_counts() {
     check(
         "select i, sum(i) filter (where i=2) over (partition by i%2),

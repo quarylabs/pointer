@@ -2939,6 +2939,11 @@ impl Catalog {
         let global = group.is_none() && !aggregates.is_empty();
         if let Some(keep) = &required {
             aggregates.retain(|(slot, _, _)| keep[*slot]);
+            windows.retain(|(slot, _)| {
+                *slot >= exprs.len()
+                    || keep[*slot]
+                    || qualify.as_ref().is_some_and(|q| q.uses_alias(*slot))
+            });
         }
         // Pruned aggregate inputs must not consume seeded streams.
         for (_, agg, _) in &aggregates {
@@ -2992,7 +2997,7 @@ impl Catalog {
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
         }
-        if !windows.is_empty() {
+        if !windows.is_empty() || qualify.is_some() {
             let mut selected = Vec::new();
             for row in rows.iter() {
                 if let Some(x) = &filter
