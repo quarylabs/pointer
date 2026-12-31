@@ -283,3 +283,20 @@ fn skipped_table_does_not_reserve_implicit_having_streams() {
         expected.rows
     );
 }
+
+#[test]
+fn implicit_keys_reserve_random_streams_before_outputs() {
+    let mut db = Session::default();
+    for having in ["", " having true"] {
+        db.execute_one("select setseed(0.1)").unwrap();
+        let result = db
+            .execute_one(&format!(
+                "select random(), i+random() from range(1) t(i) group by all{having}"
+            ))
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            [vec![Real(0.3448822301632264), Real(0.2729035806672899)]]
+        );
+    }
+}

@@ -2817,12 +2817,15 @@ impl Catalog {
                     }
                 }
             }
-            if let Some(predicate) = &mut having {
+            // Group keys reserve streams before volatile outputs, which run once per group.
+            if having.is_some() || !all_keys.is_empty() {
                 for (i, expr) in exprs[..width].iter_mut().enumerate() {
                     if expr.is_volatile() && expr.depends_only_on(crate::Dependency::Group(None)) {
                         deferred.push((i, std::mem::replace(expr, Expr::Literal(Value::Null))));
                     }
                 }
+            }
+            if let Some(predicate) = &mut having {
                 // Hidden aggregates precede outputs; input slots follow both.
                 let mut scope = types.clone();
                 scope.rotate_right(hidden_aggregates);
@@ -3067,8 +3070,9 @@ impl Catalog {
                 expr.initialize_random();
             }
         }
+        let ordered_outputs = ordered_outputs.as_ref().or(required.as_ref());
         for (i, expr) in &deferred {
-            if ordered_outputs.as_ref().is_none_or(|keep| keep[*i]) {
+            if ordered_outputs.is_none_or(|keep| keep[*i]) {
                 expr.initialize_random();
             }
         }
@@ -3280,7 +3284,7 @@ impl Catalog {
                 }
             }
         }
-        if let Some(predicate) = having {
+        if having.is_some() || !deferred.is_empty() {
             types.truncate(width);
             let mut input = vec![Value::Null; columns.len()];
             // Reuse one sparse predicate row rather than storing all input columns per group.
@@ -3302,24 +3306,28 @@ impl Catalog {
                         scope[start + slot] = row[start + j].clone();
                     }
                 }
-                if predicate.matches(&mut |leaf, slots| {
-                    for &slot in slots {
-                        if let Ok(i) = deferred.binary_search_by_key(&slot, |(index, _)| *index) {
-                            row[hidden_aggregates + slot] = deferred[i].1.eval(&input)?;
+                if let Some(predicate) = &having
+                    && !predicate.matches(&mut |leaf, slots| {
+                        for &slot in slots {
+                            if let Ok(i) = deferred.binary_search_by_key(&slot, |(index, _)| *index)
+                            {
+                                row[hidden_aggregates + slot] = deferred[i].1.eval(&input)?;
+                            }
                         }
-                    }
-                    leaf.matches_filter(if scope.is_empty() { row } else { &scope }, true)
-                })? {
-                    row[..width + hidden_aggregates].rotate_left(hidden_aggregates);
-                    row.truncate(width);
-                    for (slot, expr) in &deferred {
-                        if ordered_outputs.as_ref().is_none_or(|keep| keep[*slot]) {
-                            row[*slot] = expr.eval(&input)?;
-                        }
-                    }
-                    out.rows.swap(i, kept);
-                    kept += 1;
+                        leaf.matches_filter(if scope.is_empty() { row } else { &scope }, true)
+                    })?
+                {
+                    continue;
                 }
+                row[..width + hidden_aggregates].rotate_left(hidden_aggregates);
+                row.truncate(width);
+                for (slot, expr) in &deferred {
+                    if ordered_outputs.is_none_or(|keep| keep[*slot]) {
+                        row[*slot] = expr.eval(&input)?;
+                    }
+                }
+                out.rows.swap(i, kept);
+                kept += 1;
             }
             out.rows.truncate(kept);
         }
