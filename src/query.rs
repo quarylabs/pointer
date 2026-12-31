@@ -258,7 +258,9 @@ impl Expr {
             Self::Parameter(_) => contextual,
             Self::Scalar(_) => true,
             Self::Literal(_) | Self::Column(..) | Self::Threads(_) => true,
-            Self::Cast(arg, _) | Self::Not(arg) => arg.resolves_for_insert(true),
+            Self::Cast(arg, _) | Self::Not(arg) | Self::IsTruth(arg, ..) => {
+                arg.resolves_for_insert(true)
+            }
             Self::Neg(arg) | Self::Abs(arg) | Self::IsNull(arg, _) => {
                 arg.resolves_for_insert(false)
             }
