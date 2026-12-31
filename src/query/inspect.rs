@@ -15,10 +15,13 @@ impl Query {
             {
                 for item in items {
                     match item {
-                        Item::Star | Item::QualifiedStar(_) => {
+                        Item::Star(_, exclude) => {
                             for column in table.column_names.iter().skip(source.first.columns.len())
                             {
-                                aliases.insert(column.to_ascii_lowercase(), column.clone());
+                                let folded = column.to_ascii_lowercase();
+                                if !exclude.0.contains_key(&folded) {
+                                    aliases.insert(folded, column.clone());
+                                }
                             }
                         }
                         Item::Expression(Expr::Column(_, name), None) => {
