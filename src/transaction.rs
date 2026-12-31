@@ -122,7 +122,7 @@ impl Session {
         self.parse(sql).inspect_err(|_| self.abort())
     }
 
-    fn abort(&mut self) {
+    pub(super) fn abort(&mut self) {
         if let Some(tx) = &mut self.transaction {
             tx.aborted = true;
         }
