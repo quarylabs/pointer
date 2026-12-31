@@ -1416,7 +1416,12 @@ impl Parser {
                         return true;
                     }
                     // Joined names may need the merged USING binding after expansion.
-                    if sources.iter().any(|source| !source.joins.is_empty()) {
+                    if sources.iter().any(|source| !source.joins.is_empty())
+                        || items.iter().any(|item| {
+                            item.alias()
+                                .is_some_and(|alias| alias.eq_ignore_ascii_case(name))
+                        })
+                    {
                         return false;
                     }
                     items.iter().any(|item| match item {
@@ -1424,9 +1429,7 @@ impl Parser {
                         Item::Expression(Expr::Column(_, column), None) => {
                             column.eq_ignore_ascii_case(name)
                         }
-                        _ => item
-                            .alias()
-                            .is_some_and(|alias| alias.eq_ignore_ascii_case(name)),
+                        _ => false,
                     })
                 }
                 _ => true,
@@ -2734,15 +2737,22 @@ impl Catalog {
                 let output = match expr {
                     // Qualified stars and generated names are known only after projection binding.
                     Expr::Column(None, name) => {
-                        match SortKey::output_slot(std::slice::from_ref(&out.names), name) {
-                            // Qualified projections can repeat a USING key. Its bare
-                            // binding can be a separate coalesced slot on a full join.
-                            Err(_)
-                                if names.iter().any(|b| b.name == *name && b.visible.is_none()) =>
-                            {
-                                None
+                        // DuckDB gives the last explicit alias priority over a merged USING key.
+                        if let Some(alias) = aliases.iter().rev().find(|a| a.name == *name) {
+                            Some(alias.slot)
+                        } else {
+                            match SortKey::output_slot(std::slice::from_ref(&out.names), name) {
+                                // Qualified projections can repeat a USING key. Its bare
+                                // binding can be a separate coalesced slot on a full join.
+                                Err(_)
+                                    if names
+                                        .iter()
+                                        .any(|b| b.name == *name && b.visible.is_none()) =>
+                                {
+                                    None
+                                }
+                                result => result?,
                             }
-                            result => result?,
                         }
                     }
                     // DuckDB reuses the last identical projection, not a new RNG stream.
