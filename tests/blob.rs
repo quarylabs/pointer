@@ -70,6 +70,23 @@ fn null_blob_comparisons_distinguish_constants_from_scanned_rows() {
 }
 
 #[test]
+fn folded_null_blob_operands_do_not_reserve_random_streams() {
+    for expr in [
+        "null::blob = random()::varchar",
+        "null::blob = random()::varchar::blob",
+        "case null::blob when random()::varchar then 1 end",
+    ] {
+        let batch = Session::default()
+            .execute(&format!(
+                "select setseed(0.2); select {expr}, random(); select random()"
+            ))
+            .unwrap();
+        assert_eq!(batch[1].rows, [vec![Null, Value::Real(0.7120010743854148)]]);
+        assert_eq!(batch[2].rows, [vec![Value::Real(0.7446759541052617)]]);
+    }
+}
+
+#[test]
 fn null_blob_comparisons_still_require_grouped_operands() {
     let mut db = Session::default();
     for expr in ["null::blob = b", "case null::blob when b::blob then 1 end"] {

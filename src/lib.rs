@@ -489,6 +489,7 @@ impl Expr {
 
     fn depends_only_on(&self, slot: Option<usize>) -> bool {
         self.all_nodes(&|node| match node {
+            Self::FoldedNull(x) => x.depends_only_on(slot),
             Self::Slot(i) => Some(*i) == slot,
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => slot.is_some(),
@@ -512,8 +513,8 @@ impl Expr {
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
-            Self::TypeOf(_) => true,
-            Self::FoldedNull(x) | Self::OctetLength(x) | Self::SetSeed(_, x) => x.all_nodes(check),
+            Self::TypeOf(_) | Self::FoldedNull(_) => true,
+            Self::OctetLength(x) | Self::SetSeed(_, x) => x.all_nodes(check),
             Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
                 x.all_nodes(check)
             }
