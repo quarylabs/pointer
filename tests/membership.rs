@@ -107,7 +107,7 @@ fn membership_binds_both_sides_in_joins_and_groups() {
         "select 1 in (values (true), (null::double), (2))",
         "select 1 not in (1,,2)",
         "select 1 in (select 1, 2 where false)",
-        "select i in (select t.i) from range(2) t(i)",
+        "select i in (select t.missing) from range(2) t(i)",
         "select 1 in (select '1'::varchar)",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
@@ -426,4 +426,226 @@ fn boolean_float_membership_requires_explicit_cast_for_typed_inputs() {
         )
         .unwrap();
     assert_eq!(out.rows, [vec![Bool(true); 4]]);
+}
+
+#[test]
+fn correlated_membership_binds_innermost_names_first() {
+    let result = Session::default()
+        .execute_one(
+            "select i in (select t.i),
+                i in (select x from (select 1 as x where t.i=1) d),
+                i not in (select * from (select i from (values (1), (null)) u(i)
+                    where t.i is not null) d),
+                i in (select t.i from (values (2)) t(j) where j=i)
+         from (values (1),(2),(null)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Bool(true), Bool(true), Bool(false), Bool(false)],
+            vec![Bool(true), Bool(false), Null, Bool(true)],
+            vec![Null, Bool(false), Bool(true), Bool(false)],
+        ]
+    );
+}
+
+#[test]
+fn correlated_membership_preserves_outer_join_rows_on_either_side() {
+    let derived = "(select a.* from integers a where a.i=integers.i) d(x)";
+    let series = "generate_series(1,2,1) s(y)";
+    let mut db = Session::default();
+    db.execute("create table integers(i integer); insert into integers values (1),(2),(3),(null);")
+        .unwrap();
+    for (left, join, right, third, last) in [
+        (derived, "join", series, Bool(false), Bool(false)),
+        (derived, "left join", series, Bool(true), Bool(false)),
+        (derived, "right join", series, Null, Null),
+        (series, "left join", derived, Null, Null),
+        (series, "right join", derived, Bool(true), Bool(false)),
+    ] {
+        let sql = format!(
+            "select i, i in (select d.x from {left} {join} {right} on d.x=s.y)
+             from integers order by i nulls last"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [
+                vec![Int(1), Bool(true)],
+                vec![Int(2), Bool(true)],
+                vec![Int(3), third],
+                vec![Null, last],
+            ],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn correlated_membership_checks_width_types_and_outer_dependencies_before_execution() {
+    for sql in [
+        "select i in (select t.i,1) from range(0) t(i)",
+        "select i in (select '1'::varchar where t.i=1) from range(0) t(i)",
+        "select i in (select x from (select t.j as x) d) from (values (1,2)) t(i,j) group by i",
+        "select i in (select i from (values (1)) a(i),(values (2)) b(i)) from range(1) t(i)",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn mixed_case_derived_alias_shadows_outer_column() {
+    let result = Session::default()
+        .execute_one(
+            "select i in (select x from (select 2 as X where t.i=1) d)
+         from (values (1,1)) t(i,x)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(false)]]);
+}
+
+#[test]
+fn derived_membership_promotes_wide_doubles_before_parent_casts() {
+    let result = Session::default()
+        .execute_one(
+            "select 9007199254740993 in (select x::bigint from
+             (select t.i + 9007199254740992 as x) d)
+         from (values (1),(2::double)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(false)], vec![Bool(false)]]);
+}
+
+#[test]
+fn grouping_parentheses_preserve_correlated_membership_scope() {
+    let result = Session::default()
+        .execute_one(
+            "select i in ((select t.i)), i in (select x from ((select t.i as x)) d)
+         from (values (1)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true), Bool(true)]]);
+}
+
+#[test]
+fn unused_membership_still_checks_inner_predicates() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one("select exists(select 1 in (select cast('bad' as int)))")
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true)]]);
+    assert!(
+        db.execute_one("select exists(select 1 in (select 1 where cast('bad' as int)=1))")
+            .is_err()
+    );
+}
+
+#[test]
+fn empty_correlated_membership_binds_without_running_dead_inputs() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select i in (select t.i from (select 'bad'::int) d where false),
+                i not in (select x from (select t.i as x where 'bad'::int=1 limit 0) d)
+         from (values (1),(null)) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Bool(false), Bool(true)], vec![Bool(false), Bool(true)]]
+    );
+    for (rhs, message) in [
+        (
+            "select t.i where false limit -1",
+            "expected nonnegative row count",
+        ),
+        (
+            "select t.i from range(1::double) limit 0",
+            "expected integer range bound",
+        ),
+        (
+            "select x from (select t.missing as x limit 0) d",
+            "unknown column missing",
+        ),
+        (
+            "select t.i, 1 where false",
+            "IN query must return one column",
+        ),
+    ] {
+        let sql = format!("select i in ({rhs}) from range(1) t(i)");
+        assert_eq!(db.execute_one(&sql).unwrap_err(), message, "{sql}");
+    }
+}
+
+#[test]
+fn empty_membership_binds_but_does_not_evaluate_qualify_aliases() {
+    let mut db = Session::default();
+    let sql = |rhs: &str| {
+        format!(
+            "select cast(s as int) j, row_number() over(order by i) r
+         from (values (1,'1'), (2,'bad')) t(i,s)
+         qualify exists(select 1 where 1 in ({rhs}))"
+        )
+    };
+    for rhs in ["select j limit 0", "select 1 where j=1 limit 0"] {
+        assert!(db.execute_one(&sql(rhs)).unwrap().rows.is_empty());
+    }
+    assert_eq!(
+        db.execute_one(&sql("select j")).unwrap_err(),
+        "invalid numeric cast"
+    );
+    assert_eq!(
+        db.execute_one(&sql("select r limit 0")).unwrap_err(),
+        "correlated columns in window functions not supported"
+    );
+}
+
+#[test]
+fn membership_resolves_coalesce_fallbacks_after_binding_columns() {
+    let mut db = Session::default();
+    for sql in [
+        "select 1 in (select coalesce(1,(select 2147483647+1),i) from (values(1)) v(i))",
+        "select 1 in (select coalesce(1,(select 2147483647+1),v.i)) from (values(1)) v(i)",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [[Bool(true)]]);
+    }
+}
+
+#[test]
+fn grouped_cte_membership_keeps_outer_bindings() {
+    let mut db = Session::default();
+    for rhs in [
+        "with a as (select 1 k) (select k from a where k=t.i)",
+        "select k from (with a as (select 1 k) ((select k from a where k=t.i))) d",
+    ] {
+        let sql = format!("select i in ({rhs}) from range(2) t(i)");
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [[Bool(false)], [Bool(true)]]
+        );
+    }
+}
+
+#[test]
+fn unused_grouped_membership_skips_only_unreferenced_derived_projections() {
+    let mut db = Session::default();
+    let query = |item: &str| {
+        format!(
+            "select exists(select 1 in (with a as (select 1) (select {item} from (select 'bad'::int x) d)))"
+        )
+    };
+    assert_eq!(db.execute_one(&query("1")).unwrap().rows, [[Bool(true)]]);
+    assert_eq!(
+        db.execute_one(&query("x")).unwrap_err(),
+        "invalid numeric cast"
+    );
+}
+
+#[test]
+fn unused_membership_checks_filter_after_narrowing_integer_literals() {
+    let mut db = Session::default();
+    let sql = "select exists(select 1 in (select 1 from (select 1) d where 127::tinyint+1=128))";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
+    let valid = sql.replace("127::tinyint+1=128", "126::tinyint+1=127");
+    assert_eq!(db.execute_one(&valid).unwrap().rows, [[Bool(true)]]);
 }

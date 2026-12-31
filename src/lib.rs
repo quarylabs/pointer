@@ -483,6 +483,7 @@ impl Expr {
             Self::Slot(i) => allowed.is_some_and(|check| (check.accept)(*i)),
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => allowed.is_some(),
+            Self::In(p) => p.correlated_slots_match(allowed),
             Self::Probe(p) => allowed.is_some_and(|check| p.slots_match(check)),
             Self::Exists(_) => false,
             Self::Column(..) => false,
@@ -642,6 +643,8 @@ impl Expr {
                 return Err("unresolved scalar subquery".into());
             }
             Self::In(p) => p.bind(
+                names,
+                offset,
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
             )?,

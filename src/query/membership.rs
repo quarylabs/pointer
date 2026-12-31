@@ -1,11 +1,13 @@
+mod select;
 use super::{
     Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
 };
+use select::{ColumnData, Select};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 // Recursive members reuse the parsed expressions but refresh their inputs each iteration.
-type Column = Arc<Mutex<Option<(Type, Vec<Value>)>>>;
+type Column = Arc<Mutex<Option<Arc<ColumnData>>>>;
 
 pub(crate) type Scalar = Arc<Mutex<Option<(Type, Value)>>>;
 
@@ -310,43 +312,37 @@ impl Input {
             *cell.lock().unwrap() = Some(prepared);
             return Ok(());
         }
+        if let Target::Membership(column) = self.target {
+            let data = ColumnData::new(scope, catalog, self.query, self.unused)?;
+            *column.lock().unwrap() = Some(Arc::new(data));
+            return Ok(());
+        }
+        let Target::Scalar(cell) = self.target else {
+            unreachable!()
+        };
         let table = if self.unused {
             scope.scoped_query(self.query, catalog, Destination::exists(), None)?
         } else {
             scope.scoped_query(self.query, catalog, Destination::Read, None)?
         };
-        let column = match self.target {
-            Target::Exists(..) => unreachable!(),
-            Target::Scalar(cell) => {
-                let [ty] = table.types.as_slice() else {
-                    return Err("scalar subquery must return one column".into());
-                };
-                if !self.unused && table.data.rows.len() > 1 {
-                    return Err(
-                        "More than one row returned by a subquery used as an expression".into(),
-                    );
-                }
-                if *ty == Type::Mixed {
-                    return Err("scalar subquery requires a common type".into());
-                }
-                let value = table
-                    .data
-                    .rows
-                    .into_iter()
-                    .flatten()
-                    .next()
-                    .unwrap_or(Value::Null);
-                let ty = *ty;
-                *cell.lock().unwrap() = Some((ty, coerce(value, ty)?));
-                return Ok(());
-            }
-            Target::Membership(column) => column,
-        };
         let [ty] = table.types.as_slice() else {
-            return Err("IN query must return one column".into());
+            return Err("scalar subquery must return one column".into());
         };
-        let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
-        *column.lock().unwrap() = Some((*ty, data));
+        if !self.unused && table.data.rows.len() > 1 {
+            return Err("More than one row returned by a subquery used as an expression".into());
+        }
+        if *ty == Type::Mixed {
+            return Err("scalar subquery requires a common type".into());
+        }
+        let value = table
+            .data
+            .rows
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap_or(Value::Null);
+        let ty = *ty;
+        *cell.lock().unwrap() = Some((ty, coerce(value, ty)?));
         Ok(())
     }
 }
@@ -356,6 +352,7 @@ enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
     Query(Column),
+    Correlated(Box<Select>),
     Bound(HashSet<GroupKey>),
 }
 
@@ -587,10 +584,20 @@ impl Predicate {
         ))
     }
 
+    pub(crate) fn correlated_slots_match(&self, allowed: Option<crate::SlotCheck<'_>>) -> bool {
+        match &self.candidates {
+            Candidates::Correlated(select) => {
+                allowed.is_some_and(|check| select.slots_match(check))
+            }
+            _ => true,
+        }
+    }
+
     pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
         self.probe.all_nodes(check)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
+                Candidates::Correlated(_) => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
                     xs.iter().all(|x| x.all_nodes(check))
                 }
@@ -599,6 +606,8 @@ impl Predicate {
 
     pub(crate) fn bind(
         &mut self,
+        names: &[crate::Binding],
+        offset: usize,
         mut bind: impl FnMut(&mut Expr) -> Result<()>,
         columns: &[Type],
     ) -> Result<()> {
@@ -606,26 +615,45 @@ impl Predicate {
         let mut ty = self.probe.ty(columns);
         match &mut self.candidates {
             Candidates::Query(column) => {
+                let input_type = |other| {
+                    if ty != Type::Null
+                        && other != Type::Null
+                        && (ty == Type::Text) != (other == Type::Text)
+                        && !matches!(self.probe, Expr::Literal(Value::Text(_)))
+                    {
+                        return Err("IN subquery requires an explicit cast".into());
+                    }
+                    comparison_type(ty, other)
+                };
                 // A local EXISTS bind may retry with outer names after binding this IN.
-                let state = column.lock().unwrap();
-                let (other, values) = state.as_ref().ok_or("unresolved IN query")?;
-                let other = *other;
-                if ty != Type::Null
-                    && other != Type::Null
-                    && (ty == Type::Text) != (other == Type::Text)
-                    && !matches!(self.probe, Expr::Literal(Value::Text(_)))
-                {
-                    return Err("IN subquery requires an explicit cast".into());
-                }
-                ty = comparison_type(ty, other)?;
-                let mut keys = HashSet::new();
-                for value in values {
-                    keys.insert(GroupKey::new(&coerce(value.clone(), ty)?));
-                }
-                drop(state);
-                self.candidates = Candidates::Bound(keys);
+                let data = column
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or("unresolved IN query")?;
+                self.candidates = match data.as_ref() {
+                    ColumnData::Values(other, values) => {
+                        ty = input_type(*other)?;
+                        let mut keys = HashSet::new();
+                        for value in values {
+                            keys.insert(GroupKey::new(&coerce(value.clone(), ty)?));
+                        }
+                        Candidates::Bound(keys)
+                    }
+                    ColumnData::Deferred(select) => {
+                        let mut select = select.clone();
+                        let outer = names
+                            .iter()
+                            .cloned()
+                            .map(|b| b.offset(offset))
+                            .collect::<Vec<_>>();
+                        let schema = select.bind(&outer, columns)?;
+                        ty = input_type(select::single(&schema.columns)?)?;
+                        Candidates::Correlated(select)
+                    }
+                };
             }
-            Candidates::Bound(_) => {
+            Candidates::Correlated(_) | Candidates::Bound(_) => {
                 return Ok(());
             }
             Candidates::List(xs, element) => {
@@ -666,6 +694,20 @@ impl Predicate {
         let probe = coerce(self.probe.eval(row)?, self.ty)?;
         let (matched, unknown) = match &self.candidates {
             Candidates::Query(_) => return Err("unbound IN query".into()),
+            Candidates::Correlated(select) => {
+                let mut matched = false;
+                let mut unknown = false;
+                let key = GroupKey::new(&probe);
+                for value in select.eval(row)?.rows.into_owned().into_iter().flatten() {
+                    let value = coerce(value, self.ty)?;
+                    if value == Value::Null || probe == Value::Null {
+                        unknown = true;
+                    } else {
+                        matched |= key == GroupKey::new(&value);
+                    }
+                }
+                (matched, unknown)
+            }
             Candidates::Bound(keys) => (
                 probe != Value::Null && keys.contains(&GroupKey::new(&probe)),
                 !keys.is_empty() && (probe == Value::Null || keys.contains(&GroupKey::Null)),
@@ -709,11 +751,31 @@ pub(crate) type Exists = Arc<Mutex<Option<Prepared>>>;
 
 // A COALESCE fallback can depend on a column in an enclosing probe.
 // Keep its inputs intact until all their widths can be resolved together.
+#[derive(Clone)]
 pub(crate) struct Pending {
     source: Catalog,
     catalog: Catalog,
     inputs: Vec<Input>,
     error: Option<String>,
+}
+
+impl Pending {
+    fn resolve(&mut self, names: &[crate::Binding], types: &[Type]) -> Result<()> {
+        let Pending {
+            source,
+            catalog,
+            inputs,
+            error,
+        } = self;
+        check_fallbacks(inputs, names)?;
+        if !inputs.is_empty() {
+            *error = resolve_inputs(inputs, source, catalog, names, types).err();
+        }
+        if let Some(err) = error {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
 }
 
 fn check_fallbacks(inputs: &[Input], names: &[crate::Binding]) -> Result<()> {
@@ -920,41 +982,12 @@ impl Prepared {
                 pending,
             } => (names, columns, probe, pending),
         };
-        // Bare names and qualified names shadow independently. Keep every slot
-        // in row order even when its name is hidden by a nearer scope.
         let mut scope = names.clone();
-        // QUALIFY reserves leading slots for unprojected window ranks.
-        for mut b in outer.iter().cloned() {
-            if names
-                .iter()
-                .any(|local| local.name == b.name && local.visible.is_some())
-            {
-                b.visible = None;
-            }
-            if names
-                .iter()
-                .any(|local| local.table == b.table && local.name == b.name)
-            {
-                b.table = None;
-            }
-            scope.push(b.offset(columns.len() + offset));
-        }
+        extend_scope(&mut scope, outer, columns.len() + offset);
         let mut columns = columns.clone();
         columns.extend_from_slice(types);
         if let Some(pending) = pending {
-            let Pending {
-                source,
-                catalog,
-                inputs,
-                error,
-            } = pending.as_mut();
-            check_fallbacks(inputs, &scope)?;
-            if !inputs.is_empty() {
-                *error = resolve_inputs(inputs, source, catalog, &scope, &columns).err();
-            }
-            if let Some(err) = error {
-                return Err(err.clone());
-            }
+            pending.resolve(&scope, &columns)?;
         }
         Ok(Expr::Probe(Box::new(probe.bound(&scope, &columns)?)))
     }
@@ -1076,4 +1109,26 @@ fn uncorrelated_exists_releases_scan_before_outer_binding() {
         ),
         Ok(Prepared::Constant(true))
     ));
+}
+
+fn extend_scope(scope: &mut Vec<crate::Binding>, outer: &[crate::Binding], width: usize) {
+    // Bare names and qualified names shadow independently. Keep every slot
+    // in row order even when its name is hidden by a nearer scope.
+    let local_count = scope.len();
+    // QUALIFY reserves leading slots for unprojected window ranks.
+    for mut b in outer.iter().cloned() {
+        if scope[..local_count]
+            .iter()
+            .any(|local| local.name == b.name && local.visible.is_some())
+        {
+            b.visible = None;
+        }
+        if scope[..local_count]
+            .iter()
+            .any(|local| local.table == b.table && local.name == b.name)
+        {
+            b.table = None;
+        }
+        scope.push(b.offset(width));
+    }
 }
