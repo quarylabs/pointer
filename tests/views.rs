@@ -1,6 +1,29 @@
 use pointer::{Session, Value::Int};
 
 #[test]
+fn binding_random_predicates_does_not_advance_the_reader() {
+    use pointer::Value::Real;
+    let mut db = Session::default();
+    db.execute(
+        "set threads=1; select setseed(0.42);
+        create view v as select 42 as x where random()>0; describe v",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.747204143391125)]]
+    );
+    assert_eq!(
+        db.execute_one("select * from v").unwrap().rows,
+        [vec![Int(42)]]
+    );
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Real(0.18256470778688086)]]
+    );
+}
+
+#[test]
 fn random_views_advance_the_readers_stream_only_when_read() {
     use pointer::Value::Real;
     let mut creator = Session::default();
