@@ -188,6 +188,25 @@ fn try_cast_checks_declared_types_before_evaluating_nulls() {
 }
 
 #[test]
+fn deferred_enum_condition_keeps_the_prepared_division_operator() {
+    let mut db = Session::default();
+    db.execute(
+        "create type e as enum ('z','a'); set integer_division=true;
+         prepare p as select if('z'::e < 'a'::e, 5/2, (select i from range(2) t(i)));
+         set integer_division=false",
+    )
+    .unwrap();
+    assert_eq!(cells(&mut db, "execute p"), ["2"]);
+    assert_eq!(
+        cells(
+            &mut db,
+            "select if('z'::e < 'a'::e, 5/2, (select i from range(2) t(i)))"
+        ),
+        ["2.5"]
+    );
+}
+
+#[test]
 fn deferred_enum_condition_uses_the_prepared_connections_seed() {
     let mut db = Session::default();
     db.execute(
