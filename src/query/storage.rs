@@ -341,6 +341,8 @@ impl Snapshot {
         Ok(Session {
             session_order: None,
             temporary_owner: true,
+            global_integer_division: Default::default(),
+            integer_division: None,
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
