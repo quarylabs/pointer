@@ -68,6 +68,34 @@ impl BitString {
         Ok(Self(digits.into_boxed_str()))
     }
 
+    fn checked_index(&self, index: i32) -> Result<usize> {
+        if index < 0 || index as usize >= self.0.len() {
+            return Err(format!(
+                "Out of Range Error: bit index {index} out of valid range (0..{})",
+                self.0.len() - 1
+            ));
+        }
+        Ok(index as usize)
+    }
+
+    pub(crate) fn get_bit(&self, index: i32) -> Result<i32> {
+        Ok(i32::from(
+            self.0.as_bytes()[self.checked_index(index)?] - b'0',
+        ))
+    }
+
+    pub(crate) fn set_bit(self, index: i32, digit: i32) -> Result<Self> {
+        let replacement = match digit {
+            0 => "0",
+            1 => "1",
+            _ => return Err("Invalid Input Error: The new bit must be 1 or 0".into()),
+        };
+        let i = self.checked_index(index)?;
+        let mut digits = self.0.into_string();
+        digits.replace_range(i..=i, replacement);
+        Ok(Self(digits.into_boxed_str()))
+    }
+
     fn word(&self, width: usize, name: &str) -> Result<u128> {
         if self.0.len() > width {
             return Err(format!("Bitstring doesn't fit inside of {name}"));
