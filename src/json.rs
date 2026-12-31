@@ -281,6 +281,15 @@ pub(super) fn cast(input: Value, target: Type) -> Result<Value> {
             "false" | "f" | "no" | "n" | "0" => Ok(Value::Bool(false)),
             _ => Err("invalid JSON boolean".into()),
         },
+        Node::String(s)
+            if s.contains('_')
+                && !matches!(
+                    s.trim_start().as_bytes(),
+                    [b'0', b'x' | b'X' | b'b' | b'B', ..]
+                ) =>
+        {
+            Err("invalid JSON number".into())
+        }
         Node::Number(s) | Node::String(s) => Value::Text(s).cast(target),
         _ => Err("cannot cast JSON container to scalar".into()),
     }

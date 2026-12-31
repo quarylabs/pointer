@@ -8,6 +8,21 @@ fn row(sql: &str) -> Vec<Value> {
 }
 
 #[test]
+fn json_numeric_strings_reject_decimal_separators() {
+    for ty in ["int", "float", "double"] {
+        assert!(
+            Session::default()
+                .execute_one(&format!(r#"select '"1_000"'::json::{ty}"#))
+                .is_err()
+        );
+    }
+    assert_eq!(
+        row(r#"select '"0x1_0"'::json::int, '"0b1_0"'::json::int, '1_000'::int"#),
+        [Int(16), Int(2), Int(1000)]
+    );
+}
+
+#[test]
 fn json_columns_validate_before_appending_and_preserve_input() {
     let mut db = Session::default();
     db.execute("create table t(j json); insert into t values ('[ 1, 2 ]'),(NULL)")

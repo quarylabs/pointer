@@ -11,3 +11,6 @@ serde = { version = "1", features = ["derive","rc"] }
 serde_json = { version = "1.0.140", features = ["arbitrary_precision"] }
 sqlparser = { version = "0.58", default-features = false, features = ["std"] }
 tempfile = "3.23"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.2", features = ["fs"] }
