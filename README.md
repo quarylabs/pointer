@@ -85,8 +85,10 @@ Unicode scalar, `%` any sequence. ESCAPE takes one byte or an empty string
 to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON or USING (key, ...).
-ASOF [INNER] JOIN and ASOF LEFT [OUTER] JOIN require one ON
-inequality between left and right expressions. Among rows satisfying the
+ASOF [INNER], LEFT [OUTER], SEMI and ANTI JOIN require one ON
+inequality between left and right expressions. ASOF SEMI keeps each left row
+if any right row satisfies the whole condition; ASOF ANTI keeps it if none do.
+For ASOF INNER and LEFT, among rows satisfying the
 whole condition, left > or >= right picks the greatest right key, while
 < or <= picks the least. Ties keep the first eligible input row.
 The same candidate product cap applies. Nested loops test candidate pairs before
