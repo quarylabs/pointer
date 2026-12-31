@@ -490,3 +490,25 @@ fn infinite_defaults_never_read_the_inf_column() {
         vec![vec![Real(f64::INFINITY), Real(f64::NEG_INFINITY)]; 2]
     );
 }
+
+#[test]
+fn stored_division_uses_create_mode_but_settings_use_the_writer() {
+    use pointer::Value::Real;
+    let mut db = Session::default();
+    db.execute(
+        "set variable x=5;
+        set integer_division=true;
+        create table t(i double default getvariable('x')/2,
+                       mode boolean default current_setting('integer_division'));
+        set integer_division=false;
+        insert into t values(default,default);
+        alter table t alter i set default getvariable('x')/2;
+        set integer_division=true;
+        insert into t values(default,default)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by i").unwrap().rows,
+        vec![vec![Real(2.0), Bool(false)], vec![Real(2.5), Bool(true)]]
+    );
+}

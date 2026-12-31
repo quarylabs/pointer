@@ -145,13 +145,12 @@ impl Parser {
         if !self.keyword("default") {
             return Ok(None);
         }
-        let before = self.lookups.len();
         self.in_column_default = true;
         let expr = self.expr(0, 0)?;
         self.in_column_default = false;
         Ok(Some(DefaultExpr {
+            dynamic: !expr.all_nodes(&|e| !matches!(e, Expr::Variable(..))),
             expr,
-            dynamic: self.lookups.len() != before,
         }))
     }
 
@@ -223,7 +222,7 @@ pub(super) enum ColumnDefault {
 
 #[derive(Clone, Copy)]
 pub(super) struct DefaultContext<'a> {
-    pub(super) variables: &'a crate::variables::Variables,
+    pub(super) writer: crate::variables::Writer<'a>,
     pub(super) threads: &'a crate::threads::Threads,
 }
 
@@ -246,13 +245,13 @@ impl ColumnDefault {
             Self::Variable(sql) => {
                 // Binding consumes the AST and fills one-shot variable slots.
                 // Rebuild only the stored expression, never a statement or a value as SQL.
-                let mut parser = Parser::from_sql(sql)?;
+                let mut parser = context.writer.default_parser(sql)?;
                 let expr = parser.expr(0, 0)?;
                 parser.expect(Token::EOF)?;
                 if let Some(slot) = parser.current_threads {
                     slot.get_or_init(|| context.threads.count());
                 }
-                crate::variables::resolve_variables(context.variables, parser.lookups)?;
+                parser.lookups.resolve(context.writer.variables)?;
                 Ok(expr)
             }
         }
@@ -785,10 +784,10 @@ impl PendingAppend {
         &mut self,
         catalog: &Catalog,
         change: Mutation,
-        variables: &crate::variables::Variables,
+        writer: crate::variables::Writer<'_>,
     ) -> Result<Output> {
         let context = DefaultContext {
-            variables,
+            writer,
             threads: &catalog.threads,
         };
         let table = &catalog.tables[&self.name];
@@ -819,7 +818,7 @@ impl Catalog {
         &mut self,
         name: String,
         mut change: Mutation,
-        variables: &crate::variables::Variables,
+        writer: crate::variables::Writer<'_>,
     ) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
@@ -848,7 +847,7 @@ impl Catalog {
             _ => None,
         };
         let context = DefaultContext {
-            variables,
+            writer,
             threads: &self.threads,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);

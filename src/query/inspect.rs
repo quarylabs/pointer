@@ -202,11 +202,13 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Floor(x) => format!("floor({})", x.default_sql()?),
             Self::Random(_) | Self::SetSeed(..) => {
                 return Err("volatile defaults unsupported".into());
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
+            Self::Slash(l, _, r) => format!("({} / {})", l.default_sql()?, r.default_sql()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
             Self::Or(l, r) => format!("({} OR {})", l.default_sql()?, r.default_sql()?),
@@ -226,7 +228,7 @@ impl Expr {
                 if *not { "NOT " } else { "" }
             ),
             Self::Threads(_) => "current_setting('threads')".into(),
-            Self::Variable(_, Some(name)) => format!("getvariable({name})"),
+            Self::Variable(_, Some(sql)) => sql.to_string(),
             Self::Variable(_, None)
             | Self::Column(..)
             | Self::Slot(_)
@@ -242,7 +244,7 @@ impl Expr {
 fn only_variable_slots_render_as_defaults() {
     let slot = std::sync::Arc::new(std::sync::OnceLock::from((Type::Int, Value::Int(7))));
     assert_eq!(
-        Expr::Variable(slot.clone(), Some("'n'".into()))
+        Expr::Variable(slot.clone(), Some("getvariable('n')".into()))
             .default_sql()
             .unwrap(),
         "getvariable('n')"
