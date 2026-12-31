@@ -111,7 +111,12 @@ impl Catalog {
     fn parse_view(&self, view: &View, depth: u8) -> Result<(super::Query, Parser)> {
         // Reparse the stored tokens so statement-local settings aren't frozen at CREATE.
         let mut parser = Parser {
-            random: self.view_random.clone().unwrap_or_default(),
+            // Binding a predicate can initialize streams even without reading rows.
+            random: if self.schema_only {
+                Default::default()
+            } else {
+                self.view_random.clone().unwrap_or_default()
+            },
             tokens: view.tokens.clone().into_iter(),
             ..Default::default()
         };
