@@ -384,7 +384,7 @@ impl Binding {
         let mut matches = names
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.name == name)
+            .filter(|(_, b)| b.name.eq_ignore_ascii_case(name))
             .filter_map(|(i, b)| b.resolve(qualifier).map(|slot| (i, slot)));
         let found = matches.next();
         if matches.next().is_some() {
