@@ -1,4 +1,4 @@
-use super::variables::Lookup;
+use super::variables::Lookups;
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
@@ -9,7 +9,8 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
-    highest_position: usize,
+    pub(super) highest_position: usize,
+    positional: bool,
     slots: HashMap<String, Slot>,
 }
 
@@ -18,27 +19,36 @@ pub(super) enum Action {
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
-        Option<Arc<OnceLock<i32>>>,
-        Vec<Lookup>,
+        Option<super::Settings>,
+        Lookups,
     ),
     Deallocate(String),
 }
 
-pub(super) struct Template(Vec<Token>);
+pub(super) struct Template {
+    tokens: Vec<Token>,
+    integer_division: Option<bool>,
+}
 
 impl Parameters {
     fn named(&self) -> bool {
-        self.highest_position == 0
+        !self.positional
     }
 }
 
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
+    fn instantiate(
+        &self,
+        settings: Option<super::Settings>,
+        random: super::random::Connection,
+    ) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             random,
-            tokens: self.0.clone().into_iter(),
+            tokens: self.tokens.clone().into_iter(),
+            prepared_division: self.integer_division,
+            settings,
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -79,6 +89,7 @@ impl Parser {
                     .map_err(|_| "invalid parameter index")?
                     .get()
             };
+            params.positional = true;
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
@@ -102,8 +113,13 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
-            let template = Template(self.tokens.by_ref().take(len).collect());
-            if let (Command::BindError(message), _) = template.instantiate(self.random.clone())? {
+            let template = Template {
+                tokens: self.tokens.by_ref().take(len).collect(),
+                integer_division: None,
+            };
+            if let (Command::BindError(message), _) =
+                template.instantiate(None, self.random.clone())?
+            {
                 self.bind_error = Some(message);
             }
             return Ok(Some(Action::Prepare(name, template)));
@@ -136,7 +152,7 @@ impl Parser {
         Ok(Some(Action::Execute(
             name,
             args,
-            self.current_threads.take(),
+            self.settings.take(),
             std::mem::take(&mut self.lookups),
         )))
     }
@@ -145,23 +161,32 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template) => {
+            Action::Prepare(name, mut template) => {
+                // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
+                template.integer_division = Some(matches!(
+                    self.division_mode(),
+                    super::variables::DivisionMode::Integer
+                ));
+                if template.tokens.contains(&Token::Div) {
+                    template.instantiate(None, self.random.clone())?;
+                }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads, lookups) => {
+            Action::Execute(name, args, settings, lookups) => {
                 let template = self
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate(self.random.clone())?;
+                let (command, mut params) =
+                    template.instantiate(settings.clone(), self.random.clone())?;
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
-                if let Some(value) = threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                if let Some(value) = settings {
+                    self.init_settings(&value);
                 }
                 self.resolve_variables(lookups)?;
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
