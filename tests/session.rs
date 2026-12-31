@@ -453,8 +453,13 @@ fn join_binding_and_limits() {
 #[test]
 fn division_has_numeric_output_after_filtering() {
     let mut db = Session::default();
+    let sql = "create table t as select x/2 as y from (values (3,1),('bad',0)) r(x,i) where i=1";
+    assert_eq!(
+        db.execute_one(sql).unwrap_err().to_string(),
+        "invalid numeric cast"
+    );
     db.execute_one(
-        "create table t as select x/2 as y from (values (3,1),('bad',0)) r(x,i) where i=1",
+        "create table t as select x/2 as y from (values (3,1),('4',0)) r(x,i) where i=1",
     )
     .unwrap();
     assert_eq!(
