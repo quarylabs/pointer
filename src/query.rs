@@ -853,6 +853,7 @@ impl Source {
     fn qualifier(&self) -> Option<&str> {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
+            Relation::Indexes => Some("duckdb_indexes"),
             Relation::Range(kind, ..) => Some(kind.name()),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
@@ -863,6 +864,7 @@ impl Source {
 enum Relation {
     Table(String),
     Derived(Query),
+    Indexes,
     DatabaseSize,
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
@@ -1548,6 +1550,9 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("duckdb_indexes") {
+            self.expect(Token::RParen)?;
+            Relation::Indexes
         } else if self.function("sql_auto_complete") {
             Relation::Autocomplete(Box::new(self.autocomplete_args()?))
         } else if self.function("pragma_database_size") {
@@ -2311,6 +2316,7 @@ impl Catalog {
                 stored = Some(entry);
                 entry.scan_table(self.schema_only)?
             }
+            Relation::Indexes => Cow::Owned(self.index_catalog()),
             Relation::Derived(q) => {
                 let mut table = self.query_for_destination(q, destination, None)?;
                 table.promote_wide_doubles()?;

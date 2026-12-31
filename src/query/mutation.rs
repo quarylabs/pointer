@@ -37,6 +37,7 @@ impl PendingUpdates {
 
 #[derive(Clone)]
 pub(crate) struct StoredTable {
+    oid: i32,
     indexes: Vec<index::Index>,
     index_schema: Arc<()>,
     column_updates: Vec<Arc<()>>,
@@ -270,6 +271,7 @@ impl StoredTable {
             table: Arc::new(table),
             defaults,
             constraints: vec![],
+            oid: index::next_oid(),
             schema: Arc::new(()),
             versions: Default::default(),
             indexes: Default::default(),

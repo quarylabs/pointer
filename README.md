@@ -74,6 +74,14 @@ before renaming a table or column, dropping a column, changing its type or
 adding a primary key. Unique, expression and composite indexes are not
 supported.
 
+`SELECT * FROM duckdb_indexes()` lists one row per explicit index in the
+current snapshot, even when names share postings. Constraint keys are not
+listed. As in DuckDB, catalog SQL omits uppercase `USING ART` but keeps
+other spellings such as `USING ArT`, including after restart. Replaying
+SQL without a method selects Pointer's default hash index. This pilot
+uses local INT object IDs and renders empty tags as
+the text `{}` rather than a MAP.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.

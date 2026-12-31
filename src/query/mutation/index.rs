@@ -4,11 +4,26 @@ use crate::query::{GroupKey, IndexMethod, Statement};
 use crate::{Token, Type};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+// Object identities survive snapshot copies, not DROP and re-creation.
+pub(super) fn next_oid() -> i32 {
+    static NEXT: AtomicI32 = AtomicI32::new(3);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+pub(super) struct Entry {
+    name: String,
+    column: String,
+    method: IndexMethod,
+    oid: i32,
+}
 
 #[derive(Clone)]
 pub(super) struct Index {
     pub(super) slot: usize,
-    names: HashMap<String, IndexMethod>,
+    names: HashMap<String, Entry>,
     // Stable IDs in scan order, not offsets into the compacted row buffer.
     postings: Arc<Postings>,
 }
@@ -142,7 +157,7 @@ impl Parser {
             self.require("not")?;
             self.require("exists")?;
         }
-        let name = self.ident()?;
+        let name = self.declared_name()?;
         self.require("on")?;
         let table = self.ident()?;
         let method = if self.keyword("using") {
@@ -155,7 +170,7 @@ impl Parser {
             IndexMethod::Default
         };
         self.expect(Token::LParen)?;
-        let column = self.ident()?;
+        let column = self.declared_name()?;
         self.expect(Token::RParen)?;
         Ok(Statement::CreateIndex(
             name, table, column, optional, method,
@@ -163,7 +178,86 @@ impl Parser {
     }
 }
 
+fn identifier(name: &str) -> String {
+    // Also quote IF: CREATE INDEX would parse it as the start of IF NOT EXISTS.
+    const RESERVED: &str = "ALL ANALYSE ANALYZE AND ANY ARRAY AS ASC ASYMMETRIC BOTH CASE CAST CHECK COLLATE
+        COLUMN CONSTRAINT CREATE DEFAULT DEFERRABLE DESC DESCRIBE DISTINCT DO ELSE END EXCEPT FALSE FETCH FOR
+        FOREIGN FROM GROUP HAVING IF IN INITIALLY INTERSECT INTO LAMBDA LATERAL LEADING LIMIT MATCH_RECOGNIZE
+        NOT NULL OFFSET ON ONLY OR ORDER PIVOT PIVOT_LONGER PIVOT_WIDER PLACING PRIMARY QUALIFY REFERENCES
+        RETURNING SELECT SHOW SOME SUMMARIZE SYMMETRIC TABLE THEN TO TRAILING TRUE UNION UNIQUE UNPIVOT USING
+        VARIADIC WHEN WHERE WINDOW WITH";
+    if name.is_empty()
+        || name.starts_with(|c: char| c.is_ascii_digit())
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || RESERVED
+            .split_whitespace()
+            .any(|w| name.eq_ignore_ascii_case(w))
+    {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    } else {
+        name.to_owned()
+    }
+}
+
 impl Catalog {
+    pub(in crate::query) fn index_catalog(&self) -> super::Table {
+        use Type::{Bool, Int as Id, Text};
+        let columns = [
+            ("database_name", Text),
+            ("database_oid", Id),
+            ("schema_name", Text),
+            ("schema_oid", Id),
+            ("index_name", Text),
+            ("index_oid", Id),
+            ("table_name", Text),
+            ("table_oid", Id),
+            ("comment", Text),
+            ("tags", Text),
+            ("is_unique", Bool),
+            ("is_primary", Bool),
+            ("expressions", Text),
+            ("sql", Text),
+        ];
+        let (names, types) = columns.into_iter().map(|(n, t)| (n.to_owned(), t)).unzip();
+        let mut rows = Vec::new();
+        for table in self.tables.values() {
+            for index in &table.indexes {
+                for entry in index.names.values() {
+                    let column = identifier(&entry.column);
+                    let using = match &entry.method {
+                        IndexMethod::Art(name) if name != "ART" => format!(" USING {name} "),
+                        _ => String::new(),
+                    };
+                    let sql = format!(
+                        "CREATE INDEX {} ON {}{using}({column});",
+                        identifier(&entry.name),
+                        identifier(&table.display_name)
+                    );
+                    rows.push(vec![
+                        Value::Text("memory".into()),
+                        Value::Int(1),
+                        Value::Text("main".into()),
+                        Value::Int(2),
+                        Value::Text(entry.name.clone()),
+                        Value::Int(entry.oid),
+                        Value::Text(table.display_name.clone()),
+                        Value::Int(table.oid),
+                        Value::Null,
+                        Value::Text("{}".into()),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Text(format!("[{column}]")),
+                        Value::Text(sql),
+                    ]);
+                }
+            }
+        }
+        super::Table {
+            types,
+            data: super::Output { names, rows },
+        }
+    }
+
     pub(in crate::query) fn add_index(
         &mut self,
         name: String,
@@ -176,12 +270,13 @@ impl Catalog {
             .tables
             .get(&table)
             .ok_or_else(|| format!("unknown table {table}"))?;
-        let slot = stored.slot(&column)?;
+        let slot = stored.slot(&column.to_ascii_lowercase())?;
+        let key = name.to_ascii_lowercase();
 
         if self
             .tables
             .values()
-            .any(|t| t.indexes.iter().any(|i| i.names.contains_key(&name)))
+            .any(|t| t.indexes.iter().any(|i| i.names.contains_key(&key)))
         {
             return if optional {
                 Ok(())
@@ -196,14 +291,20 @@ impl Catalog {
         }
         let stored = Arc::make_mut(self.tables.get_mut(&table).unwrap());
         stored.expand(0)?;
+        let entry = Entry {
+            name,
+            column,
+            method,
+            oid: next_oid(),
+        };
         if let Some(index) = stored
             .indexes
             .iter_mut()
-            .find(|i| i.slot == slot && i.postings.supports(&method))
+            .find(|i| i.slot == slot && i.postings.supports(&entry.method))
         {
-            index.names.insert(name, method);
+            index.names.insert(key, entry);
         } else {
-            let mut postings = Postings::empty(&method);
+            let mut postings = Postings::empty(&entry.method);
             let ids = stored.versions().iter().map(|v| v.0);
             for (key, id) in Index::entries(slot, &stored.table.data.rows, ids) {
                 postings
@@ -212,7 +313,7 @@ impl Catalog {
             }
             stored.indexes.push(Index {
                 slot,
-                names: HashMap::from([(name, method)]),
+                names: HashMap::from([(key, entry)]),
                 postings: Arc::new(postings),
             });
         }
@@ -268,12 +369,13 @@ impl StoredTable {
     pub(in crate::query) fn index_definitions(&self) -> Vec<(String, String, IndexMethod)> {
         self.indexes
             .iter()
-            .flat_map(|index| {
-                let column = &self.table.data.names[index.slot];
-                index
-                    .names
-                    .iter()
-                    .map(move |(name, method)| (name.clone(), column.clone(), method.clone()))
+            .flat_map(|index| index.names.values())
+            .map(|entry| {
+                (
+                    entry.name.clone(),
+                    entry.column.clone(),
+                    entry.method.clone(),
+                )
             })
             .collect()
     }
@@ -281,7 +383,7 @@ impl StoredTable {
     pub(super) fn rebuild_indexes(&mut self) {
         for index in &mut self.indexes {
             index.postings = Arc::new(Postings::empty(
-                index.names.values().next().expect("named index"),
+                &index.names.values().next().expect("named index").method,
             ));
             index.extend(
                 &self.table.data.rows,
