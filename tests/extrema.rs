@@ -98,6 +98,21 @@ fn integer_extrema_keep_precision_and_coerce_the_winner() {
 }
 
 #[test]
+fn wide_integers_round_once_when_compared_as_float() {
+    let rows = Session::default()
+        .execute_one(
+            "select greatest(18014399583223809::bigint, 0::float)::bigint,
+                    least(-18014399583223809::hugeint, 0::float)::bigint",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [vec![BigInt(18014400656965632), BigInt(-18014400656965632)]]
+    );
+}
+
+#[test]
 fn narrow_literals_and_nullable_columns_determine_the_result_type() {
     let rows = Session::default()
         .execute_one(
