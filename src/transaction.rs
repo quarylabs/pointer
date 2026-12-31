@@ -102,6 +102,12 @@ impl Transaction {
                 return Err("transaction conflict: table created".into());
             }
         }
+        // Only retire old storage after every change has passed validation.
+        if let Some(owner) = &self.working.alter_owner {
+            for table in self.base.tables.values() {
+                table.retire_storage(owner);
+            }
+        }
         *committed = next;
         Ok(())
     }

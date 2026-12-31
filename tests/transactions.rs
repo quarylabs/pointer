@@ -171,6 +171,75 @@ fn pending_storage_alters_block_other_inserts_but_not_reads_or_owner_writes() {
 }
 
 #[test]
+fn committed_storage_alters_reject_inserts_through_pinned_snapshots() {
+    for alter in [
+        "add k int",
+        "drop j",
+        "alter j type bigint",
+        "add primary key(i)",
+    ] {
+        for explicit in [false, true] {
+            let mut a = Session::default();
+            let mut b = a.connect();
+            a.execute("create table t(i int, j int); insert into t values(1,2)")
+                .unwrap();
+            b.execute_one("begin").unwrap();
+            let before = rows(&mut b);
+            if explicit {
+                a.execute_one("begin").unwrap();
+            }
+            a.execute_one(&format!("alter table t {alter}")).unwrap();
+            if explicit {
+                a.execute_one("commit").unwrap();
+            }
+            assert_eq!(rows(&mut b), before);
+            assert!(
+                b.execute_one("insert into t values(2,3)")
+                    .unwrap_err()
+                    .contains("conflict"),
+                "{alter}"
+            );
+            b.execute_one("rollback").unwrap();
+            b.execute_one("insert into t(i) values(2)").unwrap();
+        }
+    }
+}
+
+#[test]
+fn staged_drop_then_rename_retires_the_original_storage() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("create table t(i int, j int); insert into t values(0,0)")
+        .unwrap();
+    b.execute("begin; select * from t").unwrap();
+    a.execute(
+        "begin; insert into t values(1,2); alter table t drop j;
+               alter table t rename to u; commit",
+    )
+    .unwrap();
+    assert!(
+        b.execute_one("insert into t values(2,3)")
+            .unwrap_err()
+            .contains("conflict")
+    );
+    b.execute_one("rollback").unwrap();
+    b.execute_one("insert into u values(2)").unwrap();
+}
+
+#[test]
+fn metadata_commit_leaves_pinned_inserts_private_until_commit() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute_one("create table t(i int)").unwrap();
+    b.execute("begin; select * from t").unwrap();
+    a.execute("begin; alter table t rename i to j; commit")
+        .unwrap();
+    b.execute_one("insert into t values(1)").unwrap();
+    assert!(b.execute_one("commit").unwrap_err().contains("conflict"));
+    assert!(rows(&mut a).is_empty());
+}
+
+#[test]
 fn earlier_appends_cannot_publish_during_alter() {
     for flush in [false, true] {
         let mut a = Session::default();

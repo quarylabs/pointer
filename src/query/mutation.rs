@@ -6,12 +6,13 @@ pub(crate) use conflict::ConflictClause;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[derive(Default)]
-struct PendingAlter {
+struct AlterState {
     owner: Weak<()>,
     storage_changed: bool,
+    retired: bool,
 }
 
-impl PendingAlter {
+impl AlterState {
     fn conflicts(&self, owner: Option<&Arc<()>>) -> bool {
         self.owner.strong_count() != 0
             && !owner.is_some_and(|id| self.owner.ptr_eq(&Arc::downgrade(id)))
@@ -21,8 +22,8 @@ impl PendingAlter {
 #[derive(Clone)]
 pub(crate) struct StoredTable {
     schema: Arc<()>,
-    // Shared across copy-on-write versions, but not DROP and re-create.
-    alter: Arc<Mutex<PendingAlter>>,
+    // Shared across row edits and metadata changes, not storage replacements.
+    alter: Arc<Mutex<AlterState>>,
     pub(super) batch: Option<Arc<super::compact::Batch>>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
@@ -258,11 +259,18 @@ impl StoredTable {
         }
     }
 
+    pub(crate) fn retire_storage(&self, owner: &Arc<()>) {
+        let mut alter = self.alter.lock().unwrap();
+        if alter.storage_changed && alter.owner.ptr_eq(&Arc::downgrade(owner)) {
+            alter.retired = true;
+        }
+    }
+
     pub(crate) fn check_append(&self, owner: Option<&Arc<()>>, publishing: bool) -> Result<()> {
         let alter = self.alter.lock().unwrap();
-        if (publishing || alter.storage_changed) && alter.conflicts(owner) {
+        if alter.retired || ((publishing || alter.storage_changed) && alter.conflicts(owner)) {
             return Err(format!(
-                "transaction conflict: table {} is being altered",
+                "transaction conflict: table {} has been altered",
                 self.display_name
             ));
         }
@@ -642,6 +650,7 @@ impl StoredTable {
                     row.remove(i);
                 }
                 self.schema = Arc::new(());
+                self.alter = Default::default();
             }
         }
     }
@@ -740,22 +749,14 @@ impl Catalog {
         };
         let state = table.alter.clone();
         let mut alter = state.lock().unwrap();
-        if alter.conflicts(self.alter_owner.as_ref()) {
+        if alter.retired || alter.conflicts(self.alter_owner.as_ref()) {
             return Err(format!(
                 "transaction conflict: table {name} is being altered"
             ));
         }
-        if pending.is_none() {
-            return self.run_statement(stmt, pending);
-        }
-
+        let autocommit = pending.is_none();
         let schema = table.schema.clone();
-        let constraints = table.constraints.len();
         let name = name.clone();
-        let changes_storage = matches!(
-            change,
-            Mutation::Add { .. } | Mutation::DropColumn(_) | Mutation::ChangeType(..)
-        );
         let staged_drop = matches!(change, Mutation::DropColumn(_));
         let output = self.run_statement(stmt, pending)?;
         let table = self.tables.get(&name);
@@ -763,14 +764,15 @@ impl Catalog {
         if !staged_drop && table.is_some_and(|t| Arc::ptr_eq(&schema, &t.schema)) {
             return Ok(output);
         }
-        let owner = self.alter_owner.get_or_insert_with(Default::default);
-        // Layout changes and added constraints block even private inserts.
-        // Metadata-only ALTERs reject competing appends at publication.
-        let storage_changed =
-            changes_storage || table.is_some_and(|t| t.constraints.len() > constraints);
-        alter.storage_changed =
-            storage_changed || (alter.owner.strong_count() != 0 && alter.storage_changed);
-        alter.owner = Arc::downgrade(owner);
+        let replaced = staged_drop || table.is_some_and(|t| !Arc::ptr_eq(&state, &t.alter));
+        if autocommit {
+            alter.retired = replaced;
+        } else {
+            let owner = self.alter_owner.get_or_insert_with(Default::default);
+            alter.storage_changed =
+                replaced || (alter.owner.strong_count() != 0 && alter.storage_changed);
+            alter.owner = Arc::downgrade(owner);
+        }
         Ok(output)
     }
 
@@ -821,6 +823,11 @@ impl Catalog {
         change: Mutation,
         source: Option<super::Input<'_>>,
     ) -> Result<Output> {
+        let constraints = stored.constraints.len();
+        let changes_storage = matches!(
+            change,
+            Mutation::Add { .. } | Mutation::DropColumn(_) | Mutation::ChangeType(..)
+        );
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
@@ -1001,6 +1008,10 @@ impl Catalog {
             }
         }
         stored.schema = Arc::new(());
+        // Metadata-only changes keep accepting private inserts until COMMIT.
+        if changes_storage || stored.constraints.len() > constraints {
+            stored.alter = Default::default();
+        }
         Ok(Output::default())
     }
 }
