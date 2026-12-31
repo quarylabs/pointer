@@ -148,6 +148,11 @@ fn prepared_insert_keeps_operators_but_rebinds_settings_on_type_changes() {
         db.execute_one("execute r").unwrap().rows,
         [[Bool(true), Bool(true)]]
     );
+    db.execute("create table u(i int); drop table u").unwrap();
+    assert_eq!(
+        db.execute_one("execute p(3)").unwrap().rows,
+        [[Real(1.0), Int(1), Bool(false), Int(7)]]
+    );
 }
 
 #[test]
@@ -466,6 +471,93 @@ fn insert_returning_uses_fresh_variable_values_at_execute() {
         db.execute_one("execute p(x := 'absent')").unwrap().rows,
         [[Int(7)]]
     );
+}
+
+fn prepared_variable_insert() -> Session {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); create table u(i int, j int);
+         set variable x = 1;
+         prepare p as insert into t values (?) returning getvariable('x');
+         set variable x = 2",
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn unrelated_catalog_changes_rebind_each_execution() {
+    for change in [
+        "create table v(i int)",
+        "create table v as select 1 as i",
+        "drop table u",
+        "alter table u rename to v",
+        "alter table u add column k int",
+        "create table v(i int); drop table v",
+        "begin; create table v(i int); drop table v; commit",
+        "begin; insert into u values (1,2); alter table u drop column j",
+    ] {
+        let mut db = prepared_variable_insert();
+        db.execute(change).unwrap();
+        assert_eq!(
+            db.execute_one("execute p(1)").unwrap().rows,
+            [[Int(2)]],
+            "{change}"
+        );
+        db.execute_one("set variable x = 3").unwrap();
+        assert_eq!(
+            db.execute_one("execute p(2)").unwrap().rows,
+            [[Int(3)]],
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn skipped_failed_and_rolled_back_ddl_preserve_bindings() {
+    let mut db = prepared_variable_insert();
+    assert!(db.execute_one("create table u(i int)").is_err());
+    db.execute(
+        "drop table if exists missing;
+         create table if not exists u as select 1;
+         alter table u add column if not exists j int;
+         begin; insert into u values (1,2); commit",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute p(1)").unwrap().rows, [[Int(1)]]);
+    db.execute("begin; create table v(i int)").unwrap();
+    assert_eq!(db.execute_one("execute p(2)").unwrap().rows, [[Int(2)]]);
+    db.execute_one("rollback").unwrap();
+    assert_eq!(db.execute_one("execute p(3)").unwrap().rows, [[Int(1)]]);
+}
+
+#[test]
+fn prepared_bindings_follow_catalog_visibility_across_connections() {
+    let mut db = prepared_variable_insert();
+    let mut other = db.connect();
+    other
+        .execute("begin; create table v(i int); drop table v")
+        .unwrap();
+    assert_eq!(db.execute_one("execute p(1)").unwrap().rows, [[Int(1)]]);
+    db.execute("begin; select count(*) from t").unwrap();
+    other.execute_one("commit").unwrap();
+    assert_eq!(db.execute_one("execute p(2)").unwrap().rows, [[Int(1)]]);
+    db.execute_one("commit").unwrap();
+    assert_eq!(db.execute_one("execute p(3)").unwrap().rows, [[Int(2)]]);
+}
+
+#[test]
+fn committing_ddl_invalidates_bindings_made_in_the_transaction() {
+    let mut db = prepared_variable_insert();
+    db.execute(
+        "begin; create table v(i int);
+                prepare q as insert into t values (1) returning getvariable('x');
+                set variable x = 3",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute q").unwrap().rows, [[Int(2)]]);
+    db.execute_one("commit").unwrap();
+    assert_eq!(db.execute_one("execute q").unwrap().rows, [[Int(3)]]);
 }
 
 #[test]

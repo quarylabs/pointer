@@ -2484,6 +2484,7 @@ impl Catalog {
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
                 let defaults = vec![(Value::Null, None); table.types.len()];
+                self.version = Arc::new(());
                 self.tables.insert(
                     name,
                     Arc::new(StoredTable::new(display_name, table, defaults)),
@@ -2512,6 +2513,7 @@ impl Catalog {
                     stored.add_constraint(def)?;
                 }
                 self.tables.insert(name, Arc::new(stored));
+                self.version = Arc::new(());
             }
             Statement::Mutate(name, change, inputs) => {
                 for input in inputs {

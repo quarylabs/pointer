@@ -97,6 +97,10 @@ impl Transaction {
                 return Err("transaction conflict: table created".into());
             }
         }
+        // Committed DDL gets a distinct version even if it undid its own changes.
+        if !Arc::ptr_eq(&self.base.version, &self.working.version) {
+            next.version = Arc::new(());
+        }
         *committed = next;
         Ok(())
     }
@@ -140,6 +144,14 @@ impl Session {
     }
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
+        self.run_with_binding(command, None)
+    }
+
+    pub(super) fn run_with_binding(
+        &mut self,
+        command: Command,
+        bound: Option<&super::prepared::BoundReturning>,
+    ) -> Result<Output> {
         match command {
             Command::BindDivision(tokens) => {
                 let mode = self.division_mode();
@@ -210,7 +222,7 @@ impl Session {
                     self.init_settings(&value);
                 }
                 return self
-                    .execute_action(*action, lookups)
+                    .execute_action(*action, lookups, bound)
                     .inspect_err(|_| self.abort());
             }
         }
@@ -220,20 +232,24 @@ impl Session {
     pub(super) fn with_catalog<T>(
         &mut self,
         read_only: bool,
-        run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
+        run: impl FnOnce(
+            &mut Catalog,
+            Option<&mut Option<super::query::PendingAppend>>,
+            &super::variables::Variables,
+        ) -> Result<T>,
     ) -> Result<T> {
         let Some(tx) = &mut self.transaction else {
             if read_only && Arc::strong_count(&self.committed) > 1 {
                 // Keep a consistent view without locking out other connections during evaluation.
                 let mut snapshot = self.committed.lock().unwrap().clone();
-                return run(&mut snapshot, None);
+                return run(&mut snapshot, None, &self.variables);
             }
-            return run(&mut self.committed.lock().unwrap(), None);
+            return run(&mut self.committed.lock().unwrap(), None, &self.variables);
         };
         if read_only && let Some(batch) = tx.pending.take() {
             batch.flush(&mut tx.working)?;
         }
-        run(&mut tx.working, Some(&mut tx.pending))
+        run(&mut tx.working, Some(&mut tx.pending), &self.variables)
     }
 }
 

@@ -274,10 +274,10 @@ at PREPARE without running their subqueries. Invalid names and subquery
 widths therefore do not replace an existing statement.
 For plain INSERTs with a known source signature (including literal and
 direct parameter VALUES), RETURNING keeps the variable values bound at
-PREPARE. A different argument type, changed target schema, ON CONFLICT,
+PREPARE. A different argument type, catalog change, ON CONFLICT,
 table-backed SELECT, or unresolved source such as SELECT ? uses the
-current values instead. Unlike DuckDB, unrelated catalog changes do not
-invalidate the binding.
+current values instead. Even creating and dropping an unrelated table
+invalidates the binding. Row changes and skipped DDL do not.
 EXECUTE binds scalar arguments as typed values and resolves tables and
 columns against the current transaction. Preparing the same name replaces it.
 

@@ -5,6 +5,8 @@ use super::{
     threads::Setting,
 };
 
+pub(super) type Variables = std::collections::HashMap<String, Slot>;
+
 pub(super) enum Action {
     Statement(Statement),
     PreserveInsertionOrder(bool, Option<Expr>),
@@ -238,11 +240,10 @@ impl Session {
             .unwrap_or_else(|| *self.global_integer_division.lock().unwrap())
     }
 
-    pub(super) fn resolve_variables(&self, mut lookups: Lookups) -> Result<Lookups> {
-        lookups.bind_division(|| self.division_mode());
-        for lookup in &mut lookups.variables {
+    fn resolve(variables: &Variables, lookups: &mut [Lookup]) -> Result<()> {
+        for lookup in lookups {
             let value = match lookup.name.eval_constant()? {
-                Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
+                Value::Text(name) => match variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.get().expect("assigned variable").clone(),
                     None if lookup.required => {
                         return Err(format!("Values were not provided for parameter {name}"));
@@ -254,10 +255,38 @@ impl Session {
             };
             lookup.value.bind(value);
         }
+        Ok(())
+    }
+
+    pub(super) fn resolve_variables(&self, mut lookups: Lookups) -> Result<Lookups> {
+        lookups.bind_division(|| self.division_mode());
+        Self::resolve(&self.variables, &mut lookups.variables)?;
         Ok(lookups)
     }
 
-    pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
+    pub(super) fn execute_action(
+        &mut self,
+        action: Action,
+        mut lookups: Lookups,
+        bound: Option<&super::prepared::BoundReturning>,
+    ) -> Result<Output> {
+        if let Action::Statement(stmt) = action {
+            let mode = lookups.division.as_ref().map(|_| self.division_mode());
+            return self.with_catalog(
+                matches!(stmt, Statement::Read(_)),
+                |catalog, pending, variables| {
+                    // Check the version under the same lock as the insert.
+                    if let Some(bound) = bound {
+                        bound.reuse(catalog, &mut lookups);
+                    }
+                    if let Some(mode) = mode {
+                        lookups.bind_division(|| mode);
+                    }
+                    Self::resolve(variables, &mut lookups.variables)?;
+                    catalog.run(stmt, pending)
+                },
+            );
+        }
         self.resolve_variables(lookups)?;
         match action {
             Action::PreserveInsertionOrder(session, value) => {
@@ -281,12 +310,7 @@ impl Session {
                 }
             }
             Action::NullOrder(order) => self.default_null_order = order,
-            Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
-                    });
-            }
+            Action::Statement(_) => unreachable!(),
             Action::Reset(name) => {
                 self.variables.remove(&name);
             }
@@ -298,7 +322,7 @@ impl Session {
             }
             Action::SetQuery(name, query) => {
                 let signature = query.scalar_input();
-                let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
+                let mut table = self.with_catalog(true, |catalog, _, _| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());

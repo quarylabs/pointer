@@ -190,10 +190,27 @@ impl InputType {
     }
 }
 
-struct BoundReturning {
-    schema: Arc<()>,
+pub(super) struct BoundReturning {
+    version: Arc<()>,
     types: super::query::SourceParameters,
     saved: Lookups,
+}
+
+impl BoundReturning {
+    pub(super) fn reuse(&self, catalog: &super::Catalog, lookups: &mut Lookups) {
+        if Arc::ptr_eq(&self.version, &catalog.version)
+            && lookups.variables.len() == self.saved.variables.len()
+        {
+            if let (Some(slot), Some(saved)) = (&lookups.division, &self.saved.division) {
+                slot.copy_from(saved);
+            }
+            let lookups = &mut lookups.variables;
+            // Only templates without source lookups cache RETURNING values.
+            for (lookup, saved) in lookups.drain(..).zip(&self.saved.variables) {
+                lookup.value.copy_from(&saved.value);
+            }
+        }
+    }
 }
 
 pub(super) struct Template {
@@ -421,7 +438,7 @@ impl Session {
             self.init_settings(&value);
         }
         let saved = self.resolve_variables(insert.lookups)?;
-        self.with_catalog(true, |catalog, _| {
+        self.with_catalog(true, |catalog, _, _| {
             let table = catalog
                 .tables
                 .get(&insert.table)
@@ -453,7 +470,7 @@ impl Session {
             }
             types.resolve(table, insert.columns.as_deref())?;
             Ok(Some(Arc::new(BoundReturning {
-                schema: table.schema.clone(),
+                version: catalog.version.clone(),
                 saved,
                 types,
             })))
@@ -486,7 +503,7 @@ impl Session {
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (mut command, mut params) =
+                let (command, mut params) =
                     template.instantiate(settings.clone(), self.random.clone())?;
                 let mut bound = template.returning.clone();
                 if !params.named() && args.len() != params.slots.len() {
@@ -519,28 +536,7 @@ impl Session {
                     bound = bound.filter(|b| b.types.input(slot.index) == value.input);
                     slot.copy_from(value);
                 }
-                // A changed argument type or target schema forces a fresh bind.
-                if let Some(bound) = bound
-                    && let Command::Sql(action, _, _, lookups) = &mut command
-                    && let SqlAction::Statement(Statement::Insert(name, ..)) = action.as_ref()
-                    && lookups.variables.len() == bound.saved.variables.len()
-                    && self.with_catalog(true, |catalog, _| {
-                        Ok(catalog
-                            .tables
-                            .get(name)
-                            .is_some_and(|table| Arc::ptr_eq(&table.schema, &bound.schema)))
-                    })?
-                {
-                    if let (Some(slot), Some(saved)) = (&lookups.division, &bound.saved.division) {
-                        slot.copy_from(saved);
-                    }
-                    for (index, saved) in bound.saved.variables.iter().enumerate() {
-                        let lookup = &lookups.variables[index];
-                        lookup.value.copy_from(&saved.value);
-                    }
-                    lookups.variables.clear();
-                }
-                return self.run(command);
+                return self.run_with_binding(command, bound.as_deref());
             }
         }
         Ok(Output::default())
