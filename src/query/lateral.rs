@@ -128,6 +128,7 @@ impl Projection {
         outer: usize,
     ) -> Result<(Self, Vec<String>, Vec<Type>)> {
         if query.terms.len() != 1
+            || !query.ctes.is_empty()
             || !query.inputs.is_empty()
             || !query.order.is_empty()
             || query.limit.is_some()
