@@ -222,7 +222,9 @@ impl Destination<'_> {
 
 struct SelectProjection<'a> {
     catalog: &'a Catalog,
-    sort_exprs: &'a mut [Expr],
+    order: &'a [SortKey],
+    hidden_group: &'a mut Option<String>,
+    sort_exprs: &'a mut Vec<Expr>,
     sort_inputs: Vec<membership::Input>,
     mode: Projection<'a>,
     on: Vec<Expr>,
@@ -343,6 +345,7 @@ impl SortKey {
         &self,
         branches: &[Vec<String>],
         expression_start: usize,
+        hidden_group: Option<&str>,
     ) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
@@ -360,7 +363,8 @@ impl SortKey {
                         }
                     }
                 }
-                slot.ok_or_else(|| format!("unknown ORDER BY column {name}"))?
+                slot.or_else(|| (hidden_group == Some(name)).then_some(expression_start))
+                    .ok_or_else(|| format!("unknown ORDER BY column {name}"))?
             }
         };
         Ok(index..index + 1)
@@ -1324,9 +1328,17 @@ impl Parser {
             ))
         } else if self.keyword("delete") {
             self.require("from")?;
+            let name = self.ident()?;
+            let alias = self.table_alias()?;
+            let sources = self.parse_sources("using", 0)?;
             Ok(Statement::Mutate(
-                self.ident()?,
-                Mutation::Delete(self.filter()?, self.returning()?),
+                name,
+                Mutation::Delete {
+                    alias,
+                    sources,
+                    filter: self.filter()?,
+                    returning: self.returning()?,
+                },
                 std::mem::take(&mut self.inputs),
             ))
         } else if self.keyword("alter") {
@@ -1743,8 +1755,11 @@ impl Parser {
         Ok(None)
     }
     fn parse_from_clause(&mut self, depth: u8) -> Result<Vec<FromItem>> {
+        self.parse_sources("from", depth)
+    }
+    fn parse_sources(&mut self, keyword: &str, depth: u8) -> Result<Vec<FromItem>> {
         let mut sources = vec![];
-        if self.keyword("from") {
+        if self.keyword(keyword) {
             loop {
                 let first = self.source(depth)?;
                 let mut joins = vec![];
@@ -1884,6 +1899,7 @@ fn page_indices(
 
 fn order_by<'a>(
     order: &'a [SortKey],
+    hidden_group: Option<&str>,
     branches: &[Vec<String>],
     expression_start: usize,
     untyped: &[super::Row],
@@ -1891,7 +1907,7 @@ fn order_by<'a>(
 ) -> Result<impl Fn(&super::Row, &super::Row) -> std::cmp::Ordering + use<'a>> {
     let mut keys = vec![];
     for key in order {
-        for slot in key.resolve(branches, expression_start)? {
+        for slot in key.resolve(branches, expression_start, hidden_group)? {
             // VALUES and UNION ALL may mix incomparable types.
             let mut sample = None;
             for value in untyped
@@ -2050,7 +2066,7 @@ impl Catalog {
         let mut keys = vec![];
         for key in &q.order {
             for i in key
-                .resolve(std::slice::from_ref(&names), names.len())
+                .resolve(std::slice::from_ref(&names), names.len(), None)
                 .ok()?
             {
                 if table.types[slots[i]] == Type::TextList {
@@ -2394,6 +2410,7 @@ impl Catalog {
             }
             let compare = order_by(
                 &q.order,
+                None,
                 std::slice::from_ref(&table.data.names),
                 table.types.len(),
                 &[],
@@ -2415,6 +2432,7 @@ impl Catalog {
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let mut grouped_aliases = vec![];
+        let mut hidden_group = None;
         let union = q.terms.len() > 1;
         let unordered = q.settings.as_ref().is_some_and(|s| {
             !s.get()
@@ -2530,6 +2548,8 @@ impl Catalog {
                         qualify,
                         SelectProjection {
                             catalog,
+                            order: if union { &[] } else { &q.order },
+                            hidden_group: &mut hidden_group,
                             mode: projection,
                             on,
                             slots: &mut slots,
@@ -2542,6 +2562,7 @@ impl Catalog {
                         // A UNION's ORDER BY belongs to the combined result, not its branches.
                         let compare = order_by(
                             &q.order,
+                            hidden_group.as_deref(),
                             std::slice::from_ref(&table.data.names),
                             table.types.len() - q.sort_exprs.len(),
                             &table.data.rows,
@@ -2613,6 +2634,7 @@ impl Catalog {
         if !already_ordered && !q.order.is_empty() {
             let compare = order_by(
                 &q.order,
+                hidden_group.as_deref(),
                 &branches,
                 types.len() - q.sort_exprs.len(),
                 &result.rows,
@@ -2812,6 +2834,8 @@ impl Catalog {
             deferred,
             on,
             slots,
+            order,
+            hidden_group,
         }: SelectProjection,
     ) -> Result<Table> {
         let mut types = vec![];
@@ -3027,6 +3051,27 @@ impl Catalog {
             };
             slots.push(slot);
         }
+        // Output names take precedence. Keep a single extra slot outside the visible schema.
+        if let Some(slot) = group
+            && sort_exprs.is_empty()
+        {
+            for key in order {
+                if let SortColumn::Name(name) = &key.column
+                    && !out.names.contains(name)
+                {
+                    let mut input = Expr::Column(None, name.clone());
+                    input.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
+                    if !matches!(input, Expr::Slot(i) if i == slot) {
+                        return Err("ungrouped column in ORDER BY".into());
+                    }
+                    if hidden_group.is_none() {
+                        *hidden_group = Some(name.clone());
+                        sort_exprs.push(Expr::Slot(slot));
+                        types.push(columns[slot]);
+                    }
+                }
+            }
+        }
         // QUALIFY still evaluates referenced aliases itself. Only the final
         // projection can omit values, and ORDER BY must keep its keys.
         let (prior_rows, mut required) = match projection {
@@ -3040,7 +3085,11 @@ impl Catalog {
                 }
                 let mut remaining: HashSet<_> = slots.iter().copied().collect();
                 for key in order {
-                    for slot in key.resolve(std::slice::from_ref(&out.names), exprs.len())? {
+                    for slot in key.resolve(
+                        std::slice::from_ref(&out.names),
+                        exprs.len(),
+                        hidden_group.as_deref(),
+                    )? {
                         // Until the outer ordering uniquely identifies a group, a
                         // non-key value depends on which representative won.
                         if !remaining.is_empty() {
@@ -3062,8 +3111,7 @@ impl Catalog {
             input.materialize(self, catalog)?;
         }
         // Inside an expression, input names take precedence over SELECT aliases.
-        // Bare ORDER BY names still resolve against the visible output.
-        if !sort_exprs.is_empty() {
+        if !sort_exprs.is_empty() && hidden_group.is_none() {
             if group.is_some() || !aggregates.is_empty() || !windows.is_empty() || qualify.is_some()
             {
                 return Err(

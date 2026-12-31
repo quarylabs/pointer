@@ -27,7 +27,9 @@ abs, comparisons, IS [NOT] NULL/UNKNOWN/TRUE/FALSE, IS [NOT] DISTINCT FROM, simp
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
-NULLS FIRST/LAST (default last). Use `SET default_null_order='nulls_first'`
+NULLS FIRST/LAST (default last). A grouped SELECT can also sort by the bare
+grouping column without returning it. Output names take precedence.
+Use `SET default_null_order='nulls_first'`
 or `RESET default_null_order` to change the session default. The alias
 `null_order`, SET SESSION, PRAGMA assignments and direction-dependent modes
 (`sqlite`/`mysql` and `postgres`) are supported. Explicit NULLS clauses
@@ -222,6 +224,12 @@ for a self join. SET and WHERE see the original target and source rows.
 The target/source product is limited to one million pairs. For duplicate
 matches, all assignments are evaluated but only the last matching source
 row supplies values. Do not rely on a particular order in DuckDB.
+
+DELETE ... USING accepts the same sources. Each matching target row is
+deleted, counted or returned once, even for duplicate source matches.
+Without WHERE, any nonempty source matches all target rows. Single integer
+column equalities use a set of non-NULL keys; other predicates use the
+same bounded product as UPDATE FROM.
 
 INSERT, UPDATE and DELETE accept RETURNING with
 scalar expressions, aliases and wildcards. Results use cast, default-filled
