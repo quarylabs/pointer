@@ -2740,9 +2740,9 @@ impl Catalog {
                     }
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
+                    types.push(window.ty());
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
-                    types.push(Type::Int);
                 }
                 Item::Aggregate(mut agg, alias) => {
                     out.names.push(
