@@ -583,12 +583,12 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn slots_match(&self, allowed: Option<crate::SlotCheck<'_>>) -> bool {
-        self.probe.slots_match(allowed)
+    pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.probe.all_nodes(check)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.slots_match(allowed))
+                    xs.iter().all(|x| x.all_nodes(check))
                 }
             }
     }
@@ -865,7 +865,7 @@ impl Prepared {
             && let Ok(local) = probe.bound(&names, &columns)
         {
             return Ok(Self::Constant(
-                !catalog.schema_only && local.materialize(&rows)?,
+                !local.limit_zero && local.materialize(&rows)?,
             ));
         }
         // Only correlated probes need a snapshot that outlives this scan.
@@ -943,7 +943,13 @@ impl Probe {
     fn bound(&self, names: &[crate::Binding], columns: &[Type]) -> Result<Self> {
         let mut probe = self.clone();
         for expr in probe.filter.iter_mut().chain(&mut probe.projection) {
-            expr.bind(names, columns)?;
+            expr.bind_scope(names, &mut [], 0, columns.len(), columns)?;
+        }
+        // Bind every reference, but only a live predicate needs random streams.
+        if !probe.limit_zero
+            && let Some(filter) = &probe.filter
+        {
+            filter.initialize_random();
         }
         Ok(probe)
     }
@@ -979,7 +985,7 @@ impl Probe {
         for row in rows {
             found |= self.matches(row)?;
         }
-        Ok(found && !self.limit_zero)
+        Ok(found)
     }
 
     pub(crate) fn eval(&self, outer: &[Value]) -> Result<Value> {
