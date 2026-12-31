@@ -166,6 +166,7 @@ fn group_identity<'a>(
 }
 
 const MAX_PRODUCT_ROWS: usize = 1_000_000;
+const MAX_QUERY_DEPTH: u8 = 24;
 
 #[derive(Clone, Default)]
 pub(super) struct Table {
@@ -1183,7 +1184,17 @@ impl Parser {
             self.require("into")?;
             let name = self.ident()?;
             let alias = self.keyword("as").then(|| self.ident()).transpose()?;
-            let columns = if self.eat(Token::LParen) {
+            // (values) and (values, b) are target lists, unlike (VALUES (...)).
+            let columns = if matches!(
+                self.tokens.as_slice(),
+                [
+                    Token::LParen,
+                    Token::Word(_),
+                    Token::Comma | Token::RParen,
+                    ..
+                ]
+            ) {
+                self.tokens.next();
                 let mut list = vec![self.ident()?];
                 while self.eat(Token::Comma) {
                     list.push(self.ident()?);
@@ -1193,7 +1204,7 @@ impl Parser {
             } else {
                 None
             };
-            let query = self.query(0)?;
+            let query = self.insert_source()?;
             let conflict = self.conflict_clause()?;
             Ok(Statement::Insert(
                 name,
@@ -1277,8 +1288,26 @@ impl Parser {
     fn filter(&mut self) -> Result<Option<Expr>> {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
+    fn insert_source(&mut self) -> Result<Query> {
+        let mut depth = 0;
+        while self.eat(Token::LParen) {
+            depth += 1;
+            if depth > MAX_QUERY_DEPTH {
+                return Err("query depth limit".into());
+            }
+        }
+        // Keep direct VALUES destination casts and prepared parameter inference.
+        if depth > 0 && !self.at_keyword(0, "values") {
+            return Err("expected VALUES".into());
+        }
+        let query = self.query(depth)?;
+        for _ in 0..depth {
+            self.expect(Token::RParen)?;
+        }
+        Ok(query)
+    }
     pub(super) fn query(&mut self, depth: u8) -> Result<Query> {
-        if depth > 24 {
+        if depth > MAX_QUERY_DEPTH {
             return Err("query depth limit".into());
         }
         if self.keyword("show") || self.keyword("describe") || self.keyword("desc") {
@@ -1469,8 +1498,11 @@ impl Parser {
         loop {
             if limit.is_none() && self.keyword("limit") {
                 limit = Some(self.row_count()?);
+            } else if limit.is_none() && self.keyword("fetch") {
+                limit = Some(self.fetch_count()?);
             } else if offset.is_none() && self.keyword("offset") {
                 offset = Some(self.row_count()?);
+                self.row_unit();
             } else {
                 break;
             }
@@ -1506,6 +1538,25 @@ impl Parser {
             descending,
             null_order,
         })
+    }
+    fn row_unit(&mut self) -> bool {
+        self.keyword("row") || self.keyword("rows")
+    }
+    fn fetch_count(&mut self) -> Result<RowCount> {
+        if !self.keyword("first") {
+            self.require("next")?;
+        }
+        let count = if self.row_unit() {
+            RowCount::Literal(1)
+        } else {
+            let count = self.row_count()?;
+            if !self.row_unit() {
+                return Err("expected ROW or ROWS".into());
+            }
+            count
+        };
+        self.require("only")?;
+        Ok(count)
     }
     fn row_count(&mut self) -> Result<RowCount> {
         // Bare row counts can be wider than the engine's INT.
