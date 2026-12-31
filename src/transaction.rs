@@ -1,4 +1,4 @@
-use super::variables::{Action, Lookup};
+use super::variables::{Action, Lookups};
 use super::{Catalog, Output, Parser, Result, Session};
 use std::{
     collections::HashMap,
@@ -6,6 +6,7 @@ use std::{
 };
 
 pub(super) enum Command {
+    BindDivision(Vec<super::Token>),
     BindError(&'static str),
     Prepared(super::prepared::Action),
     Begin,
@@ -17,7 +18,7 @@ pub(super) enum Command {
         Action,
         Option<Arc<std::sync::OnceLock<i32>>>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
-        Vec<Lookup>,
+        Lookups,
     ),
 }
 
@@ -51,7 +52,18 @@ impl Parser {
         } else if self.keyword("rollback") {
             Command::Rollback
         } else {
-            return self.sql_command();
+            // Validate the batch up front, but fold constant branches only with
+            // the division mode in effect when this statement runs.
+            let tokens = self.tokens.as_slice();
+            let len = tokens
+                .iter()
+                .take_while(|t| **t != super::Token::SemiColon)
+                .count();
+            let deferred = tokens[..len]
+                .contains(&super::Token::Div)
+                .then(|| tokens[..len].to_vec());
+            let command = self.sql_command()?;
+            return Ok(deferred.map_or(command, Command::BindDivision));
         };
         self.keyword("transaction");
         Ok(command)
@@ -215,16 +227,19 @@ impl Session {
     pub fn connect(&self) -> Self {
         Self {
             committed: self.committed.clone(),
+            global_integer_division: self.global_integer_division.clone(),
+            integer_division: None,
             temporary_owner: false,
             transaction: None,
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
+            random: Default::default(),
         }
     }
 
     pub(super) fn commands(&mut self, sql: &str) -> Result<Vec<Command>> {
-        Self::parse(sql).inspect_err(|_| self.abort())
+        self.parse(sql).inspect_err(|_| self.abort())
     }
 
     pub(super) fn share_transaction(&self) -> Result<String> {
@@ -242,6 +257,24 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::BindDivision(tokens) => {
+                let mode = self.division_mode();
+                let mut parser = Parser {
+                    random: self.random.clone(),
+                    tokens: tokens.into_iter(),
+                    prepared_division: Some(matches!(
+                        mode,
+                        super::variables::DivisionMode::Integer
+                    )),
+                    ..Default::default()
+                };
+                let command = parser.sql_command().inspect_err(|_| self.abort())?;
+                if let Command::Sql(_, _, _, lookups) = &command {
+                    // A concurrent SET GLOBAL cannot split / and current_setting.
+                    lookups.bind_division(|| mode);
+                }
+                return self.run(parser.bind_error.map_or(command, Command::BindError));
+            }
             Command::Checkpoint => {
                 if self.transaction.is_some() {
                     self.abort();
