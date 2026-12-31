@@ -2,12 +2,14 @@ use super::{
     Expr, Output, Parser, Result, Session, Token, Type, Value,
     prepared::{Binding, InputType, Slot},
     query::{NullOrder, Query, Statement},
+    threads::Setting,
 };
 
 pub(super) type Variables = std::collections::HashMap<String, Slot>;
 
 pub(super) enum Action {
     Statement(Statement),
+    PreserveInsertionOrder(bool, Option<Expr>),
     NullOrder(NullOrder),
     IntegerDivision(Scope, Option<Expr>),
     Reset(String),
@@ -141,15 +143,8 @@ impl Parser {
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
-        if null_order {
-            if global {
-                return Err("global null order is not supported".into());
-            }
-        } else if name != "integer_division" {
-            super::threads::check_name(&name)?;
-            if session {
-                return Err("threads is a global setting".into());
-            }
+        if null_order && global {
+            return Err("global null order is not supported".into());
         }
         if !reset && (pragma || !self.keyword("to")) {
             self.expect(Token::Eq)?;
@@ -182,12 +177,17 @@ impl Parser {
             };
             return Ok(Action::NullOrder(order));
         }
+        let setting = Setting::parse(&name)?;
         let value = if default {
             None
         } else {
             Some(self.expr(0, 0)?)
         };
-        Ok(Action::Statement(Statement::Threads(value)))
+        match setting {
+            Setting::Threads if session => Err("threads is a global setting".into()),
+            Setting::Threads => Ok(Action::Statement(Statement::Threads(value))),
+            Setting::PreserveInsertionOrder => Ok(Action::PreserveInsertionOrder(session, value)),
+        }
     }
 
     pub(super) fn action(&mut self) -> Result<Action> {
@@ -240,8 +240,8 @@ impl Session {
             .unwrap_or_else(|| *self.global_integer_division.lock().unwrap())
     }
 
-    fn resolve(variables: &Variables, lookups: Vec<Lookup>) -> Result<()> {
-        for mut lookup in lookups {
+    fn resolve(variables: &Variables, lookups: &mut [Lookup]) -> Result<()> {
+        for lookup in lookups {
             let value = match lookup.name.eval_constant()? {
                 Value::Text(name) => match variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.get().expect("assigned variable").clone(),
@@ -258,9 +258,10 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
+    pub(super) fn resolve_variables(&self, mut lookups: Lookups) -> Result<Lookups> {
         lookups.bind_division(|| self.division_mode());
-        Self::resolve(&self.variables, lookups.variables)
+        Self::resolve(&self.variables, &mut lookups.variables)?;
+        Ok(lookups)
     }
 
     pub(super) fn execute_action(
@@ -269,9 +270,34 @@ impl Session {
         mut lookups: Lookups,
         bound: Option<&super::prepared::BoundReturning>,
     ) -> Result<Output> {
+        if let Action::Statement(stmt) = action {
+            let mode = lookups.division.as_ref().map(|_| self.division_mode());
+            return self.with_catalog(
+                matches!(stmt, Statement::Read(_)),
+                |catalog, pending, variables| {
+                    // Check the version under the same lock as the insert.
+                    if let Some(bound) = bound {
+                        bound.reuse(catalog, &mut lookups);
+                    }
+                    if let Some(mode) = mode {
+                        lookups.bind_division(|| mode);
+                    }
+                    Self::resolve(variables, &mut lookups.variables)?;
+                    catalog.run(stmt, pending)
+                },
+            );
+        }
+        self.resolve_variables(lookups)?;
         match action {
+            Action::PreserveInsertionOrder(session, value) => {
+                let order = value.map(super::threads::boolean).transpose()?;
+                if session {
+                    self.session_order = order;
+                } else {
+                    self.committed.lock().unwrap().threads.set_order(order);
+                }
+            }
             Action::IntegerDivision(scope, mut value) => {
-                self.resolve_variables(lookups)?;
                 let mode = value
                     .as_mut()
                     .map(|x| DivisionMode::parse(x.eval_constant()?))
@@ -284,35 +310,17 @@ impl Session {
                 }
             }
             Action::NullOrder(order) => self.default_null_order = order,
-            Action::Statement(stmt) => {
-                let mode = lookups.division.as_ref().map(|_| self.division_mode());
-                return self.with_catalog(
-                    matches!(stmt, Statement::Read(_)),
-                    |catalog, pending, variables| {
-                        // Check the version under the same lock as the insert.
-                        if let Some(bound) = bound {
-                            bound.reuse(catalog, &mut lookups);
-                        }
-                        if let Some(mode) = mode {
-                            lookups.bind_division(|| mode);
-                        }
-                        Self::resolve(variables, lookups.variables)?;
-                        catalog.run(stmt, pending)
-                    },
-                );
-            }
+            Action::Statement(_) => unreachable!(),
             Action::Reset(name) => {
                 self.variables.remove(&name);
             }
             Action::Set(name, mut expr) => {
-                self.resolve_variables(lookups)?;
                 let value = expr.eval_constant()?;
                 let ty = expr.ty(&[]);
                 self.variables
                     .insert(name, Binding::variable(ty, value, InputType::of(&expr, ty)));
             }
             Action::SetQuery(name, query) => {
-                self.resolve_variables(lookups)?;
                 let signature = query.scalar_input();
                 let mut table = self.with_catalog(true, |catalog, _, _| catalog.query(query))?;
                 let mut output = table.data;

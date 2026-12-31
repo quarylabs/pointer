@@ -20,6 +20,7 @@ use transaction::{Command, Transaction};
 use value::Type;
 pub use value::Value;
 
+type Settings = Arc<OnceLock<threads::Snapshot>>;
 type Result<T> = std::result::Result<T, String>;
 pub type Row = Vec<Value>;
 
@@ -31,6 +32,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    session_order: Option<bool>,
     global_integer_division: Arc<Mutex<variables::DivisionMode>>,
     integer_division: Option<variables::DivisionMode>,
     random: random::Connection,
@@ -84,7 +86,7 @@ struct Parser {
     prepared_division: Option<bool>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
-    current_threads: Option<Arc<OnceLock<i32>>>,
+    settings: Option<Settings>,
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
@@ -206,8 +208,8 @@ impl Parser {
             if name.eq_ignore_ascii_case("integer_division") {
                 Expr::Variable(self.lookups.division_slot())
             } else {
-                threads::check_name(&name)?;
-                Expr::Threads(self.current_threads.get_or_insert_default().clone())
+                let setting = threads::Setting::parse(&name)?;
+                Expr::Setting(setting, self.settings.get_or_insert_default().clone())
             }
         } else if self.function("fdiv") {
             let x = self.expr(0, depth + 1)?;
@@ -246,6 +248,7 @@ impl Parser {
                 Some(Token::Placeholder(key)) => self.placeholder(&key)?,
                 Some(Token::Number(n, false)) => Expr::number(&n)?,
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
+                Some(Token::DollarQuotedString(s)) => Expr::Literal(Value::Text(s.value)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
@@ -420,7 +423,7 @@ enum Expr {
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
-    Threads(Arc<OnceLock<i32>>),
+    Setting(threads::Setting, Settings),
     Column(Option<String>, String),
     Slot(usize),
     IsNull(Box<Expr>, bool),
@@ -546,7 +549,7 @@ impl Expr {
             | Self::Parameter(_)
             | Self::Literal(_)
             | Self::Decimal(..)
-            | Self::Threads(_) => true,
+            | Self::Setting(..) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
@@ -748,7 +751,8 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
-            Self::Threads(_) => Type::Int,
+            Self::Setting(threads::Setting::Threads, _) => Type::Int,
+            Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::Random(_) => Type::Double,
             Self::SetSeed(..) => Type::Null,
             Self::Scalar(cell) => cell
@@ -958,7 +962,15 @@ impl Expr {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) | Self::Decimal(v, ..) => Ok(v.clone()),
-            Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
+            Self::Setting(setting, snapshot) => {
+                let snapshot = snapshot.get().expect("statement initialized");
+                Ok(match setting {
+                    threads::Setting::Threads => Value::Int(snapshot.threads),
+                    threads::Setting::PreserveInsertionOrder => {
+                        Value::Bool(snapshot.preserve_insertion_order)
+                    }
+                })
+            }
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Floor(x) => match x.eval(row)? {
@@ -1039,8 +1051,7 @@ impl Session {
         self.run(statements.remove(0))
     }
     fn parse(&self, sql: &str) -> Result<Vec<Command>> {
-        let mut tokens = numeric::tokenize(sql)?;
-        tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+        let tokens = query::execution_tokens(sql)?;
         let mut parser = Parser {
             random: self.random.clone(),
             tokens: tokens.into_iter(),

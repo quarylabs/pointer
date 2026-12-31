@@ -224,9 +224,9 @@ pub(super) enum BranchRole {
 }
 
 impl Expr {
-    pub(super) fn visit_branches<'a>(
-        &'a self,
-        mut visit: impl FnMut(&'a Expr, BranchRole) -> Option<()>,
+    pub(super) fn visit_branches(
+        &self,
+        visit: &mut dyn FnMut(&Expr, BranchRole) -> Option<()>,
     ) -> Option<()> {
         match self {
             Self::Case(case) => {
