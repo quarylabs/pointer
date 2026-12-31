@@ -22,7 +22,8 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
 VARCHAR, JSON, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
-arithmetic, / vs //, % (zero divisor raises an integer error or yields floating-point NaN), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
+arithmetic, / vs //, % (zero divisor raises an integer error or yields floating-point NaN),
+abs, comparisons, IS [NOT] NULL/UNKNOWN/TRUE/FALSE, IS [NOT] DISTINCT FROM, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
@@ -110,7 +111,8 @@ to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON or USING (key, ...). Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
-columns. USING matches all listed keys by equality and emits each key once
+columns. NATURAL joins use all shared visible column names as USING keys
+and require at least one shared name. USING matches all listed keys by equality and emits each key once
 in its left position for * and bare references (right value for RIGHT,
 coalesced for FULL). Qualified columns and table.* retain both inputs.
 No lateral references, hash joins or filter pushdown.
@@ -163,8 +165,12 @@ add a unique final key to break ties. ARG_MIN and ARG_MAX ignore
 rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
 values and accepts a literal separator (default comma, NULL yields NULL);
 output is limited to 64 MiB per aggregate across groups. Only FIRST, LAST
-and ANY_VALUE accept aggregate-local ORDER BY and FILTER. None of these
-additional functions accept DISTINCT.
+and ANY_VALUE accept aggregate-local ORDER BY. None of these additional
+functions accept DISTINCT.
+
+All aggregates accept FILTER (WHERE predicate) or FILTER (predicate)
+after evaluating their arguments but before checking DISTINCT. False and NULL
+skip that aggregate only; groups remain even if no rows match.
 
 Range and generate_series values and counts use BIGINT. Integer and boolean
 sums use checked HUGEINT. Floating sums and all products use DOUBLE.
