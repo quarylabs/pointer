@@ -1,6 +1,160 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn single_column_projection_keeps_hidden_input_and_alias_sort_keys() {
+    let result = Session::default()
+        .execute_one("select i+10 as n from range(6) t(i) where i>0 order by i%2, -n limit 3")
+        .unwrap();
+    assert_eq!(result.names, ["n"]);
+    assert_eq!(
+        result.rows,
+        [vec![BigInt(14)], vec![BigInt(12)], vec![BigInt(15)]]
+    );
+}
+
+#[test]
+fn repeated_random_order_reuses_the_last_matching_projection() {
+    let batch = Session::default()
+        .execute(
+            "set threads=1; select setseed(0.42);
+         select random() as x from range(3) order by random();
+         select random();
+         select setseed(0.42);
+         select random() as a, random() as b from range(3) order by random() limit 1;
+         select random()",
+        )
+        .unwrap();
+    assert_eq!(
+        batch[2].rows,
+        [
+            vec![Real(0.6039073183711521)],
+            vec![Real(0.6736244023239688)],
+            vec![Real(0.747204143391125)],
+        ]
+    );
+    assert_eq!(batch[3].rows, [vec![Real(0.44176862017860546)]]);
+    assert_eq!(
+        batch[5].rows,
+        [vec![Real(0.6736244023239688), Real(0.329703331670152)]]
+    );
+    assert_eq!(batch[6].rows, [vec![Real(0.18256470778688086)]]);
+}
+
+#[test]
+fn scalar_sort_keys_reserve_their_random_stream() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "set threads=1; select setseed(0.42);
+        select i from range(3) t(i) order by random(); select random()",
+        )
+        .unwrap();
+    assert_eq!(
+        batch[2].rows,
+        [vec![BigInt(2)], vec![BigInt(1)], vec![BigInt(0)]]
+    );
+    assert_eq!(batch[3].rows, [vec![Real(0.44176862017860546)]]);
+}
+
+#[test]
+fn exists_keeps_only_live_sort_keys_and_their_aliases() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select
+        exists((select 1 order by cast('bad' as int)) order by 1),
+        exists((select distinct 1 order by cast('bad' as int)) order by 1),
+        exists((select 1 order by (select cast('bad' as int))) order by 1),
+        exists(select (select cast('bad' as int)) as bad, 1 as n order by n+1)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Bool(true); 4]]);
+    assert!(
+        db.execute_one(
+            "select exists((select distinct cast('bad' as int) order by 1+1) order by 1)"
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute_one(
+            "select exists((select 1 order by (select cast('bad' as int)) limit 1) order by 1)"
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute_one("select exists(select cast('bad' as int) as a order by a+1)")
+            .is_err()
+    );
+}
+
+#[test]
+fn scalar_sort_keys_are_hidden_and_use_the_session_null_order() {
+    let mut db = Session::default();
+    db.execute(
+        "set default_null_order='nulls_first';
+                create table strings(a varchar);
+                insert into strings values ('13'), ('4'), (null)",
+    )
+    .unwrap();
+    let result = db
+        .execute_one("select * from strings order by cast(a as integer)")
+        .unwrap();
+    assert_eq!(result.names, ["a"]);
+    assert_eq!(
+        result.rows,
+        [vec![Null], vec![Text("4".into())], vec![Text("13".into())]]
+    );
+    let page = db
+        .execute_one(
+            "select a as Label from strings
+        order by cast(label as integer) desc nulls last, label limit 1 offset 1",
+        )
+        .unwrap();
+    assert_eq!(page.names, ["label"]);
+    assert_eq!(page.rows, [vec![Text("4".into())]]);
+    for sql in [
+        "select * from strings order by cast(a as int), 2 limit 1",
+        "select a from strings where false order by missing + 1",
+        "select a from strings order by a+1, 0",
+        "select a from strings order by 1.5",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn scalar_sort_keys_bind_inputs_before_aliases_and_keep_visible_ordinals() {
+    let mut db = Session::default();
+    db.execute(
+        "create table s(a varchar, id integer);
+                insert into s values ('13',1),('4',2),(null,3),('04',4)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select id from s order by cast(a as integer) desc nulls last,
+                         1 desc limit 2 offset 1"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(4)], vec![Int(2)]]
+    );
+    for (key, first) in [("id", -4), ("0 + id", -1)] {
+        let sql = format!("select -id as id from s order by {key} limit 1");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [vec![Int(first)]]);
+    }
+    assert_eq!(
+        db.execute_one(
+            "select distinct x from (values (1,1),(1,2),(2,3)) t(x,y)
+                         order by -y"
+        )
+        .unwrap()
+        .rows,
+        [vec![Int(2)], vec![Int(1)]]
+    );
+}
+
+#[test]
 fn null_order_is_session_local_and_resolved_when_each_statement_runs() {
     let mut db = Session::default();
     let query = "values (1),(null) order by all desc limit 1";
@@ -299,13 +453,46 @@ fn join_binding_and_limits() {
 #[test]
 fn division_has_numeric_output_after_filtering() {
     let mut db = Session::default();
+    let sql = "create table t as select x/2 as y from (values (3,1),('bad',0)) r(x,i) where i=1";
+    assert_eq!(
+        db.execute_one(sql).unwrap_err().to_string(),
+        "invalid numeric cast"
+    );
     db.execute_one(
-        "create table t as select x/2 as y from (values (3,1),('bad',0)) r(x,i) where i=1",
+        "create table t as select x/2 as y from (values (3,1),('4',0)) r(x,i) where i=1",
     )
     .unwrap();
     assert_eq!(
         db.execute_one("select y from t").unwrap().rows,
         [vec![Real(1.5)]]
+    );
+}
+
+#[test]
+fn floating_point_text_uses_signed_two_digit_minimum_exponents() {
+    let result = Session::default()
+        .execute_one(
+            "select 1e300::double::varchar, '-1.25e16'::float::varchar,
+                    1e-5::float::varchar, '-2.5e-9'::double::varchar,
+                    1e-10::double::varchar, 5e-324::double::varchar,
+                    1e15::double::varchar, 1e-4::float::varchar,
+                    '-0'::double::varchar, 'inf'::float::varchar",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Text("1e+300".into()),
+            Text("-1.25e+16".into()),
+            Text("1e-05".into()),
+            Text("-2.5e-09".into()),
+            Text("1e-10".into()),
+            Text("5e-324".into()),
+            Text("1000000000000000.0".into()),
+            Text("0.0001".into()),
+            Text("-0.0".into()),
+            Text("inf".into()),
+        ]]
     );
 }
 
