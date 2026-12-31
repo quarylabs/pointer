@@ -708,7 +708,7 @@ impl Expr {
             }
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
-            Self::Floor(x) => x.ty(columns),
+            Self::Floor(x) => x.infer_type(columns, metadata),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
             Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
         }

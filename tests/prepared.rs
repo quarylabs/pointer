@@ -1768,3 +1768,27 @@ fn volatile_weighted_average_displays_only_source_arguments() {
     }
     db.execute_one(&format!("prepare q as {sql}")).unwrap();
 }
+
+#[test]
+fn fdiv_metadata_uses_the_quotient_width() {
+    let mut db = Session::default();
+    db.execute("prepare p as select fdiv(v,2::float) from (values (1,4::float),(2,'bad')) t(k,v) where k=1;
+        prepare q as select fdiv(4::float,2)").unwrap();
+    for view in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!(
+                "select name,result_types from {view} order by name"
+            ))
+            .unwrap()
+            .rows,
+            [
+                vec![Text("p".into()), Null],
+                vec![Text("q".into()), types(&["FLOAT"])]
+            ]
+        );
+    }
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Float(2.)]]);
+}
