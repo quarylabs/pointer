@@ -55,6 +55,27 @@ fn selected_schema_binds_sources_independently_of_write_target() {
 }
 
 #[test]
+fn attached_writes_complete_names_from_both_catalogs() {
+    let mut db = Session::default();
+    db.execute(
+        "attach ':memory:' as d;
+         create table zzzselected(yyyselected int);
+         create table d.zzzattached(yyyattached int);
+         create table d.matches as select suggestion from sql_auto_complete('from zzz')
+             where suggestion_type='table' and suggestion_score=0;
+         insert into d.matches select suggestion from sql_auto_complete('select yyy')
+             where suggestion_type='column' and suggestion_score=0",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from d.matches order by suggestion")
+            .unwrap()
+            .rows,
+        ["yyyattached", "yyyselected", "zzzattached", "zzzselected"].map(|s| [Text(s.into())])
+    );
+}
+
+#[test]
 fn use_switches_real_tables_and_statement_identity() {
     let mut db = Session::default();
     let results = db
