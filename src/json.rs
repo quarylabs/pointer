@@ -2,7 +2,7 @@ mod document;
 mod path;
 
 use super::{Expr, Parser, Result, Token, Type, Value};
-use document::Node;
+pub(super) use document::Node;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Function {

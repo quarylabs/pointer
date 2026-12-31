@@ -47,6 +47,7 @@ pub struct Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    json_fixtures: Arc<HashMap<String, String>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -227,7 +228,7 @@ impl Parser {
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
-                        Expr::Column(Some(name), self.ident()?)
+                        Expr::Column(Some(name), self.declared_name()?)
                     } else {
                         Expr::Column(None, name)
                     }
@@ -315,6 +316,7 @@ impl Parser {
 }
 #[derive(Clone)]
 struct Binding {
+    shape: Option<Arc<query::Shape>>,
     table: Option<String>,
     name: String,
     slot: usize,
@@ -328,6 +330,7 @@ impl Binding {
             table,
             name,
             slot,
+            shape: None,
             visible: Some(slot),
         }
     }
@@ -382,6 +385,7 @@ enum Expr {
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
+    Field(usize, String, Type),
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
@@ -455,7 +459,7 @@ impl Expr {
 
     fn depends_only_on(&self, slot: Dependency) -> bool {
         self.all_nodes(&|node| match node {
-            Self::Slot(i) => slot == Dependency::Group(Some(*i)),
+            Self::Slot(i) | Self::Field(i, ..) => slot == Dependency::Group(Some(*i)),
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => matches!(slot, Dependency::Group(_)),
             Self::Column(..) => false,
@@ -485,7 +489,11 @@ impl Expr {
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
+            Self::Column(..)
+            | Self::Slot(_)
+            | Self::Field(..)
+            | Self::Random(_)
+            | Self::Scalar(_) => true,
             Self::Json(_, input, path) => {
                 input.all_nodes(check) && path.as_ref().is_none_or(|p| p.all_nodes(check))
             }
@@ -580,10 +588,26 @@ impl Expr {
                 call.bind_pattern()?;
             }
             Self::Column(qualifier, name) => {
-                let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
+                let slot = if let Some((_, i)) =
+                    Binding::lookup(names, qualifier, &name.to_ascii_lowercase())?
+                {
                     i
+                } else if let Some(parent) = qualifier
+                    && !(parent == "alias"
+                        && aliases.iter().any(|a| a.name.eq_ignore_ascii_case(name)))
+                    && let Some((binding, i)) = Binding::lookup(names, &None, parent)?
+                    && matches!(columns[offset + i], Type::Struct | Type::Map)
+                {
+                    let ty = match &names[binding].shape {
+                        Some(shape) => shape.field_type(name)?,
+                        None => Type::Mixed,
+                    };
+                    *self = Self::Field(offset + i, name.clone(), ty);
+                    return Ok(());
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
-                    let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
+                    let mut matches = aliases
+                        .iter_mut()
+                        .filter(|a| a.name.eq_ignore_ascii_case(name));
                     let alias = matches
                         .next()
                         .ok_or_else(|| format!("unknown column {name}"))?;
@@ -671,6 +695,7 @@ impl Expr {
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
+            Self::Field(_, _, ty) => *ty,
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
@@ -843,6 +868,19 @@ impl Expr {
                 }
             }
             Self::Slot(i) => Ok(row[*i].clone()),
+            Self::Field(i, name, _) => match &row[*i] {
+                Value::Null => Ok(Value::Null),
+                Value::Struct(fields) => fields
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| format!("unknown struct field {name}")),
+                Value::Map(fields) => Ok(fields
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map_or(Value::Null, |(_, v)| v.clone())),
+                _ => Err("expected struct or map".into()),
+            },
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
             Self::Scalar(cell) => Ok(cell.get().ok_or("unresolved scalar subquery")?.1.clone()),

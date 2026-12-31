@@ -5,7 +5,7 @@ pub(super) const MALFORMED: &str = "Malformed JSON";
 const DEPTH_LIMIT: &str = "JSON nesting limit";
 
 // Unlike a map, DuckDB retains member order and repeated keys, and reads the first match.
-pub(super) enum Node {
+pub(crate) enum Node {
     Null,
     Bool(bool),
     String(String),

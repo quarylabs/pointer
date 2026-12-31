@@ -18,6 +18,9 @@ pub(crate) enum Type {
     Text,
     TextList,
     Json,
+    List,
+    Struct,
+    Map,
 }
 impl Type {
     pub fn integer(self) -> bool {
@@ -70,7 +73,32 @@ pub enum Value {
     Text(String),
     TextList(Vec<Option<String>>),
     Json(String),
+    List(Vec<Value>),
+    Struct(Vec<(String, Value)>),
+    Map(Vec<(String, Value)>),
 }
+fn nested_string(f: &mut fmt::Formatter<'_>, text: &str, quote: bool) -> fmt::Result {
+    if quote
+        || text.is_empty()
+        || text.eq_ignore_ascii_case("null")
+        || text.trim() != text
+        || text.contains([',', '[', ']', '{', '}', ':', '=', '\'', '"', '\\'])
+    {
+        write!(f, "'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+    } else {
+        f.write_str(text)
+    }
+}
+
+impl Value {
+    fn nested(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(s) => nested_string(f, s, false),
+            _ => fmt::Display::fmt(self, f),
+        }
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -84,6 +112,29 @@ impl fmt::Display for Value {
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) | Self::Json(s) => write!(f, "{s}"),
+            Self::List(items) => {
+                f.write_str("[")?;
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    v.nested(f)?;
+                }
+                f.write_str("]")
+            }
+            Self::Struct(fields) | Self::Map(fields) => {
+                f.write_str("{")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    let record = matches!(self, Self::Struct(_));
+                    nested_string(f, k, record)?;
+                    f.write_str(if record { ": " } else { "=" })?;
+                    v.nested(f)?;
+                }
+                f.write_str("}")
+            }
             Self::TextList(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -122,6 +173,9 @@ impl Value {
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
             Self::Json(_) => Type::Json,
+            Self::List(_) => Type::List,
+            Self::Struct(_) => Type::Struct,
+            Self::Map(_) => Type::Map,
             Self::TextList(_) => Type::TextList,
         }
     }

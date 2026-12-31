@@ -116,8 +116,30 @@ Missing paths produce SQL NULL for extraction; JSON null remains JSON
 `null` with `->` and becomes SQL NULL with `->>`. The Rust parser uses
 serde_json for strings and numbers, preserves duplicate keys and accepts
 trailing commas and nonfinite numbers. Nesting is limited to 128 levels;
-wildcards, path lists, JSON file I/O and nested SQL types are unsupported.
+wildcards, path lists and JSON file I/O are unsupported.
 Array lengths use INT and floating-point formatting can differ from DuckDB.
+
+Hosts can register UTF-8 fixtures in memory for `read_json`, `read_json_auto`
+and their `read_ndjson` variants. SQL can only name registered data under
+`data/json/` or `{DATA_DIR}/json/` with a .json, .jsonl or .ndjson suffix.
+Neither the CLI nor scorer registers any data or gains file access.
+
+```rust
+let mut session = pointer::Session::with_json_fixtures([
+    ("data/json/input.json".into(), r#"[{"id":1,"info":{"n":3}}]"#.into()),
+]).unwrap();
+let result = session.execute_one("SELECT info.n FROM read_json('data/json/input.json')").unwrap();
+assert_eq!(result.rows[0][0], pointer::Value::BigInt(3));
+```
+
+Scans infer across all records, including lists, structs and maps. Options:
+`map_inference_threshold` (default 200, -1 disables), literal scalar `columns`,
+and `ignore_errors` for conversion or record-shape errors, not malformed input.
+Limits per scan: 256 KiB input, 32 nested levels per record, 1,024 fields per
+object, 250,000 inference/materialization units and 4 MiB copied keys.
+This subset leaves temporal strings as text and rejects case-colliding keys.
+Nested values support display and single-level struct/map dot lookup, not
+general nested SQL types, ordering or schema introspection.
 
 String filters support NOT, regexp_matches (search) and regexp_full_match.
 regexp_extract returns one capture (default 0, constant index 0–9);

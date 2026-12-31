@@ -79,7 +79,7 @@ impl Projection {
                 }
                 Returning::Expression(mut expr, alias) => {
                     result.names.push(alias.unwrap_or_else(|| match &expr {
-                        Expr::Column(_, n) => n.clone(),
+                        Expr::Column(_, n) => n.to_ascii_lowercase(),
                         _ => format!("expr{}", exprs.len()),
                     }));
                     expr.bind(

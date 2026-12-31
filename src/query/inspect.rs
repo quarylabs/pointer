@@ -28,7 +28,7 @@ impl Query {
                                 .skip(source.first.columns.len())
                                 .find(|n| n.eq_ignore_ascii_case(name))
                             {
-                                aliases.insert(name.clone(), column.clone());
+                                aliases.insert(name.to_ascii_lowercase(), column.clone());
                             }
                         }
                         _ => {}
@@ -143,6 +143,9 @@ impl Type {
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
             Self::Json => "JSON",
+            Self::List => "LIST",
+            Self::Struct => "STRUCT",
+            Self::Map => "MAP",
             Self::TextList => "VARCHAR[]",
             Self::Null | Self::Mixed => return Err("invalid stored type".into()),
         }
@@ -239,7 +242,11 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) | Self::Scalar(_) => {
+            Self::Field(..)
+            | Self::Column(..)
+            | Self::Slot(_)
+            | Self::Parameter(_)
+            | Self::Scalar(_) => {
                 return Err("invalid column default".into());
             }
         })

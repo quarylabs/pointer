@@ -2,6 +2,8 @@ mod autocomplete;
 mod compact;
 mod constraint;
 mod inspect;
+mod json_scan;
+pub(super) use json_scan::Shape;
 pub(super) mod membership;
 mod mutation;
 mod reduction;
@@ -30,6 +32,9 @@ enum GroupKey {
     Bool(bool),
     Text(Box<str>),
     TextList(Box<[Option<String>]>),
+    List(Vec<GroupKey>),
+    Struct(Vec<(String, GroupKey)>),
+    Map(Vec<(String, GroupKey)>),
     Number(u64),
     Integer([u8; 16]),
 }
@@ -41,6 +46,15 @@ impl GroupKey {
 
     fn typed(value: &Value, ty: Type) -> Self {
         let n = match value {
+            Value::List(v) => return Self::List(v.iter().map(Self::new).collect()),
+            Value::Struct(v) | Value::Map(v) => {
+                let entries = v.iter().map(|(k, v)| (k.clone(), Self::new(v))).collect();
+                return if matches!(value, Value::Map(_)) {
+                    Self::Map(entries)
+                } else {
+                    Self::Struct(entries)
+                };
+            }
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) | Value::Json(s) => return Self::Text(s.as_str().into()),
@@ -674,6 +688,10 @@ impl Input<'_> {
                         Box::new(Expr::Slot(r)),
                     ));
                     right.names[ri].visible = None;
+                    if kind == Join::Right || (kind == Join::Full && self.columns[l] == Type::Null)
+                    {
+                        self.names[li].shape = right.names[ri].shape.clone();
+                    }
                     if kind == Join::Right {
                         self.names[li].visible = Some(r);
                     } else if kind == Join::Full {
@@ -857,11 +875,13 @@ impl Source {
             Relation::Range(kind, ..) => Some(kind.name()),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
+            Relation::Json(scan) => Some(scan.function),
             Relation::Derived(_) => None,
         })
     }
 }
 enum Relation {
+    Json(json_scan::Scan),
     Table(String),
     Derived(Query),
     DatabaseSize,
@@ -1043,7 +1063,7 @@ impl Parser {
     pub(super) fn ident(&mut self) -> Result<String> {
         Ok(self.declared_name()?.to_ascii_lowercase())
     }
-    fn declared_name(&mut self) -> Result<String> {
+    pub(super) fn declared_name(&mut self) -> Result<String> {
         match self.tokens.next() {
             Some(Token::Word(w)) => Ok(w.value),
             _ => Err("expected identifier".into()),
@@ -1559,6 +1579,8 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if let Some(scan) = json_scan::Scan::parse(self)? {
+            Relation::Json(scan)
         } else if self.function("sql_auto_complete") {
             Relation::Autocomplete(Box::new(self.autocomplete_args()?))
         } else if self.function("pragma_database_size") {
@@ -2335,6 +2357,7 @@ impl Catalog {
         deferred: Vec<membership::Input>,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
+        let mut shapes = Vec::new().into_iter();
         let table = match source.relation {
             Relation::Table(n) => self
                 .tables
@@ -2348,6 +2371,11 @@ impl Catalog {
             }
             Relation::Autocomplete(arg) => Cow::Owned(self.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
+            Relation::Json(scan) => {
+                let (table, schema) = scan.read(self)?;
+                shapes = schema.into_iter();
+                Cow::Owned(table)
+            }
             Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
@@ -2374,11 +2402,13 @@ impl Catalog {
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                super::Binding::new(
+                let mut binding = super::Binding::new(
                     qualifier.clone(),
                     source.columns.get(i).unwrap_or(name).clone(),
                     i,
-                )
+                );
+                binding.shape = shapes.next().map(Arc::new);
+                binding
             })
             .collect();
         self.bind_filter(filter, deferred, &names, &table.types)?;
@@ -2628,7 +2658,7 @@ impl Catalog {
                             alias
                                 .map(|a| a.to_ascii_lowercase())
                                 .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
+                                    Expr::Column(_, n) => n.to_ascii_lowercase(),
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
