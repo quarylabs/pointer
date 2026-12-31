@@ -102,6 +102,7 @@ dependencies = [
  "getrandom",
  "regex",
  "rmp-serde",
+ "rustix",
  "serde",
  "sqlparser",
  "tempfile",
