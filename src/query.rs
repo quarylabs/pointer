@@ -438,6 +438,7 @@ pub(super) struct Aggregate {
     kind: AggregateKind,
     arg: Expr,
     distinct: bool,
+    filter: Option<Box<Expr>>,
 }
 
 #[derive(Default)]
@@ -479,6 +480,9 @@ impl Aggregate {
     // Direct column reductions can borrow values instead of evaluating and
     // cloning a scalar for each input row.
     fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
+        if self.filter.is_some() {
+            return None;
+        }
         let result = match (&self.kind, &self.arg, self.distinct) {
             (AggregateKind::Count, Expr::Literal(Value::Int(1)), false) => {
                 Value::BigInt(rows.len() as i64)
@@ -1079,6 +1083,7 @@ impl Parser {
             kind,
             arg,
             distinct,
+            filter: None,
         }))
     }
 
@@ -1382,7 +1387,19 @@ impl Parser {
                         self.expect(Token::Period)?;
                         self.expect(Token::Mul)?;
                         items.push(Item::QualifiedStar(table))
-                    } else if let Some(agg) = self.aggregate()? {
+                    } else if let Some(mut agg) = self.aggregate()? {
+                        if self.function("filter") {
+                            self.keyword("where");
+                            let predicate = self.expr(0, 0)?;
+                            if let AggregateKind::Reduce(Reduction::Positional(position)) =
+                                &mut agg.kind
+                            {
+                                position.filter = Some(predicate);
+                            } else {
+                                agg.filter = Some(Box::new(predicate));
+                            }
+                            self.expect(Token::RParen)?;
+                        }
                         items.push(Item::Aggregate(agg, self.alias()?))
                     } else if let Some(window) = self.ranking_window()? {
                         items.push(Item::Window(window, self.alias()?))
@@ -2736,6 +2753,9 @@ impl Catalog {
                         expr.bind_scope(&names, &mut [], 0, columns.len(), &columns)
                     };
                     bind_input(&mut agg.arg)?;
+                    if let Some(predicate) = &mut agg.filter {
+                        bind_input(predicate)?;
+                    }
                     if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
                         if let Some(predicate) = &mut position.filter {
                             bind_input(predicate)?;
@@ -2930,6 +2950,9 @@ impl Catalog {
         // Pruned aggregate inputs must not consume seeded streams.
         for (_, agg, _) in &aggregates {
             agg.arg.initialize_random();
+            if let Some(predicate) = &agg.filter {
+                predicate.initialize_random();
+            }
             match &agg.kind {
                 AggregateKind::Reduce(Reduction::Positional(position)) => {
                     if let Some(predicate) = &position.filter {
@@ -3089,6 +3112,15 @@ impl Catalog {
             };
             for (i, agg, seen) in &mut aggregates {
                 let mut value = agg.arg.eval(row)?;
+                if let Some(predicate) = &agg.filter
+                    && !predicate.matches_filter(row, true)?
+                {
+                    // Both arguments must still be evaluated on excluded rows.
+                    if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &agg.kind {
+                        key.eval(row)?;
+                    }
+                    continue;
+                }
                 if value == Value::Null && !matches!(agg.kind, AggregateKind::Reduce(_)) {
                     continue;
                 }
