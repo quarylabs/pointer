@@ -786,6 +786,8 @@ impl Input<'_> {
     }
 }
 
+mod csv;
+
 struct Source {
     relation: Relation,
     alias: Option<String>,
@@ -882,7 +884,7 @@ impl Source {
             Relation::Range(kind, ..) => Some(kind.name()),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
-            Relation::Derived(_) => None,
+            Relation::Derived(_) | Relation::Csv(_) => None,
         })
     }
 }
@@ -892,6 +894,7 @@ enum Relation {
     DatabaseSize,
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
+    Csv(Box<csv::Scan>),
 }
 
 #[derive(Clone, Copy)]
@@ -1655,6 +1658,8 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Relation::Range(kind, args, None)
+        } else if self.function("read_csv") || self.function("read_csv_auto") {
+            Relation::Csv(Box::new(self.csv_scan()?))
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -2429,6 +2434,7 @@ impl Catalog {
             }
             Relation::Autocomplete(arg) => Cow::Owned(self.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),
+            Relation::Csv(scan) => Cow::Owned(scan.read(self)?),
             Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
