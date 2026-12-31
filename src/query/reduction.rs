@@ -205,8 +205,8 @@ impl Reduction {
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
             Self::Avg { integer, .. } => {
-                *integer = input.integer();
-                if *integer || matches!(input, Type::Float | Type::Double | Type::Null) {
+                *integer = input.integer() && input != Type::UHugeInt;
+                if input.integer() || matches!(input, Type::Float | Type::Double | Type::Null) {
                     Ok(Type::Double)
                 } else {
                     Err("expected numeric argument".into())

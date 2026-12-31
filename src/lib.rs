@@ -459,7 +459,8 @@ impl InferredType {
     fn combine(self, next: Self) -> Self {
         match (self, next) {
             (Self::Literal(n), Self::Typed(t)) | (Self::Typed(t), Self::Literal(n))
-                if matches!(t, Type::TinyInt | Type::SmallInt) && Value::Int(n).cast(t).is_ok() =>
+                if (matches!(t, Type::TinyInt | Type::SmallInt) || t.unsigned())
+                    && Value::Int(n).cast(t).is_ok() =>
             {
                 Self::Typed(t)
             }
@@ -667,6 +668,9 @@ impl Expr {
                 }
             }
             Self::Binary(l, op, r) => {
+                // Binding can fold an explicit cast into a typed literal.
+                let left_literal = matches!(**l, Self::Literal(_));
+                let right_literal = matches!(**r, Self::Literal(_));
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
                 // A fitting integer literal takes the other operand's narrow width.
@@ -674,8 +678,12 @@ impl Expr {
                     op,
                     Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
                 ) {
-                    l.bind_integer_literal(r, columns);
-                    r.bind_integer_literal(l, columns);
+                    if left_literal {
+                        l.bind_integer_literal(r, columns);
+                    }
+                    if right_literal {
+                        r.bind_integer_literal(l, columns);
+                    }
                 }
             }
             Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
@@ -687,9 +695,11 @@ impl Expr {
         Ok(())
     }
     fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
-        if let Self::Literal(Value::Int(n)) = self
-            && let ty @ (Type::TinyInt | Type::SmallInt) = other.ty(columns)
-            && let Ok(value) = Value::Int(*n).cast(ty)
+        let ty = other.ty(columns);
+        if let Self::Literal(n) = self
+            && n.ty().integer()
+            && (matches!(ty, Type::TinyInt | Type::SmallInt) || ty.unsigned())
+            && let Ok(value) = n.clone().cast(ty)
         {
             *self = Self::Literal(value);
         }

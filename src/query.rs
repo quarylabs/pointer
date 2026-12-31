@@ -49,6 +49,10 @@ impl GroupKey {
             | Value::SmallInt(_)
             | Value::Int(_)
             | Value::BigInt(_)
+            | Value::UTinyInt(_)
+            | Value::USmallInt(_)
+            | Value::UInt(_)
+            | Value::UBigInt(_)
             | Value::HugeInt(_) => {
                 let n = value.integer().unwrap();
                 if ty != Type::Double && !(-(1_i128 << 53)..=(1_i128 << 53)).contains(&n) {
@@ -58,6 +62,10 @@ impl GroupKey {
             }
             Value::Float(n) => f64::from(*n),
             Value::Real(n) => *n,
+            Value::UHugeInt(n) if ty != Type::Double && *n > (1 << 53) => {
+                return Self::Integer(n.to_ne_bytes());
+            }
+            Value::UHugeInt(n) => *n as f64,
         };
         // Match numeric comparison across widths, signed zero and all NaNs.
         Self::Number(if n.is_nan() {
@@ -114,6 +122,7 @@ fn group_identity<'a>(
     let mut emit = |row| unique.push(row);
     let ordered = match ty {
         Type::Text => ordered_unique(&rows, slot, text_key, &mut emit),
+        Type::UHugeInt => ordered_unique(&rows, slot, Value::unsigned, &mut emit),
         ty if ty.integer() => ordered_unique(&rows, slot, Value::integer, &mut emit),
         _ => false,
     };
@@ -353,10 +362,8 @@ impl<C> SortKey<C> {
             };
         }
         // Compare mixed numeric keys at a single width without rounding stored values.
-        let order = if ty == Type::Double
-            && let (Some(a), Some(b)) = (a.integer(), b.integer())
-        {
-            (a as f64).partial_cmp(&(b as f64)).unwrap()
+        let order = if ty == Type::Double && a.ty().integer() && b.ty().integer() {
+            a.real().unwrap().partial_cmp(&b.real().unwrap()).unwrap()
         } else {
             a.compare(b).expect("validated sort column")
         };
@@ -468,7 +475,9 @@ impl Aggregate {
                 AggregateKind::Sum | AggregateKind::Reduce(Reduction::Avg { .. }),
                 Expr::Slot(i),
                 false,
-            ) if columns[*i].integer() || columns[*i] == Type::Null => {
+            ) if (columns[*i].integer() && columns[*i] != Type::UHugeInt)
+                || columns[*i] == Type::Null =>
+            {
                 let mut sum = 0i128;
                 let mut count = 0;
                 for row in rows {
@@ -478,6 +487,10 @@ impl Aggregate {
                         Value::SmallInt(n) => sum += i128::from(n),
                         Value::Int(n) => sum += i128::from(n),
                         Value::BigInt(n) => sum += i128::from(n),
+                        Value::UTinyInt(n) => sum += i128::from(n),
+                        Value::USmallInt(n) => sum += i128::from(n),
+                        Value::UInt(n) => sum += i128::from(n),
+                        Value::UBigInt(n) => sum += i128::from(n),
                         Value::HugeInt(n) => sum = sum.checked_add(n)?,
                         _ => return None,
                     }
@@ -545,6 +558,7 @@ impl Aggregate {
             Reduce(kind) => kind.bind_type(input),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
+            Sum if input == Type::UHugeInt => Ok(Type::UHugeInt),
             Sum if input.integer() || matches!(input, Type::Bool | Type::Null) => Ok(Type::HugeInt),
             Sum | Product
                 if input.integer() || matches!(input, Type::Null | Type::Float | Type::Double) =>
@@ -571,6 +585,17 @@ impl Aggregate {
                     unreachable!()
                 };
                 *n = n.checked_add(1).ok_or("integer overflow")?;
+            }
+            Sum if result_type == Type::UHugeInt => {
+                let n = value.unsigned().ok_or("expected unsigned integer in SUM")?;
+                let total = match state {
+                    Value::Null => n,
+                    Value::UHugeInt(total) => total.checked_add(n).ok_or_else(|| {
+                        super::Error::Overflow("Overflow in UHUGEINT addition".into())
+                    })?,
+                    _ => unreachable!(),
+                };
+                *state = Value::UHugeInt(total);
             }
             Sum if result_type == Type::HugeInt => {
                 let n = match value {
@@ -904,6 +929,9 @@ fn range(
             Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),
             Value::BigInt(n) => bounds.push(i128::from(n)),
+            Value::UTinyInt(n) => bounds.push(i128::from(n)),
+            Value::USmallInt(n) => bounds.push(i128::from(n)),
+            Value::UInt(n) => bounds.push(i128::from(n)),
             Value::Null => empty = true,
             _ => return Err("expected integer range bound".into()),
         }
@@ -1718,12 +1746,20 @@ impl Query {
 
 // Ordinary queries defer floating casts to their destination. Subqueries
 // used by predicates need a common type before sorting or projecting.
-fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
+fn coerce_input_rows(
+    types: &[Type],
+    rows: &mut [super::Row],
+    membership: bool,
+    unsigned_columns: Option<&HashSet<usize>>,
+) -> Result<()> {
     for (i, &ty) in types.iter().enumerate() {
         if membership && ty == Type::Mixed {
             return Err("incompatible IN input types".into());
         }
-        if membership || ty.integer() {
+        if membership
+            || ty.integer()
+            || (ty == Type::Double && unsigned_columns.is_some_and(|columns| columns.contains(&i)))
+        {
             for row in rows.iter_mut() {
                 if row[i].ty() != ty {
                     row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
@@ -2104,6 +2140,8 @@ impl Catalog {
             });
         }
         let mut result = Output::default();
+        // Use declared types, not the rows surviving LIMIT or a filter.
+        let mut unsigned_columns = HashSet::new();
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let mut grouped_aliases = vec![];
@@ -2152,7 +2190,10 @@ impl Catalog {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
-                        for (ty, expr) in types.iter_mut().zip(row) {
+                        for (i, (ty, expr)) in types.iter_mut().zip(row).enumerate() {
+                            if expr.ty(&[]).unsigned() {
+                                unsigned_columns.insert(i);
+                            }
                             *ty = if q.membership {
                                 membership::values_type(*ty, &expr)
                             } else {
@@ -2164,7 +2205,7 @@ impl Catalog {
                     }
                     // Resolve VALUES before UNION can widen the branch to VARCHAR.
                     if q.membership {
-                        coerce_input_rows(&types, &mut data.rows, true)?;
+                        coerce_input_rows(&types, &mut data.rows, true, None)?;
                     }
                     Table { types, data }
                 }
@@ -2229,6 +2270,11 @@ impl Catalog {
             {
                 return Err("UNION width mismatch".into());
             }
+            for (i, ty) in branch_types.iter().enumerate() {
+                if ty.unsigned() {
+                    unsigned_columns.insert(i);
+                }
+            }
             if branches.is_empty() {
                 types = branch_types;
             } else {
@@ -2250,7 +2296,13 @@ impl Catalog {
         // Parentheses preserve branch aliases for an enclosing ORDER BY.
         branches.extend(grouped_aliases);
         if union || (has_values && !q.membership) {
-            coerce_input_rows(&types, &mut result.rows, q.membership)?;
+            // Direct inserts cast to their destination without a DOUBLE round trip.
+            coerce_input_rows(
+                &types,
+                &mut result.rows,
+                q.membership,
+                (!inserting).then_some(&unsigned_columns),
+            )?;
         }
         if !q.order.is_empty() {
             let compare = order_by(&q.order, &branches, &result.rows, &types)?;

@@ -76,8 +76,8 @@ impl NumericFn {
                 continue;
             }
             let valid = match self {
-                Self::Binom | Self::Factorial => t.integer() && t <= Type::Int,
-                Self::BitCount | Self::Gcd | Self::Lcm => t.integer(),
+                Self::Binom | Self::Factorial => t.integer() && t.common(Type::Int) == Type::Int,
+                Self::BitCount | Self::Gcd | Self::Lcm => t.integer() && t != Type::UHugeInt,
                 _ => t.integer() || matches!(t, Type::Float | Type::Double),
             };
             if !valid {
@@ -86,9 +86,9 @@ impl NumericFn {
             ty = ty.common(t);
         }
         Ok(match self {
-            Self::BitCount if ty == Type::HugeInt => Type::SmallInt,
+            Self::BitCount if matches!(ty, Type::HugeInt | Type::UBigInt) => Type::SmallInt,
             Self::BitCount | Self::Sign => Type::TinyInt,
-            Self::Gcd | Self::Lcm => ty.max(Type::BigInt),
+            Self::Gcd | Self::Lcm => ty.common(Type::BigInt),
             Self::Binom | Self::Factorial => Type::HugeInt,
             Self::Floor | Self::Ceil if ty.integer() => Type::Double,
             Self::Floor | Self::Ceil | Self::Trunc | Self::Positive => ty,
@@ -120,6 +120,10 @@ impl NumericFn {
                     Value::Int(n) => n.count_ones(),
                     Value::BigInt(n) => n.count_ones(),
                     Value::HugeInt(n) => n.count_ones(),
+                    Value::UTinyInt(n) => n.count_ones(),
+                    Value::USmallInt(n) => n.count_ones(),
+                    Value::UInt(n) => n.count_ones(),
+                    Value::UBigInt(n) => n.count_ones(),
                     _ => return Err("expected integer".into()),
                 };
                 Value::Int(bits as i32).cast(ty)?

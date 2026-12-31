@@ -20,9 +20,10 @@ Expected rows: 3 (insert count), then tea with 3.0 and cake with 9.0. The librar
 The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
-INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
+INT (i32), BIGINT (i64), HUGEINT (i128), UTINYINT (u8), USMALLINT (u16),
+UINTEGER (u32), UBIGINT (u64), UHUGEINT (u128), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
-arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
+arithmetic, / vs //, % (zero divisor errors for unsigned pairs, otherwise NULL), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order. Single, ungrouped
@@ -126,8 +127,9 @@ output is limited to 64 MiB per aggregate across groups. Only FIRST, LAST
 and ANY_VALUE accept aggregate-local ORDER BY and FILTER. None of these
 additional functions accept DISTINCT.
 
-Range and generate_series values and counts use BIGINT. Integer and boolean
-sums use checked HUGEINT. Floating sums and all products use DOUBLE.
+Range and generate_series values and counts use BIGINT. UHUGEINT sums use
+checked UHUGEINT; other integer and boolean sums use checked HUGEINT.
+Floating sums and all products use DOUBLE.
 
 For VARCHAR (also STRING), `||` propagates NULL, as do the text functions.
 PREFIX (STARTS_WITH or `^@`), SUFFIX (ENDS_WITH) and CONTAINS match case
@@ -148,12 +150,18 @@ ADD, SUBTRACT, MULTIPLY, DIVIDE and MOD use the existing operators
 without evaluating its argument. No DECIMAL or configurable IEEE mode.
 
 Integer literals start at INT and widen as needed. In integer arithmetic a
-literal that fits a TINYINT or SMALLINT operand adopts its width, unlike
-an explicit INT cast. CASE, COALESCE and VALUES also distinguish fitting
-literals from typed integers during type inference. In VALUES a leading
-integer literal resolves to INT before later rows are considered. BOOLEAN-to-integer
-and integer-to-BOOLEAN casts are not supported. Integer arithmetic checks overflow
-at the wider operand width; integer comparisons and grouping stay exact.
+literal that fits a TINYINT, SMALLINT or unsigned operand adopts its width,
+unlike an explicit INT cast. Mixing signed and unsigned integer operands
+widens arithmetic to a signed type covering both ranges, or DOUBLE for
+UHUGEINT with a signed type. CASE, COALESCE and VALUES distinguish fitting
+literals from typed integers. A leading integer literal in VALUES resolves
+to INT before later rows. BOOLEAN casts to and from unsigned integers are
+supported, but not signed integers. Integer arithmetic checks overflow;
+integer comparisons and grouping stay exact unless promoted to DOUBLE.
+Decimal and exponent text casts use
+integer digits and round halves away from zero. Floating-point casts to
+integers round ties to even. Radix prefixes and separators in numeric
+strings are not supported.
 
 Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
