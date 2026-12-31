@@ -172,8 +172,45 @@ impl StoredTable {
     }
 }
 
+pub(super) enum CompactInsert {
+    Computed(Arc<Batch>),
+    Run(Vec<i128>),
+}
+
+impl CompactInsert {
+    pub(super) fn execute(self, dest: &mut Arc<StoredTable>, mut q: Query) -> Result<Output> {
+        let count = match self {
+            Self::Computed(batch) => {
+                let len = batch.len();
+                Arc::get_mut(dest).unwrap().install_batch(batch);
+                len
+            }
+            Self::Run(offsets) => {
+                let Term::Select { sources, .. } = &mut q.terms[0] else {
+                    unreachable!()
+                };
+                let Relation::Range(kind, args, ..) = &mut sources[0].first.relation else {
+                    unreachable!()
+                };
+                let (start, step, len) = super::range_bounds(*kind, args)?;
+                if len > MAX_PRODUCT_ROWS as i128 {
+                    return Err("range limit".into());
+                }
+                if len > 0 {
+                    Arc::make_mut(dest).append_run(start, step, len, &offsets)?;
+                }
+                len as usize
+            }
+        };
+        Ok(Output {
+            names: vec!["Count".into()],
+            rows: vec![vec![Value::BigInt(count as i64)]],
+        })
+    }
+}
+
 impl Catalog {
-    pub(super) fn compact_insert(&mut self, target: &str, q: &mut Query) -> Result<Option<Output>> {
+    pub(super) fn compact_insert(&self, target: &str, q: &Query) -> Result<Option<CompactInsert>> {
         let [
             Term::Select {
                 distinct: false,
@@ -183,11 +220,11 @@ impl Catalog {
                 group: None,
                 qualify: None,
             },
-        ] = q.terms.as_mut_slice()
+        ] = q.terms.as_slice()
         else {
             return Ok(None);
         };
-        let [from] = sources.as_mut_slice() else {
+        let [from] = sources.as_slice() else {
             return Ok(None);
         };
         if self.schema_only
@@ -204,9 +241,9 @@ impl Catalog {
         if !dest.constraints.is_empty() || items.len() != dest.table.types.len() {
             return Ok(None);
         }
-        let source = &mut from.first;
+        let source = &from.first;
         let qualifier = source.qualifier().map(str::to_owned);
-        if let Relation::Range(kind, args, ..) = &mut source.relation {
+        if let Relation::Range(kind, ..) = &source.relation {
             if !q.inputs.is_empty()
                 || source.columns.len() > 1
                 || !dest.table.data.rows.is_empty()
@@ -230,18 +267,7 @@ impl Catalog {
                 };
                 offsets.push(i128::from(delta));
             }
-            let (start, step, len) = super::range_bounds(*kind, args)?;
-            if len > MAX_PRODUCT_ROWS as i128 {
-                return Err("range limit".into());
-            }
-            if len > 0 {
-                Arc::make_mut(self.tables.get_mut(target).unwrap())
-                    .append_run(start, step, len, &offsets)?;
-            }
-            return Ok(Some(Output {
-                names: vec!["Count".into()],
-                rows: vec![vec![Value::BigInt(len as i64)]],
-            }));
+            return Ok(Some(CompactInsert::Run(offsets)));
         }
         let Relation::Table(name) = &source.relation else {
             return Ok(None);
@@ -308,19 +334,11 @@ impl Catalog {
             };
             columns.push(Column { prefix, vector });
         }
-        let len = rows.len();
-        let result = Output {
-            names: vec!["Count".into()],
-            rows: vec![vec![Value::BigInt(len as i64)]],
-        };
-        let batch = Arc::new(Batch::Computed {
+        Ok(Some(CompactInsert::Computed(Arc::new(Batch::Computed {
             columns,
             vectors,
-            len,
-        });
-        let dest = Arc::get_mut(self.tables.get_mut(target).unwrap()).unwrap();
-        dest.install_batch(batch);
-        Ok(Some(result))
+            len: rows.len(),
+        }))))
     }
 }
 

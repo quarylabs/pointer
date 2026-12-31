@@ -1667,13 +1667,13 @@ impl Catalog {
                 }
                 return self.mutate(name, change);
             }
-            Statement::Insert(name, columns, mut q, alias, conflict, returning) => {
+            Statement::Insert(name, columns, q, alias, conflict, returning) => {
                 if columns.is_none()
                     && conflict.is_none()
                     && returning.is_empty()
-                    && let Some(output) = self.compact_insert(&name, &mut q)?
+                    && let Some(plan) = self.compact_insert(&name, &q)?
                 {
-                    return Ok(output);
+                    return plan.execute(self.tables.get_mut(&name).unwrap(), q);
                 }
                 let data = self.query_for_destination(q, true, None)?.data;
                 let table = self
