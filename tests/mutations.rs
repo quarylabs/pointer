@@ -240,6 +240,26 @@ fn default_is_not_a_column_reference_or_a_general_expression() {
 }
 
 #[test]
+fn scoped_insert_uses_target_defaults_only_for_omitted_columns() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable x=1;
+         create table dst(i int, v int default getvariable('x'));
+         set variable x=9;
+         insert into dst(i) with dst(i) as (select 42) select * from dst",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("insert into dst with src as (select 1) values(42,default)")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select * from dst").unwrap().rows,
+        [[Int(42), Int(9)]]
+    );
+}
+
+#[test]
 fn defaults_do_not_publish_partial_writes_on_cast_errors() {
     let mut db = Session::default();
     db.execute(
