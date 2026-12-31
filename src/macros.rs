@@ -91,7 +91,7 @@ impl Parser {
             .args
             .get(name)
             .ok_or_else(|| format!("unknown macro parameter {name}"))?;
-        // Subquery cells and window slots live outside the expression tree. Reparse
+        // Cloned expressions share subquery cells, window slots and random streams. Reparse
         // in the caller's scope so each occurrence registers its own input.
         if let Some(replay) = &arg.replay {
             let tokens = std::mem::replace(&mut self.tokens, replay.tokens.clone().into_iter());
@@ -252,18 +252,19 @@ impl Parser {
                 .qualify_windows
                 .as_ref()
                 .is_some_and(|windows| windows.len() != window_start);
-            let replay = (self.inputs.len() != input_start || has_windows).then(|| {
-                if let Some(windows) = &mut self.qualify_windows {
-                    windows.truncate(window_start);
-                }
-                self.inputs.truncate(input_start);
-                self.lookups.truncate_variables(lookup_start);
-                Replay {
-                    tokens: source[offset..remaining - self.tokens.len()].to_vec(),
-                    scope: self.expansion.scope.clone(),
-                    position,
-                }
-            });
+            let replay = (self.inputs.len() != input_start || has_windows || expr.is_volatile())
+                .then(|| {
+                    if let Some(windows) = &mut self.qualify_windows {
+                        windows.truncate(window_start);
+                    }
+                    self.inputs.truncate(input_start);
+                    self.lookups.truncate_variables(lookup_start);
+                    Replay {
+                        tokens: source[offset..remaining - self.tokens.len()].to_vec(),
+                        scope: self.expansion.scope.clone(),
+                        position,
+                    }
+                });
             let height = self.expansion.deepest.saturating_sub(depth + 1);
             self.expansion.deepest = previous.max(self.expansion.deepest);
             args.insert(
