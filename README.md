@@ -175,10 +175,18 @@ order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
 in this pilot. Use a derived table to rank grouped results. Named windows
 and frames are not supported.
 
-QUALIFY filters ranked rows before outer ordering and LIMIT. It can reference
-input columns, explicit SELECT aliases and inline rankings not in the output.
+FILL(value ORDER BY key) OVER (...) linearly interpolates missing numeric
+values within each partition. The argument key sets the distance; window
+ordering breaks ties. Without an argument key, supply exactly one window
+ORDER BY expression. Both value and key must be numeric. Ends extrapolate
+from the nearest two observations; a single observation is copied. Missing
+values without a usable key or anchor remain NULL, as do out-of-range
+integer extrapolations. The result retains the value type.
+
+QUALIFY filters window results before outer ordering and LIMIT. It can reference
+input columns, explicit SELECT aliases and inline windows not in the output.
 Input names take precedence over bare aliases; use alias.name to disambiguate.
-At least one ranking function must appear in this SELECT or its QUALIFY.
+At least one window function must appear in this SELECT or its QUALIFY.
 
 ```sql
 SELECT i FROM range(10) t(i)

@@ -1,4 +1,6 @@
-use super::{Expr, Parser, Result, SortKey, Token, Value};
+mod fill;
+
+use super::{Expr, Parser, Result, SortKey, Token, Type, Value};
 use crate::Row;
 use std::cmp::Ordering;
 
@@ -73,11 +75,11 @@ impl Parser {
     }
 
     pub(crate) fn qualify_window(&mut self) -> Result<Option<usize>> {
-        // Disable capture inside OVER: ranking functions cannot be nested.
+        // Disable capture inside OVER: window functions cannot be nested.
         let Some(mut windows) = self.qualify_windows.take() else {
             return Ok(None);
         };
-        let slot = self.ranking_window()?.map(|window| {
+        let slot = self.window_function()?.map(|window| {
             windows.push(window);
             windows.len() - 1
         });
@@ -163,12 +165,10 @@ impl Qualify {
         columns: &[crate::Type],
         types: &[crate::Type],
     ) -> Result<()> {
+        let mut scope = Vec::new();
         for window in &mut self.windows {
-            for key in &mut window.keys {
-                key.column.bind(names, columns)?;
-            }
+            scope.push(window.bind(names, columns)?);
         }
-        let mut scope = vec![crate::Type::Int; self.windows.len()];
         scope.extend_from_slice(columns);
         scope.extend_from_slice(types);
         self.predicate
@@ -218,22 +218,32 @@ enum Function {
     RowNumber,
     Rank,
     DenseRank,
+    Fill(Box<Expr>),
 }
 
 pub(crate) struct Window {
     function: Function,
-    pub(super) keys: Vec<SortKey<Expr>>,
+    keys: Vec<SortKey<Expr>>,
     partition_len: usize,
 }
 
 impl Parser {
-    pub(super) fn ranking_window(&mut self) -> Result<Option<Window>> {
+    pub(super) fn window_function(&mut self) -> Result<Option<Window>> {
+        let mut argument_order = None;
         let function = if self.function("row_number") {
             Function::RowNumber
         } else if self.function("rank") {
             Function::Rank
         } else if self.function("dense_rank") {
             Function::DenseRank
+        } else if self.function("fill") {
+            let value = self.expr(0, 0)?;
+            if self.keyword("order") {
+                self.require("by")?;
+                let expr = self.expr(0, 0)?;
+                argument_order = Some(self.sort_key(expr)?);
+            }
+            Function::Fill(Box::new(value))
         } else {
             return Ok(None);
         };
@@ -266,6 +276,13 @@ impl Parser {
             }
         }
         self.expect(Token::RParen)?;
+        if let Some(order) = argument_order {
+            // Within a partition, FILL sorts on its own coordinate, retaining
+            // the window ordering to break ties. Only this first key sets distances.
+            keys.insert(partition_len, order);
+        } else if matches!(function, Function::Fill(_)) && keys.len() != partition_len + 1 {
+            return Err("FILL requires a single ORDER BY expression".into());
+        }
         Ok(Some(Window {
             function,
             keys,
@@ -289,6 +306,23 @@ impl WindowKey {
 }
 
 impl Window {
+    pub(super) fn bind(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<Type> {
+        for key in &mut self.keys {
+            key.column.bind(names, columns)?;
+        }
+        let Function::Fill(value) = &mut self.function else {
+            return Ok(Type::Int);
+        };
+        value.bind(names, columns)?;
+        let ty = value.ty(columns);
+        for t in [ty, self.keys[self.partition_len].column.ty(columns)] {
+            if !t.integer() && !matches!(t, Type::Float | Type::Double) {
+                return Err("FILL requires a numeric argument and ordering".into());
+            }
+        }
+        Ok(ty)
+    }
+
     pub(super) fn apply(
         self,
         rows: &[&Row],
@@ -339,6 +373,17 @@ impl Window {
             .map_err(|_| "not enough memory for window order")?;
         indices.extend(0..rows.len());
         indices.sort_unstable_by(|&a, &b| compare(a, b, keys.len()).then_with(|| a.cmp(&b)));
+        if let Function::Fill(value) = self.function {
+            let ty = value.ty(columns);
+            for (i, row) in rows.iter().enumerate() {
+                output[i][slot] = value.eval(row)?.cast(ty)?;
+            }
+            let coordinates = &keys[self.partition_len].1;
+            for partition in indices.chunk_by(|&a, &b| compare(a, b, self.partition_len).is_eq()) {
+                fill::apply(partition, |i| coordinates.at(rows, i), output, slot)?;
+            }
+            return Ok(());
+        }
         let mut start = 0;
         let mut rank = 1;
         let mut dense = 1;
@@ -358,6 +403,7 @@ impl Window {
                 Function::RowNumber => pos - start + 1,
                 Function::Rank => rank,
                 Function::DenseRank => dense,
+                Function::Fill(_) => unreachable!(),
             };
             output[index][slot] =
                 Value::Int(number.try_into().map_err(|_| "window rank overflow")?);

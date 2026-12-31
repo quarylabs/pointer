@@ -298,3 +298,93 @@ fn qualify_disjunction_skips_alias_behind_false_guard() {
         &["1", "3"],
     );
 }
+
+#[test]
+fn fill_coordinate_is_not_the_window_order() {
+    check(
+        "select k, fill(v order by k) over (partition by g order by k,i)
+         from (values (0,1,1,0),(1,2,null,0),(2,3,5,0),
+                      (0,1,10,1),(1,1,null,1),(2,1,30,1)) t(k,i,v,g)
+         order by g,k",
+        &["0,1", "1,3", "2,5", "0,10", "1,20", "2,30"],
+    );
+    check(
+        "select k, fill(v order by k) over (order by i)
+         from (values (0,4,0),(3,1,30),(1,3,null),(2,2,6)) t(k,i,v) order by k",
+        &["0,0", "1,3", "2,6", "3,30"],
+    );
+    check(
+        "select i, fill(v order by k) over (order by k,i)
+         from (values (2,4,null),(3,4,20),(1,4,10)) t(i,k,v) order by i",
+        &["1,10", "2,10", "3,20"],
+    );
+}
+
+#[test]
+fn fill_uses_original_anchors_and_skips_null_keys() {
+    check(
+        "select k, fill(v) over (order by k desc)
+         from (values (-1,null),(0,1),(1,null),(2,null),(3,6),(4,null),(5,null)) t(k,v)
+         order by k",
+        &["-1,-1", "0,1", "1,2", "2,4", "3,6", "4,8", "5,9"],
+    );
+    check(
+        "select g,k,fill(v) over(partition by g order by k nulls first)
+         from (values (0,1,null),(0,2,null),(1,null,10),(1,0,null),(1,1,7),
+                      (1,2,null),(2,null,null),(2,1,4)) t(g,k,v) order by g,k",
+        &[
+            "0,1,NULL",
+            "0,2,NULL",
+            "1,0,7",
+            "1,1,7",
+            "1,2,7",
+            "1,NULL,10",
+            "2,1,4",
+            "2,NULL,NULL",
+        ],
+    );
+    check(
+        "select k,fill(v) over(order by k) from (values (0,1),(1,null),(2,3)) t(k,v)
+         where k < 2 order by k",
+        &["0,1", "1,1"],
+    );
+}
+
+#[test]
+fn fill_types_rounding_and_overflow() {
+    check(
+        "select k,fill(v::double) over(order by k) as y
+         from (values (0,1),(1,null),(2,4)) t(k,v)
+         qualify fill(v::double) over(order by k) = 2.5 and y > 2",
+        &["1,2.5"],
+    );
+    check(
+        "select k,fill(v) over(order by k::double),fill(v::hugeint) over(order by k)
+         from (values (-1,null),(0,4),(1,null),(2,1),(3,null)) t(k,v) order by k",
+        &["-1,5,5", "0,4,4", "1,2,3", "2,1,1", "3,-1,0"],
+    );
+    check(
+        "select fill(v::tinyint) over(order by k)
+         from (values (0,0),(1,120),(2,null)) t(k,v) qualify v is null",
+        &["NULL"],
+    );
+    check(
+        "select fill(v) over(order by k)
+         from (values (0,126),(10,1),(11,null)) t(k,v) qualify v is null",
+        &["-11"],
+    );
+}
+
+#[test]
+fn fill_requires_one_numeric_coordinate_and_numeric_values() {
+    for sql in [
+        "select fill(1) over ()",
+        "select fill(1) over (order by 1,2)",
+        "select fill(1 order by 1,2) over (order by 1)",
+        "select fill('x') over (order by 1)",
+        "select fill(1 order by 'x') over ()",
+        "select fill(1) over (order by 'x') where false",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
