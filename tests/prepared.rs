@@ -431,6 +431,24 @@ fn returning_matches_decimal_arithmetic_and_branch_types() {
         ("double", "coalesce($1,1.0)", "3.0", "3::double"),
         (
             "double",
+            "coalesce($1,case when true then 1.0 else setseed(0) end)",
+            "3.0",
+            "3::double",
+        ),
+        (
+            "double",
+            "coalesce($1,case when false then setseed(0) else 1.0 end)",
+            "3.0",
+            "3.00",
+        ),
+        (
+            "double",
+            "coalesce($1,case when true then 1.0 else random() end)",
+            "3::double",
+            "3.0",
+        ),
+        (
+            "double",
             "case when true then $1 else 1.0 end",
             "3.0",
             "3.00",

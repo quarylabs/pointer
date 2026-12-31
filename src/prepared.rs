@@ -69,6 +69,8 @@ impl InputType {
             Expr::Scalar(cell) => cell.get().map_or(Self::Native(runtime), |v| v.0),
             Expr::Decimal(_, width, scale) => Self::Decimal(*width, *scale),
             Expr::Literal(value) => Self::Native(value.ty()),
+            Expr::SetSeed(..) => Self::Native(Type::Null),
+            Expr::Random(_) => Self::Native(Type::Double),
             Expr::Cast(_, ty) => Self::Native(*ty),
             Expr::Neg(x) | Expr::Abs(x) | Expr::NullIf(x, _) => Self::of(x, runtime),
             Expr::Case(case) if matches!(runtime, Type::Double | Type::Mixed) => {
