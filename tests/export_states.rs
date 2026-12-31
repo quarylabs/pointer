@@ -162,3 +162,19 @@ fn scalar_states_bind_alongside_computed_aggregate_slots() {
         .unwrap();
     assert_eq!(result.rows, [vec![BigInt(2), Real(12.0)]]);
 }
+
+#[test]
+fn seeded_streams_inside_state_expressions_advance_per_row() {
+    let mut db = Session::default();
+    db.execute("set threads=1; select setseed(0.42)").unwrap();
+    let result = db
+        .execute_one(
+            "select finalize(combine(s, case when random() < 0.7 then s else t end))
+         from (select product(2) export_state s, product(3) export_state t) a, range(3)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![Real(6.0)], vec![Real(4.0)], vec![Real(4.0)]]
+    );
+}
