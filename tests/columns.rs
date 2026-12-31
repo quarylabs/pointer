@@ -449,3 +449,25 @@ fn exists_keeps_scalars_for_qualified_generated_aliases() {
         assert!(err.contains("More than one row"), "{err}");
     }
 }
+
+#[test]
+fn scoped_ctes_preserve_selector_names_and_expand_recursive_steps() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("with t as (select 1 Col1,2 Col2) select columns('^C') from t")
+        .unwrap();
+    assert_eq!(out.names, ["Col1", "Col2"]);
+    let out = db
+        .execute_one("with t(Jan,jan) as (select 1,2) select columns('^jan_1$') from t")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(2)]]);
+    let out = db.execute_one("with recursive t(a) as (select 1 union all select columns(*)+1 from t where a<3) select * from t").unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)]
+        ]
+    );
+}

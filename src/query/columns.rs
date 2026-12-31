@@ -230,6 +230,8 @@ impl Item {
         item.visit_projection(|x| {
             if matches!(x, Expr::Columns(_)) {
                 *x = Expr::Slot(slot);
+            } else if let Expr::Random(stream) = x {
+                std::sync::Arc::make_mut(stream);
             }
             Ok(())
         })?;
