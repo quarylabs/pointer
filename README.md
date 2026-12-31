@@ -28,7 +28,7 @@ bytes (BIGINT). `||` preserves two BLOB inputs and propagates NULL;
 mixed text concatenation and CONCAT return VARCHAR, with CONCAT skipping NULLs.
 TYPEOF reports the bound type. OCTET_LENGTH requires a typed BLOB argument.
 Queries support
-arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
+arithmetic, / vs //, % (zero divisor raises an integer error or yields floating-point NaN), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
@@ -296,6 +296,10 @@ Types are checked mostly at evaluation, not planned statically. Decimal literals
 use f64, FLOAT casts round through f32, UNION ALL checks width but only
 partially applies type promotion, and identifier, cast and error behavior are incomplete.
 Prefer AS for aliases. No performance or general SQL compatibility claim.
+
+Numeric SQL literals allow single underscores between digits, including in
+fractions and exponents (`1_2.3_4e+0_2`). In a SELECT list, `1__2` instead
+means `1 AS __2`. This syntax does not change casts from strings.
 
 ## Reproduce the pilot
 
