@@ -1790,6 +1790,139 @@ fn parenthesized_limit_applies_after_correlated_reduction() {
 }
 
 #[test]
+fn derived_union_sum_coerces_values_before_reducing() {
+    let rows = Session::default()
+        .execute_one(
+            "select (select sum(x) from (select true union all select 2) u(x)),
+                (select sum(x) from (select o.i union all select 0::float) u(x))
+         from (values (16777217)) o(i)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![HugeInt(3), Real(16777216.0)]]);
+}
+
+#[test]
+fn discarded_sum_still_executes_independent_union_inputs() {
+    let mut db = Session::default();
+    for arm in ["select 1 where 'bad'::int = 1", "select 'bad'::int"] {
+        assert!(db.execute_one(&format!(
+            "select case when false then (select sum(x) from ({arm} union all select 2) u(x)) else 0 end"
+        )).unwrap_err().to_string().contains("invalid numeric cast"));
+    }
+    assert_eq!(db.execute_one(
+        "select case when false then (select sum('bad'::int+x) from (select 1 union all select 2) u(x)) else 0 end"
+    ).unwrap().rows,[vec![HugeInt(0)]]);
+}
+
+#[test]
+fn derived_union_cte_shadows_outer_source_without_hiding_outer_slots() {
+    let rows = Session::default()
+        .execute_one(
+            "with nums as (select 100 as i)
+         select (select sum(x) from (
+             with nums as (select 7 as i)
+             select i from nums union all select o.i
+         ) t(x)), i from nums o",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![HugeInt(107), Int(100)]]);
+}
+
+#[test]
+fn independent_union_sums_preserve_seeded_stream_order() {
+    let mut db = Session::default();
+    for (query, expected) in [
+        (
+            "select sum(random()) from (with nums as (select 1 as i)
+          select i from nums union all select 2) t(x)",
+            1.4208285457150938,
+        ),
+        (
+            "select sum(x) from (with nums as (select 1 as i)
+          select random() from nums union all select 2*r from (select random() as r) u) t(x)",
+            1.6307413837483358,
+        ),
+    ] {
+        db.execute("set threads=1; select setseed(0.42)").unwrap();
+        assert_eq!(
+            db.execute_one(&format!("select ({query})")).unwrap().rows,
+            [vec![Real(expected)]]
+        );
+    }
+}
+
+#[test]
+fn derived_union_sum_binds_every_arm_per_row() {
+    let mut db = Session::default();
+    for arms in [
+        "select o.i union all select 1 union all select 2",
+        "select 1 union all select o.i union all select 2",
+        "select 1 union all select 2 union all select o.i",
+    ] {
+        let result = db
+            .execute_one(&format!(
+                "select (select sum(x) from ({arms}) u(x))
+             from (values (null), (1), (2), (3)) o(i)"
+            ))
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            [
+                vec![HugeInt(3)],
+                vec![HugeInt(4)],
+                vec![HugeInt(5)],
+                vec![HugeInt(6)]
+            ]
+        );
+    }
+}
+
+#[test]
+fn derived_union_uses_arm_scopes_and_limits_the_sum_not_the_inputs() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select
+            (select sum(u.x) from (select i from (values (7),(8)) l(i)
+              union all select o.i union all select i) u(x) limit 1),
+            (select sum(x) from (select o.i as x union all select o.i where false) u),
+            (select sum(x) from (select o.i union all select 3) u(x) limit 0),
+            (select sum(x) from (select i from (values (4),(5)) l(i) where i > o.i
+              union all select o.i where false) u(x)),
+            (select sum(x) from (select o.i from (values (8)) o(i) union all select o.i) u(x)),
+            (select sum(x) from (select o.i union all select 0.5::double) u(x))
+         from (values (1),(6),(null)) o(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![
+                HugeInt(17),
+                HugeInt(1),
+                Null,
+                HugeInt(9),
+                HugeInt(9),
+                Real(1.5)
+            ],
+            vec![HugeInt(27), HugeInt(6), Null, Null, HugeInt(14), Real(6.5)],
+            vec![HugeInt(15), Null, Null, Null, HugeInt(8), Real(0.5)],
+        ]
+    );
+    assert!(
+        db.execute_one(
+            "select (select sum(x) from (select o.i union all select missing) u(x) limit 0)
+         from (values (1)) o(i) where false"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unknown column missing")
+    );
+}
+
+#[test]
 fn correlated_reduction_keeps_in_query_across_binding_retry() {
     let rows = Session::default()
         .execute_one(

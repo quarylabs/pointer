@@ -732,7 +732,10 @@ fn resolve_inputs(
     Ok(())
 }
 
+mod union;
+
 pub(crate) enum Prepared {
+    Union(Box<union::Plan>),
     Constant(Expr),
     Select {
         names: Vec<crate::Binding>,
@@ -753,6 +756,7 @@ pub(crate) struct Probe {
     scalar_type: Option<Type>,
     skip_projection: bool,
     aggregate: Option<Box<Aggregate>>,
+    union: Option<union::Bound>,
 }
 
 fn supports_scalar_reduction(agg: &Aggregate) -> bool {
@@ -780,6 +784,7 @@ impl Prepared {
             [Term::Select { items, filter: Some(_), group: None, qualify: None, distinct: false, .. }]
             if matches!(items.as_slice(), [Item::Aggregate(agg, _)]
                 if supports_scalar_reduction(agg)));
+        let union_sum = kind == Kind::Scalar && union::supported(inner);
         let mut outer_limit = usize::MAX;
         let mut scope = std::borrow::Cow::Borrowed(source);
         loop {
@@ -791,7 +796,7 @@ impl Prepared {
             }
             if query.order.is_empty()
                 && (query.limit.is_none()
-                    || ((update || filtered_aggregate) && kind == Kind::Scalar))
+                    || ((update || filtered_aggregate || union_sum) && kind == Kind::Scalar))
                 && query.offset.is_none()
                 && let [Term::Grouped(inner)] = query.terms.as_mut_slice()
             {
@@ -805,6 +810,20 @@ impl Prepared {
             } else {
                 break;
             }
+        }
+        if union_sum && union::supported(&query) {
+            let limit = query
+                .limit
+                .take()
+                .map(|n| n.count(usize::MAX, scope.schema_only))
+                .transpose()?
+                .unwrap_or(usize::MAX)
+                .min(outer_limit);
+            if limit == 0 && !scope.schema_only {
+                scope.to_mut().schema_only = true;
+            }
+            let limit = if scope.schema_only { 0 } else { limit };
+            return union::Plan::prepare(&scope, catalog, query, limit, unused, remaining);
         }
         let source = scope.as_ref();
         // Keep the full executor for shapes where grouping or set operations
@@ -927,6 +946,7 @@ impl Prepared {
             filter,
             projection,
             aggregate,
+            union: None,
             skip_projection,
             scalar_type: (kind == Kind::Scalar).then_some(Type::Null),
             limit: query
@@ -995,6 +1015,9 @@ impl Prepared {
     ) -> Result<Expr> {
         let (names, columns, probe, pending) = match self {
             Self::Constant(expr) => return Ok(expr.clone()),
+            Self::Union(plan) => {
+                return Ok(Expr::Probe(Box::new(plan.bind(outer, types, offset)?)));
+            }
             Self::Select {
                 names,
                 columns,
@@ -1002,27 +1025,7 @@ impl Prepared {
                 pending,
             } => (names, columns, probe, pending),
         };
-        // Bare names and qualified names shadow independently. Keep every slot
-        // in row order even when its name is hidden by a nearer scope.
-        let mut scope = names.clone();
-        // QUALIFY reserves leading slots for unprojected window ranks.
-        for mut b in outer.iter().cloned() {
-            if names
-                .iter()
-                .any(|local| local.name == b.name && local.visible.is_some())
-            {
-                b.visible = None;
-            }
-            if names
-                .iter()
-                .any(|local| local.table == b.table && local.name == b.name)
-            {
-                b.table = None;
-            }
-            scope.push(b.offset(columns.len() + offset));
-        }
-        let mut columns = columns.clone();
-        columns.extend_from_slice(types);
+        let (scope, columns) = combined_scope(names, columns, outer, types, offset);
         if let Some(pending) = pending {
             let Pending {
                 update,
@@ -1041,6 +1044,37 @@ impl Prepared {
         }
         Ok(Expr::Probe(Box::new(probe.bound(&scope, &columns)?)))
     }
+}
+
+fn combined_scope(
+    names: &[crate::Binding],
+    columns: &[Type],
+    outer: &[crate::Binding],
+    types: &[Type],
+    offset: usize,
+) -> (Vec<crate::Binding>, Vec<Type>) {
+    // Bare names and qualified names shadow independently. Keep every slot
+    // in row order even when its name is hidden by a nearer scope.
+    let mut scope = names.to_vec();
+    // QUALIFY reserves leading slots for unprojected window ranks.
+    for mut b in outer.iter().cloned() {
+        if names
+            .iter()
+            .any(|local| local.name == b.name && local.visible.is_some())
+        {
+            b.visible = None;
+        }
+        if names
+            .iter()
+            .any(|local| local.table == b.table && local.name == b.name)
+        {
+            b.table = None;
+        }
+        scope.push(b.offset(columns.len() + offset));
+    }
+    let mut columns = columns.to_vec();
+    columns.extend_from_slice(types);
+    (scope, columns)
 }
 
 impl Probe {
@@ -1113,9 +1147,16 @@ impl Probe {
         // Validate all references, but EXISTS never reads its projection.
         // DuckDB still supplies row-dependent correlations to an empty scan.
         match check.usage {
-            SlotUsage::LiteralPredicate if self.rows.is_empty() => return true,
+            SlotUsage::LiteralPredicate if self.union.is_none() && self.rows.is_empty() => {
+                return true;
+            }
             SlotUsage::Predicate | SlotUsage::LiteralPredicate if self.limit == 0 => return true,
             _ => {}
+        }
+        if let Some(input) = &self.union
+            && !input.slots_match(check)
+        {
+            return false;
         }
         let projection_required =
             self.scalar_type.is_some() || matches!(check.usage, SlotUsage::Bound);
@@ -1194,6 +1235,9 @@ impl Probe {
         };
         if self.limit == 0 {
             return Ok(empty);
+        }
+        if let (Some(union), Some(agg)) = (&self.union, &self.aggregate) {
+            return union.reduce(outer, agg.kind.clone(), &agg.arg, self.ty());
         }
         let mut aggregate = self.reduction();
         let mut result = None;
