@@ -1814,6 +1814,35 @@ fn top_n<T>(
     best
 }
 
+fn projects_unique_key(catalog: &Catalog, sources: &[FromItem], items: &[Item]) -> bool {
+    let [from] = sources else { return false };
+    let Relation::Table(name) = &from.first.relation else {
+        return false;
+    };
+    let Some(table) = catalog.tables.get(name) else {
+        return false;
+    };
+    let projected = |&i: &usize| {
+        let column = from
+            .first
+            .columns
+            .get(i)
+            .unwrap_or(&table.table.data.names[i]);
+        table.constraints.iter().any(|c| c.requires_value(i))
+            && items.iter().any(|item| match item {
+                Item::Star | Item::QualifiedStar(_) => true,
+                Item::Expression(Expr::Column(_, name), _) => name == column,
+                _ => false,
+            })
+    };
+    from.joins.is_empty()
+        && table
+            .constraints
+            .iter()
+            .filter_map(constraint::Constraint::unique_columns)
+            .any(|key| key.iter().all(projected))
+}
+
 impl Query {
     fn guaranteed_empty(&self) -> bool {
         if matches!(&self.limit, Some(RowCount::Expression(x)) if matches!(**x, Expr::Literal(Value::Int(0))))
@@ -1829,7 +1858,7 @@ impl Query {
     // DuckDB's batch insert opens the append target even without input.
     // Range scans lack batch indexes unless replaced by an empty result
     // or followed by a sort that supplies them.
-    fn supports_batch_insert(&self) -> bool {
+    fn supports_batch_insert(&self, catalog: &Catalog) -> bool {
         let [
             Term::Select {
                 distinct,
@@ -1843,8 +1872,9 @@ impl Query {
             return true;
         };
         if *distinct {
-            // DISTINCT loses the input order, including an ordered window's.
-            return !self.order.is_empty();
+            // A projected non-null key makes DISTINCT redundant, preserving scan order.
+            return !self.order.is_empty()
+                || (!self.guaranteed_empty() && projects_unique_key(catalog, sources, items));
         }
         if self.order.is_empty()
             && let [from] = sources.as_slice()
@@ -2256,7 +2286,7 @@ impl Catalog {
             .map(|n| n.count(usize::MAX, self.schema_only))
             .transpose()?;
         if let Some(opens_append) = batch_insert {
-            *opens_append = (limit == Some(0) && !runtime_limit) || q.supports_batch_insert();
+            *opens_append = (limit == Some(0) && !runtime_limit) || q.supports_batch_insert(self);
         }
         let offset = q
             .offset

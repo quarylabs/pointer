@@ -396,24 +396,48 @@ fn stale_insert_conflicts_depend_on_whether_the_target_is_opened() {
         (1, "select 1 where false", false),
         (1, "select 1", true),
     ] {
-        let mut a = Session::default();
-        let mut b = a.connect();
-        a.execute(&format!(
-            "set threads={threads}; create table t(i int); create table u(i int)"
-        ))
+        check_stale_insert(threads, "", query, conflict);
+    }
+}
+
+fn check_stale_insert(threads: usize, setup: &str, query: &str, conflict: bool) {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute(&format!(
+        "set threads={threads}; create table t(i int); create table u(i int); {setup}"
+    ))
+    .unwrap();
+    b.execute("begin; select * from t; insert into u values(1)")
         .unwrap();
-        b.execute("begin; select * from t; insert into u values(1)")
-            .unwrap();
-        a.execute("begin; alter table t add j int; commit").unwrap();
-        let result = b.execute_one(&format!("insert into t {query}"));
-        b.execute_one("commit").unwrap();
-        let writes = a.execute_one("select * from u").unwrap().rows;
-        assert_eq!(writes.len(), usize::from(!conflict), "{query}: {result:?}");
-        if conflict {
-            assert!(result.unwrap_err().contains("conflict"));
-        } else {
-            result.unwrap();
-        }
-        assert!(rows(&mut a).is_empty());
+    a.execute("begin; alter table t add j int; commit").unwrap();
+    let result = b.execute_one(&format!("insert into t {query}"));
+    b.execute_one("commit").unwrap();
+    let writes = a.execute_one("select * from u").unwrap().rows;
+    assert_eq!(
+        writes.len(),
+        usize::from(!conflict),
+        "{setup}; {query}: {result:?}"
+    );
+    if conflict {
+        assert!(result.unwrap_err().contains("conflict"));
+    } else {
+        result.unwrap();
+    }
+    assert!(rows(&mut a).is_empty());
+}
+
+#[test]
+fn stale_distinct_insert_opens_target_when_the_projection_is_a_key() {
+    for (schema, column, predicate, conflict) in [
+        ("i int primary key", "i", "i is null", true),
+        ("i int unique not null", "i", "i is null", true),
+        ("i int unique", "i", "i is null", false),
+        ("i int not null", "i", "i is null", false),
+        ("i int, j int, primary key(i,j)", "i", "i is null", false),
+        ("i int primary key", "i + 1", "i is null", false),
+        ("i int primary key", "i", "false", false),
+    ] {
+        let query = format!("select distinct {column} from s where {predicate}");
+        check_stale_insert(2, &format!("create table s({schema})"), &query, conflict);
     }
 }
