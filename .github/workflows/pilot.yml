@@ -19,10 +19,12 @@ jobs:
           repository: duckdb/duckdb
           ref: 0a7e8df597f639b8e9d582962b9ae329a76e38e9
           path: upstream
-          sparse-checkout: test/sql
+          sparse-checkout: |
+            test/sql
+            data/csv
           persist-credentials: false
       - name: Score whole files
-        run: cargo run --locked --bin score -- upstream/test/sql > score.tsv
+        run: cargo run --locked --bin score -- upstream/test/sql --fixture-root upstream/data/csv > score.tsv
       # A force-push can leave the previous tip outside all branches and tags.
       - name: Check out comparison revision
         if: env.BASE != '0000000000000000000000000000000000000000'
@@ -37,7 +39,7 @@ jobs:
           if [[ "$BASE" != 0000000000000000000000000000000000000000 ]]; then
             test "$(git -C baseline rev-parse HEAD)" = "$BASE"
             if [[ -f baseline/Cargo.toml ]]; then
-              cargo run --locked --manifest-path baseline/Cargo.toml --bin score -- upstream/test/sql > previous.tsv
+              cargo run --locked --manifest-path baseline/Cargo.toml --bin score -- upstream/test/sql --fixture-root upstream/data/csv > previous.tsv
             fi
           fi
           bash tests/compare.sh previous.tsv score.tsv | tee -a "$GITHUB_STEP_SUMMARY"
