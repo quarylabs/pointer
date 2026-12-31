@@ -1830,15 +1830,23 @@ impl Query {
     // Range scans lack batch indexes unless replaced by an empty result
     // or followed by a sort that supplies them.
     fn supports_batch_insert(&self) -> bool {
+        let [
+            Term::Select {
+                distinct,
+                sources,
+                items,
+                qualify,
+                ..
+            },
+        ] = self.terms.as_slice()
+        else {
+            return true;
+        };
+        if *distinct {
+            // DISTINCT loses the input order, including an ordered window's.
+            return !self.order.is_empty();
+        }
         if self.order.is_empty()
-            && let [
-                Term::Select {
-                    sources,
-                    items,
-                    qualify,
-                    ..
-                },
-            ] = self.terms.as_slice()
             && let [from] = sources.as_slice()
             && from.joins.is_empty()
             && matches!(from.first.relation, Relation::Range(..))
