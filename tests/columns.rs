@@ -308,3 +308,166 @@ fn fixed_expansion_alias_does_not_force_unused_rank_keys() {
     let out = Session::default().execute_one("select row_number() over (order by x) as rn from (select cast(columns(*) as int) as x from (select 'bad' a)) qualify rn=1").unwrap();
     assert_eq!(out.rows, [vec![Value::Int(1)]]);
 }
+
+#[test]
+fn expanded_random_streams_are_independent_on_the_same_connection() {
+    let mut db = Session::default();
+    db.execute("set threads=1; select setseed(0.42)").unwrap();
+    let out = db
+        .execute_one("select columns(*) + random() from (select 0 a,0 b)")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Value::Real(0.747204143391125),
+            Value::Real(0.44176862017860546)
+        ]]
+    );
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Value::Real(0.18256470778688086)]]
+    );
+    db.execute_one("select setseed(columns(*)) from (select 0.1 a,0.42 b)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        [vec![Value::Real(0.747204143391125)]]
+    );
+}
+
+#[test]
+fn compact_rows_keep_declared_names_in_scans_and_pages() {
+    let mut db = Session::default();
+    db.execute(
+        "create table s as select i from range(3) r(i);
+                create table t(Id bigint, Txt varchar);
+                insert into t select i,concat('n',i) from s",
+    )
+    .unwrap();
+    let out = db
+        .execute_one("select columns('^I') from t order by 1")
+        .unwrap();
+    assert_eq!(out.names, ["Id"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Value::BigInt(0)],
+            vec![Value::BigInt(1)],
+            vec![Value::BigInt(2)]
+        ]
+    );
+    let page = db
+        .execute_one("select columns('^T') from (select * from t limit 1 offset 1)")
+        .unwrap();
+    assert_eq!(page.names, ["Txt"]);
+    assert_eq!(page.rows, [vec![Value::Text("n1".into())]]);
+}
+
+#[test]
+fn expanded_division_uses_the_prepared_mode() {
+    let mut db = Session::default();
+    let sql = "select columns(*) / 2 from (select 7 a,9 b)";
+    db.execute(&format!(
+        "set integer_division=true; prepare p as {sql}; set integer_division=false"
+    ))
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![Value::Int(3), Value::Int(4)]]
+    );
+    assert_eq!(
+        db.execute_one(sql).unwrap().rows,
+        [vec![Value::Real(3.5), Value::Real(4.5)]]
+    );
+}
+
+#[test]
+fn expanded_weighted_averages_bind_both_arguments() {
+    let out = Session::default()
+        .execute_one(
+            "select weighted_avg(a,columns(*)),wavg(columns(*),b) from (values(1,3),(3,1)) t(a,b)",
+        )
+        .unwrap();
+    assert_eq!(out.names, ["a", "b", "a", "b"]);
+    assert_eq!(
+        out.rows,
+        [vec![
+            Value::Real(2.5),
+            Value::Real(1.5),
+            Value::Real(1.5),
+            Value::Real(2.5)
+        ]]
+    );
+}
+
+#[test]
+fn scalar_order_keys_can_reference_expanded_aliases() {
+    let out = Session::default()
+        .execute_one(r#"select columns(*) as "v_\0" from (values(1,3),(3,1)) t(a,b) order by -v_a"#)
+        .unwrap();
+    assert_eq!(out.names, ["v_a", "v_b"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Value::Int(3), Value::Int(1)],
+            vec![Value::Int(1), Value::Int(3)]
+        ]
+    );
+}
+
+#[test]
+fn fdiv_expands_under_floor() {
+    let out = Session::default()
+        .execute_one("select fdiv(columns(*),2) from (select 7 a,9 b)")
+        .unwrap();
+    assert_eq!(out.names, ["a", "b"]);
+    assert_eq!(out.rows, [vec![Value::Real(3.0), Value::Real(4.0)]]);
+}
+
+#[test]
+fn exists_ignores_expanded_scalars_unrelated_to_sort_keys() {
+    let mut db = Session::default();
+    for alias in ["", "as x", r#"as "v_\0""#] {
+        let sql = format!(
+            "select exists(select columns(*)+(select 1 union all select 2) {alias} from (select 1 a) order by -a limit 1)"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [vec![Value::Bool(true)]]
+        );
+    }
+}
+
+#[test]
+fn exists_keeps_scalars_for_qualified_generated_aliases() {
+    let mut db = Session::default();
+    for key in ["alias.a", "-alias.a"] {
+        let sql = format!(
+            "select exists(select columns(*)+(select 1 union all select 2) from (select 1 a) order by {key} limit 1)"
+        );
+        let err = db.execute_one(&sql).unwrap_err();
+        assert!(err.contains("More than one row"), "{err}");
+    }
+}
+
+#[test]
+fn scoped_ctes_preserve_selector_names_and_expand_recursive_steps() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("with t as (select 1 Col1,2 Col2) select columns('^C') from t")
+        .unwrap();
+    assert_eq!(out.names, ["Col1", "Col2"]);
+    let out = db
+        .execute_one("with t(Jan,jan) as (select 1,2) select columns('^jan_1$') from t")
+        .unwrap();
+    assert_eq!(out.rows, [vec![Value::Int(2)]]);
+    let out = db.execute_one("with recursive t(a) as (select 1 union all select columns(*)+1 from t where a<3) select * from t").unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)]
+        ]
+    );
+}

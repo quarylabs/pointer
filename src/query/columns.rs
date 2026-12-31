@@ -69,8 +69,10 @@ fn visit(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> Result<()>) -> Result
     match expr {
         Case(case) => case.visit(|x| visit(x, f))?,
         In(predicate) => predicate.visit(|x| visit(x, f))?,
-        Not(x) | IsNull(x, _) | Neg(x) | Abs(x) | Cast(x, _) => visit(x, f)?,
-        Binary(l, _, r) | And(l, r) | Or(l, r) | NullIf(l, r) => {
+        SetSeed(_, x) | Not(x) | IsNull(x, _) | Neg(x) | Abs(x) | Floor(x) | Cast(x, _) => {
+            visit(x, f)?
+        }
+        Slash(l, _, r) | Binary(l, _, r) | And(l, r) | Or(l, r) | NullIf(l, r) => {
             visit(l, f)?;
             visit(r, f)?;
         }
@@ -89,7 +91,8 @@ fn visit(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> Result<()>) -> Result
                 visit(arg, f)?;
             }
         }
-        _ => {}
+        Columns(_) | Column(..) | Slot(_) | Literal(_) | Scalar(_) | Random(_) | Parameter(_)
+        | Variable(_) | Threads(_) => {}
     }
     Ok(())
 }
@@ -125,6 +128,26 @@ pub(super) fn unique_names(names: &mut [String]) {
         }
         seen.insert(name.to_ascii_lowercase(), 0usize);
     }
+}
+
+// Capture values are unknown until the source binds. Literal parts of
+// the alias can still rule out unrelated ORDER BY keys before execution.
+pub(super) fn alias_may_match(alias: &str, name: &str) -> bool {
+    let Some((prefix, rest)) = alias.split_once('\\') else {
+        return alias.eq_ignore_ascii_case(name);
+    };
+    let Some((start, tail)) = name.as_bytes().split_at_checked(prefix.len()) else {
+        return false;
+    };
+    if !start.eq_ignore_ascii_case(prefix.as_bytes()) {
+        return false;
+    }
+    if alias.contains("\\\\") {
+        return true;
+    }
+    let last = rest.rsplit('\\').next().unwrap_or_default();
+    let suffix = last.as_bytes().get(1..).unwrap_or_default();
+    tail.len() >= suffix.len() && tail[tail.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 fn output_name(alias: Option<&str>, name: &str, regex: Option<&Regex>) -> Result<String> {
@@ -171,6 +194,17 @@ impl Item {
                 visit(&mut agg.arg, &mut f)?;
                 match &mut agg.kind {
                     AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => visit(key, &mut f)?,
+                    AggregateKind::Reduce(Reduction::WeightedAvg {
+                        weight,
+                        denominator,
+                        ..
+                    }) => {
+                        visit(weight, &mut f)?;
+                        if let Some(args) = denominator {
+                            visit(&mut args.0, &mut f)?;
+                            visit(&mut args.1, &mut f)?;
+                        }
+                    }
                     AggregateKind::Reduce(Reduction::Positional(position)) => {
                         if let Some(filter) = &mut position.filter {
                             visit(filter, &mut f)?;
@@ -196,6 +230,8 @@ impl Item {
         item.visit_projection(|x| {
             if matches!(x, Expr::Columns(_)) {
                 *x = Expr::Slot(slot);
+            } else if let Expr::Random(stream) = x {
+                std::sync::Arc::make_mut(stream);
             }
             Ok(())
         })?;
