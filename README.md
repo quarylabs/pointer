@@ -185,6 +185,10 @@ with the number of rows stored (zero for an empty result). With CREATE TABLE
 IF NOT EXISTS ... AS, an existing table skips execution after binding and
 returns the Count column with no rows. Plain column definitions emit no rows.
 
+CREATE OR REPLACE TABLE accepts either a typed definition or AS SELECT.
+The query can read the old table. Only a fully validated replacement
+overwrites its schema, defaults and rows, subject to transaction rollback.
+
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,
 default and extra in declaration order. Use a parenthesized inspection as a
