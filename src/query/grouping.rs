@@ -151,10 +151,18 @@ impl GroupBy {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SharedInput {
+    Value,
+    Predicate,
+    Measure,
+    Weight,
+}
+
 pub(super) fn materialize_inputs(
     rows: &[Row],
     filter: Option<Expr>,
-    inputs: &[(Expr, bool)],
+    inputs: &[(Expr, SharedInput)],
     retained: &[bool],
 ) -> Result<Vec<Row>> {
     let mut selected = Vec::new();
@@ -172,11 +180,12 @@ pub(super) fn materialize_inputs(
         extended.extend(row.iter().zip(retained).map(|(value, &keep)| {
             if keep { value.clone() } else { Value::Null }
         }));
-        for (expr, predicate) in inputs {
-            extended.push(if *predicate {
-                Value::Bool(expr.matches_filter(row, true)?)
-            } else {
-                expr.eval(row)?
+        for (expr, input) in inputs {
+            extended.push(match input {
+                SharedInput::Predicate => Value::Bool(expr.matches_filter(row, true)?),
+                // The denominator evaluates its weight only for non-NULL measures.
+                SharedInput::Weight if extended.last() == Some(&Value::Null) => Value::Null,
+                _ => expr.eval(row)?,
             });
         }
         selected

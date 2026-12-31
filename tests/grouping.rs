@@ -226,3 +226,20 @@ fn ordinal_keys_reserve_seeded_streams_before_aggregate_inputs() {
         ]
     );
 }
+
+#[test]
+fn cube_skips_volatile_denominator_weights_for_null_measures() {
+    let mut db = Session::default();
+    db.execute("set threads=1; select setseed(0.42)").unwrap();
+    let out = db
+        .execute_one(
+            "select i,weighted_avg(v,random()) from (values(1,null),(1,2),(1,4)) t(i,v)
+         group by cube(i) order by all",
+        )
+        .unwrap();
+    let average = Real(4.87753063363506);
+    assert_eq!(
+        out.rows,
+        [vec![Int(1), average.clone()], vec![Null, average]]
+    );
+}
