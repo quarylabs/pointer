@@ -97,6 +97,69 @@ fn cartesian_fallback_keeps_binding_and_materialization_limits() {
 }
 
 #[test]
+fn sample_standard_deviation_skips_nulls_and_requires_two_observations() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select k, count(v), stddev_samp(v), stddev_samp(2*v)
+             from (values (1,NULL),(2,1),(3,NULL),(4,7),(2,3),(3,5),
+                          (2,NULL),(2,5),(4,7),(5,NULL)) t(k,v)
+             group by k order by k",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Int(1), BigInt(0), Null, Null],
+            vec![Int(2), BigInt(3), Real(2.), Real(4.)],
+            vec![Int(3), BigInt(1), Null, Null],
+            vec![Int(4), BigInt(2), Real(0.), Real(0.)],
+            vec![Int(5), BigInt(0), Null, Null],
+        ]
+    );
+    assert_eq!(
+        db.execute_one("select count(*), stddev_samp(i), sum(i) from range(4) t(i) where i>100")
+            .unwrap()
+            .rows,
+        [vec![BigInt(0), Null, Null]]
+    );
+    assert_eq!(
+        db.execute_one("select stddev_samp(NULL), stddev_samp(42)")
+            .unwrap()
+            .rows,
+        [vec![Null, Null]]
+    );
+    for ty in ["boolean", "varchar"] {
+        assert!(
+            db.execute_one(&format!(
+                "select stddev_samp(cast(NULL as {ty})) where false"
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn sample_standard_deviation_uses_double_precision_centered_moments() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one(
+            "select stddev_samp(x::float), stddev_samp(x::hugeint),
+                    stddev_samp(1000000000000.0 + (x-1)/10)
+             from (values (1),(2),(3),(5)) t(x)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Real(1.707825127659933),
+            Real(1.707825127659933),
+            Real(0.17076464547573192),
+        ]]
+    );
+}
+
+#[test]
 fn interleaved_groups_keep_separate_state_after_filtering() {
     let mut db = Session::default();
     let result = db
