@@ -185,9 +185,9 @@ impl Parser {
             self.expect(Token::RParen)?;
             x
         } else if self.eat(Token::Minus) {
-            // Include the sign when sizing a literal, but postfix casts bind first.
+            // Include the sign when sizing a literal, but postfix operators bind first.
             if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
-                && !matches!(rest.first(), Some(Token::DoubleColon))
+                && !matches!(rest.first(), Some(Token::DoubleColon | Token::Period))
             {
                 let value = Value::number(&format!("-{n}"))?;
                 self.tokens.next();

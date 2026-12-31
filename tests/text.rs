@@ -1,6 +1,14 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn methods_bind_before_unary_minus() {
+    let result = Session::default()
+        .execute_one("select -2 .abs(), (-2).abs()")
+        .unwrap();
+    assert_eq!(result.rows, [vec![Int(-2), Int(2)]]);
+}
+
+#[test]
 fn methods_bind_the_receiver_before_chaining() {
     let result = Session::default()
         .execute_one(
