@@ -526,6 +526,35 @@ fn views_supply_snapshot_rows_but_cannot_be_conflict_or_update_targets() {
 }
 
 #[test]
+fn insertion_order_in_views_uses_the_readers_statement_snapshot() {
+    use pointer::Value::Bool;
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "set global preserve_insertion_order=true;
+        create view v as select current_setting('preserve_insertion_order') as p;
+        set session preserve_insertion_order=false",
+    )
+    .unwrap();
+    let sql = "select p, current_setting('preserve_insertion_order') from v";
+    assert_eq!(
+        db.execute_one(sql).unwrap().rows,
+        [[Bool(false), Bool(false)]]
+    );
+    assert_eq!(
+        db.connect().execute_one(sql).unwrap().rows,
+        [[Bool(true), Bool(true)]]
+    );
+    assert_eq!(
+        db.restart()
+            .unwrap()
+            .execute_one("select * from v")
+            .unwrap()
+            .rows,
+        [[Bool(true)]]
+    );
+}
+
+#[test]
 fn views_use_reader_settings_after_creation_and_restart() {
     use pointer::Value::Null;
     let mut db = Session::default().load_temporary().unwrap();

@@ -12,7 +12,7 @@ pub(super) enum Command {
     Rollback,
     Sql(
         Box<Action>,
-        Option<Arc<std::sync::OnceLock<i32>>>,
+        Option<super::Settings>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Lookups,
     ),
@@ -53,7 +53,7 @@ impl Parser {
     pub(super) fn sql_command(&mut self) -> Result<Command> {
         Ok(Command::Sql(
             Box::new(self.action()?),
-            self.current_threads.take(),
+            self.settings.take(),
             self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
         ))
@@ -146,6 +146,16 @@ impl Transaction {
 }
 
 impl Session {
+    pub(super) fn init_settings(&self, settings: &super::Settings) {
+        settings.get_or_init(|| {
+            self.committed
+                .lock()
+                .unwrap()
+                .threads
+                .snapshot(self.session_order)
+        });
+    }
+
     /// Open an independent connection to the same in-memory database.
     pub fn connect(&self) -> Self {
         Self {
@@ -154,6 +164,7 @@ impl Session {
             integer_division: None,
             temporary_owner: false,
             transaction: None,
+            session_order: None,
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
@@ -230,7 +241,7 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(action, current_threads, current_null_order, lookups) => {
+            Command::Sql(action, settings, current_null_order, lookups) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
                 }
@@ -238,11 +249,11 @@ impl Session {
                 if let Some(value) = current_null_order {
                     value.get_or_init(|| self.default_null_order);
                 }
-                if let Some(value) = current_threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                if let Some(value) = &settings {
+                    self.init_settings(value);
                 }
                 return self
-                    .execute_action(*action, lookups)
+                    .execute_action(*action, lookups, settings)
                     .inspect_err(|_| self.abort());
             }
         }
@@ -252,9 +263,11 @@ impl Session {
     pub(super) fn with_catalog<T>(
         &mut self,
         division: super::variables::DivisionMode,
+        settings: Option<super::Settings>,
         read_only: bool,
         run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
     ) -> Result<T> {
+        let session_order = self.session_order;
         let random = self.random.clone();
         let variables = self.variables.clone();
         let null_order = self.default_null_order;
@@ -262,11 +275,16 @@ impl Session {
                    pending: Option<&mut Option<super::query::PendingAppend>>| {
             // View definitions reparse in the reader's session, never the creator's.
             catalog.view_expansions = Arc::default();
+            catalog.view_settings = Some(
+                settings
+                    .unwrap_or_else(|| Arc::new(catalog.threads.snapshot(session_order).into())),
+            );
             catalog.view_division = division;
             catalog.view_null_order = null_order;
             catalog.view_random = Some(random);
             catalog.view_variables = Some(variables);
             let result = run(catalog, pending);
+            catalog.view_settings = None;
             catalog.view_random = None;
             catalog.view_variables = None;
             result

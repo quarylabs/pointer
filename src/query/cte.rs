@@ -70,6 +70,7 @@ impl Query {
                                 names.extend(q.scoped_dependencies(inspected).0)
                             }
                             Relation::Range(..)
+                            | Relation::Tokenize(_)
                             | Relation::Autocomplete(_)
                             | Relation::Csv(_)
                             | Relation::DatabaseSize => {}

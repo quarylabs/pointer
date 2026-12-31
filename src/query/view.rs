@@ -120,6 +120,7 @@ impl Catalog {
                 self.view_random.clone().unwrap_or_default()
             },
             // The slash operator is fixed at CREATE, unlike current_setting.
+            settings: self.view_settings.clone(),
             prepared_division: view.integer_division,
             tokens: view.tokens.clone().into_iter(),
             ..Default::default()
@@ -130,9 +131,6 @@ impl Catalog {
 
     fn view_query(&self, view: &View, depth: u8) -> Result<super::Query> {
         let (query, parser) = self.parse_view(view, depth)?;
-        if let Some(value) = parser.current_threads {
-            value.get_or_init(|| self.threads.count());
-        }
         if let Some(order) = parser.current_null_order {
             order.get_or_init(|| self.view_null_order);
         }
