@@ -44,8 +44,27 @@ pub struct Session {
     transaction: Option<Transaction>,
 }
 
+type CsvReader = dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync;
+
+impl Session {
+    /// Install a host-supplied data source. SQL itself has no filesystem access.
+    pub fn with_csv_reader(
+        reader: impl Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        let catalog = Catalog {
+            csv: Some(Arc::new(reader)),
+            ..Catalog::default()
+        };
+        Self {
+            committed: Arc::new(Mutex::new(catalog)),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Catalog {
+    csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -100,6 +119,21 @@ impl Parser {
     }
     fn ty(&mut self) -> Result<Type> {
         match self.tokens.next() {
+            Some(Token::Word(w))
+                if w.value.eq_ignore_ascii_case("float") && self.eat(Token::LParen) =>
+            {
+                let Some(Token::Number(bits, false)) = self.tokens.next() else {
+                    return Err("expected integer FLOAT precision".into());
+                };
+                self.expect(Token::RParen)?;
+                match bits.parse::<u64>() {
+                    Ok(0) => Err("precision for type float must be at least 1 bit".into()),
+                    Ok(1..=24) => Ok(Type::Float),
+                    Ok(25..=53) => Ok(Type::Double),
+                    Ok(_) => Err("precision for type float must be less than 54 bits".into()),
+                    Err(_) => Err("expected integer FLOAT precision".into()),
+                }
+            }
             Some(Token::Word(w)) => Type::parse(&w.value),
             _ => Err("expected type".into()),
         }
@@ -136,11 +170,11 @@ impl Parser {
             self.case_expr(depth + 1)?
         } else if matches!(self.tokens.as_slice().get(1), Some(Token::LParen))
             && let Token::Word(w) = self.peek()
-            && w.quote_style.is_none()
-            && matches!(
-                w.value.to_ascii_lowercase().as_str(),
-                "if" | "ifnull" | "coalesce" | "nullif"
-            )
+            && match w.value.to_ascii_lowercase().as_str() {
+                "if" | "ifnull" | "nullif" => true,
+                "coalesce" => w.quote_style.is_none(),
+                _ => false,
+            }
         {
             self.conditional_call(depth + 1)?
         } else if self.function("concat") {
@@ -183,7 +217,7 @@ impl Parser {
             Expr::Floor(Box::new(Expr::Binary(Box::new(x), Token::Div, Box::new(y))))
         } else if self.function("random") {
             self.expect(Token::RParen)?;
-            Expr::Random(Box::new(random::Stream::new(self.random.clone())))
+            Expr::Random(Arc::new(random::Stream::new(self.random.clone())))
         } else if self.function("setseed") {
             let seed = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -358,8 +392,9 @@ impl Binding {
     }
 }
 
+#[derive(Clone)]
 enum Expr {
-    Random(Box<random::Stream>),
+    Random(Arc<random::Stream>),
     SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
@@ -569,7 +604,7 @@ impl Expr {
                     return Err("setseed expects a DOUBLE".into());
                 }
             }
-            Self::Scalar(cell) if cell.get().is_none() => {
+            Self::Scalar(cell) if cell.lock().unwrap().is_none() => {
                 return Err("unresolved scalar subquery".into());
             }
             Self::In(p) => p.bind(
@@ -692,7 +727,13 @@ impl Expr {
             Self::Threads(_) => Type::Int,
             Self::Random(_) => Type::Double,
             Self::SetSeed(..) => Type::Null,
-            Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
+            Self::Scalar(cell) => {
+                cell.lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("materialized subquery")
+                    .0
+            }
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
@@ -860,7 +901,13 @@ impl Expr {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
-            Self::Scalar(cell) => Ok(cell.get().ok_or("unresolved scalar subquery")?.1.clone()),
+            Self::Scalar(cell) => Ok(cell
+                .lock()
+                .unwrap()
+                .as_ref()
+                .ok_or("unresolved scalar subquery")?
+                .1
+                .clone()),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Variable(slot) | Self::Parameter(slot) => {
