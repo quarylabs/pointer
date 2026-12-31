@@ -595,6 +595,10 @@ fn view_sort_prefers_last_explicit_alias_without_hiding_ambiguous_sources() {
         db.execute_one("select pos from v limit 1").unwrap().rows,
         [vec![Int(3)]]
     );
+    assert_eq!(
+        db.execute_one("select exists(select distinct i as a, i+1 as a from range(3) t(i) order by a, i+2 limit 1)").unwrap().rows,
+        [vec![pointer::Value::Bool(true)]]
+    );
     assert!(
         db.execute_one("select * from (values(1)) a(x), (values(2)) b(x) order by x")
             .is_err()

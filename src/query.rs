@@ -228,7 +228,8 @@ enum Projection<'a> {
         prior_rows: usize,
     },
     Exists {
-        order: &'a [&'a SortKey],
+        outer_order: &'a [&'a SortKey],
+        local_order: bool,
         distinct: bool,
     },
 }
@@ -2149,7 +2150,7 @@ impl Catalog {
             );
         }
         let inserting = matches!(destination, Destination::Insert);
-        let exists_order;
+        let mut exists_order = Vec::new();
         let (required, needs_order) = match destination {
             Destination::Exists {
                 mut keys,
@@ -2159,7 +2160,7 @@ impl Catalog {
                 // The inner ORDER BY still binds even if its keys are not evaluated.
                 let needs_order = needs_order || q.limit.is_some() || q.offset.is_some();
                 if needs_order {
-                    exists_order = q.order.clone();
+                    exists_order.clone_from(&q.order);
                     keys.extend(&exists_order);
                 }
                 (Some(keys), needs_order && q.order.is_empty())
@@ -2349,7 +2350,8 @@ impl Catalog {
                         && (!distinct || !q.sort_exprs.is_empty())
                     {
                         Projection::Exists {
-                            order: keys,
+                            outer_order: &keys[..keys.len() - exists_order.len()],
+                            local_order: !exists_order.is_empty(),
                             distinct,
                         }
                     } else {
@@ -2652,7 +2654,8 @@ impl Catalog {
             let destination = if matches!(
                 projection,
                 Projection::Exists {
-                    order: [],
+                    outer_order: [],
+                    local_order: false,
                     distinct: false
                 }
             ) && filter
@@ -2673,7 +2676,7 @@ impl Catalog {
             self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
             input
         };
-        for key in order {
+        for key in order.iter_mut() {
             key.bind_alias(&items, &input);
         }
         let Input {
@@ -2830,12 +2833,18 @@ impl Catalog {
         // projection can omit values, and ORDER BY must keep its keys.
         let (prior_rows, required) = match projection {
             Projection::All { prior_rows } => (prior_rows, None),
-            Projection::Exists { order, distinct } => {
+            Projection::Exists {
+                outer_order,
+                local_order,
+                distinct,
+            } => {
                 let mut keep = vec![false; types.len()];
                 if distinct {
                     keep[..exprs.len()].fill(true);
                 }
-                for key in order {
+                // Local keys now have their explicit aliases bound, unlike the saved copies.
+                let local = if local_order { &order[..] } else { &[] };
+                for key in outer_order.iter().copied().chain(local) {
                     for slot in key.resolve(std::slice::from_ref(&out.names))? {
                         keep[slot] = true;
                     }
