@@ -1,6 +1,38 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn double_star_shares_caret_precedence_and_associativity() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select 2**3**2, 2^3**2, 2**3^2, 2**(3**2),
+                    16/2**4, (16/2)**4, 2**(4/2), 1+3*2**3,
+                    -2**2, 2**-2, null**2, '**'",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Real(64.),
+            Real(64.),
+            Real(64.),
+            Real(512.),
+            Real(1.),
+            Real(4096.),
+            Real(4.),
+            Real(25.),
+            Real(4.),
+            Real(0.25),
+            Null,
+            Text("**".into())
+        ]]
+    );
+    for sql in ["select 2 * * 3", "select 2 * /* gap */ * 3", "select 2***3"] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn numeric_calls_preserve_integer_width_and_bind_on_empty_inputs() {
     let mut db = Session::default();
     let out = db.execute_one(
