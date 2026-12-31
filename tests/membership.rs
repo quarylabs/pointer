@@ -403,6 +403,22 @@ fn correlated_row_inputs_fail_before_prepared_statement_registration() {
 }
 
 #[test]
+fn scalar_sort_keys_do_not_leak_into_join_scope() {
+    let mut db = Session::default();
+    let sql = "select (1,2) in (
+        select x,2 from (values(1)) l(x)
+        join (values(1)) r(y) on x=(select 1 as z order by z)
+        cross join (values(1)) s(z)
+    ) from (values(0)) o(z)";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Bool(true)]]);
+    db.execute_one(&format!("prepare p as {sql}")).unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![Bool(true)]]
+    );
+}
+
+#[test]
 fn qualified_join_reference_survives_an_unknown_sibling_schema() {
     let mut db = Session::default();
     db.execute_one("prepare p as select 42").unwrap();

@@ -1408,6 +1408,7 @@ impl Parser {
         let mut order = vec![];
         let mut sort_exprs = vec![];
         let sort_start = self.inputs.len();
+        let sort_refs = self.row_references.as_ref().map_or(0, Vec::len);
         if self.keyword("order") {
             self.require("by")?;
             loop {
@@ -1456,6 +1457,11 @@ impl Parser {
         }
         if terms.len() > 1 && self.inputs.len() != page_start {
             self.bind_error = Some("Subquery in LIMIT/OFFSET not supported in set operation");
+        }
+        // Sort and pagination references belong to this query, not the
+        // enclosing term (which can be collecting references for a JOIN).
+        if let Some(refs) = &mut self.row_references {
+            refs.truncate(sort_refs);
         }
         self.query_depth = previous_depth;
         Ok(Query {
