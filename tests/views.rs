@@ -197,6 +197,8 @@ fn views_share_the_table_namespace_but_are_read_only() {
     for sql in [
         "create table v(i int)",
         "create table v as select 1",
+        "create or replace table v(i int)",
+        "create or replace table v as select 1",
         "create or replace view t as select 1",
         "alter table t rename to v",
         "alter view v rename to t",
