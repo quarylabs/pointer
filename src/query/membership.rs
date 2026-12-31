@@ -367,15 +367,16 @@ pub(crate) struct Predicate {
 
 impl Parser {
     pub(crate) fn starts_query(&self, offset: usize) -> bool {
+        self.starts_query_with(offset, &["select", "from", "values", "with"])
+    }
+
+    pub(super) fn starts_query_with(&self, offset: usize, starters: &[&str]) -> bool {
         let tokens = self.tokens.as_slice();
         let mut first = offset;
         while tokens.get(first) == Some(&Token::LParen) {
             first += 1;
         }
-        if !["select", "from", "values", "with"]
-            .iter()
-            .any(|k| self.at_keyword(first, k))
-        {
+        if !starters.iter().any(|k| self.at_keyword(first, k)) {
             return false;
         }
 
