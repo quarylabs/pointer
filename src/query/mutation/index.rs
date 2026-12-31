@@ -290,6 +290,7 @@ impl Catalog {
             );
         }
         let stored = Arc::make_mut(self.tables.get_mut(&table).unwrap());
+        stored.expand(0)?;
         let entry = Entry {
             name,
             column,
@@ -462,6 +463,24 @@ mod tests {
             indexed,
             check(db, &format!("select * from t where k+0={k}"), None)
         );
+    }
+
+    #[test]
+    fn index_covers_compact_rows_and_later_computed_inserts() {
+        for method in ["", "using art"] {
+            let mut db = Session::default();
+            db.execute(&format!(
+                "create table s as select i from range(3) r(i);
+             create table t(k bigint, v varchar);
+             insert into t select i, concat('n', i) from s;
+             create index idx on t {method}(k)",
+            ))
+            .unwrap();
+            compare(&mut db, 2, 1);
+            db.execute("insert into t select i, concat('n', i) from s")
+                .unwrap();
+            compare(&mut db, 2, 2);
+        }
     }
 
     #[test]
