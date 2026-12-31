@@ -62,7 +62,7 @@ pub(super) struct InsertBinding {
     membership: bool,
     slots: usize,
     can_reuse: bool,
-    threads: Option<Arc<OnceLock<i32>>>,
+    settings: Option<super::Settings>,
     lookups: Lookups,
 }
 
@@ -71,7 +71,7 @@ pub(super) enum Action {
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
-        Option<Arc<OnceLock<i32>>>,
+        Option<super::Settings>,
         Lookups,
     ),
     Deallocate(String),
@@ -110,7 +110,7 @@ impl InputType {
             }
             Expr::Case(_) | Expr::Coalesce(..) if matches!(runtime, Type::Double | Type::Mixed) => {
                 let mut input = Self::Native(Type::Null);
-                expr.visit_branches(|child, role| {
+                expr.visit_branches(&mut |child, role| {
                     if role == super::conditional::BranchRole::Result {
                         input = input.combine(Self::of(child, Type::Double), None);
                     }
@@ -195,8 +195,7 @@ impl InputType {
 struct BoundReturning {
     schema: Arc<()>,
     types: super::query::SourceParameters,
-    values: Vec<Slot>,
-    division: Option<Slot>,
+    saved: Lookups,
 }
 
 pub(super) struct Template {
@@ -218,7 +217,7 @@ impl Template {
     ) -> Result<Option<Box<InsertBinding>>> {
         Ok(match command {
             Command::BindError(message) => return Err(message.into()),
-            Command::Sql(action, threads, _, mut lookups) => {
+            Command::Sql(action, settings, _, mut lookups) => {
                 let SqlAction::Statement(Statement::Insert(
                     table,
                     columns,
@@ -262,7 +261,7 @@ impl Template {
                     check_values,
                     slots: params.slots.len(),
                     can_reuse,
-                    threads,
+                    settings,
                     // Source and conflict lookups can still depend on EXECUTE arguments.
                     lookups: Lookups {
                         variables: returning,
@@ -280,11 +279,16 @@ impl Template {
 
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
+    fn instantiate(
+        &self,
+        settings: Option<super::Settings>,
+        random: super::random::Connection,
+    ) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             random,
             tokens: self.tokens.clone().into_iter(),
             prepared_division: self.integer_division,
+            settings,
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -332,14 +336,15 @@ impl Parser {
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
-        let index = params.slots.len();
-        let slot = params.slots.entry(name).or_insert_with(|| {
-            Arc::new(Binding {
-                index,
-                ..Default::default()
-            })
+        if let Some(slot) = params.slots.get(&name) {
+            return Ok(Expr::Parameter(slot.clone()));
+        }
+        let slot = Arc::new(Binding {
+            index: params.slots.len(),
+            ..Default::default()
         });
-        Ok(Expr::Parameter(slot.clone()))
+        params.slots.insert(name, slot.clone());
+        Ok(Expr::Parameter(slot))
     }
 
     pub(super) fn prepared_action(&mut self) -> Result<Option<Action>> {
@@ -363,7 +368,7 @@ impl Parser {
                 integer_division: None,
             };
             // Binding may initialize random streams. Only EXECUTE consumes the session seed.
-            let (command, params) = template.instantiate(Default::default())?;
+            let (command, params) = template.instantiate(None, Default::default())?;
             let returning = if let Command::BindError(message) = command {
                 self.bind_error = Some(message);
                 None
@@ -402,7 +407,7 @@ impl Parser {
         Ok(Some(Action::Execute(
             name,
             args,
-            self.current_threads.take(),
+            self.settings.take(),
             std::mem::take(&mut self.lookups),
         )))
     }
@@ -419,15 +424,10 @@ impl Session {
                 "Unexpected prepared parameter. This type of statement can't be prepared!".into(),
             );
         }
-        if let Some(value) = insert.threads {
-            value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+        if let Some(value) = insert.settings {
+            self.init_settings(&value);
         }
-        let division = insert.lookups.division.clone();
-        let mut values = Vec::new();
-        for lookup in &insert.lookups.variables {
-            values.push(lookup.value.clone());
-        }
-        self.resolve_variables(insert.lookups)?;
+        let saved = self.resolve_variables(insert.lookups)?;
         self.with_catalog(true, |catalog, _| {
             let table = catalog
                 .tables
@@ -455,7 +455,7 @@ impl Session {
                 let bind_only = rows.iter().flatten().any(|expr| {
                     expr.is_volatile()
                         || !expr.all_nodes(&|node| {
-                            !matches!(node, Expr::Threads(_) | Expr::Variable(_))
+                            !matches!(node, Expr::Setting(..) | Expr::Variable(_))
                         })
                 });
                 for row in rows {
@@ -481,7 +481,7 @@ impl Session {
                 return Ok(None);
             };
             if !insert.can_reuse
-                || (values.is_empty() && division.is_none())
+                || (saved.variables.is_empty() && saved.division.is_none())
                 || !types.reusable(tokens)
             {
                 return Ok(None);
@@ -489,9 +489,8 @@ impl Session {
             types.resolve(table, slots.as_deref())?;
             Ok(Some(Arc::new(BoundReturning {
                 schema: table.schema.clone(),
-                division,
+                saved,
                 types,
-                values,
             })))
         })
     }
@@ -505,7 +504,7 @@ impl Session {
                     super::variables::DivisionMode::Integer
                 ));
                 if template.tokens.contains(&Token::Div) {
-                    let (command, params) = template.instantiate(Default::default())?;
+                    let (command, params) = template.instantiate(None, Default::default())?;
                     returning = Template::insert_returning(command, params)?;
                 }
                 if let Some(insert) = returning {
@@ -517,18 +516,19 @@ impl Session {
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads, lookups) => {
+            Action::Execute(name, args, settings, lookups) => {
                 let template = self
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (mut command, mut params) = template.instantiate(self.random.clone())?;
+                let (mut command, mut params) =
+                    template.instantiate(settings.clone(), self.random.clone())?;
                 let mut bound = template.returning.clone();
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
-                if let Some(value) = threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                if let Some(value) = settings {
+                    self.init_settings(&value);
                 }
                 self.resolve_variables(lookups)?;
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
@@ -558,7 +558,7 @@ impl Session {
                 if let Some(bound) = bound
                     && let Command::Sql(action, _, _, lookups) = &mut command
                     && let SqlAction::Statement(Statement::Insert(name, ..)) = action.as_ref()
-                    && lookups.variables.len() == bound.values.len()
+                    && lookups.variables.len() == bound.saved.variables.len()
                     && self.with_catalog(true, |catalog, _| {
                         Ok(catalog
                             .tables
@@ -566,12 +566,12 @@ impl Session {
                             .is_some_and(|table| Arc::ptr_eq(&table.schema, &bound.schema)))
                     })?
                 {
-                    if let (Some(slot), Some(saved)) = (&lookups.division, &bound.division) {
+                    if let (Some(slot), Some(saved)) = (&lookups.division, &bound.saved.division) {
                         slot.copy_from(saved);
                     }
-                    for (index, saved) in bound.values.iter().enumerate() {
+                    for (index, saved) in bound.saved.variables.iter().enumerate() {
                         let lookup = &lookups.variables[index];
-                        lookup.value.copy_from(saved);
+                        lookup.value.copy_from(&saved.value);
                     }
                     lookups.variables.clear();
                 }

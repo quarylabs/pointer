@@ -14,8 +14,34 @@ pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
     (quotient as f64 / (1_u128 << shift) as f64).copysign(sum as f64)
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct Sample {
+    count: usize,
+    mean: f64,
+    m2: f64,
+}
+
+impl Sample {
+    fn add(&mut self, x: f64) {
+        // Welford's recurrence, in DuckDB's STDDevBaseOperation order.
+        self.count += 1;
+        let delta = x - self.mean;
+        self.mean += delta / self.count as f64;
+        self.m2 += (x - self.mean) * delta;
+    }
+
+    pub(super) fn stddev(&self) -> Value {
+        if self.count < 2 {
+            Value::Null
+        } else {
+            Value::Real((self.m2 / (self.count - 1) as f64).sqrt())
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Reduction {
+    StddevSamp(Vec<Sample>),
     Avg {
         counts: Vec<usize>,
         integer: bool,
@@ -214,6 +240,8 @@ impl Parser {
                 counts: vec![],
                 integer: false,
             }
+        } else if self.function("stddev_samp") {
+            Reduction::StddevSamp(vec![])
         } else if self.function("first") || self.function("arbitrary") {
             return self.positional(Endpoint::First);
         } else if self.function("last") {
@@ -275,7 +303,7 @@ impl Parser {
 impl Reduction {
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
-            Self::WeightedAvg { .. } => {
+            Self::WeightedAvg { .. } | Self::StddevSamp(_) => {
                 check_numeric(input)?;
                 Ok(Type::Double)
             }
@@ -351,6 +379,12 @@ impl Reduction {
                 }
             }
             _ if value == Value::Null => (),
+            Self::StddevSamp(samples) => {
+                if group >= samples.len() {
+                    samples.resize_with(group + 1, Sample::default);
+                }
+                samples[group].add(value.real()?);
+            }
             Self::Avg { counts, integer } => {
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);

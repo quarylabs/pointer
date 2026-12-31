@@ -1,4 +1,5 @@
 mod autocomplete;
+pub(crate) use autocomplete::execution_tokens;
 mod compact;
 mod constraint;
 mod cte;
@@ -14,7 +15,7 @@ use mutation::Mutation;
 pub(super) use mutation::{ConflictClause, PendingAppend, Returning, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet, TryReserveError, hash_map::Entry};
 use std::sync::Arc;
 use window::Qualify;
 pub(super) use window::Window;
@@ -239,6 +240,7 @@ enum Projection<'a> {
 
 #[derive(Clone, Default)]
 pub(super) struct Query {
+    settings: Option<super::Settings>,
     ctes: Box<[cte::Cte]>,
     inputs: Box<[membership::Input]>,
     anchor_inputs: usize,
@@ -257,7 +259,7 @@ impl Expr {
         match self {
             Self::Parameter(_) => contextual,
             Self::Scalar(_) => true,
-            Self::Literal(_) | Self::Column(..) | Self::Threads(_) => true,
+            Self::Literal(_) | Self::Column(..) | Self::Setting(..) => true,
             Self::Cast(arg, _) | Self::Not(arg) | Self::IsTruth(arg, ..) => {
                 arg.resolves_for_insert(true)
             }
@@ -410,7 +412,7 @@ impl Query {
         } else {
             fallback_width
         };
-        scope.scoped_query(self, &schema, Destination::Read, None)?;
+        scope.scoped_query(self, &schema, Destination::Insert, None)?;
         Ok((signature, width))
     }
 
@@ -505,15 +507,13 @@ impl SourceParameters {
         use super::conditional::BranchRole;
         // CASE and COALESCE bind children in order, then coerce bare result
         // parameters to the common type. Explicit casts bind immediately.
-        let mut pending = Vec::new();
         let mut common = Type::Null;
         let mut input = InputType::Native(Type::Null);
-        expr.visit_branches(|expr, role| {
+        expr.visit_branches(&mut |expr, role| {
             if role != BranchRole::Comparison
                 && let Expr::Parameter(slot) = expr
             {
                 self.defer(slot);
-                pending.push((slot.index, role));
             } else {
                 let ty = self.infer(expr)?;
                 if role == BranchRole::Result {
@@ -523,14 +523,18 @@ impl SourceParameters {
             }
             Some(())
         })?;
-        for (slot, role) in pending {
-            let ty = if role == BranchRole::Predicate {
-                InputType::Native(Type::Bool)
-            } else {
-                input
-            };
-            self.coerce(slot, ty)?;
-        }
+        expr.visit_branches(&mut |expr, role| {
+            if let Expr::Parameter(slot) = expr {
+                match role {
+                    BranchRole::Comparison => (),
+                    BranchRole::Predicate => {
+                        self.coerce(slot.index, InputType::Native(Type::Bool))?
+                    }
+                    BranchRole::Result => self.coerce(slot.index, input)?,
+                }
+            }
+            Some(())
+        })?;
         Some(common)
     }
 
@@ -548,26 +552,27 @@ impl SourceParameters {
         Some(())
     }
 
+    fn infer_as(&mut self, expr: &Expr, ty: Type) -> Option<()> {
+        if let Expr::Parameter(slot) = expr {
+            self.bind(slot, Some(InputType::Native(ty)));
+        } else {
+            self.infer(expr)?;
+        }
+        Some(())
+    }
+
     fn infer(&mut self, expr: &Expr) -> Option<Type> {
         Some(match expr {
             Expr::Parameter(_) | Expr::Slash(..) => return None,
             Expr::Scalar(cell) => cell.lock().unwrap().as_ref()?.0.runtime(),
             Expr::Random(_) => Type::Double,
             Expr::SetSeed(_, seed) => {
-                if let Expr::Parameter(slot) = seed.as_ref() {
-                    self.bind(slot, Some(InputType::Native(Type::Double)));
-                } else {
-                    self.infer(seed)?;
-                }
+                self.infer_as(seed, Type::Double)?;
                 Type::Null
             }
             Expr::In(predicate) => predicate.infer_parameters(self)?,
             Expr::Cast(inner, ty) => {
-                if let Expr::Parameter(slot) = inner.as_ref() {
-                    self.bind(slot, Some(InputType::Native(*ty)));
-                } else {
-                    self.infer(inner)?;
-                }
+                self.infer_as(inner, *ty)?;
                 *ty
             }
             Expr::Case(_) | Expr::Coalesce(..) => self.conditional(expr)?,
@@ -628,11 +633,7 @@ impl SourceParameters {
                 Type::Bool
             }
             Expr::IsTruth(x, ..) => {
-                if let Expr::Parameter(slot) = x.as_ref() {
-                    self.bind(slot, Some(InputType::Native(Type::Bool)));
-                } else {
-                    self.infer(x)?;
-                }
+                self.infer_as(x, Type::Bool)?;
                 Type::Bool
             }
             Expr::Not(x) | Expr::IsNull(x, _) => {
@@ -661,7 +662,7 @@ impl SourceParameters {
                 }
                 call.ty()
             }
-            Expr::Slot(_) | Expr::Variable(_) | Expr::Threads(_) | Expr::Column(..) => Type::Mixed,
+            Expr::Slot(_) | Expr::Variable(_) | Expr::Setting(..) | Expr::Column(..) => Type::Mixed,
         })
     }
 }
@@ -1084,6 +1085,38 @@ enum Join {
     Anti,
 }
 
+fn copy_scan(rows: &[super::Row]) -> std::result::Result<Vec<super::Row>, TryReserveError> {
+    fn copy_text(text: &str) -> std::result::Result<String, TryReserveError> {
+        let mut copy = String::new();
+        copy.try_reserve_exact(text.len())?;
+        copy.push_str(text);
+        Ok(copy)
+    }
+
+    let mut output = Vec::new();
+    output.try_reserve_exact(rows.len())?;
+    for row in rows {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(row.len())?;
+        for value in row {
+            copy.push(match value {
+                Value::Text(text) => Value::Text(copy_text(text)?),
+                Value::TextList(items) => {
+                    let mut list = Vec::new();
+                    list.try_reserve_exact(items.len())?;
+                    for item in items {
+                        list.push(item.as_deref().map(copy_text).transpose()?);
+                    }
+                    Value::TextList(list)
+                }
+                scalar => scalar.clone(),
+            });
+        }
+        output.push(copy);
+    }
+    Ok(output)
+}
+
 struct Input<'a> {
     names: Vec<super::Binding>,
     columns: Vec<Type>,
@@ -1320,6 +1353,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, ..) => Some(kind.name()),
+            Relation::Tokenize(_) => Some("sql_tokenize"),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) | Relation::Csv(_) => None,
@@ -1331,6 +1365,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
+    Tokenize(Box<Expr>),
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
     Csv(Box<csv::Scan>),
@@ -1582,7 +1617,7 @@ impl Parser {
             };
             let name = self.declared_name()?;
             if self.keyword("as") {
-                return Ok(Statement::CreateAs(name, self.query(0)?, mode));
+                return Ok(Statement::CreateAs(name, self.top_level_query(0)?, mode));
             }
             if if_missing {
                 return Err("IF NOT EXISTS requires CREATE TABLE AS".into());
@@ -1738,12 +1773,21 @@ impl Parser {
                 vec![],
             ))
         } else {
-            Ok(Statement::Read(self.query(0)?))
+            Ok(Statement::Read(self.top_level_query(0)?))
         }
     }
     fn filter(&mut self) -> Result<Option<Expr>> {
         self.keyword("where").then(|| self.expr(0, 0)).transpose()
     }
+    fn top_level_query(&mut self, depth: u8) -> Result<Query> {
+        let mut query = self.query(depth)?;
+        // Nested results can feed scalar assignments and order-sensitive aggregates.
+        if query.terms.len() > 1 && query.order.is_empty() {
+            query.settings = Some(self.settings.get_or_insert_default().clone());
+        }
+        Ok(query)
+    }
+
     fn insert_source(&mut self) -> Result<Query> {
         let mut depth = 0;
         while self.eat(Token::LParen) {
@@ -1756,7 +1800,7 @@ impl Parser {
         if depth > 0 && !self.at_keyword(0, "values") {
             return Err("expected VALUES".into());
         }
-        let query = self.query(depth)?;
+        let query = self.top_level_query(depth)?;
         for _ in 0..depth {
             self.expect(Token::RParen)?;
         }
@@ -1980,6 +2024,7 @@ impl Parser {
         }
         self.query_depth = previous_depth;
         Ok(Query {
+            settings: None,
             ctes: ctes.into(),
             inputs: self.inputs.split_off(start).into(),
             anchor_inputs,
@@ -2149,6 +2194,14 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("sql_tokenize") {
+            let inputs = self.inputs.len();
+            let sql = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            if self.inputs.len() != inputs {
+                return Err("Table function cannot contain subqueries".into());
+            }
+            Relation::Tokenize(Box::new(sql))
         } else if self.function("sql_auto_complete") {
             Relation::Autocomplete(Box::new(self.autocomplete_args()?))
         } else if self.function("pragma_database_size") {
@@ -2331,14 +2384,19 @@ impl Query {
     }
 }
 
-// Ordinary queries defer floating casts to their destination. Subqueries
-// used by predicates need a common type before sorting or projecting.
-fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
+// Preserve exact integers until the destination cast unless a predicate or
+// a VALUES column with string literals needs a common type before sorting.
+fn coerce_input_rows(
+    types: &[Type],
+    rows: &mut [super::Row],
+    membership: bool,
+    numeric_strings: &[bool],
+) -> Result<()> {
     for (i, &ty) in types.iter().enumerate() {
         if membership && ty == Type::Mixed {
             return Err("incompatible IN input types".into());
         }
-        if membership || ty.integer() {
+        if membership || numeric_strings.get(i) == Some(&true) || ty.integer() {
             for row in rows.iter_mut() {
                 if row[i].ty() != ty {
                     row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
@@ -2690,9 +2748,20 @@ impl Catalog {
             && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
             && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
-            && stored.batch.is_some()
         {
-            return stored.page(offset, n);
+            if stored.batch.is_some() {
+                return stored.page(offset, n);
+            }
+            let table = &stored.table;
+            let rows = table.data.rows.get(offset..).unwrap_or_default();
+            return Ok(Table {
+                types: table.types.clone(),
+                data: Output {
+                    names: table.data.names.clone(),
+                    rows: copy_scan(&rows[..n.min(rows.len())])
+                        .map_err(|_| "not enough memory for scan")?,
+                },
+            });
         }
         if q.sort_exprs.is_empty()
             && !self.schema_only
@@ -2743,8 +2812,13 @@ impl Catalog {
         let mut branches: Vec<Vec<String>> = vec![];
         let mut grouped_aliases = vec![];
         let union = q.terms.len() > 1;
+        let unordered = q.settings.as_ref().is_some_and(|s| {
+            !s.get()
+                .expect("statement initialized")
+                .preserve_insertion_order
+        });
         let mut has_distinct = false;
-        let has_values = q.terms.iter().any(|t| matches!(t, Term::Values(_)));
+        let standalone = !inserting && !union && !q.membership;
         for (index, term) in q.terms.into_iter().enumerate() {
             let Table {
                 types: branch_types,
@@ -2762,56 +2836,67 @@ impl Catalog {
                 }
                 Term::ShowTables => catalog.show_tables(),
                 Term::Describe(name) => catalog.describe(&name)?,
-                Term::Values(rows) => {
+                Term::Values(mut rows) => {
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
                     let mut types = vec![Type::Null; width];
-                    // An untyped parameter can establish the column type before
-                    // a string literal. A NULL stand-in cannot model that order.
-                    let mut unresolved = vec![
-                        false;
-                        if self.schema_only && q.membership {
-                            width
-                        } else {
-                            0
+                    // Track the ordered type from the first row: a string can appear
+                    // after several numeric rows, or before the final widening.
+                    let mut ordered = vec![Type::Null; width];
+                    let mut numeric_strings = vec![false; width];
+                    let mut has_text = vec![false; width];
+                    for row in &mut rows {
+                        if row.len() != width {
+                            return Err("inconsistent VALUES width".into());
                         }
-                    ];
+                        for (i, expr) in row.iter_mut().enumerate() {
+                            expr.bind(&[], &[])?;
+                            let inferred = super::InferredType::of(expr, &[]);
+                            let next = inferred.resolve();
+                            if standalone {
+                                has_text[i] |= next == Type::Text;
+                                numeric_strings[i] |=
+                                    next.integer() || matches!(next, Type::Float | Type::Double);
+                            }
+                            if standalone || q.membership {
+                                ordered[i] = membership::values_type(ordered[i], next, expr);
+                            }
+                            types[i] = super::InferredType::Typed(types[i])
+                                .combine(inferred)
+                                .resolve();
+                        }
+                    }
+                    for i in 0..width {
+                        numeric_strings[i] &= has_text[i];
+                        // A NULL stand-in cannot establish the type before a string literal.
+                        if (q.membership || numeric_strings[i])
+                            && self.schema_only
+                            && rows.iter().any(|row| row[i].untyped_parameter())
+                        {
+                            types[i] = Type::Null;
+                            continue;
+                        }
+                        if numeric_strings[i] && ordered[i] == Type::Mixed {
+                            return Err("incompatible VALUES input types".into());
+                        }
+                        if q.membership || numeric_strings[i] {
+                            types[i] = ordered[i];
+                        }
+                    }
                     let mut data = Output {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    for mut row in rows {
-                        if row.len() != width {
-                            return Err("inconsistent VALUES width".into());
-                        }
-                        for (unknown, expr) in unresolved.iter_mut().zip(&row) {
-                            *unknown |= expr.untyped_parameter();
-                        }
-                        for expr in &mut row {
-                            expr.bind(&[], &[])?;
-                        }
-                        if !self.schema_only {
+                    if !self.schema_only && (!standalone || limit != Some(0)) {
+                        for row in rows {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
                         }
-                        for (ty, expr) in types.iter_mut().zip(row) {
-                            *ty = if q.membership {
-                                membership::values_type(*ty, &expr)
-                            } else {
-                                super::InferredType::Typed(*ty)
-                                    .combine(super::InferredType::of(&expr, &[]))
-                                    .resolve()
-                            };
-                        }
                     }
-                    // Resolve VALUES before UNION can widen the branch to VARCHAR.
-                    if q.membership {
-                        for (ty, unknown) in types.iter_mut().zip(unresolved) {
-                            if unknown {
-                                *ty = Type::Null;
-                            }
-                        }
-                        coerce_input_rows(&types, &mut data.rows, true)?;
+                    // Cast to the final width before sorting. Ordinary UNION combines
+                    // branch types first; IN resolves each branch independently.
+                    if !union || q.membership {
+                        coerce_input_rows(&types, &mut data.rows, q.membership, &numeric_strings)?;
                     }
                     Table { types, data }
                 }
@@ -2887,16 +2972,17 @@ impl Catalog {
                 }
             }
             branches.push(data.names);
-            if result.rows.is_empty() {
-                result.rows = data.rows;
-            } else {
-                result.rows.extend(data.rows);
+            let mut rows = data.rows;
+            // An unordered UNION ALL can grow the larger buffer instead of moving its rows.
+            if result.rows.is_empty() || (unordered && rows.len() > result.rows.len()) {
+                std::mem::swap(&mut result.rows, &mut rows);
             }
+            result.rows.extend(rows);
         }
         // Parentheses preserve branch aliases for an enclosing ORDER BY.
         branches.extend(grouped_aliases);
-        if union || (has_values && !q.membership) {
-            coerce_input_rows(&types, &mut result.rows, q.membership)?;
+        if union {
+            coerce_input_rows(&types, &mut result.rows, q.membership, &[])?;
         }
         if !q.order.is_empty() {
             let compare = order_by(&q.order, &branches, &result.rows, &types)?;
@@ -2975,6 +3061,7 @@ impl Catalog {
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
+            Relation::Tokenize(arg) => Cow::Owned(self.sql_tokenize(*arg)?),
             Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
             Relation::Csv(scan) => Cow::Owned(scan.read(self)?),
@@ -3180,9 +3267,9 @@ impl Catalog {
                     }
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
+                    types.push(window.ty());
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
-                    types.push(Type::Int);
                 }
                 Item::Aggregate(mut agg, alias) => {
                     out.names.push(
@@ -3483,7 +3570,13 @@ impl Catalog {
             out.rows = if let Some(slot) = group {
                 group_identity(rows, slot, columns[slot])?
             } else {
-                rows.into_owned()
+                match rows {
+                    Cow::Owned(rows) => rows,
+                    // Drop the partial copy before allocating the diagnostic.
+                    Cow::Borrowed(rows) => {
+                        copy_scan(rows).map_err(|_| "not enough memory for scan")?
+                    }
+                }
             };
             return Ok(Table { types, data: out });
         }
@@ -3582,6 +3675,12 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::StddevSamp(samples)) = &agg.kind {
+                for (row, sample) in out.rows.iter_mut().zip(samples) {
+                    row[i] = sample.stddev();
+                }
+                continue;
+            }
             if let AggregateKind::Reduce(Reduction::WeightedAvg { totals, .. }) = &agg.kind {
                 // Built-in macros always use floating division, even under integer_division.
                 for (row, total) in out.rows.iter_mut().zip(totals) {
