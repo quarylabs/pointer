@@ -2180,13 +2180,15 @@ impl Catalog {
             }
         }
         if !self.schema_only
-            && q.offset.is_none()
             && q.order.is_empty()
             && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
             && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
             && stored.batch.is_some()
         {
+            if let Some(count) = q.offset {
+                offset = count.count(0, self)?;
+            }
             return stored.page(offset, n);
         }
         if !self.schema_only

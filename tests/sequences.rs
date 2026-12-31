@@ -539,76 +539,6 @@ fn invalid_set_pagination_does_not_cancel_earlier_commit() {
 }
 
 #[test]
-fn narrow_negation_does_not_consume_sequences_while_binding() {
-    let mut s = Session::default();
-    s.execute("create sequence s").unwrap();
-    let result = s
-        .execute_one("select -nextval('s')::tinyint, currval('s')")
-        .unwrap();
-    assert_eq!(result.rows, [vec![pointer::Value::TinyInt(-1), BigInt(1)]]);
-    s.execute(
-        "select -nextval('s')::smallint limit 0;
-               create table t(i tinyint default -nextval('s')::tinyint)",
-    )
-    .unwrap();
-    scalar(&mut s, "select currval('s')", 1);
-    s.execute("insert into t values (default)").unwrap();
-    let result = s.execute_one("select i, currval('s') from t").unwrap();
-    assert_eq!(result.rows, [vec![pointer::Value::TinyInt(-2), BigInt(2)]]);
-}
-
-#[test]
-fn runtime_page_bounds_filters_for_discarded_projections() {
-    for sql in [
-        "select exists(select 1 from range(6000) where nextval('s')>0 limit (select 1))",
-        "select row_number() over(order by i) r from
-         (select 1 i from range(6000) where nextval('s')>0 limit (select 1)) t qualify r=1",
-    ] {
-        let mut s = Session::default();
-        s.execute("create sequence s maxvalue 2048").unwrap();
-        assert_eq!(s.execute_one(sql).unwrap().rows.len(), 1);
-        scalar(&mut s, "select currval('s')", 2048);
-    }
-}
-
-#[test]
-fn computed_insert_page_uses_runtime_sequence_offset() {
-    use pointer::Value::Text;
-    let mut s = Session::default();
-    s.execute(
-        "create sequence s start 9999;
-         create table src as select i, concat('old',i) v from range(10000) t(i);
-         create table dst as select * from src;
-         insert into dst select i-1, concat('new',i-1) from src",
-    )
-    .unwrap();
-    let page = s
-        .execute_one("select * from dst limit 2 offset nextval('s')")
-        .unwrap();
-    assert_eq!(
-        page.rows,
-        [
-            vec![BigInt(9999), Text("old9999".into())],
-            vec![BigInt(-1), Text("new-1".into())],
-        ]
-    );
-    scalar(&mut s, "select currval('s')", 9999);
-}
-
-#[test]
-fn setval_initializes_nested_random_stream() {
-    let mut s = Session::default();
-    s.execute("create sequence s; select setseed(0.42)")
-        .unwrap();
-    scalar(
-        &mut s,
-        "select setval('s', cast(random()*100 as bigint))",
-        75,
-    );
-    scalar(&mut s, "select nextval('s')", 76);
-}
-
-#[test]
 fn temporary_shadowing_and_qualified_calls() {
     let mut s = Session::default();
     s.execute(
@@ -758,4 +688,89 @@ fn computed_insert_binds_temporary_defaults_without_advancing_them() {
         75,
     );
     scalar(&mut s, "select nextval('s')", 76);
+}
+
+#[test]
+fn narrow_negation_does_not_consume_sequences_while_binding() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let result = s
+        .execute_one("select -nextval('s')::tinyint, currval('s')")
+        .unwrap();
+    assert_eq!(result.rows, [vec![pointer::Value::TinyInt(-1), BigInt(1)]]);
+    s.execute(
+        "select -nextval('s')::smallint limit 0;
+               create table t(i tinyint default -nextval('s')::tinyint)",
+    )
+    .unwrap();
+    scalar(&mut s, "select currval('s')", 1);
+    s.execute("insert into t values (default)").unwrap();
+    let result = s.execute_one("select i, currval('s') from t").unwrap();
+    assert_eq!(result.rows, [vec![pointer::Value::TinyInt(-2), BigInt(2)]]);
+}
+
+#[test]
+fn runtime_page_bounds_filters_for_discarded_projections() {
+    for sql in [
+        "select exists(select 1 from range(6000) where nextval('s')>0 limit (select 1))",
+        "select row_number() over(order by i) r from
+         (select 1 i from range(6000) where nextval('s')>0 limit (select 1)) t qualify r=1",
+    ] {
+        let mut s = Session::default();
+        s.execute("create sequence s maxvalue 2048").unwrap();
+        assert_eq!(s.execute_one(sql).unwrap().rows.len(), 1);
+        scalar(&mut s, "select currval('s')", 2048);
+    }
+}
+
+#[test]
+fn computed_insert_page_uses_runtime_sequence_offset() {
+    let mut s = Session::default();
+    // A full scan of the combined table would exceed the million-row limit.
+    s.execute(
+        "create sequence s start 500000;
+         create table src as select i, concat('old',i) v from range(500001) t(i);
+         create table dst as select * from src;
+         insert into dst select i+1, concat('new',i+1) from src",
+    )
+    .unwrap();
+    let page = s
+        .execute_one("select * from dst limit 2 offset nextval('s')")
+        .unwrap();
+    assert_eq!(
+        page.rows,
+        [
+            vec![BigInt(500000), pointer::Value::Text("old500000".into())],
+            vec![BigInt(1), pointer::Value::Text("new1".into())]
+        ]
+    );
+    scalar(&mut s, "select currval('s')", 500000);
+}
+
+#[test]
+fn setval_initializes_nested_random_stream() {
+    let mut s = Session::default();
+    s.execute("create sequence s; select setseed(0.42)")
+        .unwrap();
+    scalar(
+        &mut s,
+        "select setval('s', cast(random()*100 as bigint))",
+        75,
+    );
+    scalar(&mut s, "select nextval('s')", 76);
+}
+
+#[test]
+fn volatile_variable_name_does_not_cancel_earlier_commit() {
+    let mut s = Session::default();
+    let mut peer = s.connect();
+    s.execute("create sequence s; create table t(i int); begin; insert into t values (1)")
+        .unwrap();
+    assert!(
+        s.execute("commit; select getvariable(concat('v',nextval('s')))")
+            .unwrap_err()
+            .contains("constant")
+    );
+    scalar(&mut peer, "select count(*) from t", 1);
+    scalar(&mut peer, "select nextval('s')", 1);
 }

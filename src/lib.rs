@@ -161,7 +161,7 @@ impl Parser {
             let windows = self.qualify_windows.take();
             let name = self.expr(0, depth + 1)?;
             if name.is_volatile() {
-                return Err("getvariable requires a constant VARCHAR name".into());
+                self.bind_error = Some("getvariable requires a constant VARCHAR name");
             }
             self.qualify_windows = windows;
             self.expect(Token::RParen)?;
