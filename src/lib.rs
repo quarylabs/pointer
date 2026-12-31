@@ -46,10 +46,29 @@ pub struct Session {
     temporary_sequences: sequence::Registry,
 }
 
+type CsvReader = dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync;
+
+impl Session {
+    /// Install a host-supplied data source. SQL itself has no filesystem access.
+    pub fn with_csv_reader(
+        reader: impl Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        let catalog = Catalog {
+            csv: Some(Arc::new(reader)),
+            ..Catalog::default()
+        };
+        Self {
+            committed: Arc::new(Mutex::new(catalog)),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Catalog {
     schema_version: Arc<()>,
     sequences: sequence::Registry,
+    csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
@@ -64,6 +83,7 @@ struct Parser {
     sequence_calls: sequence::Calls,
     inputs: Vec<membership::Input>,
     query_depth: u8,
+    cte_sequence: bool,
     expanded_tokens: usize,
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
@@ -106,6 +126,21 @@ impl Parser {
     }
     fn ty(&mut self) -> Result<Type> {
         match self.tokens.next() {
+            Some(Token::Word(w))
+                if w.value.eq_ignore_ascii_case("float") && self.eat(Token::LParen) =>
+            {
+                let Some(Token::Number(bits, false)) = self.tokens.next() else {
+                    return Err("expected integer FLOAT precision".into());
+                };
+                self.expect(Token::RParen)?;
+                match bits.parse::<u64>() {
+                    Ok(0) => Err("precision for type float must be at least 1 bit".into()),
+                    Ok(1..=24) => Ok(Type::Float),
+                    Ok(25..=53) => Ok(Type::Double),
+                    Ok(_) => Err("precision for type float must be less than 54 bits".into()),
+                    Err(_) => Err("expected integer FLOAT precision".into()),
+                }
+            }
             Some(Token::Word(w)) => Type::parse(&w.value),
             _ => Err("expected type".into()),
         }
@@ -153,6 +188,7 @@ impl Parser {
             .into_iter()
             .find(|f| self.function(f))
         {
+            self.cte_sequence = true;
             self.sequence_call(function, depth)?
         } else if self.function("concat") {
             let mut args = vec![self.expr(0, depth + 1)?];
@@ -569,7 +605,7 @@ impl Expr {
                     return Err("setseed expects a DOUBLE".into());
                 }
             }
-            Self::Scalar(cell) if cell.get().is_none() => {
+            Self::Scalar(cell) if cell.lock().unwrap().is_none() => {
                 return Err("unresolved scalar subquery".into());
             }
             Self::In(p) => p.bind(bind, columns)?,
@@ -684,7 +720,13 @@ impl Expr {
             Self::Threads(_) => Type::Int,
             Self::Random(_) => Type::Double,
             Self::SetSeed(..) => Type::Null,
-            Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
+            Self::Scalar(cell) => {
+                cell.lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("materialized subquery")
+                    .0
+            }
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
@@ -852,7 +894,13 @@ impl Expr {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
-            Self::Scalar(cell) => Ok(cell.get().ok_or("unresolved scalar subquery")?.1.clone()),
+            Self::Scalar(cell) => Ok(cell
+                .lock()
+                .unwrap()
+                .as_ref()
+                .ok_or("unresolved scalar subquery")?
+                .1
+                .clone()),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Variable(slot) | Self::Parameter(slot) => {
