@@ -1,4 +1,4 @@
-use crate::query::{Catalog, Item, Query, Relation, Source, Term};
+use crate::query::{Catalog, Condition, Item, Join, Query, Relation, Source, Term};
 use crate::{Binding, Expr, Result};
 use std::borrow::Cow;
 
@@ -95,8 +95,18 @@ impl Term {
         if let Term::Select { sources, .. } = self {
             for chain in sources {
                 chain.first.extend_scope(names, &mut scope)?;
-                for (_, source, _) in &chain.joins {
+                for (kind, source, condition) in &chain.joins {
+                    if matches!(kind, Join::Semi | Join::Anti) {
+                        continue;
+                    }
+                    let start = scope.len();
                     source.extend_scope(names, &mut scope)?;
+                    if let Condition::Using(keys) = condition {
+                        for key in keys {
+                            let (index, _) = Binding::using_key(&scope[start..], key).ok()?;
+                            scope[start + index].visible = None;
+                        }
+                    }
                 }
             }
         }
@@ -120,10 +130,12 @@ impl Term {
                         | Item::Window(_, Some(name)) => output.push(name.to_ascii_lowercase()),
                         Item::Expression(Expr::Column(_, name), None) => output.push(name.clone()),
                         Item::Star | Item::QualifiedStar(_) => {
+                            let qualifier = match item {
+                                Item::QualifiedStar(q) => Some(q.clone()),
+                                _ => None,
+                            };
                             for binding in self.scope(names)? {
-                                if matches!(item, Item::Star)
-                                    || matches!(item, Item::QualifiedStar(q) if binding.table.as_ref() == Some(q))
-                                {
+                                if binding.resolve(&qualifier).is_some() {
                                     output.push(binding.name);
                                 }
                             }
