@@ -575,6 +575,27 @@ fn nested_coalesce_arithmetic_preserves_cardinality_when_widened() {
 }
 
 #[test]
+fn nested_narrow_arithmetic_distinguishes_literals_from_explicit_integers() {
+    let mut db = Session::default();
+    for (ty, prior) in [("tinyint", 128), ("smallint", 32768)] {
+        let nested = format!("(select 1::{ty} from range(2))");
+        for sum in [format!("{nested}+1"), format!("1+{nested}")] {
+            let sql = format!("select coalesce({prior},(select {sum}))");
+            assert!(
+                db.execute_one(&sql)
+                    .unwrap_err()
+                    .contains("More than one row"),
+                "{sql}"
+            );
+        }
+        for rhs in ["1::integer".to_string(), prior.to_string()] {
+            let sql = format!("select coalesce({prior},(select {nested}+{rhs}))");
+            assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(prior)]], "{sql}");
+        }
+    }
+}
+
+#[test]
 fn nested_scalar_width_controls_coalesce_inlining() {
     let mut db = Session::default();
     let scalar = "(select (select 1 from range(2))+1)";
@@ -856,4 +877,219 @@ fn coalesce_fallbacks_bind_to_their_own_select() {
             .unwrap_err(),
         "integer overflow"
     );
+}
+
+#[test]
+fn single_row_scalar_with_explicit_zero_offset_can_fold() {
+    let mut db = Session::default();
+    for offset in ["0", "1-1", "null"] {
+        let sql =
+            format!("select (select 'bad'::int) where (select false limit 1 offset {offset})");
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+        assert!(
+            db.execute_one(&sql.replace("'bad'::int", "missing"))
+                .is_err()
+        );
+    }
+    for page in [
+        "offset 0",
+        "limit 2 offset 0",
+        "limit 1 offset 1",
+        "limit 1 offset -1",
+        "limit 1 offset missing",
+    ] {
+        let sql = format!("select (select 'bad'::int) where (select false {page})");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn first_rank_keeps_constant_siblings_live() {
+    let mut db = Session::default();
+    let sql = "select 7::bigint,row_number() over(order by i) r from (select (select 'bad'::int) i) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(7), Int(1)]]);
+    for live in [
+        sql.replace("7::bigint", "i::int"),
+        sql.replace("7::bigint", "missing"),
+        sql.replace("7::bigint", "2147483647+1"),
+        sql.replace("r=1", "r=2"),
+        sql.replace("by i", "by missing"),
+    ] {
+        assert!(db.execute_one(&live).is_err(), "{live}");
+    }
+}
+
+#[test]
+fn coalesce_respects_negation_and_conditional_fallback_widths() {
+    let mut db = Session::default();
+    for fallback in [
+        "(select -(-2147483648)::int)",
+        "-(-2147483648)::int",
+        "case when true then 1 else 2::bigint end",
+    ] {
+        let sql = format!("select coalesce(1,(select 2147483647+1),{fallback})");
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "integer overflow",
+            "{sql}"
+        );
+    }
+    for fallback in [
+        "(select -(-2147483647)::int)",
+        "(select 1)",
+        "case when true then 1 else 2 end",
+    ] {
+        let sql = format!("select coalesce(1,(select 2147483647+1),{fallback})");
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]], "{sql}");
+    }
+}
+
+#[test]
+fn first_rank_preserves_membership_filters_without_evaluating_unused_keys() {
+    let mut db = Session::default();
+    let sql = "select row_number() over(order by i) r from (select (select 'bad'::int) i where 1 in (select 1)) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(1)]]);
+    assert!(
+        db.execute_one(&sql.replace("in (select 1)", "in (select 2)"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    for expr in ["missing", "'bad'::int"] {
+        assert!(
+            db.execute_one(&sql.replace("in (select 1)", &format!("in (select {expr})")))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn deferred_coalesce_keeps_selective_integer_filters() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values(1),(2),(3)")
+        .unwrap();
+    let sql = "select i,coalesce(1,(select 2147483647+1),i) from t where i=2";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(2), Int(1)]]);
+    assert!(
+        db.execute_one(&sql.replace("i=2", "i=4"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn qualify_shadowed_rank_keeps_keys_only_for_matching_sources() {
+    let mut db = Session::default();
+    for key in [
+        "'bad'::int",
+        "(select 'bad'::int)",
+        "(select 1 from range(2))",
+    ] {
+        let sql = format!(
+            "select row_number() over(order by i) r from (select {key} i,2 r) t qualify r=1"
+        );
+        for pred in ["r=1", "1=t.r", "r<=1"] {
+            assert!(
+                db.execute_one(&sql.replace("r=1", pred))
+                    .unwrap()
+                    .rows
+                    .is_empty()
+            );
+        }
+        assert!(db.execute_one(&sql.replace("r=1", "r=2")).is_err());
+        assert!(db.execute_one(&sql.replace("by i", "by missing")).is_err());
+        assert!(db.execute_one(&sql.replace(key, "missing")).is_err());
+    }
+}
+
+#[test]
+fn first_rank_scalar_siblings_still_evaluate() {
+    let mut db = Session::default();
+    let sql = "select (select 7),row_number() over(order by i) r from (select (select 'bad'::int) i) t qualify r=1";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(7), Int(1)]]);
+    assert_eq!(
+        db.execute_one(&sql.replace("(select 7)", "(select 7)+1"))
+            .unwrap()
+            .rows,
+        [[Int(8), Int(1)]]
+    );
+    let err = db
+        .execute_one(&sql.replace("select 7", "select 7 from range(2)"))
+        .unwrap_err();
+    assert!(err.contains("More than one row"));
+    for live in [
+        "i",
+        "(select missing)",
+        "(select 'bad'::int)",
+        "(select 7)+i",
+    ] {
+        assert!(db.execute_one(&sql.replace("(select 7)", live)).is_err());
+    }
+}
+
+#[test]
+fn filtered_constant_sources_skip_widened_coalesce_without_hiding_errors() {
+    let mut db = Session::default();
+    for source in [
+        "(select 2::bigint i) t",
+        "(values(2::bigint)) t(i)",
+        "(select 2::bigint j) t(i)",
+    ] {
+        for arg in [
+            "(select 2147483647+1)",
+            "(select (select 1 from range(2))+1)",
+        ] {
+            let sql = format!("select coalesce(1,{arg},i) from {source} where i=3");
+            assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+            assert!(db.execute_one(&sql.replace("i=3", "i=2")).is_err());
+            assert!(
+                db.execute_one(&sql.replace(arg, "(select missing)"))
+                    .is_err()
+            );
+        }
+    }
+    let sql = "select coalesce(1,(select 2147483647+1),i) from (values(2::bigint),(4::bigint)) t(i) where i=3";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
+}
+
+#[test]
+fn negation_widens_after_narrow_literal_arithmetic() {
+    let mut db = Session::default();
+    for (ty, max) in [("tinyint", 127), ("smallint", 32767)] {
+        let prefix = format!("select coalesce(1,(select {max}::{ty}+1),");
+        for tail in [
+            format!("-(-{max}::{ty}-1)"),
+            format!("(select -(-{max}::{ty}-1))"),
+        ] {
+            let sql = format!("{prefix}{tail})");
+            assert_eq!(
+                db.execute_one(&sql).unwrap_err(),
+                "integer overflow",
+                "{sql}"
+            );
+            assert!(matches!(
+                db.execute_one(&sql.replace("-1)", "-0)")).unwrap().rows[0][0],
+                TinyInt(1) | SmallInt(1)
+            ));
+        }
+    }
+}
+
+#[test]
+fn leading_arithmetic_uses_bound_width_before_scalar_pruning() {
+    let mut db = Session::default();
+    for (ty, expected) in [("tinyint", TinyInt(2)), ("smallint", SmallInt(2))] {
+        let scalar = format!("(select (select 1::{ty} from range(2))+1)");
+        for prior in [format!("1::{ty}+1"), format!("1+1::{ty}")] {
+            let sql = format!("select coalesce({prior},{scalar})");
+            assert_eq!(db.execute_one(&sql).unwrap().rows, [[expected.clone()]]);
+        }
+        let sql = format!("select coalesce(1::{ty}+1::int,{scalar})");
+        assert!(
+            db.execute_one(&sql)
+                .unwrap_err()
+                .contains("More than one row")
+        );
+    }
 }
