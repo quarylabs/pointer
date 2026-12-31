@@ -566,12 +566,12 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn slots_match(&self, allowed: Option<crate::SlotCheck<'_>>) -> bool {
-        self.probe.slots_match(allowed)
+    pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.probe.all_nodes(check)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.slots_match(allowed))
+                    xs.iter().all(|x| x.all_nodes(check))
                 }
             }
     }
@@ -736,6 +736,7 @@ pub(crate) struct Probe {
     projection: Vec<Expr>,
     limit: usize,
     scalar_type: Option<Type>,
+    skip_projection: bool,
 }
 
 impl Prepared {
@@ -878,6 +879,7 @@ impl Prepared {
             width,
             filter,
             projection,
+            skip_projection,
             scalar_type: (kind == Kind::Scalar).then_some(Type::Null),
             limit: query
                 .limit
@@ -895,7 +897,7 @@ impl Prepared {
         if deferred.is_empty()
             && let Ok(local) = probe.bound(&names, &columns)
         {
-            return local.materialize(if skip_scan { &[] } else { &rows }, skip_projection);
+            return local.materialize(if skip_scan { &[] } else { &rows });
         }
         // A discarded scalar may reference the outer row only in its
         // projection. Its independent predicate still runs on the local scan.
@@ -996,7 +998,16 @@ impl Probe {
     fn bound(&self, names: &[crate::Binding], columns: &[Type]) -> Result<Self> {
         let mut probe = self.clone();
         for expr in probe.filter.iter_mut().chain(&mut probe.projection) {
-            expr.bind(names, columns)?;
+            expr.bind_scope(names, &mut [], 0, columns.len(), columns)?;
+        }
+        // Bind all references, but reserve streams only for live expressions.
+        if probe.limit != 0 {
+            if let Some(filter) = &probe.filter {
+                filter.initialize_random();
+            }
+            if !probe.skip_projection {
+                probe.projection[0].initialize_random();
+            }
         }
         if probe.scalar_type.is_some() {
             let ty = probe.projection[0].ty(columns);
@@ -1038,12 +1049,12 @@ impl Probe {
         }
     }
 
-    fn materialize(&self, rows: &[crate::Row], skip_projection: bool) -> Result<Prepared> {
+    fn materialize(&self, rows: &[crate::Row]) -> Result<Prepared> {
         let mut count: usize = 0;
         let mut value = Value::Null;
         for row in rows {
             if self.matches(row)? {
-                if !skip_projection {
+                if !self.skip_projection {
                     let projected = self.projection[0].eval(row)?;
                     if count == 0 {
                         value = projected;
@@ -1054,7 +1065,7 @@ impl Probe {
         }
         let count = count.min(self.limit);
         if let Some(ty) = self.scalar_type {
-            if !skip_projection && count > 1 {
+            if !self.skip_projection && count > 1 {
                 return Err(TOO_MANY.into());
             }
             Prepared::scalar(ty, if count == 0 { Value::Null } else { value })
