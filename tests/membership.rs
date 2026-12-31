@@ -403,6 +403,24 @@ fn correlated_row_inputs_fail_before_prepared_statement_registration() {
 }
 
 #[test]
+fn nested_sort_and_page_correlations_fail_before_registration() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 42").unwrap();
+    for clause in ["order by o.i", "order by i", "limit o.i", "offset o.i"] {
+        let sql = format!("select (1,2) in (select (select 1 {clause}),2) from (values(1)) o(i)");
+        let expected = if clause.starts_with("order") {
+            "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+        } else {
+            "Binder Error: Correlated columns not supported in LIMIT/OFFSET"
+        };
+        for statement in [format!("prepare p as {sql}"), sql] {
+            assert_eq!(db.execute_one(&statement).unwrap_err(), expected);
+        }
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    }
+}
+
+#[test]
 fn scalar_sort_keys_do_not_leak_into_join_scope() {
     let mut db = Session::default();
     let sql = "select (1,2) in (

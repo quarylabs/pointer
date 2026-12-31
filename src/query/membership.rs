@@ -17,8 +17,16 @@ enum Target {
     Exists(Scalar),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ReferenceClause {
+    Term,
+    Order,
+    Page,
+}
+
 #[derive(Clone)]
 pub(crate) struct RowReference {
+    pub(crate) clause: ReferenceClause,
     pub(crate) qualifier: Option<String>,
     pub(crate) name: String,
     pub(crate) on: Option<(usize, usize)>,
@@ -589,7 +597,7 @@ impl Parser {
 
     fn comparison_input(&mut self, depth: u8, op: Token, multi_column: bool) -> Result<Candidates> {
         let previous = self.row_references.take();
-        if multi_column {
+        if multi_column || previous.is_some() {
             self.row_references = Some(vec![]);
         }
         let query = self.nested_input(depth)?;

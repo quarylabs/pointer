@@ -1443,6 +1443,7 @@ impl Parser {
                 input.projected = Some(items.len());
             }
         }
+        let page_refs = self.row_references.as_ref().map_or(0, Vec::len);
         let page_start = self.inputs.len();
         let mut limit = None;
         let mut offset = None;
@@ -1461,7 +1462,14 @@ impl Parser {
         // Sort and pagination references belong to this query, not the
         // enclosing term (which can be collecting references for a JOIN).
         if let Some(refs) = &mut self.row_references {
-            refs.truncate(sort_refs);
+            for (index, mut reference) in refs.drain(sort_refs..).enumerate() {
+                reference.clause = if index < page_refs - sort_refs {
+                    membership::ReferenceClause::Order
+                } else {
+                    membership::ReferenceClause::Page
+                };
+                references[0].push(reference);
+            }
         }
         self.query_depth = previous_depth;
         Ok(Query {

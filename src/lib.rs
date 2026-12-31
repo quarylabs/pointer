@@ -248,6 +248,7 @@ impl Parser {
                     };
                     if let Some(refs) = &mut self.row_references {
                         refs.push(membership::RowReference {
+                            clause: membership::ReferenceClause::Term,
                             qualifier: qualifier.clone(),
                             name: name.clone(),
                             on: None,

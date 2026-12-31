@@ -1,3 +1,4 @@
+use super::{ReferenceClause, RowReference};
 use crate::query::{Catalog, Condition, Item, Join, Query, Relation, Source, Term};
 use crate::{Binding, Expr, Result};
 use std::borrow::Cow;
@@ -67,35 +68,69 @@ impl Query {
                     .terms
                     .get(input.term)
                     .and_then(|t| t.scope(&names, input.on, Scope::Outer))
-                && input.query.references_outer(&names, &outer)
             {
-                return Err("Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported".into());
+                input.query.check_references(&names, &|reference| {
+                    matches!(
+                        Binding::lookup(&outer, &reference.qualifier, &reference.name),
+                        Ok(Some(_))
+                    )
+                })?;
             }
         }
         Ok(())
     }
 
-    fn references_outer(&self, names: &Names, outer: &[Binding]) -> bool {
+    fn check_references(&self, names: &Names, outer: &dyn Fn(&RowReference) -> bool) -> Result<()> {
         let names = names.with_ctes(self);
-        self.terms.iter().zip(&self.references).any(|(term, refs)| {
+        for (term, refs) in self.terms.iter().zip(&self.references) {
             if let Term::Grouped(query) = term {
-                return query.references_outer(&names, outer);
+                query.check_references(&names, outer)?;
             }
-            refs.chunk_by(|a, b| a.on == b.on).any(|group| {
+            for group in refs.chunk_by(|a, b| a.on == b.on) {
                 let Some(local) = term.scope(&names, group[0].on, Scope::Local) else {
-                    return false;
+                    continue;
                 };
-                group.iter().any(|reference| {
-                    matches!(
-                        Binding::lookup(&local, &reference.qualifier, &reference.name),
-                        Ok(None)
-                    ) && matches!(
-                        Binding::lookup(outer, &reference.qualifier, &reference.name),
-                        Ok(Some(_))
-                    )
-                })
-            })
-        })
+                for reference in group {
+                    if reference.clause == ReferenceClause::Order
+                        && reference.qualifier.is_none()
+                        && let Term::Select { items, .. } = term
+                        && items
+                            .iter()
+                            .filter_map(Item::alias)
+                            .any(|a| a.eq_ignore_ascii_case(&reference.name))
+                    {
+                        continue;
+                    }
+                    if reference.unresolved(&local) && outer(reference) {
+                        return Err(match reference.clause {
+                            ReferenceClause::Page => "Binder Error: Correlated columns not supported in LIMIT/OFFSET",
+                            _ => "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported",
+                        }.into());
+                    }
+                }
+            }
+        }
+        for input in &self.inputs {
+            if let Some(local) = self
+                .terms
+                .get(input.term)
+                .and_then(|t| t.scope(&names, input.on, Scope::Local))
+            {
+                input.query.check_references(&names, &|reference| {
+                    reference.unresolved(&local) && outer(reference)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RowReference {
+    fn unresolved(&self, scope: &[Binding]) -> bool {
+        matches!(
+            Binding::lookup(scope, &self.qualifier, &self.name),
+            Ok(None)
+        )
     }
 }
 
