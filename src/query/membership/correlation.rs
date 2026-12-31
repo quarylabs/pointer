@@ -56,7 +56,9 @@ impl Query {
     }
 
     fn output_names(&self, names: &Names) -> Option<Vec<String>> {
-        self.terms.first()?.output_names(&names.with_ctes(self))
+        self.terms
+            .first()?
+            .output_names(&names.with_ctes(self), true)
     }
 
     fn check_inputs(&self, names: &Names) -> Result<()> {
@@ -83,7 +85,7 @@ impl Query {
     fn has_sort_name(&self, names: &Names, name: &str) -> bool {
         self.terms.iter().any(|term| match term {
             Term::Grouped(query) => query.has_sort_name(&names.with_ctes(query), name),
-            _ => term.output_names(names).is_some_and(|columns| {
+            _ => term.output_names(names, false).is_some_and(|columns| {
                 columns
                     .iter()
                     .any(|column| column.eq_ignore_ascii_case(name))
@@ -186,7 +188,7 @@ impl Term {
         Some(scope)
     }
 
-    fn output_names(&self, names: &Names) -> Option<Vec<String>> {
+    fn output_names(&self, names: &Names, include_generated: bool) -> Option<Vec<String>> {
         match self {
             Term::Values(rows) => Some(
                 (0..rows.first()?.len())
@@ -213,7 +215,9 @@ impl Term {
                                 }
                             }
                         }
-                        _ => output.push(format!("expr{}", output.len())),
+                        // Synthetic labels are not aliases in this SELECT's ORDER BY.
+                        _ if include_generated => output.push(format!("expr{}", output.len())),
+                        _ => {}
                     }
                 }
                 Some(output)

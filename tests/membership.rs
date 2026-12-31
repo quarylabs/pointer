@@ -423,6 +423,26 @@ fn later_union_outputs_shadow_outer_sort_names() {
 }
 
 #[test]
+fn generated_sort_labels_do_not_hide_outer_columns() {
+    let mut db = Session::default();
+    let sql = "select (1,2) in (select 1 as expr0,2 order by expr0 + 1) from (values(1)) o(expr0)";
+    db.execute_one(&format!("prepare p as {sql}")).unwrap();
+    for key in ["expr0", "expr0 + 1"] {
+        let sql = format!("select (1,2) in (select 1,2 order by {key}) from (values(1)) o(expr0)");
+        for statement in [format!("prepare p as {sql}"), sql] {
+            assert_eq!(
+                db.execute_one(&statement).unwrap_err(),
+                "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+            );
+        }
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [vec![Bool(true)]]
+        );
+    }
+}
+
+#[test]
 fn nested_sort_and_page_correlations_fail_before_registration() {
     let mut db = Session::default();
     db.execute_one("prepare p as select 42").unwrap();
