@@ -21,6 +21,7 @@ pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
     pub(super) used: bool,
+    pub(super) volatile: bool,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -2473,6 +2474,7 @@ impl Catalog {
                     slot: exprs.len(),
                     name: alias.clone(),
                     used: false,
+                    volatile: matches!(&item, Item::Expression(x, _) if x.is_volatile()),
                 });
             }
             match item {
@@ -2492,14 +2494,17 @@ impl Catalog {
                             .map(|a| a.to_ascii_lowercase())
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
-                    agg.arg.bind(&names, &columns)?;
+                    let bind_input = |expr: &mut Expr| {
+                        expr.bind_scope(&names, &mut [], 0, columns.len(), &columns)
+                    };
+                    bind_input(&mut agg.arg)?;
                     if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
                         if let Some(predicate) = &mut position.filter {
-                            predicate.bind(&names, &columns)?;
+                            bind_input(predicate)?;
                         }
                         for key in &mut position.keys {
                             let (expr, ty) = &mut key.column;
-                            expr.bind(&names, &columns)?;
+                            bind_input(expr)?;
                             *ty = expr.ty(&columns);
                             if *ty == Type::Mixed {
                                 return Err("invalid aggregate order key type".into());
@@ -2508,7 +2513,7 @@ impl Catalog {
                     }
                     if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
                     {
-                        key.bind(&names, &columns)?;
+                        bind_input(key)?;
                     }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
@@ -2550,7 +2555,7 @@ impl Catalog {
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
-                    x.bind(&names, &columns)?;
+                    x.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -2626,6 +2631,28 @@ impl Catalog {
                     }
                 }
                 return Ok(Table { types, data: out });
+            }
+        }
+        // Pruned aggregate inputs must not consume seeded streams.
+        for (_, agg, _) in &aggregates {
+            agg.arg.initialize_random();
+            match &agg.kind {
+                AggregateKind::Reduce(Reduction::Positional(position)) => {
+                    if let Some(predicate) = &position.filter {
+                        predicate.initialize_random();
+                    }
+                    for key in &position.keys {
+                        key.column.0.initialize_random();
+                    }
+                }
+                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => key.initialize_random(),
+                _ => {}
+            }
+        }
+        // Reserve projection streams only after the SELECT and QUALIFY have bound.
+        for (i, expr) in exprs.iter().enumerate() {
+            if required.as_ref().is_none_or(|keep| keep[i]) {
+                expr.initialize_random();
             }
         }
         // Reject a known oversized UNION before widening its next branch.
