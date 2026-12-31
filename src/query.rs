@@ -2164,6 +2164,12 @@ impl Catalog {
         }
         if !self.schema_only
             && q.order.is_empty()
+            && let Some(page) = self.filtered_range(&mut q.terms, offset, limit)?
+        {
+            return Ok(page);
+        }
+        if !self.schema_only
+            && q.order.is_empty()
             && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
             && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
@@ -2580,7 +2586,7 @@ impl Catalog {
             && single
             && let Relation::Table(name) = &sources[0].first.relation
             && let Some(table) = self.tables.get(name)
-            && let Some(range) = table.range_batch()
+            && let Some(range) = table.range_parts()
         {
             Some((table, range))
         } else {
@@ -2879,7 +2885,7 @@ impl Catalog {
         if let Some((_, range)) = range {
             out.rows.push(project(&[])?);
             for (slot, agg, _) in &aggregates {
-                out.rows[0][*slot] = range.reduce(agg)?;
+                out.rows[0][*slot] = range_storage::reduce(range, agg)?;
             }
             return Ok(Table { types, data: out });
         }

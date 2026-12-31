@@ -732,10 +732,12 @@ impl Catalog {
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
+        if stored.range_parts().is_some()
+            && matches!(change, Mutation::RenameColumn(..) | Mutation::Default(..))
+        {
+            return Self::mutate_rows(stored, name, change, None);
+        }
         if stored.range_batch().is_some() && source.is_none() {
-            if matches!(change, Mutation::RenameColumn(..) | Mutation::Default(..)) {
-                return Self::mutate_rows(stored, name, change, None);
-            }
             return stored.update_range(&name, change);
         }
         let batch = stored.batch.clone();
