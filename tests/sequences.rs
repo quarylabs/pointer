@@ -263,6 +263,56 @@ fn group_keys_use_common_numeric_type() {
 }
 
 #[test]
+fn repeated_nextval_sort_resolves_after_wildcard_expansion() {
+    for (projection, suffix) in [
+        ("*, nextval('s'), row_number() over() r", ""),
+        ("t.*, nextval('s'), row_number() over() r", "qualify r > 0"),
+        ("*, nextval('s')", "group by i"),
+    ] {
+        let mut s = Session::default();
+        s.execute("create sequence s").unwrap();
+        let query =
+            format!("select {projection} from range(3) t(i) {suffix} order by nextval('s') desc");
+        let rows = s.execute_one(&query).unwrap().rows;
+        assert_eq!(rows.len(), 3);
+        for (row, i) in rows.iter().zip((0..3).rev()) {
+            assert_eq!(row[..2], [BigInt(i), BigInt(i + 1)]);
+        }
+        scalar(&mut s, "select currval('s')", 3);
+    }
+}
+
+#[test]
+fn window_sort_binding_preserves_seeded_stream_order() {
+    let mut s = Session::default();
+    s.execute("create sequence s; select setseed(0.42)")
+        .unwrap();
+    let output = s
+        .execute_one(
+            "select nextval('s'), x, row_number() over(order by random()) r
+        from (select random() x) t order by nextval('s')",
+        )
+        .unwrap();
+    assert_eq!(output.rows[0][1], pointer::Value::Real(0.747204143391125));
+}
+
+#[test]
+fn invalid_window_order_binds_before_sequence_projection() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    for (projection, invalid) in [
+        ("nextval('s'), row_number() over() r", "3"),
+        ("*, nextval('s'), row_number() over() r", "4"),
+        ("nextval('s'), *, row_number() over() r", "missing"),
+    ] {
+        let query =
+            format!("select {projection} from range(3) t(i) order by nextval('s'), {invalid}");
+        assert!(s.execute_one(&query).unwrap_err().contains("ORDER BY"));
+    }
+    scalar(&mut s, "select nextval('s')", 1);
+}
+
+#[test]
 fn prepared_calls_rebind_after_replacement() {
     let mut s = Session::default();
     s.execute(

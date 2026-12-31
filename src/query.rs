@@ -215,6 +215,7 @@ struct SelectProjection<'a, 'b> {
     runtime_end: Option<&'b mut dyn FnMut() -> Result<usize>>,
     sort_exprs: &'a mut [Expr],
     mode: Projection<'a>,
+    order: &'a [SortKey],
     deferred: Vec<membership::Input>,
 }
 
@@ -2413,6 +2414,7 @@ impl Catalog {
                             } else {
                                 None
                             },
+                            order: if union { &[] } else { &q.order },
                             sort_exprs: &mut q.sort_exprs,
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
@@ -2659,6 +2661,7 @@ impl Catalog {
             mut runtime_end,
             sort_exprs,
             deferred,
+            order,
         }: SelectProjection,
     ) -> Result<Table> {
         let mut types = vec![];
@@ -2857,19 +2860,21 @@ impl Catalog {
                 }
             }
         }
+        // Resolve ordinals against the expanded visible width, before volatile projections run.
+        for key in order {
+            key.resolve(std::slice::from_ref(&out.names))?;
+        }
         // Inside an expression, input names take precedence over SELECT aliases.
         // Bare ORDER BY names still resolve against the visible output.
         if !sort_exprs.is_empty() {
-            if group.is_some() || !aggregates.is_empty() || !windows.is_empty() || qualify.is_some()
-            {
-                return Err(
-                    "ORDER BY expressions require an ungrouped, non-windowed SELECT".into(),
-                );
-            }
+            let restricted = group.is_some()
+                || !aggregates.is_empty()
+                || !windows.is_empty()
+                || qualify.is_some();
             let scope = [columns.as_slice(), &types].concat();
             for expr in sort_exprs.iter_mut() {
                 // A wildcard can hide the matching projection's ordinal until binding.
-                let projected = if matches!(expr, Expr::Random(_)) {
+                let projected = if !restricted && matches!(expr, Expr::Random(_)) {
                     exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
                 } else {
                     expr.nextval_key()
@@ -2877,6 +2882,10 @@ impl Catalog {
                 };
                 if let Some(slot) = projected {
                     *expr = Expr::Slot(columns.len() + slot);
+                } else if restricted {
+                    return Err(
+                        "ORDER BY expressions require an ungrouped, non-windowed SELECT".into(),
+                    );
                 } else {
                     expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;
                 }
