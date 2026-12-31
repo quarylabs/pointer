@@ -1,30 +1,14 @@
 use pointer::{Session, Value::*};
 
 #[test]
-fn floating_point_text_uses_signed_two_digit_minimum_exponents() {
+fn single_column_projection_keeps_hidden_input_and_alias_sort_keys() {
     let result = Session::default()
-        .execute_one(
-            "select 1e300::double::varchar, '-1.25e16'::float::varchar,
-                    1e-5::float::varchar, '-2.5e-9'::double::varchar,
-                    1e-10::double::varchar, 5e-324::double::varchar,
-                    1e15::double::varchar, 1e-4::float::varchar,
-                    '-0'::double::varchar, 'inf'::float::varchar",
-        )
+        .execute_one("select i+10 as n from range(6) t(i) where i>0 order by i%2, -n limit 3")
         .unwrap();
+    assert_eq!(result.names, ["n"]);
     assert_eq!(
         result.rows,
-        [vec![
-            Text("1e+300".into()),
-            Text("-1.25e+16".into()),
-            Text("1e-05".into()),
-            Text("-2.5e-09".into()),
-            Text("1e-10".into()),
-            Text("5e-324".into()),
-            Text("1000000000000000.0".into()),
-            Text("0.0001".into()),
-            Text("-0.0".into()),
-            Text("inf".into()),
-        ]]
+        [vec![BigInt(14)], vec![BigInt(12)], vec![BigInt(15)]]
     );
 }
 
@@ -476,6 +460,34 @@ fn division_has_numeric_output_after_filtering() {
     assert_eq!(
         db.execute_one("select y from t").unwrap().rows,
         [vec![Real(1.5)]]
+    );
+}
+
+#[test]
+fn floating_point_text_uses_signed_two_digit_minimum_exponents() {
+    let result = Session::default()
+        .execute_one(
+            "select 1e300::double::varchar, '-1.25e16'::float::varchar,
+                    1e-5::float::varchar, '-2.5e-9'::double::varchar,
+                    1e-10::double::varchar, 5e-324::double::varchar,
+                    1e15::double::varchar, 1e-4::float::varchar,
+                    '-0'::double::varchar, 'inf'::float::varchar",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![
+            Text("1e+300".into()),
+            Text("-1.25e+16".into()),
+            Text("1e-05".into()),
+            Text("-2.5e-09".into()),
+            Text("1e-10".into()),
+            Text("5e-324".into()),
+            Text("1000000000000000.0".into()),
+            Text("0.0001".into()),
+            Text("-0.0".into()),
+            Text("inf".into()),
+        ]]
     );
 }
 
