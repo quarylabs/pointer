@@ -272,3 +272,25 @@ fn hidden_order_after_star_does_not_materialize_unrelated_subqueries() {
         .contains("More than one row")
     );
 }
+
+#[test]
+fn scalar_and_input_sort_keys_share_the_hidden_projection() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("select floor(i) as f from range(4) t(i) order by i%2, i desc")
+        .unwrap();
+    assert_eq!(out.names, ["f"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Real(2.)],
+            vec![Real(0.)],
+            vec![Real(3.)],
+            vec![Real(1.)]
+        ]
+    );
+    assert!(
+        db.execute_one("select exists(select distinct 1 order by cast('bad' as int))")
+            .is_err()
+    );
+}
