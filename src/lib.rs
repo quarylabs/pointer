@@ -258,6 +258,9 @@ impl Parser {
             }
         };
         let mut chain = 0;
+        // LIKE, BETWEEN and IS NULL close the predicate even across casts.
+        // Parentheses and comparison RHSs get a fresh expr call.
+        let mut predicate_ended = false;
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
@@ -269,10 +272,17 @@ impl Parser {
                 && (self.at_keyword(0, "in")
                     || self.at_keyword(0, "not") && self.at_keyword(1, "in"))
             {
+                if predicate_ended {
+                    return Err("Parser Error: syntax error at or near \"IN\"".into());
+                }
                 left = self.membership(left, depth)?;
             } else if min <= 4
                 && let Some(op) = self.like_operator()?
             {
+                if predicate_ended {
+                    return Err(format!("Parser Error: unexpected {}", op.sql_operator()));
+                }
+                predicate_ended = true;
                 let mut args = vec![left, self.expr(5, depth + 1)?];
                 if self.keyword("escape") {
                     args.push(self.expr(5, depth + 1)?);
@@ -282,6 +292,10 @@ impl Parser {
                 && (self.at_keyword(0, "between")
                     || self.at_keyword(0, "not") && self.at_keyword(1, "between"))
             {
+                if predicate_ended {
+                    return Err("Parser Error: unexpected BETWEEN".into());
+                }
+                predicate_ended = true;
                 let negated = self.keyword("not");
                 self.require("between")?;
                 self.keyword("asymmetric");
@@ -293,6 +307,7 @@ impl Parser {
                     left = Expr::Not(Box::new(left));
                 }
             } else if min <= 3 && self.keyword("is") {
+                predicate_ended = true;
                 let negated = self.keyword("not");
                 self.require("null")?;
                 left = Expr::IsNull(Box::new(left), negated);
@@ -606,8 +621,18 @@ impl Expr {
                 *self = Self::Slot(offset + slot);
             }
             Self::Concat(args) | Self::Like(_, args) => {
-                for arg in args {
+                for arg in args.iter_mut() {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                }
+                if let Self::Like(op, args) = self
+                    && args.iter().any(|arg| {
+                        !matches!(arg.ty(columns), Type::Text | Type::Null | Type::Mixed)
+                    })
+                {
+                    return Err(format!(
+                        "Binder Error: {} expects VARCHAR operands",
+                        op.sql_operator()
+                    ));
                 }
             }
             Self::Neg(x) => {
