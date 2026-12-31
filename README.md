@@ -175,12 +175,13 @@ integer literal resolves to INT before later rows are considered. BOOLEAN-to-int
 and integer-to-BOOLEAN casts are not supported. Integer arithmetic checks overflow
 at the wider operand width; integer comparisons and grouping stay exact.
 
-Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
+Ungrouped SELECT items can use ROW_NUMBER(), RANK(), DENSE_RANK() and PERCENT_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
 runs after WHERE and before outer ordering and LIMIT. NULL keys group together
 and sort last by default in either direction. ROW_NUMBER breaks ties in input
-order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
-in this pilot. Use a derived table to rank grouped results. Named windows
+order; RANK leaves gaps after ties and DENSE_RANK does not. These return INT.
+PERCENT_RANK returns DOUBLE: (rank − 1) / (partition size − 1), or zero
+for a singleton. Use a derived table to rank grouped results. Named windows
 and frames are not supported.
 
 QUALIFY filters ranked rows before outer ordering and LIMIT. It can reference
@@ -289,6 +290,15 @@ set a database-wide limit shared by connections, independent of rollback.
 Read it with `current_setting('threads')` (INT in this pilot). RESET or SET
 to DEFAULT restores Rust's available parallelism at database creation, capped
 at 64. The pilot accepts integer counts from 1 to 64.
+
+`preserve_insertion_order` defaults to true. SET (or SET GLOBAL) and
+PRAGMA change the database default. SET SESSION overrides it for one
+connection. RESET SESSION or SET SESSION to DEFAULT removes the override;
+unqualified RESET restores the global default. Neither scope rolls back.
+`current_setting('preserve_insertion_order')` returns the effective BOOLEAN.
+When false, top-level UNION ALL without ORDER BY can append the smaller result to the
+larger one, including for INSERT and CREATE TABLE AS. This may change which
+rows LIMIT selects. Use ORDER BY when order matters.
 
 Range generation and non-aggregate, ungrouped filtering and projection
 partition inputs of at least 32,768 rows into ordered slices when the array
