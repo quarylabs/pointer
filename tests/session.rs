@@ -1,6 +1,18 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn single_column_projection_keeps_hidden_input_and_alias_sort_keys() {
+    let result = Session::default()
+        .execute_one("select i+10 as n from range(6) t(i) where i>0 order by i%2, -n limit 3")
+        .unwrap();
+    assert_eq!(result.names, ["n"]);
+    assert_eq!(
+        result.rows,
+        [vec![BigInt(14)], vec![BigInt(12)], vec![BigInt(15)]]
+    );
+}
+
+#[test]
 fn repeated_random_order_reuses_the_last_matching_projection() {
     let batch = Session::default()
         .execute(
