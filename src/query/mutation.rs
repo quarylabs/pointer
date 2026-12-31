@@ -814,7 +814,7 @@ impl Catalog {
             if assignments.iter().any(|(_,x)| x.references_rowid()) || filter.as_ref().is_some_and(Expr::references_rowid));
         let source = match &mut change {
             Mutation::Update { sources, .. } if !sources.is_empty() => Some(
-                self.scan_sources(std::mem::take(sources), needs_id)?
+                self.scan_sources(std::mem::take(sources), self, needs_id)?
                     .into_owned(),
             ),
             _ => None,
