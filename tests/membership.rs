@@ -403,6 +403,22 @@ fn correlated_row_inputs_fail_before_prepared_statement_registration() {
 }
 
 #[test]
+fn qualified_join_reference_survives_an_unknown_sibling_schema() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 42").unwrap();
+    for source in ["pragma_database_size()", "read_csv('missing.csv')"] {
+        let sql = format!(
+            "prepare p as select x from (values(1)) l(x) semi join {source} d on (1,2) in (select l.x,2)"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+        );
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    }
+}
+
+#[test]
 fn row_correlation_uses_join_predicate_scope() {
     let mut db = Session::default();
     for (kind, expected) in [("semi", true), ("anti", false)] {

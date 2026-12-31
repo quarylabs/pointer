@@ -66,7 +66,7 @@ impl Query {
                 && let Some(outer) = self
                     .terms
                     .get(input.term)
-                    .and_then(|t| t.scope(&names, input.on))
+                    .and_then(|t| t.scope(&names, input.on, Scope::Outer))
                 && input.query.references_outer(&names, &outer)
             {
                 return Err("Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported".into());
@@ -82,7 +82,7 @@ impl Query {
                 return query.references_outer(&names, outer);
             }
             refs.chunk_by(|a, b| a.on == b.on).any(|group| {
-                let Some(local) = term.scope(&names, group[0].on) else {
+                let Some(local) = term.scope(&names, group[0].on, Scope::Local) else {
                     return false;
                 };
                 group.iter().any(|reference| {
@@ -99,27 +99,40 @@ impl Query {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Scope {
+    Local,
+    Outer,
+}
+
 impl Term {
-    fn scope(&self, names: &Names, on: Option<(usize, usize)>) -> Option<Vec<Binding>> {
+    fn scope(
+        &self,
+        names: &Names,
+        on: Option<(usize, usize)>,
+        mode: Scope,
+    ) -> Option<Vec<Binding>> {
         let mut scope = vec![];
         if let Term::Select { sources, .. } = self {
             for (chain_index, chain) in sources.iter().enumerate() {
                 if on.is_some_and(|(index, _)| index != chain_index) {
                     continue;
                 }
-                chain.first.extend_scope(names, &mut scope)?;
+                chain.first.extend_scope(names, &mut scope, mode)?;
                 for (index, (kind, source, condition)) in chain.joins.iter().enumerate() {
                     // ON sees the right side before semi/anti joins discard it.
                     if on == Some((chain_index, index)) {
-                        source.extend_scope(names, &mut scope)?;
+                        source.extend_scope(names, &mut scope, mode)?;
                         return Some(scope);
                     }
                     if matches!(kind, Join::Semi | Join::Anti) {
                         continue;
                     }
                     let start = scope.len();
-                    source.extend_scope(names, &mut scope)?;
-                    if let Condition::Using(keys) = condition {
+                    source.extend_scope(names, &mut scope, mode)?;
+                    if let Condition::Using(keys) = condition
+                        && start != scope.len()
+                    {
                         for key in keys {
                             let (index, _) = Binding::using_key(&scope[start..], key).ok()?;
                             scope[start + index].visible = None;
@@ -152,7 +165,7 @@ impl Term {
                                 Item::QualifiedStar(q) => Some(q.clone()),
                                 _ => None,
                             };
-                            for binding in self.scope(names, None)? {
+                            for binding in self.scope(names, None, Scope::Local)? {
                                 if binding.resolve(&qualifier).is_some() {
                                     output.push(binding.name);
                                 }
@@ -169,14 +182,11 @@ impl Term {
 }
 
 impl Source {
-    fn extend_scope(&self, names: &Names, scope: &mut Vec<Binding>) -> Option<()> {
-        let names = match &self.relation {
-            Relation::Table(name) => names.table(name)?,
-            Relation::Derived(q) => q.output_names(names)?,
-            Relation::Range(kind, ..) => vec![kind.name().to_owned()],
-            Relation::Autocomplete(_) => crate::query::autocomplete::column_names(),
-            Relation::Csv(scan) => scan.declared_names()?,
-            Relation::DatabaseSize => return None,
+    fn extend_scope(&self, names: &Names, scope: &mut Vec<Binding>, mode: Scope) -> Option<()> {
+        // An unknown inner schema could shadow an outer name. An unknown
+        // outer schema need not discard bindings from other join operands.
+        let Some(names) = self.column_names(names) else {
+            return matches!(mode, Scope::Outer).then_some(());
         };
         for (index, name) in names.into_iter().enumerate() {
             scope.push(Binding::new(
@@ -186,5 +196,15 @@ impl Source {
             ));
         }
         Some(())
+    }
+    fn column_names(&self, names: &Names) -> Option<Vec<String>> {
+        Some(match &self.relation {
+            Relation::Table(name) => names.table(name)?,
+            Relation::Derived(q) => q.output_names(names)?,
+            Relation::Range(kind, ..) => vec![kind.name().to_owned()],
+            Relation::Autocomplete(_) => crate::query::autocomplete::column_names(),
+            Relation::Csv(scan) => scan.declared_names()?,
+            Relation::DatabaseSize => crate::query::storage::database_size_names(),
+        })
     }
 }
