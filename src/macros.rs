@@ -6,6 +6,7 @@ pub(super) type Definitions = Arc<HashMap<String, Arc<Definition>>>;
 pub(super) struct Definition {
     params: Vec<String>,
     body: Vec<Token>,
+    pub(super) division: super::prepared::Slot,
 }
 
 impl Catalog {
@@ -18,11 +19,14 @@ impl Catalog {
     }
 }
 
-type Scope = Option<Rc<HashMap<String, Argument>>>;
+struct Scope {
+    args: HashMap<String, Argument>,
+    division: super::prepared::Slot,
+}
 
 struct Replay {
     tokens: Vec<Token>,
-    scope: Scope,
+    scope: Option<Rc<Scope>>,
     position: usize,
 }
 
@@ -35,13 +39,17 @@ struct Argument {
 
 #[derive(Default)]
 pub(super) struct Expansion {
-    scope: Scope,
+    scope: Option<Rc<Scope>>,
     size: usize,
     deepest: u8,
     nesting: u8,
 }
 
 impl Expansion {
+    pub(super) fn division(&self) -> Option<&super::prepared::Slot> {
+        self.scope.as_ref().map(|scope| &scope.division)
+    }
+
     // Count copied subtrees, not just the number of calls. Repeated arguments
     // can otherwise produce exponential growth in a short expression.
     fn visit(&mut self, depth: u8, token: &Token) -> Result<()> {
@@ -64,6 +72,7 @@ impl Parser {
             return Ok(None);
         };
         let arg = scope
+            .args
             .get(name)
             .ok_or_else(|| format!("unknown macro parameter {name}"))?;
         // Subquery cells and window slots live outside the expression tree. Reparse
@@ -74,12 +83,12 @@ impl Parser {
             let position = self
                 .parameters
                 .as_mut()
-                .map(|p| std::mem::replace(&mut p.position, replay.position));
+                .map(|p| std::mem::replace(&mut p.highest_position, replay.position));
             let expr = self.expr(0, depth + 1)?;
             self.tokens = tokens;
             self.expansion.scope = scope;
             if let Some(position) = position {
-                self.parameters.as_mut().unwrap().position = position;
+                self.parameters.as_mut().unwrap().highest_position = position;
             }
             return Ok(Some(expr));
         }
@@ -132,12 +141,22 @@ impl Parser {
             tokens: body.clone().into_iter(),
             ..Default::default()
         };
-        check.expansion.scope = Some(Rc::new(scope));
+        check.expansion.scope = Some(Rc::new(Scope {
+            args: scope,
+            division: Default::default(),
+        }));
         check.expr(0, 0)?;
-        if check.peek() != &Token::EOF || !check.inputs.is_empty() || !check.lookups.is_empty() {
+        if check.peek() != &Token::EOF
+            || !check.inputs.is_empty()
+            || check.lookups.variable_count() != 0
+        {
             return Err("expected scalar macro body".into());
         }
-        let definition = Arc::new(Definition { params, body });
+        let definition = Arc::new(Definition {
+            params,
+            body,
+            division: Default::default(),
+        });
         // A batch parses before it runs; stage definitions only in this parser.
         Arc::make_mut(&mut self.macros).insert(name.clone(), definition.clone());
         Ok(Command::CreateMacro(name, definition))
@@ -208,10 +227,10 @@ impl Parser {
             let start = self.expansion.size;
             let previous = std::mem::take(&mut self.expansion.deepest);
             let input_start = self.inputs.len();
-            let lookup_start = self.lookups.len();
+            let lookup_start = self.lookups.variable_count();
             let window_start = self.qualify_windows.as_ref().map_or(0, Vec::len);
             let offset = remaining - self.tokens.len();
-            let position = self.parameters.as_ref().map_or(0, |p| p.position);
+            let position = self.parameters.as_ref().map_or(0, |p| p.highest_position);
             let expr = self.expr(0, depth + 1)?;
             let has_windows = self
                 .qualify_windows
@@ -222,7 +241,7 @@ impl Parser {
                     windows.truncate(window_start);
                 }
                 self.inputs.truncate(input_start);
-                self.lookups.truncate(lookup_start);
+                self.lookups.truncate_variables(lookup_start);
                 Replay {
                     tokens: source[offset..remaining - self.tokens.len()].to_vec(),
                     scope: self.expansion.scope.clone(),
@@ -244,7 +263,10 @@ impl Parser {
         self.expect(Token::RParen)?;
 
         let caller = std::mem::replace(&mut self.tokens, definition.body.clone().into_iter());
-        let scope = self.expansion.scope.replace(Rc::new(args));
+        let scope = self.expansion.scope.replace(Rc::new(Scope {
+            args,
+            division: definition.division.clone(),
+        }));
         let expr = self.expr(0, depth + 1)?;
         if self.peek() != &Token::EOF {
             return Err("unexpected tokens in macro body".into());

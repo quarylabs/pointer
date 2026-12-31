@@ -242,3 +242,25 @@ fn qualify_window_and_its_subquery_are_replayed_together() {
         .unwrap();
     assert_eq!(out.rows, [vec![BigInt(0)]]);
 }
+
+#[test]
+fn division_in_macro_bodies_keeps_the_definition_mode() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "
+        create macro half(x) as x/2;
+        set integer_division=true;
+        create macro trunc_half(x) as x/2;
+        select half(5), half(5/2);
+        prepare p as select half(?)/2;
+        reset integer_division;
+        execute p(7);
+        select trunc_half(5), half(5);
+    ",
+        )
+        .unwrap();
+    assert_eq!(out[3].rows, [vec![Real(2.5), Real(1.0)]]);
+    assert_eq!(out[6].rows, [vec![Real(1.75)]]);
+    assert_eq!(out[7].rows, [vec![Int(2), Real(2.5)]]);
+}
