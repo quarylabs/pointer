@@ -121,6 +121,10 @@ Grouped HAVING filters finalized groups before DISTINCT, ordering and limits.
 A grouped input column takes precedence over a SELECT alias. Predicates can
 also use aggregates absent from the output. False and NULL discard the group.
 GROUP BY positions and ungrouped HAVING are unsupported.
+GROUP BY ALL groups by projected expressions that read input columns.
+HAVING can add unselected input columns as keys without projecting them;
+aggregate arguments do not add keys. With computed keys, use SELECT aliases
+in HAVING; additional unselected inputs are unsupported.
 
 COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can

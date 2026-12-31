@@ -49,6 +49,27 @@ impl Predicate {
         }
     }
 
+    pub(super) fn bind_all(
+        &mut self,
+        resolve: &mut impl FnMut(&Option<String>, &str) -> Result<usize>,
+        columns: &[crate::Type],
+        schema_only: bool,
+    ) -> Result<()> {
+        match self {
+            Self::And(l, r) | Self::Or(l, r) => {
+                l.bind_all(resolve, columns, schema_only)?;
+                r.bind_all(resolve, columns, schema_only)
+            }
+            Self::Leaf(expr, _) => {
+                expr.bind_with(resolve, columns)?;
+                if !schema_only {
+                    expr.initialize_random();
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn keep_aliases(&self, keep: &mut [bool]) {
         match self {
             Self::And(l, r) | Self::Or(l, r) => {

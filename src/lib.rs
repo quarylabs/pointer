@@ -509,52 +509,8 @@ impl Expr {
         input_width: usize,
         columns: &[Type],
     ) -> Result<()> {
-        if let Self::Slash(_, mode, _) = self {
-            let op = match mode.get() {
-                Some((_, Value::Bool(true))) => Token::DuckIntDiv,
-                Some((_, Value::Bool(false) | Value::Null)) => Token::Div,
-                _ => return Err("unresolved division mode".into()),
-            };
-            let Self::Slash(l, _, r) = std::mem::replace(self, Self::Literal(Value::Null)) else {
-                unreachable!()
-            };
-            *self = Self::Binary(l, op, r);
-        }
-        match self {
-            Self::SetSeed(_, seed) => {
-                seed.bind_scope(names, aliases, offset, input_width, columns)?;
-                let ty = seed.ty(columns);
-                if !(ty.integer()
-                    || matches!(ty, Type::Null | Type::Double | Type::Float)
-                    || matches!(**seed, Self::Literal(Value::Text(_))))
-                {
-                    return Err("setseed expects a DOUBLE".into());
-                }
-            }
-            Self::Scalar(cell) if cell.get().is_none() => {
-                return Err("unresolved scalar subquery".into());
-            }
-            Self::In(p) => p.bind(
-                |x| x.bind_scope(names, aliases, offset, input_width, columns),
-                columns,
-            )?,
-            Self::Case(case) => case.bind(
-                |x| x.bind_scope(names, aliases, offset, input_width, columns),
-                columns,
-            )?,
-            Self::Coalesce(args, ty) => {
-                for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
-                }
-                *ty = conditional::result_type(args.iter(), columns)?;
-            }
-            Self::Regex(call) => {
-                for arg in &mut call.args {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
-                }
-                call.bind_pattern()?;
-            }
-            Self::Column(qualifier, name) => {
+        self.bind_with(
+            &mut |qualifier, name| {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
@@ -573,15 +529,66 @@ impl Expr {
                 } else {
                     return Err(format!("unknown column {name}"));
                 };
-                *self = Self::Slot(offset + slot);
+                Ok(offset + slot)
+            },
+            columns,
+        )
+    }
+
+    fn bind_with(
+        &mut self,
+        resolve: &mut impl FnMut(&Option<String>, &str) -> Result<usize>,
+        columns: &[Type],
+    ) -> Result<()> {
+        if let Self::Slash(_, mode, _) = self {
+            let op = match mode.get() {
+                Some((_, Value::Bool(true))) => Token::DuckIntDiv,
+                Some((_, Value::Bool(false) | Value::Null)) => Token::Div,
+                _ => return Err("unresolved division mode".into()),
+            };
+            let Self::Slash(l, _, r) = std::mem::replace(self, Self::Literal(Value::Null)) else {
+                unreachable!()
+            };
+            *self = Self::Binary(l, op, r);
+        }
+        match self {
+            Self::SetSeed(_, seed) => {
+                seed.bind_with(resolve, columns)?;
+                let ty = seed.ty(columns);
+                if !(ty.integer()
+                    || matches!(ty, Type::Null | Type::Double | Type::Float)
+                    || matches!(**seed, Self::Literal(Value::Text(_))))
+                {
+                    return Err("setseed expects a DOUBLE".into());
+                }
+            }
+            Self::Scalar(cell) if cell.get().is_none() => {
+                return Err("unresolved scalar subquery".into());
+            }
+            Self::In(p) => p.bind(|x| x.bind_with(resolve, columns), columns)?,
+            Self::Case(case) => case.bind(|x| x.bind_with(resolve, columns), columns)?,
+            Self::Coalesce(args, ty) => {
+                for arg in args.iter_mut() {
+                    arg.bind_with(resolve, columns)?;
+                }
+                *ty = conditional::result_type(args.iter(), columns)?;
+            }
+            Self::Regex(call) => {
+                for arg in &mut call.args {
+                    arg.bind_with(resolve, columns)?;
+                }
+                call.bind_pattern()?;
+            }
+            Self::Column(qualifier, name) => {
+                *self = Self::Slot(resolve(qualifier, name)?);
             }
             Self::Concat(args) | Self::Like(_, args) => {
                 for arg in args {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_with(resolve, columns)?;
                 }
             }
             Self::Neg(x) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                x.bind_with(resolve, columns)?;
                 // Only a constant minimum can change the result width at bind time.
                 if x.depends_only_on(Dependency::Constant)
                     && !x.is_volatile()
@@ -592,7 +599,7 @@ impl Expr {
                 }
             }
             Self::Cast(x, ty) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                x.bind_with(resolve, columns)?;
                 // Keep explicit INT casts distinct from untyped integer literals.
                 if ty.integer()
                     && *ty != Type::Int
@@ -604,16 +611,16 @@ impl Expr {
                 }
             }
             Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Floor(x) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?
+                x.bind_with(resolve, columns)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_scope(names, aliases, offset, input_width, columns)?;
+                    x.bind_with(resolve, columns)?;
                 }
             }
             Self::Binary(l, op, r) => {
-                l.bind_scope(names, aliases, offset, input_width, columns)?;
-                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                l.bind_with(resolve, columns)?;
+                r.bind_with(resolve, columns)?;
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
@@ -624,8 +631,8 @@ impl Expr {
                 }
             }
             Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.bind_scope(names, aliases, offset, input_width, columns)?;
-                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                l.bind_with(resolve, columns)?;
+                r.bind_with(resolve, columns)?;
             }
             _ => {}
         }
