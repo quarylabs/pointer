@@ -404,8 +404,13 @@ impl Session {
                 table.conflict_target(&clause)?;
             }
             if let Some(rows) = insert.constants {
+                let volatile = rows.iter().flatten().any(Expr::is_volatile);
                 for row in rows {
                     for (index, mut expr) in row.into_iter().enumerate() {
+                        if volatile {
+                            expr.bind(&[], &[])?;
+                            continue;
+                        }
                         let slot = slots.as_ref().map_or(index, |slots| slots[index]);
                         let ty = table.column_type(slot).ok_or("wrong insert width")?;
                         expr.eval_constant()?.cast(ty)?;

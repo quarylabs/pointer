@@ -220,6 +220,7 @@ fn invalid_insert_targets_preserve_the_original_returning_binding() {
         "t(i,j) select $1::int + $1::int",
         "t(i,j) select nullif(2,?)",
         "t(i,j) select ? in (select 1)",
+        "t(i) values (random() + missing)",
         "t(i,j) select (select 1) where ?::boolean",
         "t(i,j) select (select ?::int)",
         "t(i,j) select ?=1",
@@ -290,6 +291,9 @@ fn deferred_insert_casts_fail_only_at_execute() {
         ("select 'bad'::int", "execute p"),
         ("values ('bad'::int in (select 1))", "execute p"),
         ("values ('bad'::int),($1)", "execute p(1)"),
+        ("values (random() + 'bad'::int)", "execute p"),
+        ("values ('bad'::int), (random())", "execute p"),
+        ("values (setseed(2))", "execute p"),
         ("values ('bad') on conflict do nothing", "execute p"),
         (
             "values (current_setting('threads') + 'bad'::int)",
