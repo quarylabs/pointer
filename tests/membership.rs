@@ -403,6 +403,27 @@ fn correlated_row_inputs_fail_before_prepared_statement_registration() {
 }
 
 #[test]
+fn declared_csv_columns_bind_without_reading_the_file_at_prepare() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 42").unwrap();
+    let csv = "read_csv('missing.csv',columns={'i':'INTEGER'})";
+    for sql in [
+        format!("select (1,2) in (select c.i,2) from {csv} c"),
+        format!("select (1,2) = any(select i,o.j from {csv}) from (values(1)) o(j)"),
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("prepare p as {sql}")).unwrap_err(),
+            "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported"
+        );
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
+    }
+    db.execute_one(&format!(
+        "prepare p as select (1,2) in (select i,2 from {csv}) from (values(1)) o(i)"
+    ))
+    .unwrap();
+}
+
+#[test]
 fn nested_row_correlation_cannot_replace_a_prepared_statement() {
     let mut db = Session::default();
     db.execute_one("prepare p as select 42").unwrap();

@@ -139,6 +139,11 @@ type Record = Vec<Option<String>>;
 const DELIMITERS: [char; 4] = [',', ';', '|', '\t'];
 
 impl Scan {
+    pub(super) fn declared_names(&self) -> Option<Vec<String>> {
+        (!self.columns.is_empty())
+            .then(|| self.columns.iter().map(|(name, _)| name.clone()).collect())
+    }
+
     fn records(&self, input: &str) -> Result<(usize, Vec<Record>)> {
         let result = self.scan_records(input, self.delimiter, false);
         if result.is_ok() || self.delimiter.is_some() {
