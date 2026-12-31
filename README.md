@@ -55,6 +55,9 @@ SELECT expressions and aggregate arguments can expand COLUMNS using `*`,
 `table.*`, `EXCLUDE`, a literal regex (search) or a literal list of names.
 Expansion follows visible input order. Regexes match declared spelling;
 name lists and EXCLUDE bind case-insensitively.
+Bare `COLUMNS(* RENAME (a AS x, t.b AS y))` relabels matching slots
+without changing their order or values. Unmatched names are ignored.
+Explicit aliases and wrapped expressions still use the original input names.
 For example, `SELECT CAST(COLUMNS(*) AS VARCHAR) FROM (SELECT 42 AS a, 'x' AS b)`
 returns two text columns named a and b. Identical selectors in one expression
 pair by slot. Quoted aliases can use `\0` for the name and `\1`–`\9` for
