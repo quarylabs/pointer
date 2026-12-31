@@ -223,3 +223,34 @@ fn new_field_does_not_require_unused_first_rank_sort_key() {
         [vec![Int(1)], vec![Int(2)]]
     );
 }
+
+#[test]
+fn computed_rows_precede_triggered_appends_but_do_not_fire_again() {
+    let mut db = Session::default();
+    db.execute(
+        "create table s as select i from range(2) r(i);
+         create table t(v varchar);
+         create table l(v varchar);
+         insert into t select concat('old', i) from s;
+         insert into l select concat('log', i) from s;
+         create trigger a after insert on t for each row insert into l values(new.v);
+         insert into t select concat('new', i) from s",
+    )
+    .unwrap();
+    for (table, prefix) in [("t", "old"), ("l", "log")] {
+        let rows = db
+            .execute_one(&format!("select * from {table}"))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            [
+                format!("{prefix}0"),
+                format!("{prefix}1"),
+                "new0".into(),
+                "new1".into()
+            ]
+            .map(|v| vec![pointer::Value::Text(v)])
+        );
+    }
+}

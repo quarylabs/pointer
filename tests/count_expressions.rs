@@ -120,6 +120,28 @@ fn scalar_subqueries_and_exists_keep_only_required_computed_aggregates() {
 }
 
 #[test]
+fn seeded_streams_skip_unused_counts_and_follow_projection_order() {
+    let batch = Session::default()
+        .execute(
+            "select setseed(0.42);
+             select exists(select count(random()) + random());
+             select random(), count(*) + random(), count(random()) from range(2);
+             select random()",
+        )
+        .unwrap();
+    assert_eq!(batch[1].rows, [vec![Bool(true)]]);
+    assert_eq!(
+        batch[2].rows,
+        [vec![
+            Real(0.44176862017860546),
+            Real(2.182564707786881),
+            BigInt(2)
+        ]]
+    );
+    assert_eq!(batch[3].rows, [vec![Real(0.7935885720545943)]]);
+}
+
+#[test]
 fn invalid_count_projections_fail() {
     let mut db = Session::default();
     for sql in [

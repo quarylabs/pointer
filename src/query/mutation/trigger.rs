@@ -344,13 +344,15 @@ impl Catalog {
             .ok_or("unknown trigger destination")?
             .clone();
         let triggers = source.triggers.clone();
-        let start = source.table.data.rows.len();
         for t in triggers.iter().filter(|t| t.before) {
             self.fire_insert(t, &source.table, &[], depth, null_order)?;
         }
         drop(source);
         let insert = prepare(self)?;
-        Arc::make_mut(self.tables.get_mut(name).unwrap()).append(insert.rows)?;
+        let table = Arc::make_mut(self.tables.get_mut(name).unwrap());
+        table.expand(insert.rows.len())?;
+        let start = table.table.data.rows.len();
+        table.append(insert.rows)?;
         for t in triggers.iter().filter(|t| !t.before) {
             let source = self.tables[name].clone();
             self.fire_insert(
