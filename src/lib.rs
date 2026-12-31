@@ -1,3 +1,5 @@
+mod enums;
+pub use enums::EnumValue;
 mod conditional;
 use conditional::Case;
 mod like;
@@ -64,6 +66,7 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    enums: enums::Registry,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
@@ -73,6 +76,8 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    enum_refs: enums::References,
+    has_scalar: bool,
     random: random::Connection,
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
@@ -134,9 +139,16 @@ impl Parser {
                     Err(_) => Err("expected integer FLOAT precision".into()),
                 }
             }
-            Some(Token::Word(w)) => Type::parse(&w.value),
+            Some(Token::Word(w)) => self.scalar_type(&w.value),
             _ => Err("expected type".into()),
         }
+    }
+    fn cast_expr(&mut self, depth: u8, optional: bool) -> Result<Expr> {
+        let x = self.expr(0, depth + 1)?;
+        self.require("as")?;
+        let ty = self.ty()?;
+        self.expect(Token::RParen)?;
+        Ok(Expr::Cast(Box::new(x), ty, optional))
     }
     fn expr(&mut self, min: u8, depth: u8) -> Result<Expr> {
         if depth + self.outer_depth > 64 {
@@ -226,15 +238,10 @@ impl Parser {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Abs(Box::new(x))
-        } else if self.keyword("cast") {
-            self.expect(Token::LParen)?;
-            let x = self.expr(0, depth + 1)?;
-            if !self.keyword("as") {
-                return Err("expected AS".into());
-            }
-            let ty = self.ty()?;
-            self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+        } else if self.function("cast") {
+            self.cast_expr(depth, false)?
+        } else if self.function("try_cast") {
+            self.cast_expr(depth, true)?
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -260,7 +267,7 @@ impl Parser {
         let mut chain = 0;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                left = Expr::Cast(Box::new(left), self.ty()?, false);
             } else if min <= 1 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
@@ -406,7 +413,7 @@ enum Expr {
     Abs(Box<Expr>),
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
-    Cast(Box<Expr>, Type),
+    Cast(Box<Expr>, Type, bool),
     Slash(Box<Expr>, prepared::Slot, Box<Expr>),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
@@ -418,7 +425,7 @@ enum Expr {
 }
 // A lone integer literal can still adopt a narrow type. Two literals
 // together resolve to their ordinary integer type.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum InferredType {
     Typed(Type),
     Literal(i32),
@@ -435,11 +442,12 @@ impl InferredType {
     fn combine(self, next: Self) -> Self {
         match (self, next) {
             (Self::Literal(n), Self::Typed(t)) | (Self::Typed(t), Self::Literal(n))
-                if matches!(t, Type::TinyInt | Type::SmallInt) && Value::Int(n).cast(t).is_ok() =>
+                if matches!(t, Type::TinyInt | Type::SmallInt)
+                    && Value::Int(n).cast(t.clone()).is_ok() =>
             {
                 Self::Typed(t)
             }
-            _ => Self::Typed(self.resolve().common(next.resolve())),
+            (left, right) => Self::Typed(left.resolve().common(right.resolve())),
         }
     }
 
@@ -507,7 +515,7 @@ impl Expr {
             | Self::IsNull(x, _)
             | Self::Neg(x)
             | Self::Abs(x)
-            | Self::Cast(x, _) => x.all_nodes(check),
+            | Self::Cast(x, ..) => x.all_nodes(check),
             Self::In(p) => p.all_nodes(check),
             Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
             Self::Slash(l, _, r)
@@ -612,6 +620,9 @@ impl Expr {
             }
             Self::Neg(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
+                if matches!(x.ty(columns), Type::Enum(_)) {
+                    return Err("cannot negate an enum".into());
+                }
                 // Only a constant minimum can change the result width at bind time.
                 if x.depends_only_on(Dependency::Constant)
                     && !x.is_volatile()
@@ -621,29 +632,63 @@ impl Expr {
                     **x = Self::Literal(value.cast(wider)?);
                 }
             }
-            Self::Cast(x, ty) => {
+            Self::Cast(x, ty, optional) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
+                if *optional
+                    && !matches!(ty, Type::Enum(_))
+                    && !matches!(x.ty(columns), Type::Enum(_))
+                {
+                    return Err("TRY_CAST requires an enum source or target".into());
+                }
                 // Keep explicit INT casts distinct from untyped integer literals.
                 if ty.integer()
                     && *ty != Type::Int
                     && let Self::Literal(v) = x.as_ref()
                     && v.ty().integer()
-                    && let Ok(value) = v.clone().cast(*ty)
+                    && let Ok(value) = v.clone().cast(ty.clone())
                 {
                     *self = Self::Literal(value);
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Floor(x) => {
+            Self::Abs(x) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                if matches!(x.ty(columns), Type::Enum(_)) {
+                    return Err("ABS requires a number".into());
+                }
+            }
+            Self::Floor(x) | Self::Not(x) | Self::IsNull(x, _) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Between(args) => {
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
+                let [value, lower, upper] = args.each_ref().map(|x| x.ty(columns));
+                value.check_ordering(&lower)?;
+                value.check_ordering(&upper)?;
+                lower.check_ordering(&upper)?;
+                let common = value.common(lower).common(upper);
+                // Both bounds must compare in the same domain.
+                if common == Type::Text {
+                    for x in args.iter_mut() {
+                        if matches!(x.ty(columns), Type::Enum(_)) {
+                            let input = std::mem::replace(x, Self::Literal(Value::Null));
+                            *x = Self::Cast(Box::new(input), Type::Text, false);
+                        }
+                    }
+                }
             }
             Self::Binary(l, op, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
+                if matches!(op, Token::Lt | Token::Gt | Token::LtEq | Token::GtEq) {
+                    l.ty(columns).check_ordering(&r.ty(columns))?;
+                } else if !matches!(op, Token::Eq | Token::Neq)
+                    && (matches!(l.ty(columns), Type::Enum(_))
+                        || matches!(r.ty(columns), Type::Enum(_)))
+                {
+                    return Err("enum arithmetic requires an explicit cast".into());
+                }
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
@@ -672,28 +717,30 @@ impl Expr {
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
-            Self::Case(case) => case.ty,
-            Self::Coalesce(_, ty) => *ty,
+            Self::Case(case) => case.ty.clone(),
+            Self::Coalesce(_, ty) => ty.clone(),
             Self::NullIf(x, _) => x.ty(columns),
-            Self::Slot(i) => columns[*i],
-            Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Slot(i) => columns[*i].clone(),
+            Self::Variable(slot) | Self::Parameter(slot) => {
+                slot.get().expect("parameter bound").0.clone()
+            }
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
             Self::Random(_) => Type::Double,
             Self::SetSeed(..) => Type::Null,
-            Self::Scalar(cell) => {
-                cell.lock()
-                    .unwrap()
-                    .as_ref()
-                    .expect("materialized subquery")
-                    .0
-            }
+            Self::Scalar(cell) => cell
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("materialized subquery")
+                .0
+                .clone(),
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
-            Self::Cast(_, t) => *t,
+            Self::Cast(_, t, _) => t.clone(),
             Self::Regex(call) => call.ty(),
             Self::Floor(x) => x.ty(columns),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
@@ -838,7 +885,7 @@ impl Expr {
                 for arg in args {
                     let value = arg.eval(row)?;
                     if value != Value::Null {
-                        return value.cast(*ty);
+                        return value.cast(ty.clone());
                     }
                 }
                 Ok(Value::Null)
@@ -879,7 +926,14 @@ impl Expr {
             Self::Abs(x) => x.eval(row)?.unary(true),
             Self::Random(stream) => Ok(stream.draw()),
             Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
-            Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Cast(x, t, optional) => {
+                let result = x.eval(row)?.cast(t.clone());
+                if *optional {
+                    Ok(result.unwrap_or(Value::Null))
+                } else {
+                    result
+                }
+            }
             Self::Slash(..) => Err("unbound division".into()),
             Self::Binary(l, op, r) => {
                 let left = match l.as_ref() {

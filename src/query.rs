@@ -37,13 +37,14 @@ enum GroupKey {
 
 impl GroupKey {
     fn new(value: &Value) -> Self {
-        Self::typed(value, value.ty())
+        Self::typed(value, &value.ty())
     }
 
-    fn typed(value: &Value, ty: Type) -> Self {
+    fn typed(value: &Value, ty: &Type) -> Self {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
+            Value::Enum(e) => return Self::Text(e.label().into()),
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::TinyInt(_)
@@ -52,7 +53,7 @@ impl GroupKey {
             | Value::BigInt(_)
             | Value::HugeInt(_) => {
                 let n = value.integer().unwrap();
-                if ty != Type::Double && !(-(1_i128 << 53)..=(1_i128 << 53)).contains(&n) {
+                if *ty != Type::Double && !(-(1_i128 << 53)..=(1_i128 << 53)).contains(&n) {
                     return Self::Integer(n.to_ne_bytes());
                 }
                 n as f64
@@ -113,7 +114,7 @@ fn group_identity<'a>(
 ) -> Result<Vec<super::Row>> {
     let mut unique = Vec::with_capacity(rows.len());
     let mut emit = |row| unique.push(row);
-    let ordered = match ty {
+    let ordered = match &ty {
         Type::Text => ordered_unique(&rows, slot, text_key, &mut emit),
         ty if ty.integer() => ordered_unique(&rows, slot, Value::integer, &mut emit),
         _ => false,
@@ -179,6 +180,8 @@ pub(super) enum CreateMode {
 }
 
 pub(super) enum Statement {
+    CreateEnum(String, Arc<super::enums::Definition>, bool),
+    DropEnum(String, bool),
     Threads(Option<Expr>),
     Create(
         String,
@@ -187,6 +190,7 @@ pub(super) enum Statement {
         Vec<Type>,
         Vec<Option<Expr>>,
         Vec<constraint::Definition>,
+        Vec<String>,
     ),
     CreateAs(String, Query, CreateMode),
     Insert(
@@ -355,7 +359,7 @@ impl SortKey {
     }
 }
 impl<C> SortKey<C> {
-    fn compare_as(&self, a: &Value, b: &Value, ty: Type) -> std::cmp::Ordering {
+    fn compare_as(&self, a: &Value, b: &Value, ty: &Type) -> std::cmp::Ordering {
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
             let first = match &self.null_order {
@@ -372,7 +376,7 @@ impl<C> SortKey<C> {
             };
         }
         // Compare mixed numeric keys at a single width without rounding stored values.
-        let order = if ty == Type::Double
+        let order = if *ty == Type::Double
             && let (Some(a), Some(b)) = (a.integer(), b.integer())
         {
             (a as f64).partial_cmp(&(b as f64)).unwrap()
@@ -699,7 +703,7 @@ impl Input<'_> {
                     if kind == Join::Right {
                         self.names[li].visible = Some(r);
                     } else if kind == Join::Full {
-                        let ty = self.columns[l].common(self.columns[r]);
+                        let ty = self.columns[l].clone().common(self.columns[r].clone());
                         if ty == Type::Mixed {
                             return Err(format!("incompatible USING types for {key}"));
                         }
@@ -774,7 +778,7 @@ impl Input<'_> {
                     } else {
                         &row[l]
                     };
-                    row.push(value.clone().cast(self.columns[row.len()])?);
+                    row.push(value.clone().cast(self.columns[row.len()].clone())?);
                 }
             }
         }
@@ -983,11 +987,11 @@ fn range(
 
 impl Table {
     fn promote_wide_doubles(&mut self) -> Result<()> {
-        for (i, &ty) in self.types.iter().enumerate() {
-            if ty == Type::Double {
+        for (i, ty) in self.types.iter().enumerate() {
+            if *ty == Type::Double {
                 for row in &mut self.data.rows {
                     if matches!(row[i], Value::BigInt(_) | Value::HugeInt(_)) {
-                        row[i] = row[i].clone().cast(ty)?;
+                        row[i] = row[i].clone().cast(Type::Double)?;
                     }
                 }
             }
@@ -1014,7 +1018,7 @@ impl Table {
         for row in rows {
             for (v, t) in row.iter_mut().zip(types) {
                 if v.ty() != *t {
-                    *v = v.clone().cast(*t)?;
+                    *v = v.clone().cast(t.clone())?;
                 }
             }
         }
@@ -1120,6 +1124,9 @@ impl Parser {
     }
     pub(super) fn statement(&mut self) -> Result<Statement> {
         if self.keyword("create") {
+            if self.keyword("type") {
+                return self.create_enum();
+            }
             let replace = self.keyword("or");
             if replace {
                 self.require("replace")?;
@@ -1177,6 +1184,7 @@ impl Parser {
                 types,
                 defaults,
                 constraints,
+                self.enum_refs.keys().cloned().collect(),
             ))
         } else if self.keyword("insert") {
             self.require("into")?;
@@ -1256,6 +1264,13 @@ impl Parser {
             self.require("table")?;
             Ok(Statement::Mutate(self.ident()?, self.alter()?, vec![]))
         } else if self.keyword("drop") {
+            if self.keyword("type") {
+                let optional = self.keyword("if");
+                if optional {
+                    self.require("exists")?;
+                }
+                return Ok(Statement::DropEnum(self.ident()?, optional));
+            }
             self.require("table")?;
             let if_exists = self.keyword("if");
             if if_exists {
@@ -1749,11 +1764,11 @@ fn order_by<'a>(
             {
                 value.compare(sample.get_or_insert(value))?;
             }
-            keys.push((slot, key, types[slot]));
+            keys.push((slot, key, types[slot].clone()));
         }
     }
     Ok(move |a: &super::Row, b: &super::Row| {
-        for &(slot, key, ty) in &keys {
+        for &(slot, key, ref ty) in &keys {
             let ord = key.compare_as(&a[slot], &b[slot], ty);
             if !ord.is_eq() {
                 return ord;
@@ -1822,14 +1837,17 @@ impl Query {
 // Ordinary queries defer floating casts to their destination. Subqueries
 // used by predicates need a common type before sorting or projecting.
 fn coerce_input_rows(types: &[Type], rows: &mut [super::Row], membership: bool) -> Result<()> {
-    for (i, &ty) in types.iter().enumerate() {
-        if membership && ty == Type::Mixed {
+    for (i, ty) in types.iter().enumerate() {
+        if membership && *ty == Type::Mixed {
             return Err("incompatible IN input types".into());
         }
         if membership || ty.integer() {
             for row in rows.iter_mut() {
-                if row[i].ty() != ty {
-                    row[i] = membership::coerce(std::mem::replace(&mut row[i], Value::Null), ty)?;
+                if row[i].ty() != *ty {
+                    row[i] = membership::coerce(
+                        std::mem::replace(&mut row[i], Value::Null),
+                        ty.clone(),
+                    )?;
                 }
             }
         }
@@ -1901,7 +1919,7 @@ impl Catalog {
         }
         let page = page_indices(rows.len(), offset, limit, |&a, &b| {
             for &(i, key) in &keys {
-                let ord = key.compare_as(&rows[a][i], &rows[b][i], table.types[i]);
+                let ord = key.compare_as(&rows[a][i], &rows[b][i], &table.types[i]);
                 if !ord.is_eq() {
                     return ord;
                 }
@@ -1909,7 +1927,7 @@ impl Catalog {
             // Preserve input order across unstable partitions, including boundary ties.
             a.cmp(&b)
         });
-        let types = slots.iter().map(|&i| table.types[i]).collect();
+        let types = slots.iter().map(|&i| table.types[i].clone()).collect();
         let rows = page
             .iter()
             .map(|&i| slots.iter().map(|&j| rows[i][j].clone()).collect())
@@ -1954,6 +1972,28 @@ impl Catalog {
             });
         }
         match stmt {
+            Statement::CreateEnum(name, def, if_missing) => match self.enums.entry(name) {
+                Entry::Occupied(_) if !if_missing => return Err("type already exists".into()),
+                Entry::Occupied(_) => {}
+                Entry::Vacant(entry) => {
+                    entry.insert(def);
+                }
+            },
+            Statement::DropEnum(name, optional) => {
+                if let Some(table) = self
+                    .tables
+                    .values()
+                    .find(|t| t.enum_dependencies.contains_key(&name))
+                {
+                    return Err(format!(
+                        "Dependency Error: Cannot drop entry \"{name}\" because there are entries that depend on it.\ntable \"{}\" depends on type \"{name}\".",
+                        table.display_name
+                    ));
+                }
+                if self.enums.remove(&name).is_none() && !optional {
+                    return Err("unknown type".into());
+                }
+            }
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, mode) => {
@@ -2003,7 +2043,15 @@ impl Catalog {
                 );
                 return Ok(result);
             }
-            Statement::Create(display_name, mode, names, types, defaults, constraints) => {
+            Statement::Create(
+                display_name,
+                mode,
+                names,
+                types,
+                defaults,
+                constraints,
+                dependencies,
+            ) => {
                 let name = display_name.to_ascii_lowercase();
                 if mode != CreateMode::Replace && self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
@@ -2011,7 +2059,7 @@ impl Catalog {
                 let defaults = defaults
                     .into_iter()
                     .zip(&types)
-                    .map(|(expr, ty)| mutation::default_value(expr, *ty))
+                    .map(|(expr, ty)| mutation::default_value(expr, ty.clone()))
                     .collect::<Result<_>>()?;
                 let table = Table {
                     types,
@@ -2021,6 +2069,7 @@ impl Catalog {
                     },
                 };
                 let mut stored = StoredTable::new(display_name, table, defaults);
+                stored.enum_dependencies = self.enum_dependencies(dependencies)?;
                 for def in constraints {
                     stored.add_constraint(def)?;
                 }
@@ -2271,9 +2320,9 @@ impl Catalog {
                         }
                         for (ty, expr) in types.iter_mut().zip(row) {
                             *ty = if q.membership {
-                                membership::values_type(*ty, &expr)
+                                membership::values_type(ty.clone(), &expr)
                             } else {
-                                super::InferredType::Typed(*ty)
+                                super::InferredType::Typed(ty.clone())
                                     .combine(super::InferredType::of(&expr, &[]))
                                     .resolve()
                             };
@@ -2328,7 +2377,7 @@ impl Catalog {
                                 row.iter()
                                     .take(width)
                                     .zip(&table.types)
-                                    .map(|(value, &ty)| GroupKey::typed(value, ty))
+                                    .map(|(value, ty)| GroupKey::typed(value, ty))
                                     .collect::<Vec<_>>(),
                             )
                         });
@@ -2350,9 +2399,9 @@ impl Catalog {
             } else {
                 for (ty, other) in types.iter_mut().zip(branch_types) {
                     *ty = if q.membership {
-                        membership::union_type(*ty, other)
+                        membership::union_type(ty.clone(), other)
                     } else {
-                        ty.common(other)
+                        ty.clone().common(other)
                     };
                 }
             }
@@ -2361,6 +2410,23 @@ impl Catalog {
                 result.rows = data.rows;
             } else {
                 result.rows.extend(data.rows);
+            }
+        }
+        // Mixed enum domains must use one lexical order throughout a sort.
+        for (i, ty) in types.iter().enumerate() {
+            let mixed_labels = *ty == Type::Mixed
+                && result
+                    .rows
+                    .iter()
+                    .map(|row| row[i].ty())
+                    .fold(Type::Null, Type::common)
+                    == Type::Text;
+            if *ty == Type::Text || mixed_labels {
+                for row in &mut result.rows {
+                    if let Value::Enum(e) = &row[i] {
+                        row[i] = Value::Text(e.label().to_owned());
+                    }
+                }
             }
         }
         // Parentheses preserve branch aliases for an enclosing ORDER BY.
@@ -2717,7 +2783,7 @@ impl Catalog {
                         if let Some(i) = binding.resolve(&qualifier) {
                             out.names.push(binding.name.clone());
                             exprs.push(Expr::Slot(i));
-                            types.push(columns[i]);
+                            types.push(columns[i].clone());
                         }
                     }
                     if exprs.len() == start {
@@ -2945,7 +3011,7 @@ impl Catalog {
             && group.is_none_or(|slot| columns[slot] != Type::Double)
         {
             out.rows = if let Some(slot) = group {
-                group_identity(rows, slot, columns[slot])?
+                group_identity(rows, slot, columns[slot].clone())?
             } else {
                 rows.into_owned()
             };
@@ -3028,7 +3094,13 @@ impl Catalog {
                         continue;
                     }
                 }
-                agg.update(&mut out.rows[index][*i], value, types[*i], row, index)?;
+                agg.update(
+                    &mut out.rows[index][*i],
+                    value,
+                    types[*i].clone(),
+                    row,
+                    index,
+                )?;
             }
             Ok(())
         };

@@ -19,7 +19,9 @@ impl Expr {
     pub(super) fn literal_expression(&self) -> bool {
         match self {
             Self::Literal(_) => true,
-            Self::Cast(x, _) | Self::Abs(x) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
+            // Named ENUMs are resolved against the execution catalog, not at parse time.
+            Self::Cast(_, Type::Enum(ty), _) if !ty.is_resolved() => false,
+            Self::Cast(x, ..) | Self::Abs(x) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
                 x.literal_expression()
             }
             Self::Binary(l, _, r) | Self::NullIf(l, r) => {
@@ -241,8 +243,13 @@ impl Case {
             bind(x)?;
         }
         for arm in &mut self.arms {
-            for (_, test) in &mut arm.tests {
+            for (op, test) in &mut arm.tests {
                 bind(test)?;
+                if let Some(operand) = &self.operand
+                    && matches!(op, Token::Lt | Token::Gt | Token::LtEq | Token::GtEq)
+                {
+                    operand.ty(columns).check_ordering(&test.ty(columns))?;
+                }
             }
             bind(&mut arm.result)?;
         }
@@ -270,10 +277,10 @@ impl Case {
                     test.matches_filter(row, true)?
                 };
                 if matches {
-                    return arm.result.eval(row)?.cast(self.ty);
+                    return arm.result.eval(row)?.cast(self.ty.clone());
                 }
             }
         }
-        self.fallback.eval(row)?.cast(self.ty)
+        self.fallback.eval(row)?.cast(self.ty.clone())
     }
 }

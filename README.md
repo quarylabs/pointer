@@ -179,6 +179,14 @@ QUALIFY row_number() OVER (PARTITION BY i % 2 ORDER BY i DESC) = 1
 ORDER BY i;
 ```
 
+Named `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')` and inline ENUMs
+use case-sensitive string labels. Within one ordered label set, comparisons
+use declaration order; different sets and VARCHAR compare by label. Ordering
+against numbers or booleans requires an explicit cast, including BETWEEN. Casts
+to another ENUM look up the label again. TRY_CAST is limited to enum casts.
+DROP TYPE rejects dependencies from CREATE TABLE, even with IF EXISTS.
+No query-defined enums, temporary types or schema-qualified names.
+
 CREATE TABLE AS SELECT materializes the query with its output names and
 inferred column types, even for empty results. Use AS to name computed columns;
 duplicate names and incompatible mixed types are rejected. Untyped NULL

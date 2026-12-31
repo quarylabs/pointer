@@ -21,6 +21,7 @@ pub(super) enum Action {
         Vec<(Option<String>, Expr)>,
         Option<Arc<OnceLock<i32>>>,
         Lookups,
+        super::enums::References,
     ),
     Deallocate(String),
 }
@@ -39,8 +40,13 @@ impl Parameters {
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
+    fn instantiate(
+        &self,
+        random: super::random::Connection,
+        enum_refs: super::enums::References,
+    ) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
+            enum_refs,
             random,
             tokens: self.tokens.clone().into_iter(),
             prepared_division: self.integer_division,
@@ -112,7 +118,9 @@ impl Parser {
                 tokens: self.tokens.by_ref().take(len).collect(),
                 integer_division: None,
             };
-            if let (Command::BindError(message), _) = template.instantiate(self.random.clone())? {
+            if let (Command::BindError(message), _) =
+                template.instantiate(self.random.clone(), Default::default())?
+            {
                 self.bind_error = Some(message);
             }
             return Ok(Some(Action::Prepare(name, template)));
@@ -147,6 +155,7 @@ impl Parser {
             args,
             self.current_threads.take(),
             std::mem::take(&mut self.lookups),
+            std::mem::take(&mut self.enum_refs),
         )))
     }
 }
@@ -161,26 +170,30 @@ impl Session {
                     super::variables::DivisionMode::Integer
                 ));
                 if template.tokens.contains(&Token::Div) {
-                    template.instantiate(self.random.clone())?;
+                    template.instantiate(self.random.clone(), Default::default())?;
                 }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads, lookups) => {
+            Action::Execute(name, args, threads, lookups, refs) => {
                 let template = self
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate(self.random.clone())?;
+                // Share named type slots with the arguments. The statement checks
+                // their identities again under the catalog used for execution.
+                let (command, params) = template.instantiate(self.random.clone(), refs.clone())?;
+                let (command, params) = self.bind_deferred(command, Some(params))?;
+                let mut params = params.unwrap();
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
                 if let Some(value) = threads {
                     value.get_or_init(|| self.committed.lock().unwrap().threads.count());
                 }
-                self.resolve_variables(lookups)?;
+                self.resolve_arguments(refs, lookups)?;
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
                     if key.is_some() != params.named() {
                         return Err("expected matching parameter style".into());
@@ -204,5 +217,31 @@ impl Session {
             }
         }
         Ok(Output::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execute_rechecks_argument_types_before_writing() {
+        let mut db = Session::default();
+        db.execute(
+            "create type e as enum ('z','a'); create table t(b boolean);
+                    prepare p as insert into t select 'z'::e < 'a'::e",
+        )
+        .unwrap();
+        let mut refs = crate::enums::References::new();
+        refs.insert("e".into(), Default::default());
+        let (command, _) = db.prepared["p"]
+            .instantiate(db.random.clone(), refs.clone())
+            .unwrap();
+        db.resolve_arguments(refs, Default::default()).unwrap();
+        db.connect()
+            .execute("drop type e; create type e as enum ('a','z')")
+            .unwrap();
+        assert!(db.run(command).unwrap_err().contains("type e changed"));
+        assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
     }
 }

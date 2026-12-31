@@ -238,11 +238,13 @@ impl Session {
             .unwrap_or_else(|| *self.global_integer_division.lock().unwrap())
     }
 
-    pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
-        lookups.bind_division(|| self.division_mode());
+    pub(super) fn resolve_variables(
+        variables: &std::collections::HashMap<String, (Type, Value)>,
+        lookups: Lookups,
+    ) -> Result<()> {
         for mut lookup in lookups.variables {
             let value = match lookup.name.eval_constant()? {
-                Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
+                Value::Text(name) => match variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
                     None if lookup.required => {
                         return Err(format!("Values were not provided for parameter {name}"));
@@ -257,10 +259,28 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
-        self.resolve_variables(lookups)?;
+    pub(super) fn resolve_arguments(
+        &mut self,
+        refs: super::enums::References,
+        lookups: Lookups,
+    ) -> Result<()> {
+        if refs.is_empty() {
+            lookups.bind_division(|| self.division_mode());
+            return Self::resolve_variables(&self.variables, lookups);
+        }
+        // Type and variable binding never reads rows; keep pending appends buffered.
+        self.with_catalog(false, refs, lookups, |_, _| Ok(()))
+    }
+
+    pub(super) fn execute_action(
+        &mut self,
+        action: Action,
+        lookups: Lookups,
+        refs: super::enums::References,
+    ) -> Result<Output> {
         match action {
             Action::IntegerDivision(scope, mut value) => {
+                self.resolve_arguments(refs, lookups)?;
                 let mode = value
                     .as_mut()
                     .map(|x| DivisionMode::parse(x.eval_constant()?))
@@ -274,20 +294,24 @@ impl Session {
             }
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
-                    });
+                return self.with_catalog(
+                    matches!(stmt, Statement::Read(_)),
+                    refs,
+                    lookups,
+                    |catalog, pending| catalog.run(stmt, pending),
+                );
             }
             Action::Reset(name) => {
                 self.variables.remove(&name);
             }
             Action::Set(name, mut expr) => {
+                self.resolve_arguments(refs, lookups)?;
                 let value = expr.eval_constant()?;
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
+                let mut table =
+                    self.with_catalog(true, refs, lookups, |catalog, _| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());

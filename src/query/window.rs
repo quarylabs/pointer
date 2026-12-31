@@ -91,7 +91,7 @@ impl Parser {
 fn independent_output(expr: &Expr) -> bool {
     match expr {
         Expr::Scalar(_) => true,
-        Expr::Cast(x, _) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
+        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
         Expr::Binary(l, _, r) => independent_output(l) && independent_output(r),
         _ => expr.depends_only_on(crate::Dependency::Constant),
     }
@@ -330,9 +330,7 @@ impl Window {
         let compare = |a: usize, b: usize, count: usize| {
             keys.iter()
                 .take(count)
-                .map(|(key, values, ty)| {
-                    key.compare_as(values.at(rows, a), values.at(rows, b), *ty)
-                })
+                .map(|(key, values, ty)| key.compare_as(values.at(rows, a), values.at(rows, b), ty))
                 .find(|ord| !ord.is_eq())
                 .unwrap_or(Ordering::Equal)
         };

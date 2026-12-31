@@ -331,7 +331,7 @@ impl Scan {
                 && (self.columns.is_empty()
                     || first.iter().zip(&self.columns).any(|(cell, (_, ty))| {
                         cell.as_ref()
-                            .is_some_and(|s| Value::Text(s.clone()).cast(*ty).is_err())
+                            .is_some_and(|s| Value::Text(s.clone()).cast(ty.clone()).is_err())
                     }))
         });
         let start = if header { leading_blanks + 1 } else { 0 };
@@ -364,7 +364,7 @@ impl Scan {
                 for row in &records[start..] {
                     for (ty, cell) in types.iter_mut().zip(row) {
                         if let Some(s) = cell {
-                            *ty = ty.common(infer(s));
+                            *ty = ty.clone().common(infer(s));
                         }
                     }
                 }
@@ -397,7 +397,9 @@ impl Scan {
                     Some(s) if *ty == Type::Bool && s.trim().eq_ignore_ascii_case("false") => {
                         Value::Bool(false)
                     }
-                    Some(s) => Value::Text(s).cast(*ty).map_err(|_| "invalid CSV value")?,
+                    Some(s) => Value::Text(s)
+                        .cast(ty.clone())
+                        .map_err(|_| "invalid CSV value")?,
                 });
             }
             rows.push(row);

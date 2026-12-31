@@ -75,7 +75,7 @@ impl Position {
         let candidate = self
             .keys
             .iter()
-            .map(|key| key.column.0.eval(row)?.cast(key.column.1))
+            .map(|key| key.column.0.eval(row)?.cast(key.column.1.clone()))
             .collect::<Result<Vec<_>>>()?;
         if let Some(filter) = &self.filter
             && !filter.matches_filter(row, true)?
@@ -95,7 +95,7 @@ impl Position {
                 .keys
                 .iter()
                 .enumerate()
-                .map(|(i, key)| key.compare_as(&candidate[i], &best[i], key.column.1))
+                .map(|(i, key)| key.compare_as(&candidate[i], &best[i], &key.column.1))
                 .find(|order| !order.is_eq());
             let better = match order {
                 Some(order) => order.is_gt() == last,

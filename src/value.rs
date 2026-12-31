@@ -1,13 +1,10 @@
 use super::{Result, Token};
 use std::fmt;
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Type {
     Null,
     Mixed,
     Bool,
-    // Signed types are ordered by width for common type inference.
     TinyInt,
     SmallInt,
     Int,
@@ -15,27 +12,49 @@ pub(crate) enum Type {
     HugeInt,
     Float,
     Double,
+    Enum(super::enums::EnumType),
     Text,
     TextList,
 }
 impl Type {
-    pub fn integer(self) -> bool {
-        matches!(
-            self,
-            Self::TinyInt | Self::SmallInt | Self::Int | Self::BigInt | Self::HugeInt
-        )
+    fn integer_width(&self) -> u8 {
+        match self {
+            Self::TinyInt => 8,
+            Self::SmallInt => 16,
+            Self::Int => 32,
+            Self::BigInt => 64,
+            Self::HugeInt => 128,
+            _ => 0,
+        }
+    }
+    pub fn integer(&self) -> bool {
+        self.integer_width() != 0
+    }
+    fn numeric(&self) -> bool {
+        self.integer() || matches!(self, Self::Float | Self::Double)
+    }
+    pub(crate) fn check_ordering(&self, other: &Self) -> Result<()> {
+        if matches!((self, other), (Self::Enum(_), t) | (t, Self::Enum(_)) if t.numeric() || *t == Self::Bool)
+        {
+            return Err(
+                "ordering an enum and a number or boolean requires an explicit cast".into(),
+            );
+        }
+        Ok(())
     }
     pub fn common(self, other: Self) -> Self {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
             (a, b) if a == b => a,
-            (a, b) if a.integer() && b.integer() => a.max(b),
-            (a, b)
-                if (a.integer() || matches!(a, Self::Float | Self::Double))
-                    && (b.integer() || matches!(b, Self::Float | Self::Double)) =>
-            {
-                Self::Double
+            (Self::Enum(_), Self::Text | Self::Enum(_)) | (Self::Text, Self::Enum(_)) => Self::Text,
+            (a, b) if a.integer() && b.integer() => {
+                if a.integer_width() > b.integer_width() {
+                    a
+                } else {
+                    b
+                }
             }
+            (a, b) if a.numeric() && b.numeric() => Self::Double,
             _ => Self::Mixed,
         }
     }
@@ -65,6 +84,7 @@ pub enum Value {
     HugeInt(i128),
     Float(f32),
     Real(f64),
+    Enum(super::EnumValue),
     Text(String),
     TextList(Vec<Option<String>>),
 }
@@ -75,6 +95,7 @@ impl fmt::Display for Value {
             Self::Null => write!(f, "NULL"),
             Self::TinyInt(n) => write!(f, "{n}"),
             Self::SmallInt(n) => write!(f, "{n}"),
+            Self::Enum(e) => f.write_str(e.label()),
             Self::Int(n) => write!(f, "{n}"),
             Self::BigInt(n) => write!(f, "{n}"),
             Self::HugeInt(n) => write!(f, "{n}"),
@@ -118,6 +139,7 @@ impl Value {
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
+            Self::Enum(e) => Type::Enum(e.ty.clone()),
             Self::TextList(_) => Type::TextList,
         }
     }
@@ -176,6 +198,19 @@ impl Value {
         if self == Self::Null || self.ty() == t {
             return Ok(self);
         }
+        if let Type::Enum(ty) = t {
+            return ty.convert(self);
+        }
+        if let Self::Enum(e) = self {
+            if t == Type::Bool {
+                return match e.label().to_ascii_lowercase().as_str() {
+                    "true" | "t" | "yes" | "y" | "1" => Ok(Self::Bool(true)),
+                    "false" | "f" | "no" | "n" | "0" => Ok(Self::Bool(false)),
+                    _ => Err("invalid boolean cast".into()),
+                };
+            }
+            return Self::Text(e.label().to_owned()).cast(t);
+        }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
         }
@@ -232,6 +267,9 @@ impl Value {
             return Ok(a.cmp(&b));
         }
         match (self, other) {
+            (Self::Enum(a), Self::Enum(b)) => Ok(a.compare(b)),
+            (Self::Text(a), Self::Enum(b)) => Ok(a.as_str().cmp(b.label())),
+            (Self::Enum(a), Self::Text(b)) => Ok(a.label().cmp(b.as_str())),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
@@ -248,7 +286,21 @@ impl Value {
             return Ok(Self::Null);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = self.compare(r)?;
+            // Mixed columns can hide an ENUM from the binder.
+            if matches!(op, Gt | Lt | GtEq | LtEq)
+                && matches!((self, r), (Self::Enum(_), _) | (_, Self::Enum(_)))
+            {
+                self.ty().check_ordering(&r.ty())?;
+            }
+            let ord = match (self, r) {
+                (Self::Enum(_), n) if matches!(op, Eq | Neq) && n.ty().numeric() => {
+                    self.clone().cast(n.ty())?.compare(n)?
+                }
+                (n, Self::Enum(_)) if matches!(op, Eq | Neq) && n.ty().numeric() => {
+                    n.compare(&r.clone().cast(n.ty())?)?
+                }
+                _ => self.compare(r)?,
+            };
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),
@@ -272,7 +324,7 @@ impl Value {
                 DuckIntDiv => a.checked_div(b),
                 _ => unreachable!(),
             }
-            .and_then(|n| Self::from_integer(n, self.ty().max(r.ty())))
+            .and_then(|n| Self::from_integer(n, self.ty().common(r.ty())))
             .ok_or_else(|| "integer overflow".into());
         }
         if let (Self::Float(a), Self::Float(b)) = (self, r) {

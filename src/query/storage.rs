@@ -18,6 +18,7 @@ struct Schema {
     display_name: String,
     names: Vec<String>,
     types: Vec<Type>,
+    enum_dependencies: Vec<String>,
     defaults: Vec<(Value, Option<String>)>,
     constraints: Vec<super::constraint::Definition>,
     count: usize,
@@ -198,6 +199,7 @@ impl Catalog {
 
     fn write_snapshot(&self, file: &mut File) -> Result<(), String> {
         let mut writer = BufWriter::new(file);
+        rmp_serde::encode::write(&mut writer, &self.enums).map_err(storage_error)?;
         rmp_serde::encode::write(&mut writer, &self.tables.len()).map_err(storage_error)?;
         for (name, stored) in &self.tables {
             let Output { names, rows } = &stored.table.data;
@@ -211,6 +213,7 @@ impl Catalog {
                     .collect(),
                 names: stored.column_names.clone(),
                 types: stored.table.types.clone(),
+                enum_dependencies: stored.enum_dependencies.keys().cloned().collect(),
                 defaults: stored
                     .defaults
                     .iter()
@@ -220,7 +223,21 @@ impl Catalog {
                 count: rows.len(),
             };
             rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
-            write_rows(&mut writer, rows, schema.types.len())?;
+            let width = schema.types.len();
+            if schema.types.iter().any(|ty| matches!(ty, Type::Enum(_))) {
+                // Store dictionaries in the schema, not once per cell.
+                for page in rows.chunks(page_rows(width)) {
+                    let mut page = page.to_vec();
+                    for value in page.iter_mut().flatten() {
+                        if let Value::Enum(e) = value {
+                            *value = Value::Text(e.label().to_owned());
+                        }
+                    }
+                    write_rows(&mut writer, &page, width)?;
+                }
+            } else {
+                write_rows(&mut writer, rows, width)?;
+            }
             // Preserve compact tails without allocating or serializing repeated prefixes.
             rmp_serde::encode::write(&mut writer, &stored.batch.as_deref())
                 .map_err(storage_error)?;
@@ -310,8 +327,12 @@ impl Snapshot {
     fn open(mut self) -> Result<Session, String> {
         self.file.rewind().map_err(storage_error)?;
         let mut reader = BufReader::new(&self.file);
+        let enums = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
         let tables: usize = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
-        let mut catalog = Catalog::default();
+        let mut catalog = Catalog {
+            enums,
+            ..Default::default()
+        };
         catalog
             .threads
             .set(Some(Expr::Literal(Value::Int(self.threads))))?;
@@ -321,16 +342,25 @@ impl Snapshot {
                 display_name,
                 names,
                 types,
+                enum_dependencies,
                 defaults,
                 constraints,
                 count,
             }: Schema = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
-            let rows = read_rows(&mut reader, count, types.len())?;
+            let mut rows = read_rows(&mut reader, count, types.len())?;
+            for (i, ty) in types.iter().enumerate() {
+                if matches!(ty, Type::Enum(_)) {
+                    for row in &mut rows {
+                        row[i] = std::mem::replace(&mut row[i], Value::Null).cast(ty.clone())?;
+                    }
+                }
+            }
             let table = Table {
                 types,
                 data: Output { names, rows },
             };
             let mut stored = StoredTable::new(display_name, table, defaults);
+            stored.enum_dependencies = catalog.enum_dependencies(enum_dependencies)?;
             let batch: Option<super::compact::Batch> =
                 rmp_serde::from_read(&mut reader).map_err(storage_error)?;
             if let Some(batch) = batch {

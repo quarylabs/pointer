@@ -48,14 +48,15 @@ impl ProjectionScope<'_> {
         use super::{Item, Term};
         match expr {
             Expr::Literal(v) => Some(v.ty()),
-            Expr::Cast(_, ty) => Some(*ty),
+            Expr::Cast(_, Type::Enum(ty), _) if !ty.is_resolved() => None,
+            Expr::Cast(_, ty, _) => Some(ty.clone()),
             Expr::Neg(x) if x.literal_expression() => {
                 // Evaluation before binding still uses INT for fitting literals.
                 let ty = self.projection_type(x)?;
                 let wider = x
                     .eval(&[])
                     .ok()
-                    .and_then(|value| value.cast(ty).ok())
+                    .and_then(|value| value.cast(ty.clone()).ok())
                     .as_ref()
                     .and_then(Expr::widened_negation);
                 Some(wider.unwrap_or(ty))
@@ -72,7 +73,7 @@ impl ProjectionScope<'_> {
             }
             Expr::Binary(l, op, r) => {
                 let (left, right) = (self.inferred_type(l)?, self.inferred_type(r)?);
-                let ty = Expr::binary_type(left.resolve(), op, right.resolve());
+                let ty = Expr::binary_type(left.clone().resolve(), op, right.clone().resolve());
                 Some(if ty.integer() {
                     left.combine(right).resolve()
                 } else {
@@ -104,7 +105,7 @@ impl Fallback {
     fn fits(&mut self, expr: &Expr, scope: &ProjectionScope<'_>) -> bool {
         match expr {
             Expr::Literal(v) if self.ty.integer() && v.integer().is_some() => {
-                v.clone().cast(self.ty).is_ok()
+                v.clone().cast(self.ty.clone()).is_ok()
             }
             Expr::Column(table, name) => {
                 self.columns.push((table.clone(), name.clone()));
@@ -115,16 +116,15 @@ impl Fallback {
                     && input.inline_projection().is_some()
                     && scope
                         .projection_type(expr)
-                        .is_some_and(|ty| self.ty.common(ty) == self.ty)
+                        .is_some_and(|ty| self.ty.clone().common(ty) == self.ty)
             }),
-            Expr::Case(_) => scope
+            Expr::Case(_) | Expr::Cast(..) => scope
                 .projection_type(expr)
-                .is_some_and(|ty| self.ty.common(ty) == self.ty),
+                .is_some_and(|ty| self.ty.clone().common(ty) == self.ty),
             _ if expr.literal_expression() => {
                 let ty = scope.projection_type(expr).unwrap_or_else(|| expr.ty(&[]));
-                self.ty.common(ty) == self.ty
+                self.ty.clone().common(ty) == self.ty
             }
-            Expr::Cast(_, ty) => self.ty.common(*ty) == self.ty,
             Expr::Abs(x) | Expr::Neg(x) => self.fits(x, scope),
             Expr::Binary(l, Token::Plus | Token::Minus | Token::Mul, r) if self.ty.integer() => {
                 self.fits(l, scope) && self.fits(r, scope)
@@ -245,11 +245,14 @@ impl Input {
         // can instead adopt its width.
         let fits = |x: &Expr| {
             x.literal_expression()
-                && ty.common(scope.projection_type(x).unwrap_or_else(|| x.ty(&[]))) == ty
+                && ty
+                    .clone()
+                    .common(scope.projection_type(x).unwrap_or_else(|| x.ty(&[])))
+                    == ty
         };
         let inline = match &args[..index] {
             [Expr::Literal(v)] if ty.integer() && v.integer().is_some() => {
-                v.clone().cast(ty).is_ok()
+                v.clone().cast(ty.clone()).is_ok()
             }
             prior => prior.iter().all(fits),
         };
@@ -294,7 +297,7 @@ impl Input {
                 let Some((_, slot)) = crate::Binding::lookup(names, table, name)? else {
                     return Ok(());
                 };
-                if fallback.ty.common(types[slot]) != fallback.ty {
+                if fallback.ty.clone().common(types[slot].clone()) != fallback.ty {
                     return Ok(());
                 }
             }
@@ -334,8 +337,7 @@ impl Input {
                     .flatten()
                     .next()
                     .unwrap_or(Value::Null);
-                let ty = *ty;
-                *cell.lock().unwrap() = Some((ty, coerce(value, ty)?));
+                *cell.lock().unwrap() = Some((ty.clone(), coerce(value, ty.clone())?));
                 return Ok(());
             }
             Target::Membership(column) => column,
@@ -344,7 +346,7 @@ impl Input {
             return Err("IN query must return one column".into());
         };
         let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
-        *column.lock().unwrap() = Some((*ty, data));
+        *column.lock().unwrap() = Some((ty.clone(), data));
         Ok(())
     }
 }
@@ -424,6 +426,7 @@ impl Parser {
     }
 
     pub(crate) fn scalar_input(&mut self, depth: u8, exists: bool) -> Result<Expr> {
+        self.has_scalar = true;
         let query = self.nested_input(depth)?;
         let cell = Scalar::default();
         let target = if exists {
@@ -520,7 +523,7 @@ pub(super) fn union_type(left: Type, right: Type) -> Type {
     use Type::*;
     match (left, right) {
         (Text, t) | (t, Text) if !matches!(t, Mixed | TextList) => Text,
-        _ => input_type(left, right),
+        (a, b) => input_type(a, b),
     }
 }
 
@@ -541,6 +544,7 @@ fn comparison_with(left: Type, right: Type, common: fn(Type, Type) -> Type) -> R
     use Type::*;
     let ty = match (left, right) {
         (Null, t) | (t, Null) => t,
+        (Text, Enum(_)) | (Enum(_), Text) => Text,
         (Text, t) | (t, Text) => t,
         (a, b) => common(a, b),
     };
@@ -605,7 +609,8 @@ impl Predicate {
                 let (other, values) = column.lock().unwrap().take().ok_or("unresolved IN query")?;
                 if ty != Type::Null
                     && other != Type::Null
-                    && (ty == Type::Text) != (other == Type::Text)
+                    && matches!(ty, Type::Text | Type::Enum(_))
+                        != matches!(other, Type::Text | Type::Enum(_))
                     && !matches!(self.probe, Expr::Literal(Value::Text(_)))
                 {
                     return Err("IN subquery requires an explicit cast".into());
@@ -613,7 +618,7 @@ impl Predicate {
                 ty = comparison_type(ty, other)?;
                 let mut keys = HashSet::new();
                 for value in values {
-                    keys.insert(GroupKey::new(&coerce(value, ty)?));
+                    keys.insert(GroupKey::new(&coerce(value, ty.clone())?));
                 }
                 self.candidates = Candidates::Bound(keys);
             }
@@ -632,21 +637,30 @@ impl Predicate {
                     let next = x.ty(columns);
                     if *element != Type::Null
                         && next != Type::Null
-                        && (*element == Type::Text) != (next == Type::Text)
+                        && matches!(element, Type::Text | Type::Enum(_))
+                            != matches!(next, Type::Text | Type::Enum(_))
                     {
                         return Err("incompatible list elements".into());
                     }
-                    *element = comparison_type(*element, next)?;
+                    *element = comparison_type(element.clone(), next)?;
                 }
                 if *element == Type::Null && has_strings {
                     *element = Type::Text;
                 }
-                ty = comparison_type(ty, *element)?;
+                ty = comparison_type(ty, element.clone())?;
             }
             Candidates::Expressions(xs) => {
                 for x in xs {
                     bind(x)?;
-                    ty = comparison_with(ty, x.ty(columns), input_type)?;
+                    ty = comparison_with(ty, x.ty(columns), |a, b| match (a, b) {
+                        (Type::Enum(_), t) | (t, Type::Enum(_))
+                            if t.integer()
+                                || matches!(t, Type::Float | Type::Double | Type::Bool) =>
+                        {
+                            t
+                        }
+                        (a, b) => input_type(a, b),
+                    })?;
                 }
             }
         }
@@ -655,7 +669,7 @@ impl Predicate {
     }
 
     pub(crate) fn eval(&self, row: &[Value], filter: bool) -> Result<Value> {
-        let probe = coerce(self.probe.eval(row)?, self.ty)?;
+        let probe = coerce(self.probe.eval(row)?, self.ty.clone())?;
         let (matched, unknown) = match &self.candidates {
             Candidates::Query(_) => return Err("unbound IN query".into()),
             Candidates::Bound(keys) => (
@@ -669,9 +683,9 @@ impl Predicate {
                 for x in xs {
                     let mut value = x.eval(row)?;
                     if let Candidates::List(_, element) = &self.candidates {
-                        value = coerce(value, *element)?;
+                        value = coerce(value, element.clone())?;
                     }
-                    let value = coerce(value, self.ty)?;
+                    let value = coerce(value, self.ty.clone())?;
                     if value == Value::Null {
                         // list_contains ignores NULL elements, unlike SQL IN (...).
                         unknown |= matches!(self.candidates, Candidates::Expressions(_));
