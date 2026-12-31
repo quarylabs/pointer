@@ -682,7 +682,7 @@ impl Catalog {
             if update && input.needs_fallback() {
                 deferred.push(input);
             } else {
-                input.prepare(self, update)?;
+                input.prepare(self, self, update)?;
             }
         }
         let missing = || format!("unknown table {name}");
@@ -706,9 +706,10 @@ impl Catalog {
         }
         // Finish scanning before borrowing the target for writes, including self joins.
         let source = match &mut change {
-            Mutation::Update { sources, .. } if !sources.is_empty() => {
-                Some(self.scan_sources(std::mem::take(sources))?.into_owned())
-            }
+            Mutation::Update { sources, .. } if !sources.is_empty() => Some(
+                self.scan_sources(std::mem::take(sources), self)?
+                    .into_owned(),
+            ),
             _ => None,
         };
         let update_scope = if let Mutation::Update { alias, .. } = &change {
@@ -723,7 +724,7 @@ impl Catalog {
             }
             for mut input in deferred {
                 input.resolve_fallback(&bindings, &columns)?;
-                input.prepare(self, true)?;
+                input.prepare(self, self, true)?;
             }
             Some((bindings, columns))
         } else {
