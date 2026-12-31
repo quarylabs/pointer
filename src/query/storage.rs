@@ -223,6 +223,9 @@ impl Catalog {
             };
             rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
             write_rows(&mut writer, rows, schema.types.len())?;
+            // Preserve compact tails without allocating or serializing repeated prefixes.
+            rmp_serde::encode::write(&mut writer, &stored.batch.as_deref())
+                .map_err(storage_error)?;
         }
         writer.flush().map_err(storage_error)
     }
@@ -324,6 +327,11 @@ impl Snapshot {
                 data: Output { names, rows },
             };
             let mut stored = StoredTable::new(display_name, table, defaults);
+            let batch: Option<super::compact::Batch> =
+                rmp_serde::from_read(&mut reader).map_err(storage_error)?;
+            if let Some(batch) = batch {
+                stored.install_batch(Arc::new(batch));
+            }
             for constraint in constraints {
                 stored.add_constraint(constraint).map_err(storage_error)?;
             }
@@ -332,9 +340,12 @@ impl Snapshot {
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
         Ok(Session {
             temporary_owner: true,
+            global_integer_division: Default::default(),
+            integer_division: None,
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
+            random: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,
         })
