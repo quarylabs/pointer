@@ -698,6 +698,13 @@ impl Input<'_> {
             self.columns.truncate(left_width);
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
+            if kind == Join::Inner
+                && let [Expr::Binary(a, Token::Eq, b)] = predicates.as_mut_slice()
+                && let Some((l, r)) = integer_join_keys(a, b, &self.columns, left_width)
+            {
+                self.rows = Cow::Owned(integer_join(&self.rows, l, &right.rows, r)?);
+                return Ok(());
+            }
             return Err("cross product limit".into());
         }
         let mut rows = vec![];
@@ -759,6 +766,98 @@ impl Input<'_> {
         self.rows = Cow::Owned(rows);
         Ok(())
     }
+}
+
+fn integer_join_keys<'a>(
+    a: &'a mut Expr,
+    b: &'a mut Expr,
+    columns: &[Type],
+    left_width: usize,
+) -> Option<(&'a Expr, &'a Expr)> {
+    fn slot(expr: &mut Expr) -> Option<&mut usize> {
+        match expr {
+            Expr::Slot(i) => Some(i),
+            Expr::Binary(a, Token::Plus | Token::Minus | Token::Mul, b) => {
+                match (&mut **a, &mut **b) {
+                    (Expr::Slot(i), Expr::Literal(v)) | (Expr::Literal(v), Expr::Slot(i))
+                        if v.integer().is_some() =>
+                    {
+                        Some(i)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    if !a.ty(columns).integer() || !b.ty(columns).integer() {
+        return None;
+    }
+    let (i, j) = (slot(a)?, slot(b)?);
+    // Evaluate the original typed arithmetic against each input independently.
+    match (*i < left_width, *j < left_width) {
+        (true, false) => {
+            *j -= left_width;
+            Some((a, b))
+        }
+        (false, true) => {
+            *i -= left_width;
+            Some((b, a))
+        }
+        _ => None,
+    }
+}
+
+fn integer_join(
+    left: &[super::Row],
+    l: &Expr,
+    right: &[super::Row],
+    r: &Expr,
+) -> Result<Vec<super::Row>> {
+    let mut index = HashMap::<i128, Vec<&super::Row>>::new();
+    // Bound the number of buckets by the smaller input, even for disjoint keys.
+    if left.len() < right.len() {
+        for row in left {
+            if let Some(key) = l.eval(row)?.integer() {
+                index.entry(key).or_default();
+            }
+        }
+        for row in right {
+            if let Some(bucket) = r.eval(row)?.integer().and_then(|key| index.get_mut(&key)) {
+                bucket.push(row);
+            }
+        }
+    } else {
+        for row in right {
+            if let Some(key) = r.eval(row)?.integer() {
+                index.entry(key).or_default().push(row);
+            }
+        }
+    }
+    let matches = |row: &super::Row| -> Result<_> {
+        Ok(l.eval(row)?
+            .integer()
+            .and_then(|key| index.get(&key))
+            .map_or(&[][..], Vec::as_slice))
+    };
+    // Check duplicate fanout before allocating any joined rows.
+    let mut count = 0;
+    for row in left {
+        count += matches(row)?.len();
+        if count > MAX_PRODUCT_ROWS {
+            return Err("join result limit".into());
+        }
+    }
+    let mut rows = Vec::with_capacity(count);
+    for a in left {
+        for b in matches(a)? {
+            let mut row = Vec::with_capacity(a.len() + b.len());
+            row.extend_from_slice(a);
+            row.extend_from_slice(b);
+            rows.push(row);
+        }
+    }
+    Ok(rows)
 }
 
 mod csv;
