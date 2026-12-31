@@ -35,6 +35,23 @@ fn text_length_sums_preserve_nulls_unicode_and_duplicates() {
 }
 
 #[test]
+fn text_arguments_participate_in_random_stream_order() {
+    let results = Session::default()
+        .execute(
+            "set threads=1; select setseed(0.42);
+             select upper(if(random() > 0.7,'y','n')), random() from range(2)",
+        )
+        .unwrap();
+    assert_eq!(
+        results[2].rows,
+        [
+            vec![Text("Y".into()), Real(0.44176862017860546)],
+            vec![Text("N".into()), Real(0.329703331670152)],
+        ]
+    );
+}
+
+#[test]
 fn text_calls_distinguish_merged_and_qualified_using_keys() {
     let result = Session::default()
         .execute_one(
