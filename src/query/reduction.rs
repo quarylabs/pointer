@@ -1,6 +1,6 @@
 use super::{Aggregate, Expr, Parser, Result, Token, Type, Value};
 
-pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
+pub(super) fn integer_average(sum: i128, count: u64) -> f64 {
     let magnitude = sum.unsigned_abs();
     if magnitude <= 1 << f64::MANTISSA_DIGITS {
         return sum as f64 / count as f64;
@@ -17,7 +17,8 @@ pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
 #[derive(Clone)]
 pub(crate) enum Reduction {
     Avg {
-        counts: Vec<usize>,
+        // A streamed product can exceed usize::MAX on 32-bit targets.
+        counts: Vec<u64>,
         integer: bool,
     },
     WeightedAvg {
@@ -415,4 +416,20 @@ fn accumulate(sum: &mut Value, integer: bool, value: Value) -> Result<()> {
         sum.binary(&Token::Plus, &n)?
     };
     Ok(())
+}
+
+#[test]
+fn average_counts_past_the_32_bit_boundary() {
+    let count = u64::from(u32::MAX);
+    let mut avg = Reduction::Avg {
+        counts: vec![count],
+        integer: true,
+    };
+    let mut sum = Value::HugeInt(i128::from(count));
+    avg.update(&mut sum, Value::Int(1), &[], 0).unwrap();
+    let (Reduction::Avg { counts, .. }, Value::HugeInt(total)) = (avg, sum) else {
+        unreachable!()
+    };
+    assert_eq!(counts[0], count + 1);
+    assert_eq!(integer_average(total, counts[0]), 1.0);
 }

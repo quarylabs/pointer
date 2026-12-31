@@ -465,6 +465,14 @@ impl Distinct {
 }
 
 impl Aggregate {
+    fn bounded_state(&self) -> bool {
+        (!self.distinct || matches!(self.kind, AggregateKind::Min | AggregateKind::Max))
+            && !matches!(
+                self.kind,
+                AggregateKind::Reduce(Reduction::StringAgg { .. })
+            )
+    }
+
     // Direct column reductions can borrow values instead of evaluating and
     // cloning a scalar for each input row.
     fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
@@ -631,6 +639,20 @@ impl Aggregate {
 pub(super) struct FromItem {
     first: Source,
     joins: Vec<(Join, Source, Condition)>,
+}
+
+// Preserve chain-local name precedence and deferred comma products
+// by leaving explicit joins in multi-chain queries intact.
+fn take_lateral_tail(sources: &mut Vec<FromItem>) -> Option<Source> {
+    match sources.as_mut_slice() {
+        [chain] if matches!(chain.joins.last(), Some((Join::Cross, s, _)) if s.lateral_range()) => {
+            chain.joins.pop().map(|(_, source, _)| source)
+        }
+        [_, .., last] if last.joins.is_empty() && last.first.lateral_range() => {
+            sources.pop().map(|item| item.first)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -2622,6 +2644,20 @@ impl Catalog {
         if !matches!(join, Join::Cross | Join::Inner | Join::Left) {
             return Err("unsupported lateral join type".into());
         }
+        let (binding, kind, args) = Self::bind_lateral(left, outer, source)?;
+        let right = Input {
+            names: vec![binding],
+            columns: vec![Type::BigInt],
+            rows: Cow::Owned(vec![]),
+        };
+        left.join(outer, join, right, condition, Some((kind, args)))
+    }
+
+    fn bind_lateral(
+        left: &Input<'_>,
+        outer: usize,
+        source: Source,
+    ) -> Result<(super::Binding, RangeKind, Vec<Expr>)> {
         let binding = source.range_binding();
         let Relation::Range(kind, mut args, _) = source.relation else {
             unreachable!()
@@ -2636,12 +2672,7 @@ impl Catalog {
                 return Err("expected integer range bound".into());
             }
         }
-        let right = Input {
-            names: vec![binding],
-            columns: vec![Type::BigInt],
-            rows: Cow::Owned(vec![]),
-        };
-        left.join(outer, join, right, condition, Some((kind, args)))
+        Ok((binding, kind, args))
     }
 
     fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input<'_>> {
@@ -2721,7 +2752,17 @@ impl Catalog {
                 }
             }
         }
-        let single = sources.len() == 1 && sources[0].joins.is_empty();
+        let tail = if group.is_none()
+            && items
+                .iter()
+                .all(|item| matches!(item, Item::Aggregate(agg, _) if agg.bounded_state()))
+        {
+            take_lateral_tail(&mut sources)
+        } else {
+            None
+        };
+        let mut stream = None;
+        let single = tail.is_none() && sources.len() == 1 && sources[0].joins.is_empty();
         let Input {
             names,
             columns,
@@ -2753,7 +2794,13 @@ impl Catalog {
             };
             self.scan(catalog, source, &mut filter, destination, deferred)?
         } else {
-            let input = self.scan_sources(sources, catalog)?;
+            let mut input = self.scan_sources(sources, catalog)?;
+            if let Some(source) = tail {
+                let (binding, kind, args) = Self::bind_lateral(&input, 0, source)?;
+                input.names.push(binding.offset(input.columns.len()));
+                input.columns.push(Type::BigInt);
+                stream = Some((kind, args));
+            }
             self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
             input
         };
@@ -2990,6 +3037,8 @@ impl Catalog {
         if self.schema_only {
             return Ok(Table { types, data: out });
         }
+        // EXISTS can prune every aggregate argument, but its input (including
+        // lateral bounds and filters) must still run and produce one global row.
         let global = group.is_none() && !aggregates.is_empty();
         if let Some(keep) = &required {
             aggregates.retain(|(slot, _, _)| keep[*slot]);
@@ -3030,7 +3079,7 @@ impl Catalog {
         if global {
             out.rows.push(project(&[])?);
             // Preserve the global aggregate row even with no live arguments.
-            if aggregates.is_empty() {
+            if aggregates.is_empty() && stream.is_none() {
                 for row in rows.iter() {
                     if let Some(x) = &filter {
                         x.matches_filter(row, true)?;
@@ -3040,7 +3089,7 @@ impl Catalog {
             }
         }
         // Reject a known oversized UNION before widening its next branch.
-        if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
+        if filter.is_none() && group.is_none() && !global && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
         }
         if !windows.is_empty() {
@@ -3090,7 +3139,7 @@ impl Catalog {
             };
             return Ok(Table { types, data: out });
         }
-        if group.is_none() && aggregates.is_empty() {
+        if group.is_none() && !global {
             out.rows = rows.into_owned();
             self.threads.for_rows(&mut out.rows, |_, chunk| {
                 for row in chunk {
@@ -3118,6 +3167,7 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
+            && stream.is_none()
             && aggregates.len() == exprs.len()
             && let Some(values) = aggregates
                 .iter()
@@ -3171,9 +3221,23 @@ impl Catalog {
             }
             Ok(())
         };
-        match rows {
-            Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
-            Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
+        if let Some((kind, args)) = stream {
+            let mut row = Vec::with_capacity(columns.len());
+            for left in rows.iter() {
+                let series = range_bounds(kind, args.iter().map(|arg| arg.eval(left)))?;
+                row.clear();
+                row.extend_from_slice(left);
+                for i in 0..series.len {
+                    row.push(series.value(i));
+                    visit(&row)?;
+                    row.pop();
+                }
+            }
+        } else {
+            match rows {
+                Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
+                Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
+            }
         }
         for (i, agg, _) in aggregates {
             if let AggregateKind::Reduce(Reduction::WeightedAvg { totals, .. }) = &agg.kind {
