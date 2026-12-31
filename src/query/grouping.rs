@@ -102,6 +102,7 @@ pub(super) fn materialize_inputs(
     rows: &[Row],
     filter: Option<Expr>,
     inputs: &[(Expr, bool)],
+    retained: &[bool],
 ) -> Result<Vec<Row>> {
     let mut selected = Vec::new();
     for row in rows {
@@ -114,7 +115,10 @@ pub(super) fn materialize_inputs(
         extended
             .try_reserve_exact(row.len() + inputs.len())
             .map_err(|_| "not enough memory for grouping inputs")?;
-        extended.extend_from_slice(row);
+        // Keep slot offsets without copying unused strings or lists.
+        extended.extend(row.iter().zip(retained).map(|(value, &keep)| {
+            if keep { value.clone() } else { Value::Null }
+        }));
         for (expr, predicate) in inputs {
             extended.push(if *predicate {
                 Value::Bool(expr.matches_filter(row, true)?)

@@ -2629,13 +2629,30 @@ impl Catalog {
             }
         }
         // Pruned aggregate inputs must not consume seeded streams.
+        let shared = group.as_ref().is_some_and(|sets| sets.len() > 1);
+        let mut retained = if shared {
+            vec![false; columns.len()]
+        } else {
+            vec![]
+        };
         let mut volatile_inputs = vec![];
         let mut initialize = |expr: &mut Expr, predicate: bool| {
             expr.initialize_random();
             // Every set must consume the same value for a given input row.
-            if group.as_ref().is_some_and(|sets| sets.len() > 1) && expr.is_volatile() {
+            if !shared {
+                return;
+            }
+            if expr.is_volatile() {
                 let slot = Expr::Slot(columns.len() + volatile_inputs.len());
                 volatile_inputs.push((std::mem::replace(expr, slot), predicate));
+            } else {
+                let live = std::cell::Cell::from_mut(retained.as_mut_slice()).as_slice_of_cells();
+                expr.all_nodes(&|node| {
+                    if let Expr::Slot(i) = node {
+                        live[*i].set(true);
+                    }
+                    true
+                });
             }
         };
         for (_, agg, _) in &mut aggregates {
@@ -2774,8 +2791,15 @@ impl Catalog {
             let input = if volatile_inputs.is_empty() {
                 rows.as_ref()
             } else {
-                materialized =
-                    grouping::materialize_inputs(&rows, filter.take(), &volatile_inputs)?;
+                for &slot in sets.iter().flatten() {
+                    retained[slot] = true;
+                }
+                materialized = grouping::materialize_inputs(
+                    &rows,
+                    filter.take(),
+                    &volatile_inputs,
+                    &retained,
+                )?;
                 &materialized
             };
             out.rows = grouping::aggregate_sets(
