@@ -428,9 +428,17 @@ impl Parser {
                 }
             }
             if tokens.get(pos) != Some(&Token::RParen)
-                && !["union", "except", "intersect", "order", "limit", "offset"]
-                    .iter()
-                    .any(|k| self.at_keyword(pos, k))
+                && ![
+                    "union",
+                    "except",
+                    "intersect",
+                    "order",
+                    "limit",
+                    "offset",
+                    "fetch",
+                ]
+                .iter()
+                .any(|k| self.at_keyword(pos, k))
             {
                 return false;
             }
