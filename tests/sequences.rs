@@ -607,3 +607,18 @@ fn setval_initializes_nested_random_stream() {
     );
     scalar(&mut s, "select nextval('s')", 76);
 }
+
+#[test]
+fn volatile_variable_name_does_not_cancel_earlier_commit() {
+    let mut s = Session::default();
+    let mut peer = s.connect();
+    s.execute("create sequence s; create table t(i int); begin; insert into t values (1)")
+        .unwrap();
+    assert!(
+        s.execute("commit; select getvariable(concat('v',nextval('s')))")
+            .unwrap_err()
+            .contains("constant")
+    );
+    scalar(&mut peer, "select count(*) from t", 1);
+    scalar(&mut peer, "select nextval('s')", 1);
+}
