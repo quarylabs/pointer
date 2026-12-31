@@ -160,8 +160,10 @@ fn storage_error(error: impl std::fmt::Display) -> String {
 }
 
 impl Catalog {
-    pub(crate) fn database_name(&self) -> &'static str {
-        if self.checkpoint.is_some() {
+    pub(crate) fn database_name(&self) -> &str {
+        if let Some(name) = &self.attached_name {
+            name
+        } else if self.checkpoint.is_some() {
             "temporary"
         } else {
             "memory"
@@ -269,7 +271,7 @@ impl Session {
         if !self.temporary_owner {
             return Err("checkpoint requires the temporary database owner".into());
         }
-        let catalog = self.committed.lock().map_err(storage_error)?;
+        let catalog = self.active_catalog().lock().map_err(storage_error)?;
         // Publish only a fully written snapshot, leaving the old one intact on error.
         let mut file = tempfile::tempfile().map_err(storage_error)?;
         catalog.write_snapshot(&mut file)?;
@@ -317,6 +319,7 @@ impl Session {
             return Err("restart requires a temporary load".into());
         }
         drop(self.transaction);
+        drop(self.selected);
         let mut catalog = Arc::try_unwrap(self.committed)
             .map_err(|_| "disconnect other sessions before restart")?
             .into_inner()
@@ -380,14 +383,8 @@ impl Snapshot {
         catalog.csv = self.csv;
         Ok(Session {
             temporary_owner: true,
-            global_integer_division: Default::default(),
-            integer_division: None,
-            variables: Default::default(),
-            prepared: Default::default(),
-            default_null_order: Default::default(),
-            random: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
-            transaction: None,
+            ..Session::default()
         })
     }
 }

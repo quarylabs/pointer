@@ -1,3 +1,4 @@
+mod attachment;
 mod conditional;
 use conditional::Case;
 mod like;
@@ -38,7 +39,9 @@ pub struct Session {
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,
-    committed: Arc<Mutex<Catalog>>,
+    committed: attachment::SharedCatalog,
+    attachments: attachment::Attachments,
+    selected: Option<attachment::Selection>,
     transaction: Option<Transaction>,
 }
 
@@ -62,6 +65,7 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    attached_name: Option<String>,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
@@ -182,7 +186,7 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Expr::Concat(args)
-        } else if self.function("current_database") {
+        } else if self.function("current_database") || self.function("current_catalog") {
             self.expect(Token::RParen)?;
             Expr::Variable(self.lookups.database_slot())
         } else if self.function("getvariable") {

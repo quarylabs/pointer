@@ -3,6 +3,7 @@ use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    Catalog(super::attachment::Action),
     BindDivision(Vec<super::Token>),
     BindError(&'static str),
     Prepared(super::prepared::Action),
@@ -20,6 +21,9 @@ pub(super) enum Command {
 
 impl Parser {
     pub(super) fn command(&mut self) -> Result<Command> {
+        if let Some(action) = self.catalog_action()? {
+            return Ok(Command::Catalog(action));
+        }
         if self.keyword("checkpoint") {
             return Ok(Command::Checkpoint);
         }
@@ -107,6 +111,8 @@ impl Session {
     pub fn connect(&self) -> Self {
         Self {
             committed: self.committed.clone(),
+            attachments: self.attachments.clone(),
+            selected: None,
             global_integer_division: self.global_integer_division.clone(),
             integer_division: None,
             temporary_owner: false,
@@ -130,6 +136,13 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::Catalog(action) => {
+                if self.transaction.is_some() {
+                    self.abort();
+                    return Err("cannot attach or switch catalogs inside a transaction".into());
+                }
+                self.change_catalog(action)?;
+            }
             Command::BindDivision(tokens) => {
                 let mode = self.division_mode();
                 let mut parser = Parser {
@@ -170,7 +183,7 @@ impl Session {
                     self.abort();
                     return Err("transaction already active".into());
                 }
-                let base = self.committed.lock().unwrap().clone();
+                let base = self.active_catalog().lock().unwrap().clone();
                 self.transaction = Some(Transaction {
                     working: base.clone(),
                     base,
@@ -184,7 +197,7 @@ impl Session {
                     if let Some(batch) = tx.pending.take() {
                         batch.flush(&mut tx.working)?;
                     }
-                    tx.publish(&mut self.committed.lock().unwrap())?;
+                    tx.publish(&mut self.active_catalog().lock().unwrap())?;
                 }
             }
             Command::Sql(action, current_threads, current_null_order, lookups) => {
@@ -196,7 +209,7 @@ impl Session {
                     value.get_or_init(|| self.default_null_order);
                 }
                 if let Some(value) = current_threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                    value.get_or_init(|| self.active_catalog().lock().unwrap().threads.count());
                 }
                 return self
                     .execute_action(*action, lookups)
@@ -212,12 +225,12 @@ impl Session {
         run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
     ) -> Result<T> {
         let Some(tx) = &mut self.transaction else {
-            if read_only && Arc::strong_count(&self.committed) > 1 {
+            if read_only && Arc::strong_count(self.active_catalog()) > 1 {
                 // Keep a consistent view without locking out other connections during evaluation.
-                let mut snapshot = self.committed.lock().unwrap().clone();
+                let mut snapshot = self.active_catalog().lock().unwrap().clone();
                 return run(&mut snapshot, None);
             }
-            return run(&mut self.committed.lock().unwrap(), None);
+            return run(&mut self.active_catalog().lock().unwrap(), None);
         };
         if read_only && let Some(batch) = tx.pending.take() {
             batch.flush(&mut tx.working)?;
