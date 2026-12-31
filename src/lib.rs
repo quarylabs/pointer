@@ -43,6 +43,7 @@ pub struct Session {
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
+    temporary_sequences: sequence::Registry,
 }
 
 type CsvReader = dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync;
@@ -65,6 +66,7 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    schema_version: Arc<()>,
     sequences: sequence::Registry,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
@@ -78,7 +80,7 @@ struct Parser {
     random: random::Connection,
     // Batches parse up front, but binding failures belong to one statement.
     bind_error: Option<&'static str>,
-    sequence_calls: Vec<Arc<sequence::Call>>,
+    sequence_calls: sequence::Calls,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     cte_sequence: bool,
@@ -245,7 +247,7 @@ impl Parser {
             }
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+            self.cast_expr(x, ty)
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -275,7 +277,8 @@ impl Parser {
         let mut predicate_ended = false;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                let ty = self.ty()?;
+                left = self.cast_expr(left, ty);
             } else if min == 0 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(1, depth + 1)?));
             } else if min <= 1 && self.keyword("and") {
@@ -594,6 +597,22 @@ impl Expr {
         input_width: usize,
         columns: &[Type],
     ) -> Result<()> {
+        self.bind_inner(names, aliases, offset, input_width, columns, None)
+    }
+    fn bind_inner(
+        &mut self,
+        names: &[Binding],
+        aliases: &mut [query::SelectAlias],
+        offset: usize,
+        input_width: usize,
+        columns: &[Type],
+        sequences: Option<(&sequence::Registry, &sequence::Registry)>,
+    ) -> Result<()> {
+        if let (Self::Sequence(call, _), Some((shared, temporary))) = (&mut *self, sequences) {
+            *call = call.rebind(shared, temporary)?;
+        }
+        let mut bind =
+            |x: &mut Expr| x.bind_inner(names, aliases, offset, input_width, columns, sequences);
         if let Self::Slash(_, mode, _) = self {
             let op = match mode.get() {
                 Some((_, Value::Bool(true))) => Token::DuckIntDiv,
@@ -607,7 +626,7 @@ impl Expr {
         }
         match self {
             Self::SetSeed(_, seed) => {
-                seed.bind_scope(names, aliases, offset, input_width, columns)?;
+                bind(seed)?;
                 let ty = seed.ty(columns);
                 if !(ty.integer()
                     || matches!(ty, Type::Null | Type::Double | Type::Float)
@@ -619,23 +638,17 @@ impl Expr {
             Self::Scalar(cell) if cell.lock().unwrap().is_none() => {
                 return Err("unresolved scalar subquery".into());
             }
-            Self::In(p) => p.bind(
-                |x| x.bind_scope(names, aliases, offset, input_width, columns),
-                columns,
-            )?,
-            Self::Case(case) => case.bind(
-                |x| x.bind_scope(names, aliases, offset, input_width, columns),
-                columns,
-            )?,
+            Self::In(p) => p.bind(bind, columns)?,
+            Self::Case(case) => case.bind(bind, columns)?,
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    bind(arg)?;
                 }
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
             Self::Regex(call) => {
                 for arg in &mut call.args {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    bind(arg)?;
                 }
                 call.bind_pattern()?;
             }
@@ -664,7 +677,7 @@ impl Expr {
             }
             Self::Sequence(_, args) | Self::Concat(args) | Self::Like(_, args) => {
                 for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    bind(arg)?;
                 }
                 if let Self::Like(op, args) = self
                     && args.iter().any(|arg| {
@@ -678,7 +691,7 @@ impl Expr {
                 }
             }
             Self::Neg(x) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                bind(x)?;
                 // Only a constant minimum can change the result width at bind time.
                 if x.depends_only_on(Dependency::Constant)
                     && !x.is_volatile()
@@ -689,7 +702,7 @@ impl Expr {
                 }
             }
             Self::Cast(x, ty) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                bind(x)?;
                 // Keep explicit INT casts distinct from untyped integer literals.
                 if ty.integer()
                     && *ty != Type::Int
@@ -704,15 +717,15 @@ impl Expr {
             | Self::IsNull(x, _)
             | Self::IsTruth(x, ..)
             | Self::Abs(x)
-            | Self::Floor(x) => x.bind_scope(names, aliases, offset, input_width, columns)?,
+            | Self::Floor(x) => bind(x)?,
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_scope(names, aliases, offset, input_width, columns)?;
+                    bind(x)?;
                 }
             }
             Self::Binary(l, op, r) => {
-                l.bind_scope(names, aliases, offset, input_width, columns)?;
-                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                bind(l)?;
+                bind(r)?;
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
@@ -734,8 +747,8 @@ impl Expr {
                 }
             }
             Self::Distinct(l, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.bind_scope(names, aliases, offset, input_width, columns)?;
-                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                bind(l)?;
+                bind(r)?;
             }
             _ => {}
         }

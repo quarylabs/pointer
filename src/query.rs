@@ -1259,8 +1259,17 @@ impl Parser {
             if replace {
                 self.require("replace")?;
             }
+            let local = usize::from(self.at_keyword(0, "local"));
+            if (self.at_keyword(local, "temporary") || self.at_keyword(local, "temp"))
+                && self.at_keyword(local + 1, "sequence")
+            {
+                self.keyword("local");
+                self.tokens.next();
+                self.require("sequence")?;
+                return self.create_sequence(replace, true);
+            }
             if self.keyword("sequence") {
-                return self.create_sequence(replace);
+                return self.create_sequence(replace, false);
             }
             self.require("table")?;
             let if_missing = matches!(self.tokens.as_slice().get(1), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("not"))
@@ -2187,6 +2196,7 @@ impl Catalog {
     pub(super) fn run(
         &mut self,
         mut stmt: Statement,
+        temporary: &mut super::sequence::Registry,
         mut pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
         if let Some(slot) = &mut pending
@@ -2196,7 +2206,11 @@ impl Catalog {
                 Statement::Mutate(name, change, inputs)
                     if inputs.is_empty() && batch.accepts(&name, &change) =>
                 {
+                    let ddl = matches!(change, Mutation::DropColumn(_));
                     let output = batch.stage(self, change)?;
+                    if ddl {
+                        self.schema_version = Arc::new(());
+                    }
                     **slot = Some(batch);
                     return Ok(output);
                 }
@@ -2219,7 +2233,7 @@ impl Catalog {
             });
         }
         match stmt {
-            Statement::Sequence(ddl) => self.sequence_ddl(ddl)?,
+            Statement::Sequence(ddl) => self.sequence_ddl(temporary, ddl)?,
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, mode) => {
@@ -2268,6 +2282,7 @@ impl Catalog {
                     name,
                     Arc::new(StoredTable::new(display_name, table, defaults)),
                 );
+                self.schema_version = Arc::new(());
                 return Ok(result);
             }
             Statement::Create(display_name, mode, names, types, defaults, constraints) => {
@@ -2278,7 +2293,7 @@ impl Catalog {
                 let defaults = defaults
                     .into_iter()
                     .zip(&types)
-                    .map(|(expr, ty)| mutation::default_value(expr, *ty))
+                    .map(|(expr, ty)| mutation::default_value(expr, *ty, self.checkpoint.is_some()))
                     .collect::<Result<_>>()?;
                 let table = Table {
                     types,
@@ -2292,19 +2307,26 @@ impl Catalog {
                     stored.add_constraint(def)?;
                 }
                 self.tables.insert(name, Arc::new(stored));
+                self.schema_version = Arc::new(());
             }
             Statement::Mutate(name, change, inputs) => {
                 for input in inputs {
                     input.materialize(self, self)?;
                 }
-                return self.mutate(name, change);
+                let ddl = !matches!(change, Mutation::Update { .. } | Mutation::Delete { .. })
+                    && self.tables.contains_key(&name);
+                let result = self.mutate(name, change)?;
+                if ddl {
+                    self.schema_version = Arc::new(());
+                }
+                return Ok(result);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
                 if q.ctes.is_empty()
                     && columns.is_none()
                     && conflict.is_none()
                     && returning.is_empty()
-                    && let Some(output) = self.compact_insert(&name, &q)?
+                    && let Some(output) = self.compact_insert(&name, &q, temporary)?
                 {
                     return Ok(output);
                 }
@@ -2313,28 +2335,24 @@ impl Catalog {
                     .get(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
                 let slots = target.insert_slots(columns)?;
-                let defaults = slots
-                    .iter()
-                    .map(|&i| target.defaults[i].as_ref())
-                    .collect::<Vec<_>>();
+                let bound = self.insert_defaults(&target.defaults, temporary)?;
+                let defaults = slots.iter().map(|&i| bound[i].as_ref()).collect::<Vec<_>>();
                 let data = self
                     .scoped_query(q, self, Destination::Insert(&defaults), None)?
                     .data;
-                let table = self
-                    .tables
-                    .get_mut(&name)
-                    .ok_or_else(|| format!("unknown table {name}"))?;
                 let mutation::PreparedInsert {
                     rows,
                     updates,
                     output,
-                } = table.prepare_insert(
+                } = target.prepare_insert(
+                    &bound,
                     alias.as_deref().unwrap_or(&name),
                     slots,
                     data,
                     conflict,
                     returning,
                 )?;
+                let table = self.tables.get_mut(&name).unwrap();
                 if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
                 }

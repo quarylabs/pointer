@@ -49,7 +49,12 @@ fn shifted_column(expr: &Expr, names: &[Binding], types: &[Type]) -> Option<(usi
 }
 
 impl Catalog {
-    pub(super) fn compact_insert(&mut self, target: &str, q: &Query) -> Result<Option<Output>> {
+    pub(super) fn compact_insert(
+        &mut self,
+        target: &str,
+        q: &Query,
+        temporary: &crate::sequence::Registry,
+    ) -> Result<Option<Output>> {
         let [
             Term::Select {
                 distinct: false,
@@ -92,6 +97,8 @@ impl Catalog {
             return Ok(None);
         }
 
+        // Even a full-width INSERT binds defaults in the inserting connection.
+        self.insert_defaults(&dest.defaults, temporary)?;
         let names = source.bindings(from.first.qualifier().unwrap());
         let mut columns = Vec::new();
         let mut computed = HashMap::new();

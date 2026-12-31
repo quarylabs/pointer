@@ -15,7 +15,7 @@ pub(super) enum Command {
         Option<super::Settings>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Lookups,
-        Vec<Arc<super::sequence::Call>>,
+        super::sequence::Calls,
     ),
 }
 
@@ -65,12 +65,13 @@ impl Parser {
 pub(super) struct Transaction {
     base: Catalog,
     working: Catalog,
+    temporary_sequences: super::sequence::Registry,
     pending: Option<super::query::PendingAppend>,
     aborted: bool,
 }
 
 impl Transaction {
-    fn publish(self, committed: &mut Catalog) -> Result<()> {
+    fn publish(self, committed: &mut Catalog) -> Result<super::sequence::Registry> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
         super::sequence::publish(
@@ -104,9 +105,12 @@ impl Transaction {
                 return Err("transaction conflict: table created".into());
             }
         }
+        if !Arc::ptr_eq(&self.base.schema_version, &self.working.schema_version) {
+            next.schema_version = Arc::new(());
+        }
         next.validate_sequence_dependencies()?;
         *committed = next;
-        Ok(())
+        Ok(self.temporary_sequences)
     }
 }
 
@@ -129,6 +133,7 @@ impl Session {
             integer_division: None,
             temporary_owner: false,
             transaction: None,
+            temporary_sequences: Default::default(),
             session_order: None,
             variables: Default::default(),
             prepared: Default::default(),
@@ -192,6 +197,7 @@ impl Session {
                 let base = self.committed.lock().unwrap().clone();
                 self.transaction = Some(Transaction {
                     working: base.clone(),
+                    temporary_sequences: self.temporary_sequences.clone(),
                     base,
                     pending: None,
                     aborted: false,
@@ -203,7 +209,7 @@ impl Session {
                     if let Some(batch) = tx.pending.take() {
                         batch.flush(&mut tx.working)?;
                     }
-                    tx.publish(&mut self.committed.lock().unwrap())?;
+                    self.temporary_sequences = tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
             Command::Sql(action, settings, current_null_order, lookups, calls) => {
@@ -228,20 +234,32 @@ impl Session {
     pub(super) fn with_catalog<T>(
         &mut self,
         read_only: bool,
-        run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
+        run: impl FnOnce(
+            &mut Catalog,
+            &mut super::sequence::Registry,
+            Option<&mut Option<super::query::PendingAppend>>,
+        ) -> Result<T>,
     ) -> Result<T> {
         let Some(tx) = &mut self.transaction else {
             if read_only && Arc::strong_count(&self.committed) > 1 {
                 // Keep a consistent view without locking out other connections during evaluation.
                 let mut snapshot = self.committed.lock().unwrap().clone();
-                return run(&mut snapshot, None);
+                return run(&mut snapshot, &mut self.temporary_sequences, None);
             }
-            return run(&mut self.committed.lock().unwrap(), None);
+            return run(
+                &mut self.committed.lock().unwrap(),
+                &mut self.temporary_sequences,
+                None,
+            );
         };
         if read_only && let Some(batch) = tx.pending.take() {
             batch.flush(&mut tx.working)?;
         }
-        run(&mut tx.working, Some(&mut tx.pending))
+        run(
+            &mut tx.working,
+            &mut tx.temporary_sequences,
+            Some(&mut tx.pending),
+        )
     }
 }
 

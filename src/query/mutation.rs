@@ -205,13 +205,20 @@ impl Parser {
     }
 }
 
-pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Arc<Expr>, Option<String>)> {
+pub(super) fn default_value(
+    expr: Option<Expr>,
+    ty: Type,
+    checkpoint: bool,
+) -> Result<(Arc<Expr>, Option<String>)> {
     match expr {
         Some(mut x) => {
             // Binding can fold away casts needed to replay the default.
             let sql = x.default_sql()?;
             x.bind(&[], &[])?;
             if x.has_sequence() {
+                if checkpoint {
+                    return Err("checkpointing sequence defaults is not supported".into());
+                }
                 return Ok((Arc::new(x), Some(sql)));
             }
             let value = x.eval(&[])?;
@@ -425,6 +432,7 @@ impl StoredTable {
     }
     pub(super) fn prepare_insert(
         &self,
+        defaults: &[Arc<Expr>],
         name: &str,
         slots: Vec<usize>,
         mut data: Output,
@@ -434,15 +442,14 @@ impl StoredTable {
         if slots.len() != data.names.len() {
             return Err("wrong insert width".into());
         }
-        if !slots.iter().copied().eq(0..self.defaults.len()) {
-            let omitted = self
-                .defaults
+        if !slots.iter().copied().eq(0..defaults.len()) {
+            let omitted = defaults
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| !slots.contains(i))
                 .collect::<Vec<_>>();
             for row in &mut data.rows {
-                let values = std::mem::replace(row, vec![Value::Null; self.defaults.len()]);
+                let values = std::mem::replace(row, vec![Value::Null; defaults.len()]);
                 for &(i, default) in &omitted {
                     row[i] = default.eval(&[])?;
                 }
@@ -455,7 +462,7 @@ impl StoredTable {
         if let Some(clause) = conflict {
             if !clause.ignore_all_keys() {
                 let projection = Projection::bind(self, name, returning)?;
-                return self.upsert(name, *clause, data.rows, projection);
+                return self.upsert(defaults, name, *clause, data.rows, projection);
             }
             super::constraint::skip_conflicts(
                 &self.constraints,
@@ -802,13 +809,15 @@ impl Catalog {
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
-        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
-            // Edit validation rolls back row changes. Restore the storage layout too.
-            if batch.is_some() {
-                stored.table.data.rows.truncate(base_len);
-                stored.batch = batch;
-            }
-        })
+        Self::mutate_rows(stored, name, change, source, self.checkpoint.is_some()).inspect_err(
+            |_| {
+                // Edit validation rolls back row changes. Restore the storage layout too.
+                if batch.is_some() {
+                    stored.table.data.rows.truncate(base_len);
+                    stored.batch = batch;
+                }
+            },
+        )
     }
 
     fn mutate_rows(
@@ -816,6 +825,7 @@ impl Catalog {
         name: String,
         change: Mutation,
         source: Option<super::Input<'_>>,
+        checkpoint: bool,
     ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
@@ -938,7 +948,7 @@ impl Catalog {
                     }
                     return Err(format!("duplicate column {column}"));
                 }
-                let (default, sql) = default_value(default, ty)?;
+                let (default, sql) = default_value(default, ty, checkpoint)?;
                 let rows = &mut stored.table.data.rows;
                 if let Expr::Literal(value) = default.as_ref() {
                     let value = value.clone().cast(ty)?;
@@ -981,7 +991,7 @@ impl Catalog {
             Mutation::Default(column, expr) => {
                 let i = stored.slot(&column)?;
                 (stored.defaults[i], stored.default_sql[i]) =
-                    default_value(expr, stored.table.types[i])?;
+                    default_value(expr, stored.table.types[i], checkpoint)?;
             }
             Mutation::ChangeType(column, ty, using) => {
                 let i = stored.slot(&column)?;

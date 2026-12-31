@@ -12,10 +12,12 @@ pub(super) struct Parameters {
     pub(super) highest_position: usize,
     positional: bool,
     slots: HashMap<String, Slot>,
+    occurrences: usize,
+    casts: Vec<(Slot, Type)>,
 }
 
 pub(super) enum Action {
-    Prepare(String, Template),
+    Prepare(String, Template, super::sequence::Calls),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -28,6 +30,7 @@ pub(super) enum Action {
 pub(super) struct Template {
     tokens: Vec<Token>,
     integer_division: Option<bool>,
+    sequence_schema: Option<Arc<()>>,
 }
 
 impl Parameters {
@@ -62,6 +65,13 @@ impl Template {
 }
 
 impl Parser {
+    pub(super) fn cast_expr(&mut self, expr: Expr, ty: Type) -> Expr {
+        if let (Some(params), Expr::Parameter(slot)) = (&mut self.parameters, &expr) {
+            params.casts.push((slot.clone(), ty));
+        }
+        Expr::Cast(Box::new(expr), ty)
+    }
+
     pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
         let suffix = &key[1..];
         let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
@@ -93,6 +103,7 @@ impl Parser {
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
+        params.occurrences += 1;
         Ok(Expr::Parameter(
             params.slots.entry(name).or_default().clone(),
         ))
@@ -116,13 +127,17 @@ impl Parser {
             let template = Template {
                 tokens: self.tokens.by_ref().take(len).collect(),
                 integer_division: None,
+                sequence_schema: None,
             };
-            if let (Command::BindError(message), _) =
-                template.instantiate(None, self.random.clone())?
-            {
-                self.bind_error = Some(message);
-            }
-            return Ok(Some(Action::Prepare(name, template)));
+            let calls = match template.instantiate(None, self.random.clone())?.0 {
+                Command::Sql(.., calls) => calls,
+                Command::BindError(message) => {
+                    self.bind_error = Some(message);
+                    Default::default()
+                }
+                _ => unreachable!(),
+            };
+            return Ok(Some(Action::Prepare(name, template, calls)));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -149,7 +164,7 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
-        if !self.sequence_calls.is_empty() {
+        if !self.sequence_calls.entries.is_empty() {
             return Err("sequence calls in EXECUTE arguments are not supported".into());
         }
         Ok(Some(Action::Execute(
@@ -164,14 +179,23 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, mut template) => {
+            Action::Prepare(name, mut template, mut calls) => {
                 // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
                 template.integer_division = Some(matches!(
                     self.division_mode(),
                     super::variables::DivisionMode::Integer
                 ));
-                if template.tokens.contains(&Token::Div) {
-                    template.instantiate(None, self.random.clone())?;
+                if template.tokens.contains(&Token::Div)
+                    && let Command::Sql(.., resolved) =
+                        template.instantiate(None, self.random.clone())?.0
+                {
+                    calls = resolved;
+                }
+                if !calls.entries.is_empty() {
+                    template.sequence_schema = self
+                        .with_catalog(false, |catalog, temporary, _| {
+                            calls.prepare(catalog, temporary)
+                        })?;
                 }
                 self.prepared.insert(name, template);
             }
@@ -183,8 +207,9 @@ impl Session {
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) =
+                let (mut command, mut params) =
                     template.instantiate(settings.clone(), self.random.clone())?;
+                let schema = template.sequence_schema.clone();
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
@@ -210,6 +235,17 @@ impl Session {
                         .get(&name)
                         .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
                     slot.get_or_init(|| value.clone());
+                }
+                // Untyped or mismatched arguments require a fresh binding at EXECUTE.
+                if schema.is_some()
+                    && params.occurrences == params.casts.len()
+                    && params
+                        .casts
+                        .iter()
+                        .all(|(slot, ty)| slot.get().is_some_and(|v| v.0 == *ty))
+                    && let Command::Sql(.., calls) = &mut command
+                {
+                    calls.prepared_schema = schema;
                 }
                 return self.run(command);
             }
