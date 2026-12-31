@@ -103,3 +103,17 @@ impl Session {
         Ok(())
     }
 }
+
+pub(super) enum Prefix {
+    Either(String),
+    Catalog(String),
+}
+
+// Only installed while evaluating one statement. The target catalog supplies
+// its own tables; other catalogs are read through immutable snapshots.
+#[derive(Clone)]
+pub(super) struct Scope {
+    pub target: String,
+    pub selected: String,
+    pub others: HashMap<String, Catalog>,
+}

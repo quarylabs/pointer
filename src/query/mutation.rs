@@ -64,12 +64,7 @@ struct Projection {
 }
 
 impl Projection {
-    fn bind(
-        table: &StoredTable,
-        name: &TableName,
-        target_alias: Option<&str>,
-        items: Vec<Returning>,
-    ) -> Result<Self> {
+    fn bind(table: &StoredTable, name: &crate::Qualifier, items: Vec<Returning>) -> Result<Self> {
         let mut result = Output::default();
         let mut exprs = vec![];
         let mut bindings = None;
@@ -78,7 +73,7 @@ impl Projection {
                 Returning::Star(qualifier) => {
                     if qualifier
                         .as_deref()
-                        .is_some_and(|q| q != target_alias.unwrap_or(&name.table))
+                        .is_some_and(|q| q != name.table.as_ref())
                     {
                         return Err("unknown table in RETURNING".into());
                     }
@@ -91,7 +86,7 @@ impl Projection {
                         _ => format!("expr{}", exprs.len()),
                     }));
                     expr.bind(
-                        bindings.get_or_insert_with(|| table.target_bindings(name, target_alias)),
+                        bindings.get_or_insert_with(|| table.qualified_bindings(name.clone())),
                         &table.table.types,
                     )?;
                     exprs.push(expr);
@@ -399,8 +394,7 @@ impl StoredTable {
 
     pub(super) fn prepare_insert(
         &self,
-        name: &TableName,
-        alias: Option<&str>,
+        name: &crate::Qualifier,
         columns: Option<Vec<String>>,
         mut data: Output,
         conflict: Option<Box<ConflictClause>>,
@@ -430,8 +424,8 @@ impl StoredTable {
         Table::cast_rows(&self.table.types, &mut data.rows)?;
         if let Some(clause) = conflict {
             if !clause.ignore_all_keys() {
-                let projection = Projection::bind(self, name, alias, returning)?;
-                return self.upsert(name, alias, *clause, data.rows, projection);
+                let projection = Projection::bind(self, name, returning)?;
+                return self.upsert(name, *clause, data.rows, projection);
             }
             super::constraint::skip_conflicts(
                 &self.constraints,
@@ -443,7 +437,7 @@ impl StoredTable {
                 key.check_insert(&self.table.data.rows, &data.rows)?;
             }
         }
-        let mut projection = Projection::bind(self, name, alias, returning)?;
+        let mut projection = Projection::bind(self, name, returning)?;
         if !projection.exprs.is_empty() {
             for row in &data.rows {
                 projection.push(row)?;
@@ -461,21 +455,7 @@ impl StoredTable {
         self.qualified_bindings(crate::Qualifier::local(name))
     }
 
-    pub(super) fn target_bindings(
-        &self,
-        name: &TableName,
-        alias: Option<&str>,
-    ) -> Vec<crate::Binding> {
-        match alias {
-            Some(alias) => self.bindings(alias),
-            None => self.qualified_bindings(crate::Qualifier {
-                schema: Some(name.schema.clone()),
-                table: name.table.clone(),
-            }),
-        }
-    }
-
-    fn qualified_bindings(&self, qualifier: crate::Qualifier) -> Vec<crate::Binding> {
+    pub(super) fn qualified_bindings(&self, qualifier: crate::Qualifier) -> Vec<crate::Binding> {
         self.table
             .data
             .names
@@ -551,21 +531,26 @@ impl StoredTable {
 
     fn prepare_edit(
         &self,
+        db: &str,
         name: &TableName,
         change: Mutation,
         tail: &[crate::Row],
     ) -> Result<Edit> {
         Ok(match change {
-            Mutation::Delete(filter, _) => {
-                Edit::Delete(self.matching_rows(&self.target_bindings(name, None), filter, tail)?)
-            }
+            Mutation::Delete(filter, _) => Edit::Delete(self.matching_rows(
+                &self.qualified_bindings(name.qualifier(db)),
+                filter,
+                tail,
+            )?),
             Mutation::Update {
                 assignments,
                 alias,
                 filter,
                 ..
             } => {
-                let bindings = self.target_bindings(name, alias.as_deref());
+                let bindings = self.qualified_bindings(
+                    alias.map_or_else(|| name.qualifier(db), crate::Qualifier::local),
+                );
                 let mut updates = vec![];
                 for (col, mut expr) in assignments {
                     let slot = self.slot(&col)?;
@@ -680,8 +665,9 @@ impl PendingAppend {
 
     pub(super) fn stage(&mut self, catalog: &Catalog, change: Mutation) -> Result<Output> {
         let table = &catalog.tables[&self.name];
-        let edit = table.prepare_edit(&self.name, change, &self.rows)?;
-        let mut projection = Projection::bind(table, &self.name, None, vec![])?;
+        let edit = table.prepare_edit(catalog.database_name(), &self.name, change, &self.rows)?;
+        let mut projection =
+            Projection::bind(table, &self.name.qualifier(catalog.database_name()), vec![])?;
         match &edit {
             Edit::Delete(indices) | Edit::Update { indices, .. } => {
                 projection.set_count(indices.len())?
@@ -713,6 +699,7 @@ impl Catalog {
         }
         if let Mutation::RenameTable(display_name) = change {
             let new = TableName {
+                catalog: None,
                 schema: name.schema.clone(),
                 table: display_name.to_ascii_lowercase().into(),
             };
@@ -726,6 +713,31 @@ impl Catalog {
             self.tables.insert(new, table);
             return Ok(Output::default());
         }
+        let target = match &change {
+            Mutation::Update {
+                alias: Some(alias), ..
+            } => crate::Qualifier::local(alias.as_str()),
+            _ => name.qualifier(self.database_name()),
+        };
+        if let Mutation::Update { sources, .. } = &change
+            && !sources.is_empty()
+        {
+            let mut names = std::collections::HashSet::from([target.clone()]);
+            for item in sources {
+                for source in
+                    std::iter::once(&item.first).chain(item.joins.iter().map(|(_, s, _)| s))
+                {
+                    if let Some(q) = source.binding(self)
+                        && !names.insert(q)
+                    {
+                        return Err(format!(
+                            "duplicate table alias {}",
+                            source.qualifier().unwrap()
+                        ));
+                    }
+                }
+            }
+        }
         // Finish scanning before borrowing the target for writes, including self joins.
         let source = match &mut change {
             Mutation::Update { sources, .. } if !sources.is_empty() => {
@@ -737,7 +749,7 @@ impl Catalog {
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
-        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
+        Self::mutate_rows(stored, target, change, source).inspect_err(|_| {
             // Edit validation rolls back row changes. Restore the storage layout too.
             if batch.is_some() {
                 stored.table.data.rows.truncate(base_len);
@@ -748,16 +760,16 @@ impl Catalog {
 
     fn mutate_rows(
         stored: &mut StoredTable,
-        name: TableName,
+        target: crate::Qualifier,
         change: Mutation,
         source: Option<super::Input<'_>>,
     ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
-                let mut projection = Projection::bind(stored, &name, None, returning)?;
+                let mut projection = Projection::bind(stored, &target, returning)?;
                 let indices =
-                    stored.matching_rows(&stored.target_bindings(&name, None), filter, &[])?;
+                    stored.matching_rows(&stored.qualified_bindings(target), filter, &[])?;
                 projection.set_count(indices.len())?;
                 if !projection.exprs.is_empty() {
                     for &i in &indices {
@@ -769,13 +781,12 @@ impl Catalog {
             }
             Mutation::Update {
                 assignments,
-                alias,
                 mut filter,
                 returning,
                 ..
             } => {
-                let mut projection = Projection::bind(stored, &name, alias.as_deref(), returning)?;
-                let mut bindings = stored.target_bindings(&name, alias.as_deref());
+                let mut projection = Projection::bind(stored, &target, returning)?;
+                let mut bindings = stored.qualified_bindings(target);
                 let mut columns = stored.table.types.clone();
                 if let Some(input) = &source {
                     let width = bindings.len();
@@ -911,7 +922,7 @@ impl Catalog {
                 }
                 stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
-                expr.bind(&stored.target_bindings(&name, None), &stored.table.types)?;
+                expr.bind(&stored.qualified_bindings(target), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;
                 let mut values = Vec::new();
                 values

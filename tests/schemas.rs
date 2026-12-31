@@ -63,7 +63,7 @@ fn creation_checks_schema_in_the_selected_catalog() {
         "create schema pg_catalog",
         "create schema information_schema",
         "create schema missing.other",
-        "from side.s.t",
+        "from side.s.t.child",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }

@@ -232,14 +232,17 @@ connections. `USE name` selects it for unqualified statements and
 `current_database()` (alias `current_catalog()`) on this connection only. New connections start in the
 original catalog (`memory`, or `temporary` after a temporary load).
 ATTACH and USE are supported outside transactions only. File attachments,
-options, catalog-qualified table names and DETACH are unsupported. Database size
+options and DETACH are unsupported. Database size
 reports only the active catalog. Restart retains only the original temporary
 database.
 
 `CREATE SCHEMA [IF NOT EXISTS] [catalog.]name` defaults to the active catalog.
 Naming another catalog does not change the selection. A transaction can write
-to only one catalog; it snapshots a non-active target at first write.
+to only one catalog; it snapshots each non-active catalog at first access.
 Use `schema.table` for table creation, reads, writes, ALTER, DROP and DESCRIBE.
+Use `catalog.table` for another database’s main schema or `catalog.schema.table`
+for an explicit path. If a schema and database share a name, the three-part
+form is required. Qualifying a target does not switch unqualified sources.
 Unqualified names and SHOW TABLES use `main`. Nested schemas, schema switching,
 search paths and DROP SCHEMA are unsupported.
 

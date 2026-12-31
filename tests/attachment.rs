@@ -4,6 +4,27 @@ use pointer::{
 };
 
 #[test]
+fn attached_writes_complete_names_from_both_catalogs() {
+    let mut db = Session::default();
+    db.execute(
+        "attach ':memory:' as d;
+         create table zzzselected(yyyselected int);
+         create table d.zzzattached(yyyattached int);
+         create table d.matches as select suggestion from sql_auto_complete('from zzz')
+             where suggestion_type='table' and suggestion_score=0;
+         insert into d.matches select suggestion from sql_auto_complete('select yyy')
+             where suggestion_type='column' and suggestion_score=0",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from d.matches order by suggestion")
+            .unwrap()
+            .rows,
+        ["yyyattached", "yyyselected", "zzzattached", "zzzselected"].map(|s| [Text(s.into())])
+    );
+}
+
+#[test]
 fn use_switches_real_tables_and_statement_identity() {
     let mut db = Session::default();
     let results = db
@@ -109,4 +130,183 @@ fn restart_keeps_only_the_temporary_root() {
     assert_eq!(db.execute_one("FROM t").unwrap().rows, [[Int(1)]]);
     db.execute("USE temporary; CHECKPOINT").unwrap();
     db.restart().unwrap();
+}
+
+#[test]
+fn qualified_targets_keep_sources_and_selection_local() {
+    let mut db = Session::default();
+    db.execute(
+        r#"attach ':memory:' as "Side.Db";
+        create schema "Side.Db"."s.x";
+        create table t as select 7 as "Id";
+        create table "Side.Db".t as select * from t;
+        insert into "SIDE.DB".main.t select id+1 from t;
+        create table "Side.Db"."s.x".t as select * from "side.db".t;
+        update "side.db"."s.x".t set id=memory.t.id+3 from t where "side.db"."s.x".t.id=8;
+        delete from "Side.Db".t where "Side.Db".t.id=8;
+        alter table "Side.Db"."s.x".t rename to u"#,
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one(r#"describe "side.db"."s.x".u"#)
+            .unwrap()
+            .rows[0][0],
+        Text("Id".into())
+    );
+    assert_eq!(
+        db.execute_one(r#"select * from "side.db"."s.x".u order by id desc limit 1"#)
+            .unwrap()
+            .rows,
+        [[Int(10)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            r#"select current_database(), memory.t.id, "side.db".t.id from t, "side.db".t"#
+        )
+        .unwrap()
+        .rows,
+        [[Text("memory".into()), Int(7), Int(7)]]
+    );
+    db.execute(
+        r#"drop table "side.db".t; use "SIDE.DB";
+        insert into memory.main.t select id from "s.x".u where id=10"#,
+    )
+    .unwrap();
+    assert!(db.execute_one("from t").is_err());
+    assert_eq!(
+        db.execute_one("select current_catalog(), id from memory.t order by id desc limit 1")
+            .unwrap()
+            .rows,
+        [[Text("SIDE.DB".into()), Int(10)]]
+    );
+}
+
+#[test]
+fn ambiguous_prefixes_require_three_parts() {
+    let mut db = Session::default();
+    db.execute(
+        "attach ':memory:' as d; create table d.t as select 1 as i;
+        create schema d; create table memory.d.t as select 2 as i",
+    )
+    .unwrap();
+    for sql in [
+        "from d.t",
+        "create table d.u(i int)",
+        "drop table d.t",
+        "insert into D.t values (3)",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .contains("Ambiguous reference"),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("select d.main.t.i, memory.d.t.i from d.main.t, memory.d.t")
+            .unwrap()
+            .rows,
+        [[Int(1), Int(2)]]
+    );
+    for sql in [
+        "from missing.d.t",
+        "from d.d.t",
+        "select d.main.t.i from d.main.t a",
+        "select t.i from d.main.t, memory.d.t",
+        "update d.main.t set i=4 from d.main.t",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn attached_snapshots_are_lazy_repeatable_and_share_one_writer() {
+    let mut db = Session::default();
+    db.execute(
+        "attach ':memory:' as d; attach ':memory:' as e;
+        create table d.t(i int); create table e.t(i int); begin",
+    )
+    .unwrap();
+    let mut peer = db.connect();
+    peer.execute_one("insert into d.t values (1)").unwrap();
+    assert_eq!(db.execute_one("from d.t").unwrap().rows, [[Int(1)]]);
+    peer.execute("insert into d.t values (2); insert into e.t values (3)")
+        .unwrap();
+    db.execute(
+        "insert into d.main.t select * from e.t; create schema d.s; create table d.s.u as from d.t",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from d.s.u order by i").unwrap().rows,
+        [[Int(1)], [Int(3)]]
+    );
+    assert!(peer.execute_one("from d.s.u").is_err());
+    db.execute_one("commit").unwrap();
+    assert_eq!(
+        peer.execute_one("from d.t order by i").unwrap().rows,
+        [[Int(1)], [Int(2)], [Int(3)]]
+    );
+    db.execute("begin; delete from d.t").unwrap();
+    assert!(
+        db.execute_one("insert into e.t values (4)")
+            .unwrap_err()
+            .contains("single attached database")
+    );
+    db.execute("commit; begin; create table t(i int)").unwrap();
+    assert!(db.execute_one("drop table d.t").is_err());
+    db.execute_one("rollback").unwrap();
+    assert!(db.execute_one("from t").is_err());
+    assert_eq!(
+        db.execute_one("from d.t order by i").unwrap().rows,
+        [[Int(1)], [Int(2)], [Int(3)]]
+    );
+}
+
+#[test]
+fn qualified_reads_include_pending_rows_and_rebind_on_execute() {
+    let mut db = Session::default();
+    db.execute(
+        "attach ':memory:' as d; create table d.t(i int);
+        prepare p as select d.main.t.i from d.t;
+        use d; begin; insert into t values (5); update d.t set i=d.t.i+1;
+        set variable n=(select i from d.t)",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(6)]]);
+    assert_eq!(
+        db.execute_one("select getvariable('n')").unwrap().rows,
+        [[Int(6)]]
+    );
+    db.execute("rollback; use memory").unwrap();
+    assert!(db.execute_one("execute p").unwrap().rows.is_empty());
+}
+
+#[test]
+fn qualified_returning_and_conflicting_commit() {
+    let mut db = Session::default();
+    db.execute("attach ':memory:' as d; create table d.t(i int)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("insert into d.t values (42) returning d.t.i")
+            .unwrap()
+            .rows,
+        [[Int(42)]]
+    );
+    db.execute("begin; create table d.u(i int)").unwrap();
+    assert_eq!(
+        db.execute_one("update d.t set i=i+1 returning d.main.t.i")
+            .unwrap()
+            .rows,
+        [[Int(43)]]
+    );
+    let mut peer = db.connect();
+    peer.execute_one("update d.t set i=0").unwrap();
+    assert!(db.execute_one("commit").is_err());
+    assert!(peer.execute_one("from d.u").is_err());
+    assert_eq!(
+        peer.execute_one("delete from d.t returning d.t.i")
+            .unwrap()
+            .rows,
+        [[Int(0)]]
+    );
 }

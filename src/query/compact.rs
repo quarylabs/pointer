@@ -73,7 +73,7 @@ impl Catalog {
         let Relation::Table(name) = &from.first.relation else {
             return Ok(None);
         };
-        let (Some(source), Some(dest)) = (self.tables.get(name), self.tables.get(target)) else {
+        let (Some(source), Some(dest)) = (self.lookup_table(name), self.tables.get(target)) else {
             return Ok(None);
         };
         let rows = &source.table.data.rows;
@@ -96,7 +96,7 @@ impl Catalog {
             return Ok(None);
         }
 
-        let names = source.target_bindings(name, from.first.alias.as_deref());
+        let names = source.qualified_bindings(from.first.binding(self).unwrap());
         let mut columns = Vec::new();
         let mut computed = HashMap::new();
         let mut vectors = Vec::new();
@@ -255,6 +255,7 @@ fn rejected_writes_preserve_compact_storage() {
         assert!(db.execute_one(sql).is_err());
         assert!(
             db.committed.lock().unwrap().tables[&super::TableName {
+                catalog: None,
                 schema: "main".into(),
                 table: "t".into()
             }]

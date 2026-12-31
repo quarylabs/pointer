@@ -156,7 +156,11 @@ impl Catalog {
                 }
                 Expected::Names(kind) => kind,
             };
-            for table in self.tables.values() {
+            let others = self.scope.iter().flat_map(|scope| scope.others.values());
+            for table in std::iter::once(self)
+                .chain(others)
+                .flat_map(|db| db.tables.values())
+            {
                 if kind == "table" {
                     entries.push(Candidate {
                         name: &table.display_name,

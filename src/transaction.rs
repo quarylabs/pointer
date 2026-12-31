@@ -1,7 +1,8 @@
+use super::attachment::{Prefix, Scope};
 use super::variables::{Action, Lookups};
 use super::{Catalog, Output, Parser, Result, Session};
 use super::{attachment::SharedCatalog, query::Statement};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 pub(super) enum Command {
     Catalog(super::attachment::Action),
@@ -17,6 +18,7 @@ pub(super) enum Command {
         Option<Arc<std::sync::OnceLock<i32>>>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Lookups,
+        Vec<Prefix>,
     ),
 }
 
@@ -61,20 +63,17 @@ impl Parser {
             self.current_threads.take(),
             self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
+            std::mem::take(&mut self.prefixes),
         ))
     }
 }
 
 pub(super) struct Transaction {
     active: Snapshot,
-    writer: Option<Writer>,
+    others: HashMap<String, (SharedCatalog, Snapshot)>,
+    writer: Option<String>,
     pending: Option<super::query::PendingAppend>,
     aborted: bool,
-}
-
-enum Writer {
-    Active,
-    Other(SharedCatalog, Box<Snapshot>),
 }
 
 struct Snapshot {
@@ -179,7 +178,7 @@ impl Session {
                     ..Default::default()
                 };
                 let command = parser.sql_command().inspect_err(|_| self.abort())?;
-                if let Command::Sql(_, _, _, lookups) = &command {
+                if let Command::Sql(_, _, _, lookups, _) = &command {
                     // A concurrent SET GLOBAL cannot split / and current_setting.
                     lookups.bind_division(|| mode);
                 }
@@ -209,6 +208,7 @@ impl Session {
                 }
                 self.transaction = Some(Transaction {
                     active: Snapshot::new(self.active_catalog()),
+                    others: HashMap::new(),
                     writer: None,
                     pending: None,
                     aborted: false,
@@ -220,18 +220,16 @@ impl Session {
                     if let Some(batch) = tx.pending.take() {
                         batch.flush(&mut tx.active.working)?;
                     }
-                    match tx.writer {
-                        Some(Writer::Other(target, snapshot)) => {
-                            snapshot.publish(&mut target.lock().unwrap())?
-                        }
-                        Some(Writer::Active) => tx
-                            .active
-                            .publish(&mut self.active_catalog().lock().unwrap())?,
-                        None => {}
+                    if let Some(writer) = tx.writer {
+                        let (target, snapshot) = tx
+                            .others
+                            .remove(&writer)
+                            .unwrap_or_else(|| (self.active_catalog().clone(), tx.active));
+                        snapshot.publish(&mut target.lock().unwrap())?;
                     }
                 }
             }
-            Command::Sql(action, current_threads, current_null_order, lookups) => {
+            Command::Sql(action, current_threads, current_null_order, lookups, prefixes) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
                 }
@@ -243,79 +241,153 @@ impl Session {
                     value.get_or_init(|| self.active_catalog().lock().unwrap().threads.count());
                 }
                 return self
-                    .execute_action(*action, lookups)
+                    .execute_action(*action, lookups, prefixes)
                     .inspect_err(|_| self.abort());
             }
         }
         Ok(Output::default())
     }
 
-    pub(super) fn run_statement(&mut self, stmt: Statement) -> Result<Output> {
+    pub(super) fn run_statement(
+        &mut self,
+        mut stmt: Statement,
+        prefixes: Vec<Prefix>,
+    ) -> Result<Output> {
         let read = matches!(stmt, Statement::Read(_));
-        if !read && !matches!(stmt, Statement::Threads(_)) {
-            let active = self.active_catalog();
-            let target = match &stmt {
-                Statement::CreateSchema(Some(db), name, _) => {
-                    if db.eq_ignore_ascii_case("system") {
-                        return Err("Binder Error: Cannot create schema in system catalog".into());
-                    }
-                    if db.eq_ignore_ascii_case("temp") {
-                        return Err(format!(
-                            r#"Invalid Input Error: Cannot create non-temporary entry "{name}" in temporary catalog"#
-                        ));
-                    }
-                    self.lookup_catalog(db).ok_or_else(|| {
-                        format!(r#"Catalog Error: "{db}" is not a catalog or schema"#)
-                    })?
+        let schema_db = match &stmt {
+            Statement::CreateSchema(Some(db), name, _) => {
+                if db.eq_ignore_ascii_case("system") {
+                    return Err("Binder Error: Cannot create schema in system catalog".into());
                 }
-                _ => active.clone(),
+                if db.eq_ignore_ascii_case("temp") {
+                    return Err(format!(
+                        r#"Invalid Input Error: Cannot create non-temporary entry "{name}" in temporary catalog"#
+                    ));
+                }
+                Some(db.clone())
+            }
+            _ => None,
+        };
+        let write = !read && !matches!(stmt, Statement::Threads(_));
+        let scope = self.resolve_catalogs(prefixes, stmt.target(), schema_db, write)?;
+        self.with_catalog(read, scope, |catalog, pending| catalog.run(stmt, pending))
+    }
+
+    pub(super) fn resolve_catalogs(
+        &mut self,
+        prefixes: Vec<Prefix>,
+        target: Option<&mut super::query::TableName>,
+        schema_db: Option<String>,
+        write: bool,
+    ) -> Result<Option<(SharedCatalog, Scope)>> {
+        if prefixes.is_empty() && schema_db.is_none() && (!write || self.transaction.is_none()) {
+            return Ok(None);
+        }
+        let selected = self.current_database().to_ascii_lowercase();
+        let mut catalogs = HashMap::from([(selected.clone(), self.active_catalog().clone())]);
+        for prefix in prefixes
+            .into_iter()
+            .chain(schema_db.clone().map(Prefix::Catalog))
+        {
+            let required = matches!(prefix, Prefix::Catalog(_));
+            let (Prefix::Either(db) | Prefix::Catalog(db)) = prefix;
+            let Some(catalog) = self.lookup_catalog(&db) else {
+                if required {
+                    return Err(format!(
+                        r#"Catalog Error: "{db}" is not a catalog or schema"#
+                    ));
+                }
+                continue;
             };
-            let local = Arc::ptr_eq(active, &target);
-            if let Some(tx) = &mut self.transaction {
-                // Reads stay on the selected snapshot even when another catalog owns the writes.
-                let writer = tx.writer.get_or_insert_with(|| {
-                    if local {
-                        Writer::Active
-                    } else {
-                        Writer::Other(target.clone(), Box::new(Snapshot::new(&target)))
-                    }
-                });
-                match writer {
-                    Writer::Active if local => {}
-                    Writer::Other(db, snapshot) if Arc::ptr_eq(db, &target) => {
-                        return snapshot.working.run(stmt, None);
-                    }
-                    _ => {
-                        return Err(
-                            "a single transaction can only write to a single attached database"
-                                .into(),
-                        );
-                    }
-                }
-            } else if !local {
-                return target.lock().unwrap().run(stmt, None);
+            if !required
+                && self.transaction.as_ref().map_or_else(
+                    || self.active_catalog().lock().unwrap().has_schema(&db),
+                    |tx| tx.active.working.has_schema(&db),
+                )
+            {
+                return Err(format!(
+                    r#"Binder Error: Ambiguous reference to catalog or schema "{db}""#
+                ));
+            }
+            catalogs.insert(db.to_ascii_lowercase(), catalog);
+        }
+        let mut dest = schema_db.map_or_else(|| selected.clone(), |db| db.to_ascii_lowercase());
+        if let Some(name) = target {
+            let (db, key) = name.resolve(|prefix| catalogs.contains_key(prefix));
+            if let Some(db) = db {
+                dest = db.to_owned();
+                *name = key.into_owned();
             }
         }
-        self.with_catalog(read, |catalog, pending| catalog.run(stmt, pending))
+        if let Some(tx) = &mut self.transaction {
+            if write && tx.writer.get_or_insert_with(|| dest.clone()) != &dest {
+                return Err(
+                    "a single transaction can only write to a single attached database".into(),
+                );
+            }
+            for (db, catalog) in &catalogs {
+                if db != &selected {
+                    tx.others
+                        .entry(db.clone())
+                        .or_insert_with(|| (catalog.clone(), Snapshot::new(catalog)));
+                }
+            }
+        }
+        let target = catalogs.remove(&dest).unwrap();
+        let mut others = HashMap::new();
+        // Never hold a catalog lock while acquiring another.
+        for (db, catalog) in catalogs {
+            let snapshot = match &self.transaction {
+                Some(tx) if db == selected => tx.active.working.clone(),
+                Some(tx) => tx.others[&db].1.working.clone(),
+                None => catalog.lock().unwrap().clone(),
+            };
+            others.insert(db, snapshot);
+        }
+        Ok(Some((
+            target,
+            Scope {
+                target: dest,
+                selected,
+                others,
+            },
+        )))
     }
 
     pub(super) fn with_catalog<T>(
         &mut self,
         read_only: bool,
+        scope: Option<(SharedCatalog, Scope)>,
         run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
     ) -> Result<T> {
-        let Some(tx) = &mut self.transaction else {
-            if read_only && Arc::strong_count(self.active_catalog()) > 1 {
-                // Keep a consistent view without locking out other connections during evaluation.
-                let mut snapshot = self.active_catalog().lock().unwrap().clone();
-                return run(&mut snapshot, None);
-            }
-            return run(&mut self.active_catalog().lock().unwrap(), None);
+        let (target, scope) = match scope {
+            Some((target, scope)) => (target, Some(Box::new(scope))),
+            None => (self.active_catalog().clone(), None),
         };
+        let other = scope
+            .as_ref()
+            .filter(|s| s.target != s.selected)
+            .map(|s| s.target.clone());
+        let evaluate = |catalog: &mut Catalog, pending| {
+            catalog.scope = scope;
+            let result = run(catalog, pending);
+            catalog.scope = None;
+            result
+        };
+        let Some(tx) = &mut self.transaction else {
+            if read_only && Arc::strong_count(&target) > 2 {
+                let mut snapshot = target.lock().unwrap().clone();
+                return evaluate(&mut snapshot, None);
+            }
+            return evaluate(&mut target.lock().unwrap(), None);
+        };
+        if let Some(db) = other {
+            return evaluate(&mut tx.others.get_mut(&db).unwrap().1.working, None);
+        }
         if read_only && let Some(batch) = tx.pending.take() {
             batch.flush(&mut tx.active.working)?;
         }
-        run(&mut tx.active.working, Some(&mut tx.pending))
+        evaluate(&mut tx.active.working, Some(&mut tx.pending))
     }
 }
 
