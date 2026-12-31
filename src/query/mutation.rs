@@ -205,12 +205,12 @@ pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Opti
     match expr {
         Some(mut x) => {
             // Binding can fold away casts needed to replay the default.
-            let sql = x.default_sql();
+            let sql = x.default_sql()?;
             x.bind(&[], &[])?;
             let value = x.eval(&[])?;
             // Validate now, but preserve the constant if the column later changes type.
             value.clone().cast(ty)?;
-            Ok((value, Some(sql?)))
+            Ok((value, Some(sql)))
         }
         None => Ok((Value::Null, None)),
     }
@@ -711,9 +711,10 @@ impl Catalog {
         }
         // Finish scanning before borrowing the target for writes, including self joins.
         let source = match &mut change {
-            Mutation::Update { sources, .. } if !sources.is_empty() => {
-                Some(self.scan_sources(std::mem::take(sources))?.into_owned())
-            }
+            Mutation::Update { sources, .. } if !sources.is_empty() => Some(
+                self.scan_sources(std::mem::take(sources), self)?
+                    .into_owned(),
+            ),
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
