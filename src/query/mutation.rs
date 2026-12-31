@@ -171,7 +171,7 @@ impl Parser {
             }
             return Ok(Mutation::Add {
                 column: self.declared_name()?,
-                ty: self.ty()?,
+                ty: self.column_type()?,
                 default: self.column_default()?,
                 if_missing,
             });
@@ -194,7 +194,7 @@ impl Parser {
             self.require("data")?;
         }
         self.require("type")?;
-        let ty = self.ty()?;
+        let ty = self.column_type()?;
         let using = self.keyword("using").then(|| self.expr(0, 0)).transpose()?;
         Ok(Mutation::ChangeType(column, ty, using))
     }

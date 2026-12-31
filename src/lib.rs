@@ -1,3 +1,4 @@
+mod collation;
 mod conditional;
 use conditional::Case;
 mod like;
@@ -8,6 +9,7 @@ mod regexp;
 mod threads;
 mod transaction;
 mod value;
+use collation::Collation;
 mod variables;
 use query::{StoredTable, membership};
 use sqlparser::{
@@ -246,6 +248,9 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if self.keyword("collate") {
+                let (c, name) = self.named_collation()?;
+                left = Expr::Collate(Box::new(left), c, name);
             } else if min <= 1 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(2, depth + 1)?));
             } else if min <= 2 && self.keyword("and") {
@@ -376,13 +381,15 @@ enum Expr {
     SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
-    NullIf(Box<Expr>, Box<Expr>),
+    NullIf(Box<Expr>, Box<Expr>, Collation),
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
+    ComparisonKey(Box<Expr>, Collation),
+    Collate(Box<Expr>, Collation, String),
     IsNull(Box<Expr>, bool),
 
     Literal(Value),
@@ -436,13 +443,21 @@ impl InferredType {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Dependency {
+#[derive(Clone, Copy)]
+enum Dependency<'a> {
     Constant,
-    Group(Option<usize>),
+    Group(Option<&'a Expr>),
 }
 
 impl Expr {
+    fn matches_group_key(&self, key: &Expr) -> bool {
+        match (self, key) {
+            (Self::Slot(i), Self::Slot(j)) => i == j,
+            (Self::Collate(x, _, a), Self::Collate(y, _, b)) => a == b && x.matches_group_key(y),
+            _ => false,
+        }
+    }
+
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
             Value::TinyInt(i8::MIN) => Some(Type::SmallInt),
@@ -453,14 +468,19 @@ impl Expr {
         }
     }
 
-    fn depends_only_on(&self, slot: Dependency) -> bool {
-        self.all_nodes(&|node| match node {
-            Self::Slot(i) => slot == Dependency::Group(Some(*i)),
+    fn depends_only_on(&self, key: Dependency<'_>) -> bool {
+        if let Dependency::Group(Some(k)) = key
+            && self.matches_group_key(k)
+        {
+            return true;
+        }
+        match self {
+            Self::Slot(_) => false,
             // Scalars are independent of the group key but not foldable constants.
-            Self::Scalar(_) => matches!(slot, Dependency::Group(_)),
+            Self::Scalar(_) => matches!(key, Dependency::Group(_)),
             Self::Column(..) => false,
-            _ => true,
-        })
+            _ => self.all_children(&|x| x.depends_only_on(key)),
+        }
     }
 
     fn references_alias(&self, alias: &str) -> bool {
@@ -476,30 +496,33 @@ impl Expr {
     }
 
     fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
-        if !check(self) {
-            return false;
-        }
+        check(self) && self.all_children(&|x| x.all_nodes(check))
+    }
+
+    fn all_children(&self, check: &impl Fn(&Expr) -> bool) -> bool {
         match self {
-            Self::Case(case) => case.all_nodes(check),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
-            Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
-            Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
+            Self::Case(case) => case.all_children(check),
+            Self::Coalesce(args, _) => args.iter().all(check),
+            Self::Concat(args) | Self::Like(_, args) => args.iter().all(check),
+            Self::Regex(call) => call.args.iter().all(check),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
-            Self::SetSeed(_, seed) => seed.all_nodes(check),
+            Self::SetSeed(_, seed) => check(seed),
             Self::Floor(x)
+            | Self::Collate(x, ..)
+            | Self::ComparisonKey(x, _)
             | Self::Not(x)
             | Self::IsNull(x, _)
             | Self::Neg(x)
             | Self::Abs(x)
-            | Self::Cast(x, _) => x.all_nodes(check),
-            Self::In(p) => p.all_nodes(check),
-            Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
+            | Self::Cast(x, _) => check(x),
+            Self::In(p) => p.all_children(check),
+            Self::Between(args) => args.iter().all(check),
             Self::Slash(l, _, r)
             | Self::Binary(l, _, r)
             | Self::And(l, r)
             | Self::Or(l, r)
-            | Self::NullIf(l, r) => l.all_nodes(check) && r.all_nodes(check),
+            | Self::NullIf(l, r, _) => check(l) && check(r),
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
@@ -621,10 +644,15 @@ impl Expr {
             Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) | Self::Floor(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
+            Self::Collate(x, c, _) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                c.apply(x.ty(columns))?;
+            }
             Self::Between(args) => {
                 for x in args.iter_mut() {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
+                Collation::bind_keys(args.each_mut(), columns)?;
             }
             Self::Binary(l, op, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
@@ -637,8 +665,19 @@ impl Expr {
                     l.bind_integer_literal(r, columns);
                     r.bind_integer_literal(l, columns);
                 }
+                if matches!(
+                    op,
+                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
+                ) {
+                    Collation::bind_keys([l, r], columns)?;
+                }
             }
-            Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+            Self::NullIf(l, r, c) => {
+                l.bind_scope(names, aliases, offset, input_width, columns)?;
+                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                *c = Collation::resolve([l.ty(columns), r.ty(columns)])?;
+            }
+            Self::And(l, r) | Self::Or(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
             }
@@ -659,8 +698,10 @@ impl Expr {
             Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
-            Self::NullIf(x, _) => x.ty(columns),
+            Self::NullIf(x, ..) => x.ty(columns),
             Self::Slot(i) => columns[*i],
+            Self::ComparisonKey(..) => Type::Text,
+            Self::Collate(_, c, _) => Type::Collated(*c),
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
             Self::Threads(_) => Type::Int,
@@ -795,6 +836,8 @@ impl Expr {
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::ComparisonKey(x, c) => Ok(c.key(x.eval(row)?)),
+            Self::Collate(x, ..) => x.eval(row),
             Self::Concat(args) => {
                 use std::fmt::Write;
                 let mut text = String::with_capacity(24);
@@ -828,10 +871,13 @@ impl Expr {
                 }
                 Ok(Value::Null)
             }
-            Self::NullIf(x, y) => {
+            Self::NullIf(x, y, c) => {
                 let value = x.eval(row)?;
                 let other = y.eval(row)?;
-                if value != Value::Null && other != Value::Null && value.compare(&other)?.is_eq() {
+                if value != Value::Null
+                    && other != Value::Null
+                    && c.compare(&value, &other)?.is_eq()
+                {
                     Ok(Value::Null)
                 } else {
                     Ok(value)

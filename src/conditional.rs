@@ -1,4 +1,4 @@
-use super::{Expr, Parser, Result, Token, Type, Value};
+use super::{Collation, Expr, Parser, Result, Token, Type, Value};
 
 #[derive(Clone)]
 pub(super) struct Case {
@@ -10,7 +10,7 @@ pub(super) struct Case {
 
 #[derive(Clone)]
 struct Arm {
-    tests: Vec<(Token, Expr)>,
+    tests: Vec<(Token, Expr, Collation)>,
     result: Expr,
 }
 
@@ -22,7 +22,7 @@ impl Expr {
             Self::Cast(x, _) | Self::Abs(x) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
                 x.literal_expression()
             }
-            Self::Binary(l, _, r) | Self::NullIf(l, r) => {
+            Self::Binary(l, _, r) | Self::NullIf(l, r, _) => {
                 l.literal_expression() && r.literal_expression()
             }
             _ => false,
@@ -40,17 +40,31 @@ impl Expr {
     }
 }
 
-fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
-    match operand {
-        None => test.constant_filter(),
-        Some(left) if left.literal_expression() && test.literal_expression() => left
-            .eval(&[])
-            .ok()?
-            .binary(op, &test.eval(&[]).ok()?)
-            .ok()
-            .map(|v| v == Value::Bool(true)),
-        _ => None,
+fn constant_operand(mut expr: &Expr) -> Option<Value> {
+    while let Expr::Collate(inner, ..) = expr {
+        expr = inner;
     }
+    expr.literal_expression()
+        .then(|| expr.eval(&[]).ok())
+        .flatten()
+}
+
+fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
+    let (left, op, right) = match (operand, test) {
+        (Some(left), _) => (left, op, test),
+        (
+            None,
+            Expr::Binary(
+                left,
+                op @ (Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq),
+                right,
+            ),
+        ) => (left.as_ref(), op, right.as_ref()),
+        _ => return test.constant_filter(),
+    };
+    let (a, b) = (constant_operand(left)?, constant_operand(right)?);
+    let c = Collation::resolve([left.ty(&[]), right.ty(&[])]).ok()?;
+    Some(c.key(a).binary(op, &c.key(b)).ok()? == Value::Bool(true))
 }
 
 impl Parser {
@@ -98,7 +112,7 @@ impl Parser {
                 } else {
                     Token::Eq
                 };
-                tests.push((op, self.expr(0, depth)?));
+                tests.push((op, self.expr(0, depth)?, Collation::Binary));
                 if operand.is_none() || !self.eat(Token::Comma) {
                     break;
                 }
@@ -106,7 +120,7 @@ impl Parser {
             self.require("then")?;
             let mut conditions = tests
                 .iter()
-                .map(|(op, test)| constant_condition(operand.as_ref(), op, test));
+                .map(|(op, test, _)| constant_condition(operand.as_ref(), op, test));
             let unused = done || conditions.clone().all(|x| x == Some(false));
             done |= conditions.any(|x| x == Some(true));
             arms.push(Arm {
@@ -170,7 +184,7 @@ impl Parser {
                 Expr::Case(Box::new(Case {
                     operand: None,
                     arms: vec![Arm {
-                        tests: vec![(Token::Eq, first)],
+                        tests: vec![(Token::Eq, first, Collation::Binary)],
                         result,
                     }],
                     fallback,
@@ -179,7 +193,11 @@ impl Parser {
             }
             "nullif" => {
                 self.expect(Token::Comma)?;
-                Expr::NullIf(Box::new(first), Box::new(self.expr(0, depth)?))
+                Expr::NullIf(
+                    Box::new(first),
+                    Box::new(self.expr(0, depth)?),
+                    Collation::Binary,
+                )
             }
             "coalesce" | "ifnull" => self.coalesce(first, depth, name == "ifnull")?,
             _ => unreachable!(),
@@ -217,7 +235,7 @@ impl Case {
         }
         for arm in &self.arms {
             sql.push_str(" WHEN ");
-            for (i, (op, test)) in arm.tests.iter().enumerate() {
+            for (i, (op, test, _)) in arm.tests.iter().enumerate() {
                 if i != 0 {
                     sql.push_str(", ");
                 }
@@ -241,8 +259,11 @@ impl Case {
             bind(x)?;
         }
         for arm in &mut self.arms {
-            for (_, test) in &mut arm.tests {
+            for (_, test, c) in &mut arm.tests {
                 bind(test)?;
+                if let Some(x) = &self.operand {
+                    *c = Collation::resolve([x.ty(columns), test.ty(columns)])?;
+                }
             }
             bind(&mut arm.result)?;
         }
@@ -252,20 +273,27 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
-        self.operand.as_ref().is_none_or(|x| x.all_nodes(check))
-            && self.arms.iter().all(|a| {
-                a.tests.iter().all(|(_, x)| x.all_nodes(check)) && a.result.all_nodes(check)
-            })
-            && self.fallback.all_nodes(check)
+    pub(super) fn all_children(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.operand.as_ref().is_none_or(check)
+            && self
+                .arms
+                .iter()
+                .all(|a| a.tests.iter().all(|(_, x, _)| check(x)) && check(&a.result))
+            && check(&self.fallback)
     }
 
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
         let operand = self.operand.as_ref().map(|x| x.eval(row)).transpose()?;
         for arm in &self.arms {
-            for (op, test) in &arm.tests {
+            for (op, test, c) in &arm.tests {
                 let matches = if let Some(value) = &operand {
-                    value.binary(op, &test.eval(row)?)? == Value::Bool(true)
+                    let other = test.eval(row)?;
+                    let result = if *c == Collation::Binary {
+                        value.binary(op, &other)?
+                    } else {
+                        c.key(value.clone()).binary(op, &c.key(other))?
+                    };
+                    result == Value::Bool(true)
                 } else {
                     test.matches_filter(row, true)?
                 };

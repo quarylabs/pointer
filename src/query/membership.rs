@@ -1,5 +1,6 @@
 use super::{
-    Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
+    Catalog, Collation, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type,
+    Value,
 };
 use std::sync::{Arc, Mutex};
 
@@ -60,7 +61,7 @@ impl ProjectionScope<'_> {
                     .and_then(Expr::widened_negation);
                 Some(wider.unwrap_or(ty))
             }
-            Expr::Abs(x) | Expr::Neg(x) | Expr::NullIf(x, _) => self.projection_type(x),
+            Expr::Abs(x) | Expr::Neg(x) | Expr::NullIf(x, _, _) => self.projection_type(x),
             Expr::Case(case) => {
                 let mut results = case.results();
                 let first = self.inferred_type(results.next()?)?;
@@ -511,7 +512,11 @@ fn typed_input(left: Type, right: Type) -> Type {
 pub(super) fn union_type(left: Type, right: Type) -> Type {
     use Type::*;
     match (left, right) {
-        (Text, t) | (t, Text) if !matches!(t, Mixed | TextList) => Text,
+        (t @ (Text | Collated(_)), other) | (other, t @ (Text | Collated(_)))
+            if !matches!(other, Mixed | TextList | Text | Collated(_)) =>
+        {
+            t
+        }
         _ => input_type(left, right),
     }
 }
@@ -533,7 +538,8 @@ fn comparison_with(left: Type, right: Type, common: fn(Type, Type) -> Type) -> R
     use Type::*;
     let ty = match (left, right) {
         (Null, t) | (t, Null) => t,
-        (Text, t) | (t, Text) => t,
+        (Text | Collated(_), Text | Collated(_)) => left.common(right),
+        (Text | Collated(_), t) | (t, Text | Collated(_)) => t,
         (a, b) => common(a, b),
     };
     if ty == Mixed {
@@ -575,13 +581,11 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
-        self.probe.all_nodes(check)
+    pub(crate) fn all_children(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        check(&self.probe)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
-                Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.all_nodes(check))
-                }
+                Candidates::Expressions(xs) | Candidates::List(xs, _) => xs.iter().all(check),
             }
     }
 
@@ -597,7 +601,7 @@ impl Predicate {
                 let (other, values) = column.lock().unwrap().take().ok_or("unresolved IN query")?;
                 if ty != Type::Null
                     && other != Type::Null
-                    && (ty == Type::Text) != (other == Type::Text)
+                    && ty.is_text() != other.is_text()
                     && !matches!(self.probe, Expr::Literal(Value::Text(_)))
                 {
                     return Err("IN subquery requires an explicit cast".into());
@@ -605,7 +609,7 @@ impl Predicate {
                 ty = comparison_type(ty, other)?;
                 let mut keys = HashSet::new();
                 for value in values {
-                    keys.insert(GroupKey::new(&coerce(value, ty)?));
+                    keys.insert(GroupKey::typed(&coerce(value, ty)?, ty));
                 }
                 self.candidates = Candidates::Bound(keys);
             }
@@ -624,7 +628,7 @@ impl Predicate {
                     let next = x.ty(columns);
                     if *element != Type::Null
                         && next != Type::Null
-                        && (*element == Type::Text) != (next == Type::Text)
+                        && element.is_text() != next.is_text()
                     {
                         return Err("incompatible list elements".into());
                     }
@@ -633,12 +637,15 @@ impl Predicate {
                 if *element == Type::Null && has_strings {
                     *element = Type::Text;
                 }
+                Collation::resolve([ty, *element])?;
                 ty = comparison_type(ty, *element)?;
             }
             Candidates::Expressions(xs) => {
                 for x in xs {
                     bind(x)?;
-                    ty = comparison_with(ty, x.ty(columns), input_type)?;
+                    let next = x.ty(columns);
+                    Collation::resolve([ty, next])?;
+                    ty = comparison_with(ty, next, input_type)?;
                 }
             }
         }
@@ -651,7 +658,7 @@ impl Predicate {
         let (matched, unknown) = match &self.candidates {
             Candidates::Query(_) => return Err("unbound IN query".into()),
             Candidates::Bound(keys) => (
-                probe != Value::Null && keys.contains(&GroupKey::new(&probe)),
+                probe != Value::Null && keys.contains(&GroupKey::typed(&probe, self.ty)),
                 !keys.is_empty() && (probe == Value::Null || keys.contains(&GroupKey::Null)),
             ),
             Candidates::Expressions(xs) | Candidates::List(xs, _) => {
@@ -668,7 +675,12 @@ impl Predicate {
                         // list_contains ignores NULL elements, unlike SQL IN (...).
                         unknown |= matches!(self.candidates, Candidates::Expressions(_));
                     } else if probe != Value::Null {
-                        matched |= probe.compare(&value)?.is_eq();
+                        matched |= self
+                            .ty
+                            .collation()
+                            .unwrap_or(Collation::Binary)
+                            .compare(&probe, &value)?
+                            .is_eq();
                         // Constant probes and filters can stop at the first match.
                         if (filter || matches!(self.probe, Expr::Literal(_)))
                             && matched

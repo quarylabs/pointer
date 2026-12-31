@@ -141,7 +141,7 @@ impl Type {
             Self::HugeInt => "HUGEINT",
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
-            Self::Text => "VARCHAR",
+            Self::Text | Self::Collated(_) => "VARCHAR",
             Self::TextList => "VARCHAR[]",
             Self::Null | Self::Mixed => return Err("invalid stored type".into()),
         }
@@ -167,7 +167,7 @@ impl Expr {
                     .collect::<Result<Vec<_>>>()?;
                 format!("{name}({})", args.join(", "))
             }
-            Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
+            Self::NullIf(x, y, _) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
             Self::Literal(v) => v.to_string(),
@@ -197,6 +197,8 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::ComparisonKey(x, _) => x.default_sql()?,
+            Self::Collate(x, _, name) => format!("({} COLLATE {name})", x.default_sql()?),
             Self::Floor(x) => format!("floor({})", x.default_sql()?),
             Self::Random(_) | Self::SetSeed(..) => {
                 return Err("volatile defaults unsupported".into());

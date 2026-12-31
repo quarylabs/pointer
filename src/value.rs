@@ -17,8 +17,13 @@ pub(crate) enum Type {
     Double,
     Text,
     TextList,
+    Collated(crate::Collation),
 }
 impl Type {
+    pub fn is_text(self) -> bool {
+        matches!(self, Self::Text | Self::Collated(_))
+    }
+
     pub fn integer(self) -> bool {
         matches!(
             self,
@@ -28,6 +33,8 @@ impl Type {
     pub fn common(self, other: Self) -> Self {
         match (self, other) {
             (Self::Null, t) | (t, Self::Null) => t,
+            (t @ Self::Collated(_), Self::Text)
+            | (Self::Text | Self::Collated(_), t @ Self::Collated(_)) => t,
             (a, b) if a == b => a,
             (a, b) if a.integer() && b.integer() => a.max(b),
             (a, b)
@@ -173,10 +180,13 @@ impl Value {
         }
     }
     pub(crate) fn cast(self, t: Type) -> Result<Self> {
-        if self == Self::Null || self.ty() == t {
+        if self == Self::Null
+            || self.ty() == t
+            || matches!((&self, t), (Self::Text(_), Type::Collated(_)))
+        {
             return Ok(self);
         }
-        if t == Type::Text {
+        if matches!(t, Type::Text | Type::Collated(_)) {
             return Ok(Self::Text(self.to_string()));
         }
         if t.integer() {

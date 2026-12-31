@@ -249,6 +249,7 @@ impl Parser {
             self.require("by")?;
             loop {
                 keys.push(SortKey {
+                    collation: None,
                     column: self.expr(0, 0)?,
                     descending: false,
                     null_order: super::NullPlacement::Explicit(false),

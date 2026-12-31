@@ -80,6 +80,13 @@ also supported. Conditional branches bind before evaluation; only the selected
 result is evaluated. Numeric results widen to a common type. WHERE and WHEN
 accept numeric predicates (zero is false); JOIN ON requires booleans.
 
+VARCHAR (also TEXT or STRING) columns and expressions accept COLLATE NOCASE,
+NOACCENT, or both separated by a dot in either order. Comparisons, BETWEEN,
+ordering, ranking, MIN/MAX, DISTINCT aggregates and single-column grouping use Unicode lowercase and/or
+canonical decomposition with combining marks removed. Projection and storage
+keep the original strings. Uncollated text, C, POSIX and BINARY use byte order;
+key constraints remain binary. No locale-specific or session default collations.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.
