@@ -1,9 +1,11 @@
-use super::variables::{Action, Lookup};
+use super::variables::{Action, Lookups};
 use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
     Catalog(super::attachment::Action),
+    BindDivision(Vec<super::Token>),
+    BindError(&'static str),
     Prepared(super::prepared::Action),
     Begin,
     Checkpoint,
@@ -13,7 +15,7 @@ pub(super) enum Command {
         Action,
         Option<Arc<std::sync::OnceLock<i32>>>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
-        Vec<Lookup>,
+        Lookups,
     ),
 }
 
@@ -35,7 +37,18 @@ impl Parser {
         } else if self.keyword("rollback") {
             Command::Rollback
         } else {
-            return self.sql_command();
+            // Validate the batch up front, but fold constant branches only with
+            // the division mode in effect when this statement runs.
+            let tokens = self.tokens.as_slice();
+            let len = tokens
+                .iter()
+                .take_while(|t| **t != super::Token::SemiColon)
+                .count();
+            let deferred = tokens[..len]
+                .contains(&super::Token::Div)
+                .then(|| tokens[..len].to_vec());
+            let command = self.sql_command()?;
+            return Ok(deferred.map_or(command, Command::BindDivision));
         };
         self.keyword("transaction");
         Ok(command)
@@ -115,16 +128,19 @@ impl Session {
             committed: self.committed.clone(),
             attachments: self.attachments.clone(),
             selected: None,
+            global_integer_division: self.global_integer_division.clone(),
+            integer_division: None,
             temporary_owner: false,
             transaction: None,
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
+            random: Default::default(),
         }
     }
 
     pub(super) fn commands(&mut self, sql: &str) -> Result<Vec<Command>> {
-        Self::parse(sql).inspect_err(|_| self.abort())
+        self.parse(sql).inspect_err(|_| self.abort())
     }
 
     fn abort(&mut self) {
@@ -144,12 +160,34 @@ impl Session {
                 }
                 self.change_catalog(action)?;
             }
+            Command::BindDivision(tokens) => {
+                let mode = self.division_mode();
+                let mut parser = Parser {
+                    random: self.random.clone(),
+                    tokens: tokens.into_iter(),
+                    prepared_division: Some(matches!(
+                        mode,
+                        super::variables::DivisionMode::Integer
+                    )),
+                    ..Default::default()
+                };
+                let command = parser.sql_command().inspect_err(|_| self.abort())?;
+                if let Command::Sql(_, _, _, lookups) = &command {
+                    // A concurrent SET GLOBAL cannot split / and current_setting.
+                    lookups.bind_division(|| mode);
+                }
+                return self.run(parser.bind_error.map_or(command, Command::BindError));
+            }
             Command::Checkpoint => {
                 if self.transaction.is_some() {
                     self.abort();
                     return Err("cannot checkpoint inside a transaction".into());
                 }
                 self.flush_checkpoint()?;
+            }
+            Command::BindError(message) => {
+                self.abort();
+                return Err(message.into());
             }
             Command::Prepared(action) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
@@ -175,7 +213,7 @@ impl Session {
                     && let Some(mut tx) = tx.snapshot
                 {
                     if let Some(batch) = tx.pending.take() {
-                        batch.flush(&mut tx.working);
+                        batch.flush(&mut tx.working)?;
                     }
                     // A replacement attached under the same name must never receive these writes.
                     let target = tx.target.clone();
@@ -278,7 +316,7 @@ impl Session {
             }
         };
         if read_only && let Some(batch) = tx.pending.take() {
-            batch.flush(&mut tx.working);
+            batch.flush(&mut tx.working)?;
         }
         run(&mut tx.working, Some(&mut tx.pending))
     }
