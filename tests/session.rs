@@ -9,7 +9,10 @@ fn scalar_sort_keys_reserve_their_random_stream() {
         select i from range(3) t(i) order by random(); select random()",
         )
         .unwrap();
-    assert_eq!(batch[2].rows, [vec![BigInt(2)], vec![BigInt(1)], vec![BigInt(0)]]);
+    assert_eq!(
+        batch[2].rows,
+        [vec![BigInt(2)], vec![BigInt(1)], vec![BigInt(0)]]
+    );
     assert_eq!(batch[3].rows, [vec![Real(0.44176862017860546)]]);
 }
 
