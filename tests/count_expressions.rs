@@ -188,3 +188,14 @@ fn global_scalar_seed_runs_after_filter() {
     assert_eq!(batch[0].rows, [vec![Null, BigInt(2)]]);
     assert_eq!(batch[1].rows, [vec![Real(0.747204143391125)]]);
 }
+
+#[test]
+fn filtered_counts_keep_independent_predicates_in_expressions() {
+    let result = Session::default()
+        .execute_one(
+            "select count(*) filter (where i < 4) - count(distinct i) filter (i < 1),
+                    count(*) filter (where false) + 1 from range(6) t(i)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![BigInt(3), BigInt(1)]]);
+}

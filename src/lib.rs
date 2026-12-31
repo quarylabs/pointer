@@ -1,6 +1,7 @@
 mod conditional;
 use conditional::Case;
 mod like;
+mod numeric;
 mod prepared;
 mod query;
 mod random;
@@ -10,10 +11,7 @@ mod transaction;
 mod value;
 mod variables;
 use query::{StoredTable, membership};
-use sqlparser::{
-    dialect::DuckDbDialect,
-    tokenizer::{Token, Tokenizer},
-};
+use sqlparser::tokenizer::Token;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
@@ -381,7 +379,7 @@ impl Binding {
         let mut matches = names
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.name == name)
+            .filter(|(_, b)| b.name.eq_ignore_ascii_case(name))
             .filter_map(|(i, b)| b.resolve(qualifier).map(|slot| (i, slot)));
         let found = matches.next();
         if matches.next().is_some() {
@@ -689,6 +687,15 @@ impl Expr {
             }
             _ => {}
         }
+        // A DOUBLE derived column can still contain integer rows.
+        if let Self::Binary(l, Token::Mod, r) = self {
+            for operand in [l, r] {
+                if operand.ty(columns) == Type::Double {
+                    let inner = std::mem::replace(operand.as_mut(), Self::Literal(Value::Null));
+                    **operand = Self::Cast(Box::new(inner), Type::Double);
+                }
+            }
+        }
         Ok(())
     }
     fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
@@ -737,6 +744,9 @@ impl Expr {
             }
             _ => match (left, right) {
                 (Type::Float, Type::Float) => Type::Float,
+                (Type::Float, t) | (t, Type::Float) if *op == Token::Mod && t.integer() => {
+                    Type::Float
+                }
                 _ if *op == Token::Div => Type::Double,
                 (a, b) if a.integer() && b.integer() => a.common(b),
                 (Type::Null, t) | (t, Type::Null) => t,
@@ -979,9 +989,7 @@ impl Session {
         self.run(statements.remove(0))
     }
     fn parse(&self, sql: &str) -> Result<Vec<Command>> {
-        let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
-            .tokenize()
-            .map_err(|e| e.to_string())?;
+        let mut tokens = numeric::tokenize(sql)?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
             random: self.random.clone(),
