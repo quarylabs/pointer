@@ -1,6 +1,18 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn prepared_insert_binds_subqueries_in_the_source_cte_scope() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int);
+         prepare p as insert into t with a as (select 42 as i)
+             select (select i from a) returning i",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(42)]]);
+}
+
+#[test]
 fn prepared_insert_rebinds_settings_read_by_the_source() {
     let mut db = Session::default();
     db.execute(

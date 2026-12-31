@@ -41,6 +41,17 @@ output columns. Computed keys are not output columns or ordinal targets.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
+WITH definitions are local to their query and can reference earlier definitions.
+They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
+… WITH. Only referenced definitions run; both MATERIALIZED and NOT MATERIALIZED
+use the same materializing executor.
+
+WITH RECURSIVE supports one anchor and one recursive member joined by UNION ALL.
+Each iteration reads the preceding iteration's rows and casts its output to the
+anchor types. The result must finish within 10,000 steps and one million rows;
+an outer LIMIT does not stop recursion early. No recursive UNION DISTINCT,
+USING KEY, mutual recursion or ORDER BY/LIMIT on the recursive union itself.
+
 `SET integer_division=true` binds `/` like `//`: integer operands truncate
 toward zero, while decimal literals still divide as floating-point values.
 PREPARE keeps the mode from preparation; EXECUTE arguments use the current mode.
@@ -296,9 +307,37 @@ On Linux with stable Rust (edition 2024, 1.88+), GNU timeout and util-linux prli
 cargo test --locked
 rev=0a7e8df597f639b8e9d582962b9ae329a76e38e9
 curl -fsSL "https://codeload.github.com/duckdb/duckdb/tar.gz/$rev" |
-  tar xz "duckdb-$rev/test/sql"
-cargo run --locked --bin score -- "duckdb-$rev/test/sql" > score.tsv
+  tar xz "duckdb-$rev/test/sql" "duckdb-$rev/data/csv"
+cargo run --locked --bin score -- "duckdb-$rev/test/sql" --fixture-root "duckdb-$rev/data/csv" > score.tsv
 ```
+
+Only the scorer with an explicit fixture root enables local CSV reads (Linux
+5.6+ with openat2). Point it at the trusted pin's data/csv directory. The
+CLI and default sessions have no file reader. Only single quoted literal
+paths starting with `{DATA_DIR}/csv/` or `data/csv/` and ending in `.csv`
+are supported. No URLs, globs, traversal, links, mount crossings, or writes.
+Inputs must be regular UTF-8 files up to 4 MiB, 200,000 fields and 2,048
+columns. Invalid input and unsupported options are errors, not skipped rows.
+
+`SELECT * FROM read_csv('data/csv/people.csv')`, `read_csv_auto` and their
+`FROM` shorthand use the same native reader. Set `quote` and `escape` to
+one byte each or an empty string to disable. Both default to double quotes;
+with detection, an omitted escape follows the quote. Equal markers allow
+doubled quotes; a distinct escape consumes the next character only inside
+quotes. Embedded line breaks are preserved. To require one record ending
+set `new_line` to `\n`, `\r` or `\r\n`. Other options are `header`, `delim`
+(`sep`, `delimiter`), `skip` (physical lines), `nullstr`, `allow_quoted_nulls`,
+`all_varchar`, `columns={'id':'int','name':'varchar'}` and `auto_detect`.
+Detection starts with the first unquoted comma, semicolon, pipe or tab
+in the first nonempty record. At most one space can precede an opening
+quote. If scanning fails without a specified delimiter, detection retries
+other separators before skipping any records. Without a schema, positive
+skip or forced header, it can recognize a single-field preamble
+followed by at least two consistent multi-column records. This is not
+DuckDB's full dialect search. Header inference treats an all-text/null
+first row as a header, followed by whole-column INT, DOUBLE, BOOLEAN
+or VARCHAR inference. Wider integers
+and dates remain text. Use explicit options for ambiguous inputs.
 
 The scorer inventories every .test and .test_slow recursively and checks the
 two totals. Use the pinned tree, not just any directory with matching counts.

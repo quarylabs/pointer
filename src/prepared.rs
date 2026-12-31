@@ -73,7 +73,11 @@ impl InputType {
 
     pub(super) fn of(expr: &Expr, runtime: Type) -> Self {
         match expr {
-            Expr::Scalar(cell) => cell.get().map_or(Self::Native(runtime), |v| v.0),
+            Expr::Scalar(cell) => cell
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(Self::Native(runtime), |v| v.0),
             Expr::Decimal(_, width, scale) => Self::Decimal(*width, *scale),
             Expr::Literal(value) => Self::Native(value.ty()),
             Expr::SetSeed(..) => Self::Native(Type::Null),
@@ -188,19 +192,18 @@ impl Template {
     ) -> Result<Option<Box<InsertBinding>>> {
         Ok(match command {
             Command::BindError(message) => return Err(message.into()),
-            Command::Sql(
-                SqlAction::Statement(Statement::Insert(
+            Command::Sql(action, threads, _, mut lookups) => {
+                let SqlAction::Statement(Statement::Insert(
                     table,
                     columns,
                     mut source,
                     alias,
                     conflict,
                     items,
-                )),
-                threads,
-                _,
-                mut lookups,
-            ) => {
+                )) = *action
+                else {
+                    return Ok(None);
+                };
                 let signature = source.insert_parameter_types(&params.slots);
                 let width = source.insert_width(signature.is_some());
                 let can_reuse = !items.is_empty()
@@ -542,12 +545,8 @@ impl Session {
                 }
                 // A changed argument type or target schema forces a fresh bind.
                 if let Some(bound) = bound
-                    && let Command::Sql(
-                        SqlAction::Statement(Statement::Insert(name, ..)),
-                        _,
-                        _,
-                        lookups,
-                    ) = &mut command
+                    && let Command::Sql(action, _, _, lookups) = &mut command
+                    && let SqlAction::Statement(Statement::Insert(name, ..)) = action.as_ref()
                     && self.with_catalog(true, |catalog, _| {
                         Ok(catalog
                             .tables

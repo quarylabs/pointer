@@ -2,12 +2,14 @@ use super::{
     Catalog, Destination, Expr, GroupKey, HashSet, InputType, Parser, Query, Result, Token, Type,
     Value,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
-type Column = Arc<OnceLock<(Type, Vec<Value>)>>;
+// Recursive members reuse the parsed expressions but refresh their inputs each iteration.
+type Column = Arc<Mutex<Option<(Type, Vec<Value>)>>>;
 
-pub(crate) type Scalar = Arc<OnceLock<(InputType, Value)>>;
+pub(crate) type Scalar = Arc<Mutex<Option<(InputType, Value)>>>;
 
+#[derive(Clone)]
 enum Target {
     Membership(Column),
     Scalar(Scalar),
@@ -15,8 +17,9 @@ enum Target {
 }
 
 // Each enclosing query runs its uncorrelated inputs once, against its own snapshot.
+#[derive(Clone)]
 pub(crate) struct Input {
-    query: Query,
+    pub(super) query: Query,
     target: Target,
     pub(super) projected: Option<usize>,
     pub(crate) unused: bool,
@@ -309,35 +312,34 @@ impl Input {
         Ok(())
     }
 
-    pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
-        self.resolve(catalog, false)
+    pub(crate) fn materialize(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
+        self.resolve(scope, catalog, false)
     }
 
-    pub(super) fn bind_schema(self, catalog: &Catalog) -> Result<()> {
+    pub(super) fn bind_schema(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
         // A sibling UNION branch must not determine an unresolved input's
         // comparison type. Still bind every branch and validate its width.
         let unresolved = self.query.untyped_input();
-        self.resolve(catalog, unresolved)
+        self.resolve(scope, catalog, unresolved)
     }
 
-    fn resolve(self, catalog: &Catalog, unresolved: bool) -> Result<()> {
+    fn resolve(self, scope: &Catalog, catalog: &Catalog, unresolved: bool) -> Result<()> {
         let signature = match self.target {
             Target::Scalar(_) => self.query.scalar_input(),
             _ => None,
         };
         let table = if self.unused || matches!(self.target, Target::Exists(_)) {
-            catalog.query_for_destination(self.query, Destination::exists(), None)?
+            scope.scoped_query(self.query, catalog, Destination::exists(), None)?
         } else {
-            catalog.query(self.query)?
+            scope.scoped_query(self.query, catalog, Destination::Read, None)?
         };
         let column = match self.target {
             Target::Exists(cell) => {
-                return cell
-                    .set((
-                        InputType::Native(Type::Bool),
-                        Value::Bool(!table.data.rows.is_empty()),
-                    ))
-                    .map_err(|_| "repeated EXISTS input".into());
+                *cell.lock().unwrap() = Some((
+                    InputType::Native(Type::Bool),
+                    Value::Bool(!table.data.rows.is_empty()),
+                ));
+                return Ok(());
             }
             Target::Scalar(cell) => {
                 let [ty] = table.types.as_slice() else {
@@ -361,9 +363,8 @@ impl Input {
                 let input = signature
                     .filter(|s| s.runtime() == *ty)
                     .unwrap_or(InputType::Native(*ty));
-                return cell
-                    .set((input, coerce(value, *ty)?))
-                    .map_err(|_| "repeated scalar input".into());
+                *cell.lock().unwrap() = Some((input, coerce(value, *ty)?));
+                return Ok(());
             }
             Target::Membership(column) => column,
         };
@@ -372,9 +373,8 @@ impl Input {
         };
         let ty = if unresolved { Type::Null } else { *ty };
         let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
-        column
-            .set((ty, data))
-            .map_err(|_| "repeated IN input".into())
+        *column.lock().unwrap() = Some((ty, data));
+        Ok(())
     }
 }
 
@@ -394,6 +394,7 @@ impl Query {
     }
 }
 
+#[derive(Clone)]
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
@@ -401,6 +402,7 @@ enum Candidates {
     Bound(HashSet<GroupKey>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Predicate {
     probe: Expr,
     candidates: Candidates,
@@ -415,7 +417,7 @@ impl Parser {
         while tokens.get(first) == Some(&Token::LParen) {
             first += 1;
         }
-        if !["select", "from", "values"]
+        if !["select", "from", "values", "with"]
             .iter()
             .any(|k| self.at_keyword(first, k))
         {
@@ -618,7 +620,9 @@ impl Predicate {
         };
         let probe = operand(&self.probe, &mut input)?;
         let ty = match &self.candidates {
-            Candidates::Query(column) => comparison_type(probe, column.get()?.0).ok()?,
+            Candidates::Query(column) => {
+                comparison_type(probe, column.lock().unwrap().as_ref()?.0).ok()?
+            }
             Candidates::Expressions(xs) => {
                 let mut ty = probe;
                 for x in xs {
@@ -687,18 +691,18 @@ impl Predicate {
         let mut ty = self.probe.ty(columns);
         match &mut self.candidates {
             Candidates::Query(column) => {
-                let (other, values) = column.get().ok_or("unresolved IN query")?;
+                let (other, values) = column.lock().unwrap().take().ok_or("unresolved IN query")?;
                 if ty != Type::Null
-                    && *other != Type::Null
-                    && (ty == Type::Text) != (*other == Type::Text)
+                    && other != Type::Null
+                    && (ty == Type::Text) != (other == Type::Text)
                     && !matches!(self.probe, Expr::Literal(Value::Text(_)))
                 {
                     return Err("IN subquery requires an explicit cast".into());
                 }
-                ty = comparison_type(ty, *other)?;
+                ty = comparison_type(ty, other)?;
                 let mut keys = HashSet::new();
                 for value in values {
-                    keys.insert(GroupKey::new(&coerce(value.clone(), ty)?));
+                    keys.insert(GroupKey::new(&coerce(value, ty)?));
                 }
                 self.candidates = Candidates::Bound(keys);
             }
