@@ -5,6 +5,10 @@ fn prefix_aliases_use_the_same_binding_as_suffixes() {
     let mut db = Session::default();
     for (prefix, suffix) in [
         (
+            "select n: count(*) filter (where i > 0) from range(3) t(i)",
+            "select count(*) filter (where i > 0) as n from range(3) t(i)",
+        ),
+        (
             "select j: 42, 42 as j2, 42 j3",
             "select 42 as j, 42 as j2, 42 j3",
         ),
