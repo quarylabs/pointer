@@ -340,6 +340,8 @@ impl Snapshot {
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
         Ok(Session {
             temporary_owner: true,
+            global_integer_division: Default::default(),
+            integer_division: None,
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
