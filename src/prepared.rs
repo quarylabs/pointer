@@ -274,9 +274,15 @@ impl Template {
                     }))
                 }
                 SqlAction::Statement(stmt) => {
-                    *result_types =
-                        Entry::result_types(stmt, params, &self.tokens, settings.is_some())
-                            .unwrap_or(Value::Null);
+                    *result_types = Entry::result_types(
+                        stmt,
+                        params,
+                        &self.tokens,
+                        settings.is_some()
+                            || !lookups.variables.is_empty()
+                            || lookups.division.is_some(),
+                    )
+                    .unwrap_or(Value::Null);
                     None
                 }
                 _ => None,
@@ -652,7 +658,7 @@ impl Entry {
         stmt: super::query::Statement,
         params: &Parameters,
         tokens: &[Token],
-        depends_on_settings: bool,
+        depends_on_session: bool,
     ) -> Option<Value> {
         use super::query::{Mutation, Statement};
         match stmt {
@@ -667,7 +673,7 @@ impl Entry {
                 Mutation::Update { returning, .. } | Mutation::Delete { returning, .. },
                 ..,
             ) if returning.is_empty() => Some(count_types()),
-            Statement::Read(query) if !depends_on_settings => {
+            Statement::Read(query) if !depends_on_session => {
                 if !params.slots.is_empty() {
                     query.bind_metadata_parameters(&params.slots, tokens)?;
                 }

@@ -1975,3 +1975,29 @@ fn returning_matches_argument_types_by_placeholder_not_execution_order() {
         );
     }
 }
+
+#[test]
+fn prepared_tokenize_binds_variable_only_at_execution() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable x='crea tab';
+        prepare d as select * from sql_tokenize(getvariable('x'));
+        set variable x='hello'",
+    )
+    .unwrap();
+    for view in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("select result_types from {view}"))
+                .unwrap()
+                .rows,
+            [[Null]]
+        );
+    }
+    assert_eq!(
+        db.execute_one("execute d").unwrap().rows,
+        [[Int(0), Text("IDENTIFIER".into()), Text("hello".into())]]
+    );
+}
