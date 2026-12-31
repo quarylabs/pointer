@@ -270,6 +270,13 @@ fn ordering_grouping_and_peer_comparisons_preserve_spelling() {
         [["A"], ["Z"], ["a"], ["NULL"]]
     );
     assert_eq!(
+        rows(
+            &mut db,
+            "SELECT s FROM t ORDER BY concat(s, '') COLLATE nocase"
+        ),
+        [["NULL"], ["a"], ["A"], ["Z"]]
+    );
+    assert_eq!(
         rows(&mut db, "SELECT s, count(*) FROM t GROUP BY s ORDER BY s"),
         [["a", "2"], ["Z", "1"], ["NULL", "1"]]
     );
@@ -402,6 +409,10 @@ fn projected_page_honors_explicit_sort_collation() {
         rows(&mut db, "SELECT s FROM t ORDER BY s COLLATE nocase LIMIT 1"),
         [["a"]]
     );
+    assert_eq!(
+        rows(&mut db, "SELECT i FROM t ORDER BY s COLLATE nocase LIMIT 1"),
+        [["2"]]
+    );
     assert!(
         db.execute_one("SELECT i FROM t ORDER BY i COLLATE nocase LIMIT 1")
             .is_err()
@@ -523,4 +534,39 @@ fn constant_filters_bind_before_discarding_subquery_results() {
     assert!(batch[2].rows.is_empty());
     assert_eq!(batch[3].rows, [[true, false, true, true].map(Value::Bool)]);
     assert!(batch[5].rows.is_empty());
+}
+
+#[test]
+fn collated_sort_resolves_qualified_star_before_input_names() {
+    let mut db = Session::default();
+    db.execute(
+        "CREATE TABLE t(label VARCHAR); INSERT INTO t VALUES ('Z'), ('a');
+                CREATE TABLE u(label VARCHAR); INSERT INTO u VALUES ('u')",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT t.* FROM t, u ORDER BY label COLLATE nocase",
+        "SELECT t.* FROM t QUALIFY rank() OVER (ORDER BY label)>0 ORDER BY label COLLATE nocase",
+    ] {
+        assert_eq!(rows(&mut db, sql), [["a"], ["Z"]]);
+    }
+}
+
+#[test]
+fn subquery_filters_and_division_use_the_same_statement_settings() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "SET integer_division=true;
+             SET default_collation=nocase;
+             SELECT (SELECT 5/2) WHERE 'A'='a';
+             RESET integer_division;
+             SELECT (SELECT 5/2) WHERE 'A'='a';
+             RESET default_collation;
+             SELECT (SELECT 5/2) WHERE 'A'='a'",
+        )
+        .unwrap();
+    assert_eq!(batch[2].rows, [[Value::Int(2)]]);
+    assert_eq!(batch[4].rows, [[Value::Real(2.5)]]);
+    assert!(batch[6].rows.is_empty());
 }
