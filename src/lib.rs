@@ -438,8 +438,8 @@ enum Expr {
     Slash(Box<Expr>, prepared::Slot, Box<Expr>),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
-    Scalar(membership::Scalar),
-    Exists(membership::Exists),
+    Scalar(Arc<(Type, Value)>),
+    Subquery(membership::Subquery),
     Probe(Box<membership::Probe>),
     Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
@@ -527,7 +527,7 @@ impl Expr {
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => allowed.is_some(),
             Self::Probe(p) => allowed.is_some_and(|check| p.slots_match(check)),
-            Self::Exists(_) => false,
+            Self::Subquery(_) => false,
             Self::Column(..) => false,
             _ => true,
         })
@@ -544,7 +544,7 @@ impl Expr {
     fn is_volatile(&self) -> bool {
         !self.all_nodes(&|node| match node {
             Self::Random(_) | Self::SetSeed(..) => false,
-            Self::Exists(cell) => !matches!(cell.lock().unwrap().as_ref(), Some(membership::Prepared::Select { probe, .. }) if probe.is_volatile()),
+            Self::Subquery(cell) => !matches!(cell.lock().unwrap().as_ref(), Some(membership::Prepared::Select { probe, .. }) if probe.is_volatile()),
             Self::Probe(probe) => !probe.is_volatile(),
             _ => true,
         })
@@ -565,7 +565,7 @@ impl Expr {
             | Self::Random(_)
             | Self::Scalar(_)
             | Self::Probe(_)
-            | Self::Exists(_) => true,
+            | Self::Subquery(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
             | Self::Not(x)
@@ -620,12 +620,12 @@ impl Expr {
             *self = Self::Binary(l, op, r);
         }
         match self {
-            Self::Exists(cell) => {
+            Self::Subquery(cell) => {
                 let bind = |scope: &[Binding]| {
                     cell.lock()
                         .unwrap()
                         .as_mut()
-                        .ok_or("unresolved EXISTS")?
+                        .ok_or("unresolved subquery")?
                         .bind(scope, columns, offset)
                 };
                 if aliases.is_empty() {
@@ -682,9 +682,6 @@ impl Expr {
                 {
                     return Err("setseed expects a DOUBLE".into());
                 }
-            }
-            Self::Scalar(cell) if cell.lock().unwrap().is_none() => {
-                return Err("unresolved scalar subquery".into());
             }
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
@@ -825,14 +822,9 @@ impl Expr {
             Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::Random(_) => Type::Double,
             Self::SetSeed(..) => Type::Null,
-            Self::Scalar(cell) => {
-                cell.lock()
-                    .unwrap()
-                    .as_ref()
-                    .expect("materialized subquery")
-                    .0
-            }
-            Self::Exists(_) | Self::Probe(_) | Self::In(_) | Self::Like(..) => Type::Bool,
+            Self::Scalar(cell) => cell.0,
+            Self::Probe(p) => p.ty(),
+            Self::Subquery(_) | Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_)
             | Self::Not(_)
@@ -1018,15 +1010,9 @@ impl Expr {
                 Ok(Value::Bool(distinct != *negated))
             }
             Self::In(p) => p.eval(row, false),
-            Self::Exists(_) => Err("unresolved EXISTS".into()),
+            Self::Subquery(_) => Err("unresolved subquery".into()),
             Self::Probe(p) => p.eval(row),
-            Self::Scalar(cell) => Ok(cell
-                .lock()
-                .unwrap()
-                .as_ref()
-                .ok_or("unresolved scalar subquery")?
-                .1
-                .clone()),
+            Self::Scalar(cell) => Ok(cell.1.clone()),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Variable(slot) | Self::Parameter(slot) => {

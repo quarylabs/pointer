@@ -99,7 +99,12 @@ or UPDATE/DELETE. Correlated and multi-column membership are unsupported.
 Parenthesized SELECT, FROM and VALUES expressions require one column. Zero rows
 produce a typed NULL, one returns its value, and more than one raises an error
 after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.
-Scalar subqueries are uncorrelated. EXISTS skips unused SELECT expressions but retains
+In UPDATE assignments and WHERE, a simple single-expression SELECT can refer
+to the original target row in its projection or filter, including through
+nested scalar queries. Its sources are scanned from the statement snapshot;
+LIMIT and scalar cardinality apply per target row. For example,
+`UPDATE t SET x = (SELECT x + 1)` increments each row.
+EXISTS skips unused SELECT expressions but retains
 predicates, sort keys, DISTINCT and UNION ALL projections. Simple constant
 CASE and IF conditions can discard scalar results in unreachable branches
 without skipping binding or predicate checks.

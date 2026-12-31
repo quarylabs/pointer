@@ -815,6 +815,168 @@ fn exists_prunes_derived_values_but_keeps_source_dependencies() {
 }
 
 #[test]
+fn update_scalars_read_computed_derived_values() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int, y int); insert into t values (1,0);
+         update t set x=(select x+n from (select 40+1 as n) a),
+                      y=(select n from (select 3+4 as n) b where true);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(42), Int(7)]]
+    );
+}
+
+#[test]
+fn update_skips_unused_scalar_projections_but_binds_them() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int); insert into t values (1),(2);
+         update t set x=if(false,(select cast('bad' as int) from range(2)),(select x+1))
+         where exists(select (select 1 from range(2)) where x=2);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t order by x").unwrap().rows,
+        [vec![Int(1)], vec![Int(3)]]
+    );
+    assert!(
+        db.execute_one("update t set x=if(false,(select missing),x)")
+            .is_err()
+    );
+    assert!(
+        db.execute_one("update t set x=if(false,(select x where cast('bad' as int)=1),2)")
+            .is_err()
+    );
+    db.execute_one(
+        "update t set x=if(false,
+            (select (select 1 where cast(s as int)=1) from (values ('bad')) a(s)),2)",
+    )
+    .unwrap();
+    for limit in [0, 1] {
+        let sql = format!(
+            "update t set x=if(false,(select x from (values ('1'),('bad')) v(k)
+             where cast(k as int)>0 limit {limit}),2)"
+        );
+        assert_eq!(db.execute_one(&sql).is_ok(), limit == 0);
+    }
+}
+
+#[test]
+fn update_scalars_see_the_original_target_in_set_and_where() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int, y int);
+         insert into t values (1,10),(2,20),(3,30);
+         update t set x=(select x);
+         update t set x=(select y), y=(select (select t.x + 1))
+         where (select x < 3);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by x").unwrap().rows,
+        [
+            vec![Int(3), Int(30)],
+            vec![Int(10), Int(2)],
+            vec![Int(20), Int(3)]
+        ]
+    );
+}
+
+#[test]
+fn update_scalar_lookup_shadows_bare_names_and_reads_a_snapshot() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(k int, x int);
+         insert into t values (1,10),(2,20),(3,30);
+         update t set x=(select x from t prev where k=t.k-1);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select k, x from t order by k")
+            .unwrap()
+            .rows,
+        [
+            vec![Int(1), Null],
+            vec![Int(2), Int(10)],
+            vec![Int(3), Int(20)]
+        ]
+    );
+    db.execute_one("update t set x=((select t.x+1 from (values (1)) t(y) limit (1+0)))")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t order by x nulls first")
+            .unwrap()
+            .rows,
+        [vec![Null], vec![Int(11)], vec![Int(21)]]
+    );
+    for sql in [
+        "update t set x=(select missing) where false",
+        "update t set x=(select x, k)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn update_scalar_checks_cardinality_per_row_before_publishing() {
+    let mut db = Session::default();
+    db.execute("create table t(x int); insert into t values (1),(2)")
+        .unwrap();
+    let error = db
+        .execute_one("update t set x=(select null from (values (1),(2)) s(k) where k<=x)")
+        .unwrap_err();
+    assert!(error.to_string().contains("More than one row returned"));
+    assert_eq!(
+        db.execute_one("select x from t order by x").unwrap().rows,
+        [vec![Int(1)], vec![Int(2)]]
+    );
+    db.execute_one(
+        "update t set x=(select k+x from (values (4),(5)) s(k) limit 1)
+         where (select x limit 0) is null",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t order by x").unwrap().rows,
+        [vec![Int(5)], vec![Int(6)]]
+    );
+}
+
+#[test]
+fn update_scalar_applies_group_limits_before_cardinality_checks() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int); insert into t values (1),(2);
+         update t set x=((select x+1 from range(2) limit 2) limit 1)
+         where ((select x) limit 0) is null;",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t order by x").unwrap().rows,
+        [vec![Int(2)], vec![Int(3)]]
+    );
+}
+
+#[test]
+fn nested_scalar_and_exists_share_update_scopes() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x int); insert into t values (1),(2);
+         update t set x=(select (select k+t.x) from (values (10)) s(k)
+                         where exists(select 1 where k=10 and x=2));",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t order by x nulls first")
+            .unwrap()
+            .rows,
+        [vec![Null], vec![Int(12)]]
+    );
+}
+
+#[test]
 fn empty_subqueries_still_validate_pagination() {
     let mut db = Session::default();
     for sql in [
@@ -1279,6 +1441,42 @@ fn exists_resolves_coalesce_width_in_the_nearest_matching_scope() {
                 .contains("overflow")
         );
     }
+}
+
+#[test]
+fn update_resolves_coalesce_width_in_target_and_nested_scopes() {
+    for expr in [
+        "coalesce(1,(select 2147483647+1),v.x)",
+        "(select coalesce(1,(select 2147483647+1),v.x))",
+        "(select (select coalesce(1,(select 2147483647+1),v.x)))",
+    ] {
+        let mut db = Session::default();
+        db.execute("create table t(x int); insert into t values (2); create table w(x bigint); insert into w values (2)").unwrap();
+        db.execute_one(&format!("update t as v set x={expr}"))
+            .unwrap();
+        assert_eq!(db.execute_one("select x from t").unwrap().rows, [[Int(1)]]);
+        assert!(
+            db.execute_one(&format!("update w as v set x={expr}"))
+                .unwrap_err()
+                .contains("overflow")
+        );
+    }
+}
+
+#[test]
+fn update_join_resolves_scalar_fallback_before_binding_on() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x bigint); insert into t values (2);
+                create table s(x int); insert into s values (1);
+                create table r(y int); insert into r values (1);
+                update t set x=3 from s join r on coalesce(1,(select 2147483647+1),x)=r.y;",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select x from t").unwrap().rows,
+        [[BigInt(3)]]
+    );
 }
 
 #[test]

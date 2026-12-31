@@ -91,7 +91,7 @@ impl Parser {
 fn independent_output(expr: &Expr) -> bool {
     match expr {
         Expr::Scalar(_) => true,
-        Expr::Exists(cell) => matches!(
+        Expr::Subquery(cell) => matches!(
             cell.lock().unwrap().as_ref(),
             Some(super::membership::Prepared::Constant(_))
         ),

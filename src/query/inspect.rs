@@ -251,7 +251,7 @@ impl Expr {
             | Self::Slot(_)
             | Self::Parameter(_)
             | Self::Scalar(_)
-            | Self::Exists(_)
+            | Self::Subquery(_)
             | Self::Probe(_) => {
                 return Err("invalid column default".into());
             }

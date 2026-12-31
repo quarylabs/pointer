@@ -349,7 +349,6 @@ impl StoredTable {
         if indices.is_empty() {
             return;
         }
-        self.versions();
         let retain = || {
             let mut deleted = indices.iter().copied().peekable();
             let mut index = 0;
@@ -362,7 +361,14 @@ impl StoredTable {
         let mut keep = retain();
         self.table.data.rows.retain(|_| keep());
         let mut keep = retain();
-        self.versions.get_mut().unwrap().retain(|_| keep());
+        if let Some(versions) = self.versions.get_mut() {
+            versions.retain(|_| keep());
+        } else {
+            // On the first edit, allocate version entries only for surviving rows.
+            let mut versions = Vec::with_capacity(self.table.data.rows.len());
+            versions.extend((0..self.next_id).filter(|_| keep()).map(|id| (id, 0)));
+            self.versions = OnceLock::from(versions);
+        }
     }
 
     pub(super) fn add_constraint(&mut self, def: Definition) -> Result<()> {
@@ -670,7 +676,21 @@ impl PendingAppend {
 }
 
 impl Catalog {
-    pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
+    pub(super) fn mutate(
+        &mut self,
+        name: String,
+        mut change: Mutation,
+        inputs: Vec<super::membership::Input>,
+    ) -> Result<Output> {
+        let mut deferred = vec![];
+        let update = matches!(change, Mutation::Update { .. });
+        for input in inputs {
+            if update && input.needs_fallback() {
+                deferred.push(input);
+            } else {
+                input.prepare(self, self, update)?;
+            }
+        }
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
@@ -698,11 +718,29 @@ impl Catalog {
             ),
             _ => None,
         };
+        let update_scope = if let Mutation::Update { alias, .. } = &change {
+            let stored = self.tables.get(&name).ok_or_else(missing)?;
+            let target = alias.as_deref().unwrap_or(&name);
+            let mut bindings = stored.bindings(target);
+            let mut columns = stored.table.types.clone();
+            if let Some(input) = &source {
+                let width = bindings.len();
+                bindings.extend(input.names.iter().cloned().map(|b| b.offset(width)));
+                columns.extend_from_slice(&input.columns);
+            }
+            for mut input in deferred {
+                input.resolve_fallback(&bindings, &columns)?;
+                input.prepare(self, self, true)?;
+            }
+            Some((bindings, columns))
+        } else {
+            None
+        };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
-        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
+        Self::mutate_rows(stored, name, change, source, update_scope).inspect_err(|_| {
             // Edit validation rolls back row changes. Restore the storage layout too.
             if batch.is_some() {
                 stored.table.data.rows.truncate(base_len);
@@ -716,6 +754,7 @@ impl Catalog {
         name: String,
         change: Mutation,
         source: Option<super::Input<'_>>,
+        update_scope: Option<(Vec<crate::Binding>, Vec<Type>)>,
     ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
@@ -740,13 +779,7 @@ impl Catalog {
             } => {
                 let target = alias.as_deref().unwrap_or(&name);
                 let mut projection = Projection::bind(stored, target, returning)?;
-                let mut bindings = stored.bindings(target);
-                let mut columns = stored.table.types.clone();
-                if let Some(input) = &source {
-                    let width = bindings.len();
-                    bindings.extend(input.names.iter().cloned().map(|b| b.offset(width)));
-                    columns.extend_from_slice(&input.columns);
-                }
+                let (bindings, columns) = update_scope.unwrap();
                 let mut updates = vec![];
                 for (col, mut expr) in assignments {
                     let slot = stored.slot(&col)?;
@@ -904,6 +937,19 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_delete_keeps_original_ids_for_survivors_and_appends() {
+        let mut db = crate::Session::default();
+        db.execute("create table t(i int); insert into t select range from range(6)")
+            .unwrap();
+        let mut catalog = db.committed.lock().unwrap();
+        let table = Arc::make_mut(catalog.tables.get_mut("t").unwrap());
+        assert!(table.dense());
+        table.delete(vec![0, 2, 3, 5]);
+        table.append(vec![vec![Value::Int(6)]]).unwrap();
+        assert_eq!(table.versions(), [(1, 0), (4, 0), (6, 0)]);
+    }
 
     #[test]
     fn bulk_growth_and_failed_reservations_preserve_row_ids() {
