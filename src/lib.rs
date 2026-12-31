@@ -233,6 +233,25 @@ impl Parser {
             let seed = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::SetSeed(self.random.clone(), Box::new(seed))
+        } else if self.function("bitstring") {
+            let input = self.expr(0, depth + 1)?;
+            if !self.eat(Token::Comma) {
+                return Err("Binder Error: No function matches bitstring without a length".into());
+            }
+            let mut length = self.expr(0, depth + 1)?;
+            if matches!(length, Expr::Literal(Value::Text(_))) {
+                length = Expr::Cast(Box::new(length), Type::Int);
+            }
+            self.expect(Token::RParen)?;
+            Expr::BitString(Box::new(input), Box::new(length))
+        } else if self.function("bit_length") {
+            let input = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::BitLength(Box::new(input))
+        } else if self.function("octet_length") {
+            let input = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::OctetLength(Box::new(input))
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -443,6 +462,9 @@ enum Expr {
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
+    BitString(Box<Expr>, Box<Expr>),
+    BitLength(Box<Expr>),
+    OctetLength(Box<Expr>),
     Extremum(scalar_extrema::Kind, Vec<Expr>, Type),
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
@@ -544,7 +566,9 @@ impl Expr {
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
-            Self::Floor(x)
+            Self::BitLength(x)
+            | Self::OctetLength(x)
+            | Self::Floor(x)
             | Self::Not(x)
             | Self::IsNull(x, _)
             | Self::IsTruth(x, ..)
@@ -553,7 +577,8 @@ impl Expr {
             | Self::Cast(x, _) => x.all_nodes(check),
             Self::In(p) => p.all_nodes(check),
             Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
-            Self::Slash(l, _, r)
+            Self::BitString(l, r)
+            | Self::Slash(l, _, r)
             | Self::Binary(l, _, r)
             | Self::Distinct(l, r, _)
             | Self::And(l, r)
@@ -595,6 +620,27 @@ impl Expr {
             *self = Self::Binary(l, op, r);
         }
         match self {
+            Self::OctetLength(input) => {
+                input.bind_scope(names, aliases, offset, input_width, columns)?;
+                if input.ty(columns) != Type::Bit {
+                    return Err("Binder Error: octet_length expects a BIT".into());
+                }
+            }
+            Self::BitLength(input) | Self::BitString(input, _) => {
+                input.bind_scope(names, aliases, offset, input_width, columns)?;
+                if !matches!(input.ty(columns), Type::Text | Type::Bit | Type::Null) {
+                    return Err("Binder Error: No function matches, expected BIT or VARCHAR".into());
+                }
+                if let Self::BitString(_, length) = self {
+                    length.bind_scope(names, aliases, offset, input_width, columns)?;
+                    if !matches!(length.ty(columns), Type::Int | Type::Null) {
+                        return Err(
+                            "Binder Error: No function matches bitstring, expected INTEGER length"
+                                .into(),
+                        );
+                    }
+                }
+            }
             Self::SetSeed(_, seed) => {
                 seed.bind_scope(names, aliases, offset, input_width, columns)?;
                 let ty = seed.ty(columns);
@@ -849,6 +895,8 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
+            Self::BitString(..) => Type::Bit,
+            Self::BitLength(_) | Self::OctetLength(_) => Type::BigInt,
             Self::Setting(threads::Setting::Threads, _) => Type::Int,
             Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::Random(_) => Type::Double,
@@ -1080,6 +1128,20 @@ impl Expr {
                 n => Ok(Value::Real(n.real()?.floor())),
             },
             Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::BitString(input, length) => {
+                BitString::padded(input.eval(row)?, length.eval(row)?)
+            }
+            Self::OctetLength(input) => match input.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Bit(bits) => Ok(Value::BigInt(bits.octet_length())),
+                _ => Err("octet_length expects a BIT".into()),
+            },
+            Self::BitLength(input) => match input.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Bit(bits) => Ok(Value::BigInt(bits.bit_length())),
+                Value::Text(s) => Ok(Value::BigInt(s.len() as i64 * 8)),
+                _ => Err("bit_length expects BIT or VARCHAR".into()),
+            },
             Self::Random(stream) => Ok(stream.draw()),
             Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
