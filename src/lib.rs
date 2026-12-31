@@ -253,6 +253,7 @@ impl Parser {
                 Some(Token::Placeholder(key)) => self.placeholder(&key)?,
                 Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
+                Some(Token::DollarQuotedString(s)) => Expr::Literal(Value::Text(s.value)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
                     if self.eat(Token::Period) {
@@ -1037,8 +1038,7 @@ impl Session {
         self.run(statements.remove(0))
     }
     fn parse(&self, sql: &str) -> Result<Vec<Command>> {
-        let mut tokens = numeric::tokenize(sql)?;
-        tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+        let tokens = query::execution_tokens(sql)?;
         let mut parser = Parser {
             random: self.random.clone(),
             tokens: tokens.into_iter(),
