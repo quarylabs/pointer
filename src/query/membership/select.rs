@@ -35,10 +35,10 @@ pub(super) struct Select {
 }
 
 impl Scan {
-    fn prepare(scope: &Catalog, catalog: &Catalog, source: Source) -> Result<Self> {
+    fn prepare(scope: &Catalog, catalog: &Catalog, source: Source, unused: bool) -> Result<Self> {
         match source.relation {
             Relation::Derived(q) if Select::supported(&q) => {
-                let mut select = Select::prepare(scope, catalog, q, false)?;
+                let mut select = Select::prepare(scope, catalog, q, unused)?;
                 select.derived = true;
                 select.alias = source.alias;
                 select.aliases = source.columns;
@@ -46,7 +46,17 @@ impl Scan {
             }
             _ => Ok(Self::Fixed(Arc::new(
                 scope
-                    .scan(catalog, source, &mut None, super::Destination::Read, vec![])?
+                    .scan(
+                        catalog,
+                        source,
+                        &mut None,
+                        if unused {
+                            super::Destination::exists()
+                        } else {
+                            super::Destination::Read
+                        },
+                        vec![],
+                    )?
                     .into_owned(),
             ))),
         }
@@ -141,13 +151,26 @@ impl Select {
             unreachable!()
         };
         validate_star_sources(&items, &sources)?;
+        let unused_source = unused
+            && sources.len() == 1
+            && sources[0].joins.is_empty()
+            && filter
+                .as_ref()
+                .is_none_or(|x| x.constant_filter().is_some())
+            && items
+                .iter()
+                .all(|item| matches!(item, Item::Expression(expr, _) if expr.slots_match(None)));
         let mut chains = vec![];
         for FromItem { first, joins } in sources {
-            let first = Scan::prepare(scope, catalog, first)?;
+            let first = Scan::prepare(scope, catalog, first, unused_source)?;
             let joins = joins
                 .into_iter()
                 .map(|(kind, source, condition)| {
-                    Ok((kind, Scan::prepare(scope, catalog, source)?, condition))
+                    Ok((
+                        kind,
+                        Scan::prepare(scope, catalog, source, false)?,
+                        condition,
+                    ))
                 })
                 .collect::<Result<_>>()?;
             chains.push(Chain { first, joins });

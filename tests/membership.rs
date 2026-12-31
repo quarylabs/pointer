@@ -625,3 +625,18 @@ fn grouped_cte_membership_keeps_outer_bindings() {
         );
     }
 }
+
+#[test]
+fn unused_grouped_membership_skips_only_unreferenced_derived_projections() {
+    let mut db = Session::default();
+    let query = |item: &str| {
+        format!(
+            "select exists(select 1 in (with a as (select 1) (select {item} from (select 'bad'::int x) d)))"
+        )
+    };
+    assert_eq!(db.execute_one(&query("1")).unwrap().rows, [[Bool(true)]]);
+    assert_eq!(
+        db.execute_one(&query("x")).unwrap_err(),
+        "invalid numeric cast"
+    );
+}
