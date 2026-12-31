@@ -1,6 +1,7 @@
 mod conditional;
 use conditional::Case;
 mod like;
+mod numeric;
 mod prepared;
 mod query;
 mod random;
@@ -10,10 +11,7 @@ mod transaction;
 mod value;
 mod variables;
 use query::{StoredTable, membership};
-use sqlparser::{
-    dialect::DuckDbDialect,
-    tokenizer::{Token, Tokenizer},
-};
+use sqlparser::tokenizer::Token;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
@@ -974,9 +972,7 @@ impl Session {
         self.run(statements.remove(0))
     }
     fn parse(&self, sql: &str) -> Result<Vec<Command>> {
-        let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
-            .tokenize()
-            .map_err(|e| e.to_string())?;
+        let mut tokens = numeric::tokenize(sql)?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
             random: self.random.clone(),
