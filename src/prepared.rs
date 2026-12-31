@@ -43,10 +43,10 @@ impl Template {
     fn instantiate(
         &self,
         random: super::random::Connection,
-        enum_refs: super::enums::References,
+        type_refs: super::enums::References,
     ) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
-            enum_refs,
+            type_refs,
             random,
             tokens: self.tokens.clone().into_iter(),
             prepared_division: self.integer_division,
@@ -155,7 +155,7 @@ impl Parser {
             args,
             self.current_threads.take(),
             std::mem::take(&mut self.lookups),
-            std::mem::take(&mut self.enum_refs),
+            std::mem::take(&mut self.type_refs),
         )))
     }
 }

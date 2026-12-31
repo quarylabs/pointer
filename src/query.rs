@@ -180,8 +180,8 @@ pub(super) enum CreateMode {
 }
 
 pub(super) enum Statement {
-    CreateEnum(String, Arc<super::enums::Definition>, bool),
-    DropEnum(String, bool),
+    CreateType(String, super::enums::TypeEntry, bool),
+    DropType(String, bool),
     Threads(Option<Expr>),
     Create(
         String,
@@ -1125,7 +1125,7 @@ impl Parser {
     pub(super) fn statement(&mut self) -> Result<Statement> {
         if self.keyword("create") {
             if self.keyword("type") {
-                return self.create_enum();
+                return self.create_type();
             }
             let replace = self.keyword("or");
             if replace {
@@ -1184,7 +1184,7 @@ impl Parser {
                 types,
                 defaults,
                 constraints,
-                self.enum_refs.keys().cloned().collect(),
+                self.type_refs.keys().cloned().collect(),
             ))
         } else if self.keyword("insert") {
             self.require("into")?;
@@ -1269,7 +1269,7 @@ impl Parser {
                 if optional {
                     self.require("exists")?;
                 }
-                return Ok(Statement::DropEnum(self.ident()?, optional));
+                return Ok(Statement::DropType(self.ident()?, optional));
             }
             self.require("table")?;
             let if_exists = self.keyword("if");
@@ -1972,25 +1972,35 @@ impl Catalog {
             });
         }
         match stmt {
-            Statement::CreateEnum(name, def, if_missing) => match self.enums.entry(name) {
+            Statement::CreateType(name, mut def, if_missing) => match self.types.entry(name) {
                 Entry::Occupied(_) if !if_missing => return Err("type already exists".into()),
                 Entry::Occupied(_) => {}
                 Entry::Vacant(entry) => {
-                    entry.insert(def);
+                    def.ty = def.ty.resolved()?;
+                    entry.insert(Arc::new(def));
                 }
             },
-            Statement::DropEnum(name, optional) => {
+            Statement::DropType(name, optional) => {
+                if let Some((alias, _)) = self
+                    .types
+                    .iter()
+                    .find(|(_, entry)| entry.source.as_ref() == Some(&name))
+                {
+                    return Err(format!(
+                        "Dependency Error: Cannot drop entry {name:?} because there are entries that depend on it.\ntype {alias:?} depends on type {name:?}."
+                    ));
+                }
                 if let Some(table) = self
                     .tables
                     .values()
-                    .find(|t| t.enum_dependencies.contains_key(&name))
+                    .find(|t| t.type_dependencies.contains_key(&name))
                 {
                     return Err(format!(
                         "Dependency Error: Cannot drop entry \"{name}\" because there are entries that depend on it.\ntable \"{}\" depends on type \"{name}\".",
                         table.display_name
                     ));
                 }
-                if self.enums.remove(&name).is_none() && !optional {
+                if self.types.remove(&name).is_none() && !optional {
                     return Err("unknown type".into());
                 }
             }
@@ -2056,6 +2066,10 @@ impl Catalog {
                 if mode != CreateMode::Replace && self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
                 }
+                let types = types
+                    .iter()
+                    .map(Type::resolved)
+                    .collect::<Result<Vec<_>>>()?;
                 let defaults = defaults
                     .into_iter()
                     .zip(&types)
@@ -2069,7 +2083,7 @@ impl Catalog {
                     },
                 };
                 let mut stored = StoredTable::new(display_name, table, defaults);
-                stored.enum_dependencies = self.enum_dependencies(dependencies)?;
+                stored.type_dependencies = self.type_dependencies(dependencies)?;
                 for def in constraints {
                     stored.add_constraint(def)?;
                 }

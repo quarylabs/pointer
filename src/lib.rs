@@ -66,7 +66,7 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
-    enums: enums::Registry,
+    types: enums::Registry,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
@@ -76,7 +76,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
-    enum_refs: enums::References,
+    type_refs: enums::References,
     has_scalar: bool,
     random: random::Connection,
     bind_error: Option<&'static str>,
@@ -633,6 +633,7 @@ impl Expr {
                 }
             }
             Self::Cast(x, ty, optional) => {
+                *ty = ty.resolved()?;
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 if *optional
                     && !matches!(ty, Type::Enum(_))

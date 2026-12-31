@@ -18,7 +18,7 @@ struct Schema {
     display_name: String,
     names: Vec<String>,
     types: Vec<Type>,
-    enum_dependencies: Vec<String>,
+    type_dependencies: Vec<String>,
     defaults: Vec<(Value, Option<String>)>,
     constraints: Vec<super::constraint::Definition>,
     count: usize,
@@ -199,7 +199,7 @@ impl Catalog {
 
     fn write_snapshot(&self, file: &mut File) -> Result<(), String> {
         let mut writer = BufWriter::new(file);
-        rmp_serde::encode::write(&mut writer, &self.enums).map_err(storage_error)?;
+        rmp_serde::encode::write(&mut writer, &self.types).map_err(storage_error)?;
         rmp_serde::encode::write(&mut writer, &self.tables.len()).map_err(storage_error)?;
         for (name, stored) in &self.tables {
             let Output { names, rows } = &stored.table.data;
@@ -213,7 +213,7 @@ impl Catalog {
                     .collect(),
                 names: stored.column_names.clone(),
                 types: stored.table.types.clone(),
-                enum_dependencies: stored.enum_dependencies.keys().cloned().collect(),
+                type_dependencies: stored.type_dependencies.keys().cloned().collect(),
                 defaults: stored
                     .defaults
                     .iter()
@@ -327,10 +327,10 @@ impl Snapshot {
     fn open(mut self) -> Result<Session, String> {
         self.file.rewind().map_err(storage_error)?;
         let mut reader = BufReader::new(&self.file);
-        let enums = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
+        let types = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
         let tables: usize = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
         let mut catalog = Catalog {
-            enums,
+            types,
             ..Default::default()
         };
         catalog
@@ -342,7 +342,7 @@ impl Snapshot {
                 display_name,
                 names,
                 types,
-                enum_dependencies,
+                type_dependencies,
                 defaults,
                 constraints,
                 count,
@@ -360,7 +360,7 @@ impl Snapshot {
                 data: Output { names, rows },
             };
             let mut stored = StoredTable::new(display_name, table, defaults);
-            stored.enum_dependencies = catalog.enum_dependencies(enum_dependencies)?;
+            stored.type_dependencies = catalog.type_dependencies(type_dependencies)?;
             let batch: Option<super::compact::Batch> =
                 rmp_serde::from_read(&mut reader).map_err(storage_error)?;
             if let Some(batch) = batch {

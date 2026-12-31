@@ -144,7 +144,7 @@ impl Type {
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
             Self::TextList => "VARCHAR[]",
-            Self::Null | Self::Mixed => return Err("invalid stored type".into()),
+            Self::Named(_) | Self::Null | Self::Mixed => return Err("invalid stored type".into()),
         }
         .into())
     }
@@ -207,7 +207,7 @@ impl Expr {
                 "{}CAST({} AS {})",
                 if *optional { "TRY_" } else { "" },
                 x.default_sql()?,
-                ty.sql_name()?
+                ty.resolved()?.sql_name()?
             ),
             Self::Slash(l, _, r) => format!("({} / {})", l.default_sql()?, r.default_sql()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),

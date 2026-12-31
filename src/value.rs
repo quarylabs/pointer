@@ -13,6 +13,8 @@ pub(crate) enum Type {
     Float,
     Double,
     Enum(super::enums::EnumType),
+    #[serde(skip)]
+    Named(super::enums::NamedType),
     Text,
     TextList,
 }

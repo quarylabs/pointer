@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 #[derive(Clone)]
 pub(crate) struct StoredTable {
     schema: Arc<()>,
-    pub(crate) enum_dependencies: crate::enums::Registry,
+    pub(crate) type_dependencies: crate::enums::Registry,
     pub(super) batch: Option<Arc<super::compact::Batch>>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
@@ -236,7 +236,7 @@ impl StoredTable {
             table,
             defaults,
             constraints: vec![],
-            enum_dependencies: Default::default(),
+            type_dependencies: Default::default(),
             schema: Arc::new(()),
             batch: None,
             versions: OnceLock::new(),
@@ -600,7 +600,7 @@ impl StoredTable {
                 for row in &mut self.table.data.rows {
                     row.remove(i);
                 }
-                self.enum_dependencies.clear();
+                self.type_dependencies.clear();
                 self.schema = Arc::new(());
             }
         }
@@ -830,6 +830,7 @@ impl Catalog {
                 default,
                 if_missing,
             } => {
+                let ty = ty.resolved()?;
                 let display_name = column;
                 let column = display_name.to_ascii_lowercase();
                 if stored.table.data.names.contains(&column) {
@@ -873,6 +874,7 @@ impl Catalog {
                     default_value(expr, stored.table.types[i].clone())?;
             }
             Mutation::ChangeType(column, ty, using) => {
+                let ty = ty.resolved()?;
                 let i = stored.slot(&column)?;
                 if stored.constraints.iter().any(|key| key.indexes(i)) {
                     return Err("cannot change type of a key column".into());
@@ -901,7 +903,7 @@ impl Catalog {
         }
         // As in DuckDB, rebuilding a table binds its resolved column types,
         // not the original CREATE TABLE references to named types.
-        stored.enum_dependencies.clear();
+        stored.type_dependencies.clear();
         stored.schema = Arc::new(());
         Ok(Output::default())
     }

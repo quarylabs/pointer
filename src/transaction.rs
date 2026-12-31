@@ -74,7 +74,7 @@ impl Parser {
             self.current_threads.take(),
             self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
-            std::mem::take(&mut self.enum_refs),
+            std::mem::take(&mut self.type_refs),
         ))
     }
 }
@@ -90,7 +90,7 @@ impl Transaction {
     fn publish(self, committed: &mut Catalog) -> Result<()> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
-        super::enums::publish(&self.base.enums, self.working.enums, &mut next.enums)?;
+        super::enums::publish(&self.base.types, self.working.types, &mut next.types)?;
         for (name, base) in &self.base.tables {
             let local = self.working.tables.get(name);
             if local.is_some_and(|t| t.unchanged_from(base)) {
@@ -120,9 +120,9 @@ impl Transaction {
         // A concurrent type replacement or new dependent table can conflict
         // even when the transactions wrote disjoint catalog entries.
         for table in next.tables.values() {
-            for (name, def) in &table.enum_dependencies {
+            for (name, def) in &table.type_dependencies {
                 if !next
-                    .enums
+                    .types
                     .get(name)
                     .is_some_and(|current| Arc::ptr_eq(current, def))
                 {
@@ -168,10 +168,10 @@ impl Session {
         command: Command,
         parameters: Option<super::prepared::Parameters>,
     ) -> Result<(Command, Option<super::prepared::Parameters>)> {
-        let Command::Deferred(tokens, enum_refs, prepared_division) = command else {
+        let Command::Deferred(tokens, type_refs, prepared_division) = command else {
             return Ok((command, parameters));
         };
-        self.resolve_arguments(enum_refs.clone(), Default::default())?;
+        self.resolve_arguments(type_refs.clone(), Default::default())?;
         let mode = self.division_mode();
         let mut parser = Parser {
             random: self.random.clone(),
@@ -179,7 +179,7 @@ impl Session {
                 mode,
                 super::variables::DivisionMode::Integer
             ))),
-            enum_refs,
+            type_refs,
             tokens: tokens.into_iter(),
             parameters: parameters.map(|_| Default::default()),
             ..Default::default()
@@ -275,7 +275,7 @@ impl Session {
     ) -> Result<T> {
         lookups.bind_division(|| self.division_mode());
         let run = |catalog: &mut Catalog, pending| {
-            catalog.resolve_enums(refs)?;
+            catalog.resolve_types(refs)?;
             Self::resolve_variables(&self.variables, lookups)?;
             run(catalog, pending)
         };
