@@ -632,13 +632,15 @@ fn grouped_exists_binds_order_before_compact_offset() {
          insert into dst select i, concat('x',i) from src",
     )
     .unwrap();
-    let query = "select exists((select * from dst limit 2 offset setval('s',10)) order by";
-    assert!(
-        s.execute_one(&format!("{query} missing)"))
-            .unwrap_err()
-            .contains("ORDER BY")
-    );
+    let query = "select exists((select * from dst limit 2 offset setval('s',10))";
+    for branch in ["", " union all select 1, 'a'"] {
+        assert!(
+            s.execute_one(&format!("{query}{branch} order by missing)"))
+                .unwrap_err()
+                .contains("ORDER BY")
+        );
+    }
     scalar(&mut s, "select nextval('s')", 1);
-    s.execute_one(&format!("{query} i)")).unwrap();
+    s.execute_one(&format!("{query} order by i)")).unwrap();
     scalar(&mut s, "select currval('s')", 10);
 }

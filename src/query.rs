@@ -192,7 +192,6 @@ pub(super) enum Statement {
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
-#[derive(Clone)]
 enum Destination<'a> {
     Read,
     Insert(&'a [&'a Expr]),
@@ -1769,6 +1768,18 @@ fn top_n<T>(
 }
 
 impl Query {
+    // Grouped branches share the enclosing ORDER BY, including across UNION.
+    fn has_dynamic_page(&self) -> bool {
+        self.limit
+            .iter()
+            .chain(&self.offset)
+            .any(RowCount::is_dynamic)
+            || self
+                .terms
+                .iter()
+                .any(|term| matches!(term, Term::Grouped(q) if q.has_dynamic_page()))
+    }
+
     fn guaranteed_empty(&self) -> bool {
         if matches!(&self.limit, Some(RowCount::Expression(x)) if matches!(x.0, Expr::Literal(Value::Int(0))))
         {
@@ -2102,8 +2113,7 @@ impl Catalog {
         // Bind before a row count (including its subqueries) can change
         // sequence state, or a derived source can run before QUALIFY fails.
         if !self.schema_only
-            && (q.limit.as_ref().is_some_and(RowCount::is_dynamic)
-                || q.offset.as_ref().is_some_and(RowCount::is_dynamic)
+            && (q.has_dynamic_page()
                 || q.terms.iter().any(|term| {
                     matches!(term,
                         Term::Select { items, qualify: Some(_), .. } if items.iter().any(|item|
@@ -2113,7 +2123,11 @@ impl Catalog {
         {
             let mut scope = self.clone();
             scope.schema_only = true;
-            scope.query_for_destination(q.clone(), destination.clone(), None)?;
+            scope.query_for_destination(
+                q.clone(),
+                defaults.map_or(Destination::Read, Destination::Insert),
+                None,
+            )?;
         }
         // Only a foldable zero can discard the input plan. Runtime counts
         // apply to the rows produced by it, even when they turn out to be zero.
