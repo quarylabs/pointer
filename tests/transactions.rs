@@ -342,3 +342,39 @@ fn deleted_row_identity_is_not_reused_across_overlapping_snapshots() {
     assert!(c.execute_one("commit").is_err());
     assert_eq!(rows(&mut b), [vec![Value::Int(10)]]);
 }
+
+#[test]
+fn stale_insert_conflicts_depend_on_whether_the_target_is_opened() {
+    for (threads, query, conflict) in [
+        (2, "select 1 where false", true),
+        (2, "select 1 from range(0)", false),
+        (2, "select 1 from generate_series(2,1)", false),
+        (2, "select 1 from range(0) order by 1", true),
+        (2, "select 1 from range(0) limit 0", true),
+        (2, "select 1 from range(1) where false", true),
+        (2, "select 1 from range(1) where range > 4", false),
+        (2, "select 1 where false returning *", false),
+        (1, "select 1 where false", false),
+        (1, "select 1", true),
+    ] {
+        let mut a = Session::default();
+        let mut b = a.connect();
+        a.execute(&format!(
+            "set threads={threads}; create table t(i int); create table u(i int)"
+        ))
+        .unwrap();
+        b.execute("begin; select * from t; insert into u values(1)")
+            .unwrap();
+        a.execute("begin; alter table t add j int; commit").unwrap();
+        let result = b.execute_one(&format!("insert into t {query}"));
+        b.execute_one("commit").unwrap();
+        let writes = a.execute_one("select * from u").unwrap().rows;
+        assert_eq!(writes.len(), usize::from(!conflict), "{query}: {result:?}");
+        if conflict {
+            assert!(result.unwrap_err().contains("conflict"));
+        } else {
+            result.unwrap();
+        }
+        assert!(rows(&mut a).is_empty());
+    }
+}

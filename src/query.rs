@@ -1825,6 +1825,21 @@ impl Query {
                 && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
     }
 
+    // DuckDB's batch insert opens the append target even without input.
+    // Range scans lack batch indexes unless replaced by an empty result
+    // or followed by a sort that supplies them.
+    fn supports_batch_insert(&self) -> bool {
+        if self.order.is_empty()
+            && let [Term::Select { sources, .. }] = self.terms.as_slice()
+            && let [from] = sources.as_slice()
+            && from.joins.is_empty()
+            && matches!(from.first.relation, Relation::Range(..))
+        {
+            return self.guaranteed_empty();
+        }
+        true
+    }
+
     fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
         if let [
             Term::Select {
@@ -2070,11 +2085,16 @@ impl Catalog {
                 {
                     return Ok(output);
                 }
+                let batch_insert = returning.is_empty()
+                    && conflict.is_none()
+                    && self.threads.count() > 1
+                    && q.supports_batch_insert();
                 let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
+                let opens_append = batch_insert || !data.rows.is_empty();
                 let mutation::PreparedInsert {
                     rows,
                     updates,
@@ -2086,10 +2106,12 @@ impl Catalog {
                     conflict,
                     returning,
                 )?;
-                table.check_append(
-                    self.alter_owner.as_ref(),
-                    pending.is_none() && !rows.is_empty(),
-                )?;
+                if opens_append {
+                    table.check_append(
+                        self.alter_owner.as_ref(),
+                        pending.is_none() && !rows.is_empty(),
+                    )?;
+                }
                 if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
                 }
