@@ -184,13 +184,9 @@ fn scan<'a>(
 // (8//**/2), stop at a nested closing delimiter, or read past a bare CR.
 // Keep these comments and unsupported dollar tags opaque to it.
 pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
-    use sqlparser::{ast::DollarQuotedString, dialect::DuckDbDialect, tokenizer::Tokenizer};
+    use crate::numeric::tokenize;
+    use sqlparser::ast::DollarQuotedString;
 
-    let ordinary = |part: &str| {
-        Tokenizer::new(&DuckDbDialect {}, part)
-            .tokenize()
-            .map_err(|e| e.to_string())
-    };
     let mut tokens = Vec::new();
     let mut start = 0;
     if (sql.contains('\r') && sql.contains("--"))
@@ -207,7 +203,7 @@ pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
                 if unfinished {
                     return Err("unterminated dollar-quoted string".into());
                 }
-                tokens.extend(ordinary(&sql[start..pos])?);
+                tokens.extend(tokenize(&sql[start..pos])?);
                 tokens.push(Token::DollarQuotedString(DollarQuotedString {
                     tag: Some(tag.into()),
                     value: word[n..word.len() - n].into(),
@@ -216,7 +212,7 @@ pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
                 if unfinished {
                     return Err("unterminated block comment".into());
                 }
-                tokens.extend(ordinary(&sql[start..pos])?);
+                tokens.extend(tokenize(&sql[start..pos])?);
             } else {
                 return Ok(());
             }
@@ -225,9 +221,9 @@ pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
         })?;
     }
     if start == 0 {
-        tokens = ordinary(sql)?;
+        tokens = tokenize(sql)?;
     } else {
-        tokens.extend(ordinary(&sql[start..])?);
+        tokens.extend(tokenize(&sql[start..])?);
     }
     tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
     Ok(tokens)

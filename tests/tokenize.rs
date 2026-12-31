@@ -297,3 +297,24 @@ fn backticks_end_words_and_shield_comment_markers() {
         ],
     );
 }
+
+#[test]
+fn numeric_separators_only_normalize_in_executable_spans() {
+    let sql = "select 1_2, $🦆$3_4$🦆$, 5_6/* 7_8 */+9_0";
+    let out = Session::default().execute_one(sql).unwrap();
+    assert_eq!(out.rows, [vec![Int(12), text("3_4"), Int(146)]]);
+    check(
+        sql,
+        &[
+            (0, "KEYWORD", "select"),
+            (7, "NUMBER_LITERAL", "1_2"),
+            (10, "OPERATOR", ","),
+            (12, "STRING_LITERAL", "$🦆$3_4$🦆$"),
+            (27, "OPERATOR", ","),
+            (29, "NUMBER_LITERAL", "5_6"),
+            (32, "COMMENT", "/* 7_8 */"),
+            (41, "OPERATOR", "+"),
+            (42, "NUMBER_LITERAL", "9_0"),
+        ],
+    );
+}
