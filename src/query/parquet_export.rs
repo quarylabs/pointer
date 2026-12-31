@@ -10,13 +10,39 @@ use parquet::{
     file::{properties::WriterProperties, writer::SerializedFileWriter},
     schema::types::Type as Schema,
 };
+use sqlparser::{
+    dialect::DuckDbDialect,
+    tokenizer::{Location, Tokenizer},
+};
 use std::io::Write;
 
+// Tokenizer columns count Unicode characters, not UTF-8 bytes.
+fn byte_offset(sql: &str, location: Location) -> Result<usize> {
+    let mut chars = sql.char_indices();
+    for _ in 1..location.line {
+        chars
+            .find(|(_, c)| *c == '\n')
+            .ok_or("invalid COPY query line")?;
+    }
+    chars
+        .nth(location.column as usize - 1)
+        .map(|(offset, _)| offset)
+        .ok_or_else(|| "invalid COPY query column".into())
+}
+
 impl Parser {
-    fn parquet_copy_query(&mut self) -> Result<Command> {
-        let command = self.sql_command()?;
-        self.expect(Token::RParen)?;
-        Ok(command)
+    fn parquet_query_end(&mut self) -> Result<()> {
+        let mut depth = 0;
+        for token in self.tokens.by_ref() {
+            match token {
+                Token::LParen => depth += 1,
+                Token::RParen if depth == 0 => return Ok(()),
+                Token::RParen => depth -= 1,
+                Token::SemiColon => break,
+                _ => {}
+            }
+        }
+        Err("expected a single parenthesized COPY query".into())
     }
 
     fn parquet_destination(&mut self, destination: &str) -> Result<()> {
@@ -60,13 +86,29 @@ impl Session {
         if !sink.is_empty() {
             return Err("COPY requires an empty output buffer".into());
         }
-        let mut parser = Parser::from_sql(sql).inspect_err(|_| self.abort())?;
+        let tokens = Tokenizer::new(&DuckDbDialect {}, sql)
+            .tokenize_with_location()
+            .map_err(|err| err.to_string())
+            .inspect_err(|_| self.abort())?;
+        let (locations, tokens): (Vec<_>, Vec<_>) = tokens
+            .into_iter()
+            .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+            .map(|t| (t.span.start, t.token))
+            .unzip();
+        let mut parser = Parser {
+            tokens: tokens.into_iter(),
+            ..Default::default()
+        };
         parser.require("copy")?;
         parser.expect(Token::LParen)?;
         if !parser.starts_query(0) {
             return Err("expected a query".into());
         }
-        let command = parser.parquet_copy_query().inspect_err(|_| self.abort())?;
+        // Parse the original query in the caller's session, not the envelope parser.
+        let start = byte_offset(sql, locations[2])?;
+        parser.parquet_query_end().inspect_err(|_| self.abort())?;
+        let end = byte_offset(sql, locations[locations.len() - parser.tokens.len() - 1])?;
+        let command = self.single_command(&sql[start..end])?;
         parser.parquet_destination(destination)?;
         let mut bytes = Vec::new();
         let count = self.write_parquet(command, &mut bytes)?;

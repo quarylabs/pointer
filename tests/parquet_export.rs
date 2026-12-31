@@ -47,6 +47,17 @@ fn copy_binds_one_exact_name_and_returns_the_written_count() {
 }
 
 #[test]
+fn copy_preserves_query_text_across_comments_and_quoted_delimiters() {
+    let mut db = Session::default();
+    let mut bytes = Vec::new();
+    let sql = "/* π */ COPY (SELECT abs(-42) AS \"λ);\" -- ) TO 'other'\n) TO 'x.parquet'";
+    db.copy_to_parquet(sql, "x.parquet", &mut bytes).unwrap();
+    let file = SerializedFileReader::new(Bytes::from(bytes)).unwrap();
+    let row = file.get_row_iter(None).unwrap().next().unwrap().unwrap();
+    assert_eq!(row.into_columns(), [("λ);".to_owned(), Field::Int(42))]);
+}
+
+#[test]
 fn copy_uses_session_bindings_without_opening_the_destination() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("missing.parquet");
@@ -71,6 +82,8 @@ fn copy_rejects_unbound_names_options_and_non_queries_atomically() {
     let mut db = Session::default();
     for sql in [
         "copy (select 1) to 'X.parquet'",
+        "copy (select 1; select 2) to 'x.parquet'",
+        "copy (select 1;) to 'x.parquet'",
         "copy (select 1) to '../x.parquet'",
         "copy (select 1) to 'https://example.invalid/x.parquet'",
         "copy (select 1) to $target",
