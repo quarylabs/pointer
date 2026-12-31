@@ -4,6 +4,7 @@ use conditional::Case;
 mod like;
 mod prepared;
 mod query;
+mod random;
 mod regexp;
 mod threads;
 mod transaction;
@@ -34,6 +35,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    random: random::Connection,
     default_null_order: query::NullOrder,
     global_collation: Arc<Mutex<Arc<collation::Setting>>>,
     session_collation: Option<Arc<collation::Setting>>,
@@ -54,6 +56,8 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    random: random::Connection,
+    bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
     outer_depth: u8,
@@ -108,6 +112,11 @@ impl Parser {
             Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(3, depth + 1)?))
+        } else if self.function("exists") {
+            self.scalar_input(depth, true)?
+        } else if self.peek() == &Token::LParen && self.starts_query(1) {
+            self.tokens.next();
+            self.scalar_input(depth, false)?
         } else if self.eat(Token::LParen) {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -145,6 +154,9 @@ impl Parser {
             // Resolve names before rows exist, never against QUALIFY window slots.
             let windows = self.qualify_windows.take();
             let name = self.expr(0, depth + 1)?;
+            if name.is_volatile() {
+                return Err("getvariable requires a constant VARCHAR name".into());
+            }
             self.qualify_windows = windows;
             self.expect(Token::RParen)?;
             self.lookup(name, false)
@@ -152,20 +164,24 @@ impl Parser {
             expr
         } else if let Some(call) = self.regexp(depth)? {
             call
-        } else if self.at_keyword(0, "current_setting")
-            && matches!(self.tokens.as_slice().get(2), Some(Token::SingleQuotedString(name)) if name.eq_ignore_ascii_case("default_collation"))
-            && self.function("current_setting")
-        {
-            self.tokens.next();
-            self.expect(Token::RParen)?;
-            self.collation_lookup()
         } else if self.function("current_setting") {
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
             };
-            threads::check_name(&name)?;
             self.expect(Token::RParen)?;
-            Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            if name.eq_ignore_ascii_case("default_collation") {
+                Expr::DefaultCollation
+            } else {
+                threads::check_name(&name)?;
+                Expr::Threads(self.current_threads.get_or_insert_default().clone())
+            }
+        } else if self.function("random") {
+            self.expect(Token::RParen)?;
+            Expr::Random(Box::new(random::Stream::new(self.random.clone())))
+        } else if self.function("setseed") {
+            let seed = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::SetSeed(self.random.clone(), Box::new(seed))
         } else if self.function("abs") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
@@ -323,12 +339,15 @@ impl Binding {
 }
 
 enum Expr {
+    Random(Box<random::Stream>),
+    SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>, Collation),
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
+    DefaultCollation,
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -344,11 +363,47 @@ enum Expr {
     Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
+    Scalar(membership::Scalar),
     Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
 }
+// A lone integer literal can still adopt a narrow type. Two literals
+// together resolve to their ordinary integer type.
+#[derive(Clone, Copy)]
+enum InferredType {
+    Typed(Type),
+    Literal(i32),
+}
+
+impl InferredType {
+    fn of(expr: &Expr, columns: &[Type]) -> Self {
+        match expr {
+            Expr::Literal(Value::Int(n)) => Self::Literal(*n),
+            _ => Self::Typed(expr.ty(columns)),
+        }
+    }
+
+    fn combine(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Literal(n), Self::Typed(t)) | (Self::Typed(t), Self::Literal(n))
+                if matches!(t, Type::TinyInt | Type::SmallInt) && Value::Int(n).cast(t).is_ok() =>
+            {
+                Self::Typed(t)
+            }
+            _ => Self::Typed(self.resolve().common(next.resolve())),
+        }
+    }
+
+    fn resolve(self) -> Type {
+        match self {
+            Self::Typed(t) => t,
+            Self::Literal(_) => Type::Int,
+        }
+    }
+}
+
 impl Expr {
     fn matches_group_key(&self, key: &Expr) -> bool {
         match (self, key) {
@@ -358,31 +413,74 @@ impl Expr {
         }
     }
 
-    fn depends_only_on(&self, key: &Expr) -> bool {
+    fn widened_negation(value: &Value) -> Option<Type> {
+        match value {
+            Value::TinyInt(i8::MIN) => Some(Type::SmallInt),
+            Value::SmallInt(i16::MIN) => Some(Type::Int),
+            Value::Int(i32::MIN) => Some(Type::BigInt),
+            Value::BigInt(i64::MIN) => Some(Type::HugeInt),
+            _ => None,
+        }
+    }
+
+    fn depends_only_on(&self, key: Option<&Expr>) -> bool {
+        if key.is_some_and(|k| self.matches_group_key(k)) {
+            return true;
+        }
         match self {
-            Self::Case(case) => case.depends_only_on(key),
-            Self::Coalesce(args, _) => args.iter().all(|x| x.depends_only_on(key)),
-            Self::Concat(args) | Self::Like(_, args) => {
-                args.iter().all(|arg| arg.depends_only_on(key))
-            }
-            Self::Regex(call) => call.args.iter().all(|arg| arg.depends_only_on(key)),
-            Self::Slot(_) => self.matches_group_key(key),
-            Self::Collate(..) if self.matches_group_key(key) => true,
-            Self::ComparisonKey(x, _) | Self::Collate(x, ..) => x.depends_only_on(key),
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Slot(_) => false,
+            // Scalars are independent of the group key but not foldable constants.
+            Self::Scalar(_) => key.is_some(),
             Self::Column(..) => false,
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
-                x.depends_only_on(key)
-            }
-            Self::In(p) => p.depends_only_on(key),
-            Self::Between(args) => args.iter().all(|x| x.depends_only_on(key)),
+            _ => self.all_children(&|x| x.depends_only_on(key)),
+        }
+    }
+
+    fn is_volatile(&self) -> bool {
+        !self.all_nodes(&|node| !matches!(node, Self::Random(_) | Self::SetSeed(..)))
+    }
+
+    fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        check(self) && self.all_children(&|x| x.all_nodes(check))
+    }
+
+    fn all_children(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        match self {
+            Self::Case(case) => case.all_children(check),
+            Self::Coalesce(args, _) => args.iter().all(check),
+            Self::Concat(args) | Self::Like(_, args) => args.iter().all(check),
+            Self::Regex(call) => call.args.iter().all(check),
+            Self::DefaultCollation => true,
+            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
+            Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
+            Self::SetSeed(_, seed) => check(seed),
+            Self::Collate(x, ..)
+            | Self::ComparisonKey(x, _)
+            | Self::Not(x)
+            | Self::IsNull(x, _)
+            | Self::Neg(x)
+            | Self::Abs(x)
+            | Self::Cast(x, _) => check(x),
+            Self::In(p) => p.all_children(check),
+            Self::Between(args) => args.iter().all(check),
             Self::Binary(l, _, r) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r, _) => {
-                l.depends_only_on(key) && r.depends_only_on(key)
+                check(l) && check(r)
             }
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0, columns.len(), columns)
+        self.bind_scope(names, &mut [], 0, columns.len(), columns)?;
+        self.initialize_random();
+        Ok(())
+    }
+
+    fn initialize_random(&self) {
+        self.all_nodes(&|node| {
+            if let Self::Random(stream) = node {
+                stream.initialize();
+            }
+            true
+        });
     }
     fn bind_scope(
         &mut self,
@@ -393,6 +491,19 @@ impl Expr {
         columns: &[Type],
     ) -> Result<()> {
         match self {
+            Self::SetSeed(_, seed) => {
+                seed.bind_scope(names, aliases, offset, input_width, columns)?;
+                let ty = seed.ty(columns);
+                if !(ty.integer()
+                    || matches!(ty, Type::Null | Type::Double | Type::Float)
+                    || matches!(**seed, Self::Literal(Value::Text(_))))
+                {
+                    return Err("setseed expects a DOUBLE".into());
+                }
+            }
+            Self::Scalar(cell) if cell.get().is_none() => {
+                return Err("unresolved scalar subquery".into());
+            }
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -424,6 +535,9 @@ impl Expr {
                     if matches.next().is_some() {
                         return Err(format!("ambiguous alias {name}"));
                     }
+                    if alias.volatile {
+                        return Err(format!("alias {name} has side effects"));
+                    }
                     alias.used = true;
                     input_width + alias.slot
                 } else {
@@ -445,7 +559,30 @@ impl Expr {
                     }
                 }
             }
-            Self::Not(x) | Self::IsNull(x, _) | Self::Neg(x) | Self::Abs(x) | Self::Cast(x, _) => {
+            Self::Neg(x) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                // Only a constant minimum can change the result width at bind time.
+                if x.depends_only_on(None)
+                    && !x.is_volatile()
+                    && let Ok(value) = x.eval(&[])
+                    && let Some(wider) = Self::widened_negation(&value)
+                {
+                    **x = Self::Literal(value.cast(wider)?);
+                }
+            }
+            Self::Cast(x, ty) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                // Keep explicit INT casts distinct from untyped integer literals.
+                if ty.integer()
+                    && *ty != Type::Int
+                    && let Self::Literal(v) = x.as_ref()
+                    && v.ty().integer()
+                    && let Ok(value) = v.clone().cast(*ty)
+                {
+                    *self = Self::Literal(value);
+                }
+            }
+            Self::Not(x) | Self::IsNull(x, _) | Self::Abs(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?
             }
             Self::Collate(x, c, _) => {
@@ -461,6 +598,14 @@ impl Expr {
             Self::Binary(l, op, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
+                // A fitting integer literal takes the other operand's narrow width.
+                if matches!(
+                    op,
+                    Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
+                ) {
+                    l.bind_integer_literal(r, columns);
+                    r.bind_integer_literal(l, columns);
+                }
                 if matches!(
                     op,
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
@@ -481,6 +626,14 @@ impl Expr {
         }
         Ok(())
     }
+    fn bind_integer_literal(&mut self, other: &Self, columns: &[Type]) {
+        if let Self::Literal(Value::Int(n)) = self
+            && let ty @ (Type::TinyInt | Type::SmallInt) = other.ty(columns)
+            && let Ok(value) = Value::Int(*n).cast(ty)
+        {
+            *self = Self::Literal(value);
+        }
+    }
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
             Self::Column(..) => unreachable!("unbound expression"),
@@ -492,7 +645,11 @@ impl Expr {
             Self::Collate(_, c, _) => Type::Collated(*c),
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
+            Self::DefaultCollation => Type::Text,
             Self::Threads(_) => Type::Int,
+            Self::Random(_) => Type::Double,
+            Self::SetSeed(..) => Type::Null,
+            Self::Scalar(cell) => cell.get().expect("materialized subquery").0,
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
@@ -501,18 +658,21 @@ impl Expr {
             Self::Cast(_, t) => *t,
             Self::Regex(call) => call.ty(),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
-            Self::Binary(l, op, r) => match op {
-                Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
-                    Type::Bool
-                }
-                _ => match (l.ty(columns), r.ty(columns)) {
-                    (Type::Float, Type::Float) => Type::Float,
-                    _ if *op == Token::Div => Type::Double,
-                    (a, b) if a.integer() && b.integer() => a.common(b),
-                    (Type::Null, t) | (t, Type::Null) => t,
-                    (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
-                    _ => Type::Double,
-                },
+            Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
+        }
+    }
+    fn binary_type(left: Type, op: &Token, right: Type) -> Type {
+        match op {
+            Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                Type::Bool
+            }
+            _ => match (left, right) {
+                (Type::Float, Type::Float) => Type::Float,
+                _ if *op == Token::Div => Type::Double,
+                (a, b) if a.integer() && b.integer() => a.common(b),
+                (Type::Null, t) | (t, Type::Null) => t,
+                (Type::Mixed, _) | (_, Type::Mixed) => Type::Mixed,
+                _ => Type::Double,
             },
         }
     }
@@ -661,23 +821,39 @@ impl Expr {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
+            Self::Scalar(cell) => Ok(cell.get().ok_or("unresolved scalar subquery")?.1.clone()),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
             Self::Variable(slot) | Self::Parameter(slot) => {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
+            Self::DefaultCollation => Ok(Value::Text(collation::Setting::current().name.clone())),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
             Self::Abs(x) => x.eval(row)?.unary(true),
+            Self::Random(stream) => Ok(stream.draw()),
+            Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
-            Self::Binary(l, op, r) => l.eval(row)?.binary(op, r.eval(row)?),
+            Self::Binary(l, op, r) => {
+                let left = match l.as_ref() {
+                    Self::Literal(v) => v,
+                    Self::Slot(i) => &row[*i],
+                    _ => &l.eval(row)?,
+                };
+                let right = match r.as_ref() {
+                    Self::Literal(v) => v,
+                    Self::Slot(i) => &row[*i],
+                    _ => &r.eval(row)?,
+                };
+                left.binary(op, right)
+            }
             Self::Between(args) => {
                 let [input, lower, upper] = args.as_ref();
                 let value = input.eval(row)?;
-                let ge = value.clone().binary(&Token::GtEq, lower.eval(row)?)?;
-                let le = value.binary(&Token::LtEq, upper.eval(row)?)?;
+                let ge = value.binary(&Token::GtEq, &lower.eval(row)?)?;
+                let le = value.binary(&Token::LtEq, &upper.eval(row)?)?;
                 and(ge, le)
             }
             Self::Not(x) => match x.eval(row)? {
@@ -727,17 +903,17 @@ impl Session {
         }
         self.run(statements.remove(0))
     }
-    fn parse(sql: &str) -> Result<Vec<Command>> {
+    fn parse(&self, sql: &str) -> Result<Vec<Command>> {
         let mut tokens = Tokenizer::new(&DuckDbDialect {}, sql)
             .tokenize()
             .map_err(|e| e.to_string())?;
         tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
         let mut parser = Parser {
+            random: self.random.clone(),
             tokens: tokens.into_iter(),
             ..Default::default()
         };
         let mut results = vec![];
-        let mut replay_parser = None;
         while parser.peek() != &Token::EOF {
             if parser.eat(Token::SemiColon) {
                 continue;
@@ -762,24 +938,14 @@ impl Session {
                 }))
             .then(|| statement.to_vec());
             let stmt = parser.command()?;
-            let stmt = replay.map_or_else(
-                || stmt,
-                |tokens| {
-                    let shared = replay_parser
-                        .get_or_insert_with(|| Arc::new(Mutex::new(Parser::default())));
-                    Command::Conditional(tokens, shared.clone())
-                },
-            );
+            let stmt = replay.map_or(stmt, Command::Conditional);
             if !parser.inputs.is_empty() {
-                return Err("IN subqueries require a query or mutation".into());
+                return Err("subqueries require a query or mutation".into());
             }
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }
-            results.push(stmt);
-        }
-        if let Some(shared) = replay_parser {
-            *shared.lock().unwrap() = parser;
+            results.push(parser.bind_error.take().map_or(stmt, Command::BindError));
         }
         Ok(results)
     }

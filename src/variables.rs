@@ -16,28 +16,17 @@ pub(super) enum Action {
 // A batch parses up front. Resolve names in expression order at statement
 // start so nested calls and assignments see the previous statement's values.
 pub(super) struct Lookup {
-    source: Source,
+    name: Expr,
+    required: bool,
     value: Arc<OnceLock<(Type, Value)>>,
 }
 
-enum Source {
-    Variable { name: Expr, required: bool },
-    DefaultCollation,
-}
-
 impl Parser {
-    pub(super) fn collation_lookup(&mut self) -> Expr {
-        self.register_lookup(Source::DefaultCollation)
-    }
-
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
-        self.register_lookup(Source::Variable { name, required })
-    }
-
-    fn register_lookup(&mut self, source: Source) -> Expr {
         let value = Arc::new(OnceLock::new());
         self.lookups.push(Lookup {
-            source,
+            name,
+            required,
             value: value.clone(),
         });
         Expr::Variable(value)
@@ -182,23 +171,17 @@ impl Parser {
 
 impl Session {
     pub(super) fn resolve_variables(&self, lookups: Vec<Lookup>) -> Result<()> {
-        for lookup in lookups {
-            let value = match lookup.source {
-                Source::DefaultCollation => (
-                    Type::Text,
-                    Value::Text(super::collation::Setting::current().name.clone()),
-                ),
-                Source::Variable { mut name, required } => match name.eval_constant()? {
-                    Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
-                        Some(value) => value.clone(),
-                        None if required => {
-                            return Err(format!("Values were not provided for parameter {name}"));
-                        }
-                        None => (Type::Null, Value::Null),
-                    },
-                    Value::Null => (Type::Null, Value::Null),
-                    _ => return Err("getvariable requires a constant VARCHAR name".into()),
+        for mut lookup in lookups {
+            let value = match lookup.name.eval_constant()? {
+                Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
+                    Some(value) => value.clone(),
+                    None if lookup.required => {
+                        return Err(format!("Values were not provided for parameter {name}"));
+                    }
+                    None => (Type::Null, Value::Null),
                 },
+                Value::Null => (Type::Null, Value::Null),
+                _ => return Err("getvariable requires a constant VARCHAR name".into()),
             };
             lookup.value.get_or_init(|| value);
         }

@@ -3,8 +3,9 @@ use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    BindError(&'static str),
     Prepared(super::prepared::Action),
-    Conditional(Vec<super::Token>, Arc<std::sync::Mutex<Parser>>),
+    Conditional(Vec<super::Token>),
     Begin,
     Checkpoint,
     Commit,
@@ -102,11 +103,12 @@ impl Session {
             global_collation: self.global_collation.clone(),
             session_collation: None,
             default_null_order: Default::default(),
+            random: Default::default(),
         }
     }
 
     pub(super) fn commands(&mut self, sql: &str) -> Result<Vec<Command>> {
-        Self::parse(sql).inspect_err(|_| self.abort())
+        self.parse(sql).inspect_err(|_| self.abort())
     }
 
     fn abort(&mut self) {
@@ -125,12 +127,14 @@ impl Session {
 
     pub(super) fn run_scoped(&mut self, command: Command) -> Result<Output> {
         match command {
-            Command::Conditional(tokens, shared) => {
-                let mut parser = shared.lock().unwrap();
-                parser.tokens = tokens.into_iter();
+            Command::Conditional(tokens) => {
+                let mut parser = Parser {
+                    random: self.random.clone(),
+                    tokens: tokens.into_iter(),
+                    ..Default::default()
+                };
                 let command = parser.command().inspect_err(|_| self.abort())?;
-                drop(parser);
-                return self.run_scoped(command);
+                return self.run_scoped(parser.bind_error.map_or(command, Command::BindError));
             }
             Command::Checkpoint => {
                 if self.transaction.is_some() {
@@ -138,6 +142,10 @@ impl Session {
                     return Err("cannot checkpoint inside a transaction".into());
                 }
                 self.flush_checkpoint()?;
+            }
+            Command::BindError(message) => {
+                self.abort();
+                return Err(message.into());
             }
             Command::Prepared(action) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
@@ -162,7 +170,7 @@ impl Session {
                 let mut tx = self.transaction.take().ok_or("no active transaction")?;
                 if matches!(command, Command::Commit) && !tx.aborted {
                     if let Some(batch) = tx.pending.take() {
-                        batch.flush(&mut tx.working);
+                        batch.flush(&mut tx.working)?;
                     }
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
@@ -200,7 +208,7 @@ impl Session {
             return run(&mut self.committed.lock().unwrap(), None);
         };
         if read_only && let Some(batch) = tx.pending.take() {
-            batch.flush(&mut tx.working);
+            batch.flush(&mut tx.working)?;
         }
         run(&mut tx.working, Some(&mut tx.pending))
     }
