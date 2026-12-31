@@ -79,7 +79,8 @@ impl Query {
                                         node,
                                         Expr::Variable(_)
                                             | Expr::Parameter(_)
-                                            | Expr::Threads(_)
+                                            | Expr::Setting(..)
+                                            | Expr::Slash(..)
                                             | Expr::Random(_)
                                             | Expr::SetSeed(..)
                                             | Expr::Scalar(_)
@@ -90,7 +91,9 @@ impl Query {
                                 }
                             }
                             Relation::Range(..)
+                            | Relation::Tokenize(_)
                             | Relation::Autocomplete(_)
+                            | Relation::Csv(_)
                             | Relation::DatabaseSize => {}
                         }
                     }

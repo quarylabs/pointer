@@ -1,6 +1,31 @@
 use pointer::{Session, Value::Int};
 
 #[test]
+fn view_slash_uses_creation_mode_but_current_setting_uses_reader_mode() {
+    use pointer::Value::{Bool, Real};
+    let mut db = Session::default();
+    db.execute(
+        "create view v as select 5/2 as n, current_setting('integer_division') as mode;
+        set integer_division=true;
+        create view w as select 5/2 as n",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from v").unwrap().rows,
+        [vec![Real(2.5), Bool(true)]]
+    );
+    let mut reader = db.connect();
+    assert_eq!(
+        reader.execute_one("select * from v").unwrap().rows,
+        [vec![Real(2.5), Bool(false)]]
+    );
+    assert_eq!(
+        reader.execute_one("select * from w").unwrap().rows,
+        [vec![Int(2)]]
+    );
+}
+
+#[test]
 fn binding_random_predicates_does_not_advance_the_reader() {
     use pointer::Value::Real;
     let mut db = Session::default();
@@ -172,6 +197,8 @@ fn views_share_the_table_namespace_but_are_read_only() {
     for sql in [
         "create table v(i int)",
         "create table v as select 1",
+        "create or replace table v(i int)",
+        "create or replace table v as select 1",
         "create or replace view t as select 1",
         "alter table t rename to v",
         "alter view v rename to t",
@@ -499,6 +526,35 @@ fn views_supply_snapshot_rows_but_cannot_be_conflict_or_update_targets() {
 }
 
 #[test]
+fn insertion_order_in_views_uses_the_readers_statement_snapshot() {
+    use pointer::Value::Bool;
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "set global preserve_insertion_order=true;
+        create view v as select current_setting('preserve_insertion_order') as p;
+        set session preserve_insertion_order=false",
+    )
+    .unwrap();
+    let sql = "select p, current_setting('preserve_insertion_order') from v";
+    assert_eq!(
+        db.execute_one(sql).unwrap().rows,
+        [[Bool(false), Bool(false)]]
+    );
+    assert_eq!(
+        db.connect().execute_one(sql).unwrap().rows,
+        [[Bool(true), Bool(true)]]
+    );
+    assert_eq!(
+        db.restart()
+            .unwrap()
+            .execute_one("select * from v")
+            .unwrap()
+            .rows,
+        [[Bool(true)]]
+    );
+}
+
+#[test]
 fn views_use_reader_settings_after_creation_and_restart() {
     use pointer::Value::Null;
     let mut db = Session::default().load_temporary().unwrap();
@@ -569,6 +625,10 @@ fn view_sort_prefers_last_explicit_alias_without_hiding_ambiguous_sources() {
     assert_eq!(
         db.execute_one("select pos from v limit 1").unwrap().rows,
         [vec![Int(3)]]
+    );
+    assert_eq!(
+        db.execute_one("select exists(select distinct i as a, i+1 as a from range(3) t(i) order by a, i+2 limit 1)").unwrap().rows,
+        [vec![pointer::Value::Bool(true)]]
     );
     assert!(
         db.execute_one("select * from (values(1)) a(x), (values(2)) b(x) order by x")

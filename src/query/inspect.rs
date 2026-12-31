@@ -330,11 +330,13 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Floor(x) => format!("floor({})", x.default_sql()?),
             Self::Random(_) | Self::SetSeed(..) => {
                 return Err("volatile defaults unsupported".into());
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
+            Self::Slash(l, _, r) => format!("({} / {})", l.default_sql()?, r.default_sql()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
             Self::Or(l, r) => format!("({} OR {})", l.default_sql()?, r.default_sql()?),
@@ -348,12 +350,29 @@ impl Expr {
                 )
             }
             Self::Not(x) => format!("(NOT {})", x.default_sql()?),
+            Self::IsTruth(x, expected, not) => format!(
+                "({} IS {}{})",
+                x.default_sql()?,
+                if *not { "NOT " } else { "" },
+                if *expected { "TRUE" } else { "FALSE" }
+            ),
+            Self::Distinct(l, r, not) => format!(
+                "({} IS {}DISTINCT FROM {})",
+                l.default_sql()?,
+                if *not { "NOT " } else { "" },
+                r.default_sql()?
+            ),
             Self::IsNull(x, not) => format!(
                 "({} IS {}NULL)",
                 x.default_sql()?,
                 if *not { "NOT " } else { "" }
             ),
-            Self::Threads(_) => "current_setting('threads')".into(),
+            Self::Setting(crate::threads::Setting::Threads, _) => {
+                "current_setting('threads')".into()
+            }
+            Self::Setting(crate::threads::Setting::PreserveInsertionOrder, _) => {
+                "current_setting('preserve_insertion_order')".into()
+            }
             Self::Variable(slot) => {
                 let (_, value) = slot.get().ok_or("invalid column default")?;
                 match value {
