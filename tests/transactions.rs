@@ -352,6 +352,8 @@ fn stale_insert_conflicts_depend_on_whether_the_target_is_opened() {
         (2, "select 1 from range(0) order by 1", true),
         (2, "select 1 from range(0) limit 0", true),
         (2, "select 1 from range(1) limit (1-1)", true),
+        (2, "select 1 from range(1) limit (random()*0)", false),
+        (2, "select 1 from range(1) limit (select 0)", false),
         (2, "select 1 from range(0) limit (1+1)", false),
         (
             2,

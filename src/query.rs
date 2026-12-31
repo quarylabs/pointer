@@ -2237,13 +2237,18 @@ impl Catalog {
                 input.materialize(self, catalog)?;
             }
         }
+        // A runtime zero limits the scan but does not replace it with an empty plan.
+        let runtime_limit = batch_insert.is_some()
+            && matches!(&q.limit,
+            Some(RowCount::Expression(expr)) if expr.is_volatile()
+                || !expr.all_nodes(&|node| !matches!(node, Expr::Scalar(_))));
         let limit = q
             .limit
             .take()
             .map(|n| n.count(usize::MAX, self.schema_only))
             .transpose()?;
         if let Some(opens_append) = batch_insert {
-            *opens_append = limit == Some(0) || q.supports_batch_insert();
+            *opens_append = (limit == Some(0) && !runtime_limit) || q.supports_batch_insert();
         }
         let offset = q
             .offset
