@@ -372,7 +372,7 @@ impl<C> SortKey<C> {
     }
 }
 pub(super) struct GroupBy {
-    key: Expr,
+    key: Option<Expr>,
     having: Option<window::Predicate>,
     hidden: usize,
 }
@@ -397,6 +397,13 @@ pub(super) enum Item {
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
+}
+
+fn global_group(group: Option<&GroupBy>, items: &[Item]) -> bool {
+    match group {
+        Some(group) => group.key.is_none(),
+        None => items.iter().any(|item| matches!(item, Item::Aggregate(..))),
+    }
 }
 
 fn having_bindings(
@@ -1379,18 +1386,19 @@ impl Parser {
                     (false, true) => leading,
                     (false, false) => return Err("duplicate FROM clause".into()),
                 };
-                let mut group = if self.keyword("group") {
+                let key = if self.keyword("group") {
                     self.require("by")?;
-                    let key = self.expr(0, 0)?;
-                    let group = GroupBy {
-                        key,
-                        having: None,
-                        hidden: 0,
-                    };
-                    Some(Box::new(group))
+                    Some(self.expr(0, 0)?)
                 } else {
                     None
                 };
+                let mut group = (key.is_some() || self.at_keyword(0, "having")).then(|| {
+                    Box::new(GroupBy {
+                        key,
+                        having: None,
+                        hidden: 0,
+                    })
+                });
                 // Until binding resolves aliases, conservatively retain inputs
                 // whose alias occurs in HAVING or QUALIFY.
                 let mut references = vec![];
@@ -1431,10 +1439,7 @@ impl Parser {
                     membership::Input::folded_predicate(expr, predicate) == Some(false)
                 }) || matches!(sources.as_slice(), [source] if source.joins.is_empty()
                     && source.first.rejects_all(filter.as_ref()));
-                if rejected
-                    && (group.is_some()
-                        || !items.iter().any(|item| matches!(item, Item::Aggregate(..))))
-                {
+                if rejected && !global_group(group.as_deref(), &items) {
                     for input in &mut self.inputs[projection_start..projection_end] {
                         input.unused = true;
                     }
@@ -1797,7 +1802,7 @@ impl Query {
         // A global aggregate still produces a row over empty input.
         matches!(self.terms.as_slice(), [Term::Select {filter: Some(filter), group, items, ..}]
             if filter.constant_filter() == Some(false)
-                && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
+                && !global_group(group.as_deref(), items))
     }
 
     fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
@@ -2150,7 +2155,8 @@ impl Catalog {
                     // EXISTS can discard the projection, but not its grouping key.
                     // Wait for source binding before deciding if an input shadows it.
                     if !ordered
-                        && let Some(Expr::Column(_, name)) = group.as_ref().map(|g| &g.key)
+                        && let Some(Expr::Column(_, name)) =
+                            group.as_ref().and_then(|g| g.key.as_ref())
                         && alias.is_some_and(|a| a.eq_ignore_ascii_case(name))
                     {
                         group_inputs.push(input);
@@ -2619,7 +2625,7 @@ impl Catalog {
             input
         };
         let (mut group, mut having, hidden_aggregates) = match group {
-            Some(group) => (Some(group.key), group.having, group.hidden),
+            Some(group) => (group.key, group.having, group.hidden),
             None => (None, None, 0),
         };
         let mut group_output = None;
@@ -2782,6 +2788,7 @@ impl Catalog {
             _ => None,
         };
         let width = exprs.len() - hidden_aggregates;
+        let grouped = group.is_some() || having.is_some() || !aggregates.is_empty();
         if let Some(predicate) = &mut having {
             // Predicate scope: hidden aggregates, SELECT outputs, then the
             // grouped input (even when it isn't projected). Only that input
@@ -2809,8 +2816,7 @@ impl Catalog {
         // Inside an expression, input names take precedence over SELECT aliases.
         // Bare ORDER BY names still resolve against the visible output.
         if !sort_exprs.is_empty() {
-            if group.is_some() || !aggregates.is_empty() || !windows.is_empty() || qualify.is_some()
-            {
+            if grouped || !windows.is_empty() || qualify.is_some() {
                 return Err(
                     "ORDER BY expressions require an ungrouped, non-windowed SELECT".into(),
                 );
@@ -2905,14 +2911,14 @@ impl Catalog {
                 windows.push((exprs.len() + i, window));
             }
         }
-        if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
+        if !windows.is_empty() && grouped {
             return Err("ranking over grouped results requires a derived table".into());
         }
         let group_type = group.as_ref().map(|key| key.ty(&columns));
         if group_type == Some(Type::Mixed) {
             return Err("unsupported mixed GROUP BY types".into());
         }
-        if (group.is_some() || !aggregates.is_empty())
+        if grouped
             && !exprs
                 .iter()
                 .all(|x| x.depends_only_on(crate::Dependency::Group(group_slot)))
@@ -2925,7 +2931,7 @@ impl Catalog {
             }
             return Ok(Table { types, data: out });
         }
-        let global = group.is_none() && !aggregates.is_empty();
+        let global = group.is_none() && grouped;
         if let Some(keep) = &required {
             aggregates.retain(|(slot, _, _)| keep[*slot]);
         }
@@ -2973,7 +2979,7 @@ impl Catalog {
         if global {
             out.rows.push(project(&[])?);
             // Preserve the global aggregate row even with no live arguments.
-            if aggregates.is_empty() {
+            if aggregates.is_empty() && having.is_none() {
                 for row in rows.iter() {
                     if let Some(x) = &filter {
                         x.matches_filter(row, true)?;
@@ -2983,7 +2989,7 @@ impl Catalog {
             }
         }
         // Reject a known oversized UNION before widening its next branch.
-        if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
+        if filter.is_none() && !grouped && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
         }
         if !windows.is_empty() {
@@ -3034,7 +3040,7 @@ impl Catalog {
             };
             return Ok(Table { types, data: out });
         }
-        if group.is_none() && aggregates.is_empty() {
+        if !grouped {
             out.rows = rows.into_owned();
             self.threads.for_rows(&mut out.rows, |_, chunk| {
                 for row in chunk {
@@ -3060,6 +3066,7 @@ impl Catalog {
             return Ok(Table { types, data: out });
         }
         if group.is_none()
+            && having.is_none()
             && filter.is_none()
             && aggregates.len() == exprs.len()
             && let Some(values) = aggregates
@@ -3153,6 +3160,7 @@ impl Catalog {
             }
             if types[i] == Type::Double
                 && (group.is_some()
+                    || having.is_some()
                     || agg.distinct
                     || matches!(agg.kind, AggregateKind::Max | AggregateKind::Reduce(_)))
             {
