@@ -444,3 +444,24 @@ fn targeted_inserts_and_updates_recognize_other_local_keys() {
         );
     }
 }
+
+#[test]
+fn compact_insert_keys_stay_local_after_adding_a_primary_key() {
+    let mut db = Session::default();
+    db.execute(
+        "create table s(i bigint);
+         insert into s values (1);
+         begin;
+         create table t(i bigint, v varchar);
+         insert into t select i, concat('x', i) from s;
+         alter table t add primary key(i)",
+    )
+    .unwrap();
+    let err = db
+        .execute_one_detailed("insert into t values (1, 'y')")
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        r#"Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key "1""#
+    );
+}
