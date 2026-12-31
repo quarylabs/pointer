@@ -2656,7 +2656,9 @@ impl Catalog {
                     slot: exprs.len(),
                     name: name.to_ascii_lowercase(),
                     used: false,
-                    volatile: matches!(&item, Item::Expression(x, _) if x.is_volatile()),
+                    // The grouping alias reads the stored key, not its expression.
+                    volatile: alias_item != Some(i)
+                        && matches!(&item, Item::Expression(x, _) if x.is_volatile()),
                 });
             } else if (qualify.is_some() || !sort_exprs.is_empty())
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item

@@ -119,3 +119,16 @@ fn exists_keeps_having_inputs_but_skips_unused_outputs() {
     assert_eq!(results[3].rows, [vec![Bool(true)]]);
     assert_eq!(results[4].rows, [vec![Int(1)]]);
 }
+
+#[test]
+fn having_reuses_a_volatile_group_key_but_not_a_volatile_projection() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one("select random() as k from (values (1)) t(i) group by k having k=k")
+        .unwrap();
+    assert!(matches!(result.rows.as_slice(), [row] if matches!(row.as_slice(), [Real(_)])));
+    assert!(
+        db.execute_one("select random() as k from (values (1)) t(i) group by i having k=k")
+            .is_err()
+    );
+}
